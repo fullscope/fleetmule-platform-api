@@ -12,7 +12,7 @@ WORKDIR /application
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-cache --extra db-psql
 
-COPY app/ ./app
+COPY src/ ./src
 COPY alembic/ ./alembic
 
 RUN mkdir -p /application/data
