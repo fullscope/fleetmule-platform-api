@@ -1,0 +1,409 @@
+"""
+RBAC service — seeds permissions/roles on startup, resolves user permissions.
+"""
+
+import structlog
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from src.db.models.rbac import (
+    PERMISSION_CATEGORIES,
+    PERMISSIONS,
+    Permission,
+    Role,
+    RolePermission,
+    UserRoleAssignment,
+)
+
+logger = structlog.get_logger()
+
+
+# ──────────────────────────────────────────────
+# Permission definitions with metadata
+# ──────────────────────────────────────────────
+
+PERMISSION_DEFINITIONS: list[dict] = [
+    # Client permissions
+    {
+        "key": PERMISSIONS.CLIENTS_VIEW,
+        "name": "View Clients",
+        "description": "View client list and details",
+        "category": PERMISSION_CATEGORIES["CLIENTS"],
+    },
+    {
+        "key": PERMISSIONS.CLIENTS_CREATE,
+        "name": "Create Clients",
+        "description": "Create new client accounts",
+        "category": PERMISSION_CATEGORIES["CLIENTS"],
+    },
+    {
+        "key": PERMISSIONS.CLIENTS_EDIT,
+        "name": "Edit Clients",
+        "description": "Edit client information",
+        "category": PERMISSION_CATEGORIES["CLIENTS"],
+    },
+    {
+        "key": PERMISSIONS.CLIENTS_DELETE,
+        "name": "Delete Clients",
+        "description": "Delete client accounts",
+        "category": PERMISSION_CATEGORIES["CLIENTS"],
+    },
+    # Driver permissions
+    {
+        "key": PERMISSIONS.DRIVERS_VIEW,
+        "name": "View Drivers",
+        "description": "View driver list and details",
+        "category": PERMISSION_CATEGORIES["DRIVERS"],
+    },
+    {
+        "key": PERMISSIONS.DRIVERS_CREATE,
+        "name": "Create Drivers",
+        "description": "Add new drivers",
+        "category": PERMISSION_CATEGORIES["DRIVERS"],
+    },
+    {
+        "key": PERMISSIONS.DRIVERS_EDIT,
+        "name": "Edit Drivers",
+        "description": "Edit driver information",
+        "category": PERMISSION_CATEGORIES["DRIVERS"],
+    },
+    {
+        "key": PERMISSIONS.DRIVERS_DELETE,
+        "name": "Delete Drivers",
+        "description": "Remove drivers",
+        "category": PERMISSION_CATEGORIES["DRIVERS"],
+    },
+    # Hiring workflow permissions
+    {
+        "key": PERMISSIONS.HIRING_VIEW,
+        "name": "View Hiring",
+        "description": "View hiring workflow and candidates",
+        "category": PERMISSION_CATEGORIES["HIRING"],
+    },
+    {
+        "key": PERMISSIONS.HIRING_MANAGE,
+        "name": "Manage Hiring",
+        "description": "Manage hiring workflow stages",
+        "category": PERMISSION_CATEGORIES["HIRING"],
+    },
+    {
+        "key": PERMISSIONS.HIRING_APPROVE,
+        "name": "Approve Hiring",
+        "description": "Approve candidates in hiring workflow",
+        "category": PERMISSION_CATEGORIES["HIRING"],
+    },
+    # Credential permissions
+    {
+        "key": PERMISSIONS.CREDENTIALS_VIEW,
+        "name": "View Credentials",
+        "description": "View sensitive carrier credentials",
+        "category": PERMISSION_CATEGORIES["CREDENTIALS"],
+    },
+    {
+        "key": PERMISSIONS.CREDENTIALS_MANAGE,
+        "name": "Manage Credentials",
+        "description": "Add, edit, and delete credentials",
+        "category": PERMISSION_CATEGORIES["CREDENTIALS"],
+    },
+    # Document permissions
+    {
+        "key": PERMISSIONS.DOCUMENTS_VIEW,
+        "name": "View Documents",
+        "description": "View uploaded documents",
+        "category": PERMISSION_CATEGORIES["DOCUMENTS"],
+    },
+    {
+        "key": PERMISSIONS.DOCUMENTS_UPLOAD,
+        "name": "Upload Documents",
+        "description": "Upload new documents",
+        "category": PERMISSION_CATEGORIES["DOCUMENTS"],
+    },
+    {
+        "key": PERMISSIONS.DOCUMENTS_DELETE,
+        "name": "Delete Documents",
+        "description": "Delete documents",
+        "category": PERMISSION_CATEGORIES["DOCUMENTS"],
+    },
+    # Asset permissions
+    {
+        "key": PERMISSIONS.ASSETS_VIEW,
+        "name": "View Assets",
+        "description": "View fleet assets",
+        "category": PERMISSION_CATEGORIES["ASSETS"],
+    },
+    {
+        "key": PERMISSIONS.ASSETS_CREATE,
+        "name": "Create Assets",
+        "description": "Add new assets",
+        "category": PERMISSION_CATEGORIES["ASSETS"],
+    },
+    {
+        "key": PERMISSIONS.ASSETS_EDIT,
+        "name": "Edit Assets",
+        "description": "Edit asset information",
+        "category": PERMISSION_CATEGORIES["ASSETS"],
+    },
+    {
+        "key": PERMISSIONS.ASSETS_DELETE,
+        "name": "Delete Assets",
+        "description": "Remove assets",
+        "category": PERMISSION_CATEGORIES["ASSETS"],
+    },
+    # User management permissions
+    {
+        "key": PERMISSIONS.USERS_VIEW,
+        "name": "View Users",
+        "description": "View user list",
+        "category": PERMISSION_CATEGORIES["USERS"],
+    },
+    {
+        "key": PERMISSIONS.USERS_INVITE,
+        "name": "Invite Users",
+        "description": "Invite new users",
+        "category": PERMISSION_CATEGORIES["USERS"],
+    },
+    {
+        "key": PERMISSIONS.USERS_MANAGE,
+        "name": "Manage Users",
+        "description": "Manage user roles and access",
+        "category": PERMISSION_CATEGORIES["USERS"],
+    },
+    # Settings permissions
+    {
+        "key": PERMISSIONS.SETTINGS_VIEW,
+        "name": "View Settings",
+        "description": "View system settings",
+        "category": PERMISSION_CATEGORIES["SETTINGS"],
+    },
+    {
+        "key": PERMISSIONS.SETTINGS_MANAGE,
+        "name": "Manage Settings",
+        "description": "Modify system settings",
+        "category": PERMISSION_CATEGORIES["SETTINGS"],
+    },
+    # Compliance permissions
+    {
+        "key": PERMISSIONS.COMPLIANCE_VIEW,
+        "name": "View Compliance",
+        "description": "View compliance data",
+        "category": PERMISSION_CATEGORIES["COMPLIANCE"],
+    },
+    {
+        "key": PERMISSIONS.COMPLIANCE_MANAGE,
+        "name": "Manage Compliance",
+        "description": "Manage compliance requirements",
+        "category": PERMISSION_CATEGORIES["COMPLIANCE"],
+    },
+]
+
+
+# ──────────────────────────────────────────────
+# Default role definitions with their permissions
+# ──────────────────────────────────────────────
+
+DEFAULT_ROLES: list[dict] = [
+    {
+        "key": "super_admin",
+        "name": "Super Administrator",
+        "description": "Full system access with all permissions",
+        "is_system": True,
+        "permissions": PERMISSIONS.all_keys(),
+    },
+    {
+        "key": "admin",
+        "name": "Administrator",
+        "description": "Full system access except client deletion",
+        "is_system": True,
+        "permissions": [
+            p for p in PERMISSIONS.all_keys() if p != PERMISSIONS.CLIENTS_DELETE
+        ],
+    },
+    {
+        "key": "manager",
+        "name": "Manager",
+        "description": "Can manage clients and operations but cannot view credentials",
+        "is_system": True,
+        "permissions": [
+            PERMISSIONS.CLIENTS_VIEW,
+            PERMISSIONS.CLIENTS_EDIT,
+            PERMISSIONS.DRIVERS_VIEW,
+            PERMISSIONS.DRIVERS_CREATE,
+            PERMISSIONS.DRIVERS_EDIT,
+            PERMISSIONS.DRIVERS_DELETE,
+            PERMISSIONS.HIRING_VIEW,
+            PERMISSIONS.HIRING_MANAGE,
+            PERMISSIONS.HIRING_APPROVE,
+            PERMISSIONS.DOCUMENTS_VIEW,
+            PERMISSIONS.DOCUMENTS_UPLOAD,
+            PERMISSIONS.ASSETS_VIEW,
+            PERMISSIONS.ASSETS_CREATE,
+            PERMISSIONS.ASSETS_EDIT,
+            PERMISSIONS.ASSETS_DELETE,
+            PERMISSIONS.USERS_VIEW,
+            PERMISSIONS.USERS_INVITE,
+            PERMISSIONS.COMPLIANCE_VIEW,
+            PERMISSIONS.COMPLIANCE_MANAGE,
+        ],
+    },
+    {
+        "key": "client",
+        "name": "Client User",
+        "description": "Read-only access to assigned clients with credential viewing",
+        "is_system": True,
+        "permissions": [
+            PERMISSIONS.CLIENTS_VIEW,
+            PERMISSIONS.DRIVERS_VIEW,
+            PERMISSIONS.HIRING_VIEW,
+            PERMISSIONS.CREDENTIALS_VIEW,
+            PERMISSIONS.DOCUMENTS_VIEW,
+            PERMISSIONS.ASSETS_VIEW,
+            PERMISSIONS.COMPLIANCE_VIEW,
+        ],
+    },
+    {
+        "key": "recruiter",
+        "name": "Recruiter",
+        "description": "Focused on hiring and onboarding new drivers",
+        "is_system": True,
+        "permissions": [
+            PERMISSIONS.CLIENTS_VIEW,
+            PERMISSIONS.HIRING_VIEW,
+            PERMISSIONS.HIRING_MANAGE,
+            PERMISSIONS.HIRING_APPROVE,
+            PERMISSIONS.DOCUMENTS_VIEW,
+            PERMISSIONS.DOCUMENTS_UPLOAD,
+        ],
+    },
+    {
+        "key": "dispatcher",
+        "name": "Dispatcher",
+        "description": "Focused on driver and asset operations",
+        "is_system": False,
+        "permissions": [
+            PERMISSIONS.CLIENTS_VIEW,
+            PERMISSIONS.DRIVERS_VIEW,
+            PERMISSIONS.DRIVERS_EDIT,
+            PERMISSIONS.DOCUMENTS_VIEW,
+            PERMISSIONS.DOCUMENTS_UPLOAD,
+            PERMISSIONS.ASSETS_VIEW,
+            PERMISSIONS.ASSETS_EDIT,
+        ],
+    },
+    {
+        "key": "compliance_officer",
+        "name": "Compliance Officer",
+        "description": "Full access to compliance and documents",
+        "is_system": False,
+        "permissions": [
+            PERMISSIONS.CLIENTS_VIEW,
+            PERMISSIONS.DRIVERS_VIEW,
+            PERMISSIONS.DOCUMENTS_VIEW,
+            PERMISSIONS.DOCUMENTS_UPLOAD,
+            PERMISSIONS.DOCUMENTS_DELETE,
+            PERMISSIONS.ASSETS_VIEW,
+            PERMISSIONS.COMPLIANCE_VIEW,
+            PERMISSIONS.COMPLIANCE_MANAGE,
+        ],
+    },
+]
+
+
+# ──────────────────────────────────────────────
+# Service functions
+# ──────────────────────────────────────────────
+
+
+async def seed_rbac(db: AsyncSession) -> None:
+    """
+    Idempotent seed — creates permissions and roles with their permission
+    assignments on every startup.  Safe to call multiple times.
+    """
+    logger.info("rbac_seed_start")
+
+    # ── Seed permissions ──
+    for perm_def in PERMISSION_DEFINITIONS:
+        result = await db.execute(
+            select(Permission).where(Permission.key == perm_def["key"])
+        )
+        existing = result.scalar_one_or_none()
+        if existing is None:
+            db.add(Permission(**perm_def))
+            logger.info("rbac_permission_created", key=perm_def["key"])
+
+    await db.commit()
+
+    # Build permission key → id map
+    result = await db.execute(select(Permission))
+    all_permissions = result.scalars().all()
+    perm_map: dict[str, int] = {p.key: p.id for p in all_permissions}
+
+    # ── Seed roles ──
+    for role_def in DEFAULT_ROLES:
+        result = await db.execute(select(Role).where(Role.key == role_def["key"]))
+        role = result.scalar_one_or_none()
+
+        if role is None:
+            role = Role(
+                key=role_def["key"],
+                name=role_def["name"],
+                description=role_def["description"],
+                is_system=role_def["is_system"],
+            )
+            db.add(role)
+            await db.commit()
+            await db.refresh(role)
+            logger.info("rbac_role_created", key=role_def["key"])
+
+        # Sync role → permission mappings
+        result = await db.execute(
+            select(RolePermission).where(RolePermission.role_id == role.id)
+        )
+        existing_rps = result.scalars().all()
+        existing_perm_ids = {rp.permission_id for rp in existing_rps}
+
+        for perm_key in role_def["permissions"]:
+            perm_id = perm_map.get(perm_key)
+            if perm_id and perm_id not in existing_perm_ids:
+                db.add(RolePermission(role_id=role.id, permission_id=perm_id))
+
+        await db.commit()
+
+    logger.info("rbac_seed_complete")
+
+
+async def get_user_permissions(db: AsyncSession, user_id: str | int) -> set[str]:
+    """
+    Returns the set of permission keys for a user by joining:
+    user_roles → role_permissions → permissions.
+    """
+    stmt = (
+        select(Permission.key)
+        .join(RolePermission, RolePermission.permission_id == Permission.id)
+        .join(UserRoleAssignment, UserRoleAssignment.role_id == RolePermission.role_id)
+        .where(UserRoleAssignment.user_id == str(user_id))
+    )
+    result = await db.execute(stmt)
+    return {row[0] for row in result.all()}
+
+
+async def sync_user_role(db: AsyncSession, user_id: str | int, role_key: str) -> None:
+    """
+    Ensures the RBAC ``user_roles`` table has a row linking the user
+    to the role identified by *role_key*.
+    """
+    result = await db.execute(select(Role).where(Role.key == role_key))
+    role = result.scalar_one_or_none()
+    if role is None:
+        return
+
+    result = await db.execute(
+        select(UserRoleAssignment).where(
+            UserRoleAssignment.user_id == str(user_id),
+            UserRoleAssignment.role_id == role.id,
+        )
+    )
+    existing = result.scalar_one_or_none()
+
+    if existing is None:
+        db.add(UserRoleAssignment(user_id=str(user_id), role_id=role.id))
+        await db.commit()

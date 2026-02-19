@@ -10,6 +10,7 @@ from src.api.deps import AsyncSessionDep
 from src.core import security
 from src.db.crud.user import sync_user_with_db
 from src.db.models.user import User
+from src.services.rbac_service import sync_user_role
 from src.settings import get_settings
 
 settings = get_settings()
@@ -42,6 +43,9 @@ async def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
         )
+
+    # Ensure RBAC role assignment exists so permission checks work
+    await sync_user_role(db, user.id, user.role.value)
 
     access_token = security.create_access_token(subject=user.id)
 

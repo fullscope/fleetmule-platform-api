@@ -12,8 +12,8 @@ class SecuritySettings(BaseSettings):
     FRONTEND_BASE_URL: str = "http://localhost:5173"
 
     # Google OAuth2 Credentials
-    GOOGLE_CLIENT_ID: str
-    GOOGLE_CLIENT_SECRET: str
+    GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLIENT_SECRET: str = ""
 
     # @field_validator("SECRET_KEY")
     # @classmethod

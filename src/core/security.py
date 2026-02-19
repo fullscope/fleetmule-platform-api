@@ -11,6 +11,8 @@ from src.settings import get_settings
 
 settings = get_settings()
 
+ADMIN_ROLES = {"super_admin", "admin"}
+
 
 class Token(BaseModel):
     access_token: str

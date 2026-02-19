@@ -8,6 +8,8 @@ from starlette.middleware.sessions import SessionMiddleware
 from src.api.v1.api import api_router
 from src.core.observability import setup_observability
 from src.db import init_db
+from src.db.session import AsyncSessionPool
+from src.services.rbac_service import seed_rbac
 from src.settings import get_settings
 
 settings = get_settings()
@@ -20,6 +22,11 @@ logger = structlog.get_logger()
 async def lifespan(app: FastAPI):
     logger.info("application_startup")
     await init_db()
+
+    # Seed RBAC permissions and roles (idempotent)
+    async with AsyncSessionPool() as db:
+        await seed_rbac(db)
+
     yield
 
     logger.info("application_shutdown")
