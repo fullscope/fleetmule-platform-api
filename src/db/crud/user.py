@@ -1,12 +1,15 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
+
 from src.db.models.user import User
+from src.services.rbac_service import sync_user_role
 
 
 async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User:
     """
     Finds a user by email, updates their Google info if they exist,
     or creates a new user if they don't.
+    Also ensures the user has a corresponding RBAC role assignment.
     """
     email = user_info.get("email")
     google_id = user_info.get("sub")
@@ -29,4 +32,8 @@ async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User:
         )
 
     await user.save(db)
+
+    # Ensure RBAC role assignment exists so permission checks work
+    await sync_user_role(db, user.id, user.role.value)
+
     return user

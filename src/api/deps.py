@@ -1,12 +1,14 @@
-from typing import Annotated
+from typing import Annotated, Callable
 
 import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.security import ADMIN_ROLES
 from src.db.models.user import User
 from src.db.session import get_db  # Import from session, NOT from api.deps
+from src.services.rbac_service import get_user_permissions
 from src.settings import Settings, get_settings
 
 AsyncSessionDep = Annotated[AsyncSession, Depends(get_db)]
@@ -67,3 +69,49 @@ async def get_current_active_user(
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
 ActiveUser = Annotated[User, Depends(get_current_active_user)]
+
+
+# ──────────────────────────────────────────────
+# Permission enforcement dependencies
+# ──────────────────────────────────────────────
+
+
+def require_permission(permission: str) -> Callable:
+    """
+    Dependency factory that enforces a specific permission.
+    Admin/super_admin roles bypass entirely.
+    """
+
+    async def _check(
+        current_user: CurrentUser,
+        db: AsyncSessionDep,
+    ) -> User:
+        # Admin bypass
+        if current_user.role.value in ADMIN_ROLES:
+            return current_user
+
+        user_perms = await get_user_permissions(db, current_user.id)
+        if permission not in user_perms:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Permission denied",
+            )
+        return current_user
+
+    return Depends(_check)
+
+
+def require_admin() -> Callable:
+    """
+    Dependency that ensures the user is an admin or super_admin.
+    """
+
+    async def _check(current_user: CurrentUser) -> User:
+        if current_user.role.value not in ADMIN_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin access required",
+            )
+        return current_user
+
+    return Depends(_check)

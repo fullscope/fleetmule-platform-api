@@ -89,7 +89,7 @@ async def client(db: AsyncSession):
 @pytest.fixture
 def sample_user():
     """Reusable test data."""
-    return {"email": "test@example.com", "password": "testpass123"}
+    return {"email": "test@example.com", "first_name": "Test"}
 
 
 # **Test structure:**

@@ -1,3 +1,4 @@
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -18,11 +19,12 @@ async def get_db():
 
 
 async def init_db():
-    from .models import User
-
+    """
+    Verify database connectivity. Schema management is handled
+    exclusively by Alembic — no create_all here.
+    """
     async with engine.begin() as conn:
-        # TODO: Implement Alembic service
-        await conn.run_sync(SQLModel.metadata.create_all)
+        await conn.execute(text("SELECT 1"))
 
 
 async def drop_db():
