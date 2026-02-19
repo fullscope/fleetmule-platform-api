@@ -27,6 +27,11 @@ async def lifespan(app: FastAPI):
     async with AsyncSessionPool() as db:
         await seed_rbac(db)
 
+        if settings.ENV == "dev":
+            from src.services.data_seeder import seed_dev_data
+
+            await seed_dev_data(db)
+
     yield
 
     logger.info("application_shutdown")
