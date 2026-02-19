@@ -1,17 +1,82 @@
 from contextlib import asynccontextmanager
 
+import structlog
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.sessions import SessionMiddleware
 
+from src.api.v1.api import api_router
 from src.core.observability import setup_observability
 from src.db import init_db
+from src.settings import get_settings
+
+settings = get_settings()
 
 setup_observability()
+logger = structlog.get_logger()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logger.info("application_startup")
     await init_db()
     yield
 
+    logger.info("application_shutdown")
+
 
 app = FastAPI(lifespan=lifespan)
+
+
+cors_origins = [origin.strip() for origin in settings.CORS_ORIGINS.split(",")] + [
+    settings.FRONTEND_BASE_URL
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=settings.SECRET_KEY.get_secret_value(),
+    https_only=True,  # Set to False only for local localhost dev
+    same_site="lax",  # Crucial for OAuth redirects
+)
+
+app.include_router(api_router, prefix="/api/v1")
+
+
+@app.get("/")
+async def root():
+    """
+    Root endpoint returning API information.
+    """
+    return {
+        "message": "Fleetmule API",
+        "docs": "/docs",
+        "version": "0.1.0",
+    }
+
+
+@app.get("/health")
+async def health_check():
+    """
+    Health check endpoint for container orchestration.
+    Used by AWS ECS, Kubernetes, or load balancers to verify service health.
+    """
+    return {"status": "healthy"}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "src.main:app",
+        host=settings.API_HOST,
+        port=settings.API_PORT,
+        reload=settings.DEBUG,
+    )

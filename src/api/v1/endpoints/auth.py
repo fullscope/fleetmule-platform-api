@@ -1,0 +1,75 @@
+from typing import Annotated
+
+from authlib.integrations.starlette_client import OAuth
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import RedirectResponse
+from fastapi.security import OAuth2PasswordRequestForm
+from sqlmodel import select
+
+from src.api.deps import AsyncSessionDep
+from src.core import security
+from src.db.crud.user import sync_user_with_db
+from src.db.models.user import User
+from src.settings import get_settings
+
+settings = get_settings()
+router = APIRouter()
+
+
+oauth = OAuth()
+oauth.register(
+    name="google",
+    client_id=settings.GOOGLE_CLIENT_ID,
+    client_secret=settings.GOOGLE_CLIENT_SECRET,
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile"},
+)
+
+
+@router.post("/login")
+async def login(
+    db: AsyncSessionDep,
+    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+):
+    statement = select(User).where(User.email == form_data.username)
+    result = await db.execute(statement)
+    user = result.scalar_one_or_none()
+
+    if not user or not security.verify_password(
+        form_data.password, user.hashed_password
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+        )
+
+    access_token = security.create_access_token(subject=user.id)
+
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
+@router.get("/google/login")
+async def google_login(request: Request):
+    redirect_uri = request.url_for("auth_callback")
+    return await oauth.google.authorize_redirect(request, redirect_uri)
+
+
+@router.get("/google/callback", name="auth_callback")
+async def auth_callback(request: Request, db: AsyncSessionDep):
+    try:
+        token = await oauth.google.authorize_access_token(request)
+    except Exception:
+        raise HTTPException(status_code=400, detail="OAuth error")
+
+    user_info = token.get("userinfo")
+    if not user_info:
+        raise HTTPException(status_code=400, detail="Failed to fetch user info")
+
+    user = await sync_user_with_db(db, user_info)
+
+    jwt_token = security.create_access_token(subject=user.id)
+
+    request.session.clear()
+
+    frontend_url = f"{settings.FRONTEND_BASE_URL}/auth/callback?token={jwt_token}"
+    return RedirectResponse(url=frontend_url)

@@ -6,6 +6,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .infra import InfraSettings
+from .security import SecuritySettings
 
 load_dotenv(override=False)
 
@@ -13,7 +14,7 @@ EnvironmentType = Literal["dev", "test", "prod"]
 LogLevelType = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
-class Settings(InfraSettings, BaseSettings):
+class Settings(InfraSettings, SecuritySettings, BaseSettings):
     APP_NAME: str = "Application"
     ENV: EnvironmentType = "dev"
     DEBUG: bool = True

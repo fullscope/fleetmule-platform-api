@@ -38,3 +38,5 @@ class RDBSettings(BaseSettings):
 
 class InfraSettings(RDBSettings):
     REDIS_URL: str | None = "redis://localhost:6379/0"
+    API_HOST: str | None = "127.0.0.1"
+    API_PORT: int | None = 8000
