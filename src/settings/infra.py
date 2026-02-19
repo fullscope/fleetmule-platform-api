@@ -1,0 +1,40 @@
+from typing import Any
+
+from pydantic import Field
+from pydantic_settings import BaseSettings
+
+
+class RDBSettings(BaseSettings):
+    DATABASE_URL: str = "sqlite+aiosqlite:///./data/sqlite.db"
+    DB_ENGINE_OPTIONS: dict[str, Any] = Field(default_factory=dict)
+
+    def model_post_init(self, __context: Any) -> None:
+        """Set default settings for each RDB type."""
+        options: dict[str, Any] = {
+            "future": True,
+        }
+
+        # 1. SQLite
+        if "sqlite" in self.DATABASE_URL:
+            options["connect_args"] = {"check_same_thread": False}
+
+        # 2. MySQL / MariaDB logic (Async version uses aiomysql)
+        elif "mysql" in self.DATABASE_URL:
+            options.update(
+                {
+                    "pool_recycle": 3600,
+                    "pool_size": 10,
+                    "max_overflow": 5,
+                    "pool_pre_ping": True,
+                }
+            )
+
+        # 3. Postgres
+        elif "postgresql" in self.DATABASE_URL:
+            options.update({"pool_size": 20, "max_overflow": 10, "pool_pre_ping": True})
+
+        self.DB_ENGINE_OPTIONS = options
+
+
+class InfraSettings(RDBSettings):
+    REDIS_URL: str | None = "redis://localhost:6379/0"

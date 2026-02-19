@@ -1,0 +1,44 @@
+from functools import lru_cache
+from typing import Literal
+
+from dotenv import load_dotenv
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .infra import InfraSettings
+
+load_dotenv(override=False)
+
+EnvironmentType = Literal["dev", "test", "prod"]
+LogLevelType = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+
+class Settings(InfraSettings, BaseSettings):
+    APP_NAME: str = "Application"
+    ENV: EnvironmentType = "dev"
+    DEBUG: bool = True
+    LOG_LEVEL: LogLevelType = "DEBUG"
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="APP_",
+        extra="ignore",
+    )
+
+
+@lru_cache
+def get_settings(env: EnvironmentType | None = None) -> Settings:
+    if env is None:
+        env = Settings().ENV
+    if env == "prod":
+        return Settings(DEBUG=False, LOG_LEVEL="WARNING", ENV="prod")
+    return Settings()
+
+
+settings = get_settings()
+
+
+if __name__ == "__main__":
+    settings = get_settings()
+    print(settings.model_dump_json(indent=2))

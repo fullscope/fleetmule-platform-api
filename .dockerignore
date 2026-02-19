@@ -1,0 +1,85 @@
+# Current / Junk
+*~
+*.x.*
+*.env
+.env*
+*.secret.*
+
+# Git
+.git
+.gitignore
+.gitattributes
+
+# Docker
+.docker
+Dockerfile*
+compose*.yml
+.dockerignore
+docker-compose*.yml
+
+# Python byte-code
+__pycache__
+*.py[cod]
+
+# Virtual environments
+venv
+.venv
+.env
+env
+/site-packages
+!.env.example
+
+# Distribution and packaging
+.Python
+build
+develop-eggs
+dist
+downloads
+eggs
+lib
+lib64
+parts
+sdist
+var
+*.egg-info
+.installed.cfg
+*.egg
+*.so
+
+# Testing
+.pytest_cache
+.coverage
+htmlcov
+.tox
+*.cover
+
+# Specific IDE/editor files (optional)
+.vscode
+.idea
+.swp
+
+# CI/CD
+.github
+.gitlab-ci.yml
+.circleci
+
+# Local development
+.editorconfig
+.pre-commit-config.yaml
+
+# Logs and databases
+*.log
+*.sqlite
+*.sqlite3
+.db
+logs
+
+# Documentation
+README.md
+docs
+*.md
+
+# Temporary files
+tmp
+temp
+*.tmp
