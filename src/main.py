@@ -43,7 +43,7 @@ app.add_middleware(
 app.add_middleware(
     SessionMiddleware,
     secret_key=settings.SECRET_KEY.get_secret_value(),
-    https_only=True,  # Set to False only for local localhost dev
+    https_only=settings.ENV == "prod",  # Set to False only for local localhost dev
     same_site="lax",  # Crucial for OAuth redirects
 )
 

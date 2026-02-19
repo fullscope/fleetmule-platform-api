@@ -1,4 +1,4 @@
-from typing import An, Any
+from typing import Any
 
 from fastapi import APIRouter
 

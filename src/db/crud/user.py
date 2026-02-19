@@ -24,7 +24,7 @@ async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User:
             email=email,
             google_id=google_id,
             first_name=user_info.get("given_name"),
-            picture=user_info.get("picture"),
+            google_picture=user_info.get("picture"),
             is_active=True,
         )
 
