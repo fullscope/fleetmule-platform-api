@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, FileUrl
 from sqlmodel import SQLModel
 
 from src.db.models.document import DocumentStatus, EntityType
@@ -80,10 +80,6 @@ class EntityDocumentFileRead(SQLModel):
 
 
 class PresignedUrlResponse(SQLModel):
-    upload_url: str
+    upload_url: FileUrl
     fields: dict
     key: str
-
-
-class DocumentDownloadResponse(SQLModel):
-    download_url: str
