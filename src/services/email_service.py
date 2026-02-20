@@ -24,10 +24,11 @@ class EmailService:
         try:
             if settings.DEBUG_MOCK_EMAIL_SERVICE:
                 logger.warn(
-                    "debug_email_sending_success_by_mock",
+                    "skipped_debug_email_sending_success_by_mock",
                     to=to,
                     subject=subject,
-                    resend_id=response.get("id"),
+                    resend_id="mock_id",
+                    html_preview=html,
                 )
                 return True
             response = resend.Emails.send(
@@ -81,6 +82,21 @@ class EmailService:
             subject="Action Required: Consent Forms",
             html=html,
             from_email="compliance@fleetmule.com",
+        )
+
+    def send_esign_request(
+        self,
+        signer_name: str,
+        signer_email: str,
+        agreement_title: str,
+        signing_url: str,
+    ):
+        html = f"<p>Hello {signer_name},</p><p>Please review and sign the required document: <b>{agreement_title}</b>.</p><p>Click <a href='{signing_url}'>here</a> to securely view and sign this document.</p>"
+        return self._send_email_raw(
+            to=signer_email,
+            subject=f"Signature Requested: {agreement_title}",
+            html=html,
+            from_email="esign@fleetmule.com",
         )
 
 
