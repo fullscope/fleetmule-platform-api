@@ -2,15 +2,17 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, status
-from sqlmodel import select
+from fastapi import APIRouter, HTTPException, Request, status
+from sqlmodel import func, select
 
 from src.api.deps import AsyncSessionDep
 from src.db.models.application import (
     ApplicationSection,
+    ApplicationSectionId,
+    ApplicationSectionStatus,
     ApplicationSignature,
 )
-from src.db.models.driver import Driver
+from src.db.models.driver import ApplicationStatus, Driver, LifecycleStage
 from src.schemas.application import (
     ApplicationSectionUpdate,
     ApplicationSignatureCreate,
@@ -31,7 +33,7 @@ async def get_application(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    if driver.lifecycle_stage in {"terminated", "inactive"}:
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     if (
@@ -87,8 +89,16 @@ async def save_section(
     await section.save(db)
 
     # Recalculate progress (simplified)
-    # TODO: Proper progress calculation logic
-    driver.application_status = "in_progress"
+    completed = await db.execute(
+        select(func.count()).where(
+            ApplicationSection.driver_id == driver.id,
+            ApplicationSection.status == ApplicationSectionStatus.complete,
+        )
+    )
+    total = len(ApplicationSectionId)  # 6 sections
+    driver.application_progress = int((completed.scalar() / total) * 100)
+
+    driver.application_status = ApplicationStatus.in_progress
     await driver.save(db)
 
     return {"status": "success"}
@@ -96,6 +106,7 @@ async def save_section(
 
 @router.post("/apply/{token}/sign")
 async def sign_application(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     signature_in: ApplicationSignatureCreate,
@@ -111,7 +122,7 @@ async def sign_application(
     signature = ApplicationSignature(
         driver_id=driver.id,
         **signature_in.model_dump(),
-        ip_address="127.0.0.1",  # TODO: capturing real IP from request
+        ip_address=request.client.host,  # real IP from FastAPI Request
     )
     await signature.save(db)
 
@@ -121,5 +132,6 @@ async def sign_application(
     await driver.save(db)
 
     # TODO: Trigger PDF generation task
+    # TODO: skip pdf generation, we need to generate it when it's requested (like button "Export as PDF")
 
     return {"status": "success"}
