@@ -5,7 +5,7 @@ from sqlmodel import select
 
 from src.core.security import get_password_hash
 from src.db.models.client import Client, UserClientMembership
-from src.db.models.driver import Driver
+from src.db.models.driver import Driver, DriverStatus, DriverType
 from src.db.models.user import User, UserRole
 from src.services.rbac_service import seed_rbac, sync_user_role
 
@@ -156,7 +156,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
     count_memberships = 0
     for email, client_name, scope in memberships:
-        user = created_users.get(email)
+        user: User = created_users.get(email)
         client = created_clients.get(client_name)
         if not user or not client:
             continue
@@ -172,7 +172,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             continue
 
         membership = UserClientMembership(
-            user_id=str(user.id),
+            user_id=user.id,
             client_id=client.id,
             access_scope=scope,
         )
@@ -213,7 +213,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
         if d["email"] in existing_drivers:
             continue
 
-        client = created_clients.get(d["client"])
+        client: Client = created_clients.get(d["client"])
         if not client:
             continue
 
@@ -221,8 +221,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
             first_name=d["first"],
             last_name=d["last"],
             client_id=client.id,
-            status="Active",
-            driver_type="company",
+            status=DriverStatus.active,
+            driver_type=DriverType.company,
             email=d["email"],
             phone="555-0100",
         )
