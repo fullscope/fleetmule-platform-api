@@ -1,12 +1,13 @@
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import or_, select
 
 from src.api.deps import (
     AsyncSessionDep,
+    ClientDep,
     CurrentUser,
-    require_admin,
+    get_admin_user,
     require_permission,
 )
 from src.db.models.client import Client, UserClientMembership
@@ -14,34 +15,6 @@ from src.db.models.rbac import PERMISSIONS
 from src.schemas.client import ClientCreate, ClientRead, ClientUpdate
 
 router = APIRouter()
-
-
-async def _verify_client_access(
-    db: AsyncSessionDep, user: Any, client_id: int
-) -> Client:
-    """Fetch a client, verifying the user has access (membership or admin)."""
-    client = await Client.find(db, client_id)
-    if client is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Client not found"
-        )
-
-    if user.is_admin:
-        return client
-
-    result = await db.execute(
-        select(UserClientMembership).where(
-            UserClientMembership.user_id == str(user.id),
-            UserClientMembership.client_id == client_id,
-        )
-    )
-    membership = result.scalar_one_or_none()
-    if membership is None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No access to this client",
-        )
-    return client
 
 
 @router.get("/", response_model=list[ClientRead])
@@ -62,7 +35,7 @@ async def list_clients(
                 UserClientMembership,
                 UserClientMembership.client_id == Client.id,
             )
-            .where(UserClientMembership.user_id == str(current_user.id))
+            .where(UserClientMembership.user_id == current_user.id)
         )
 
     if search:
@@ -81,7 +54,7 @@ async def list_clients(
     "/",
     response_model=ClientRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[require_permission(PERMISSIONS.CLIENTS_CREATE)],
+    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_CREATE))],
 )
 async def create_client(
     db: AsyncSessionDep,
@@ -94,7 +67,7 @@ async def create_client(
 
     # Auto-create membership for the creator
     membership = UserClientMembership(
-        user_id=str(current_user.id),
+        user_id=current_user.id,
         client_id=client.id,
         access_scope="full",
     )
@@ -107,26 +80,24 @@ async def create_client(
 async def get_client(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    client_id: int,
+    client: ClientDep,
 ) -> Any:
     """Get client detail.  Verify access (membership or admin)."""
-    return await _verify_client_access(db, current_user, client_id)
+    return client
 
 
 @router.patch(
     "/{client_id}",
     response_model=ClientRead,
-    dependencies=[require_permission(PERMISSIONS.CLIENTS_EDIT)],
+    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
 )
 async def update_client(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    client_id: int,
     client_in: ClientUpdate,
+    client: ClientDep,
 ) -> Any:
     """Update a client."""
-    client = await _verify_client_access(db, current_user, client_id)
-
     update_data = client_in.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(client, field, value)
@@ -138,7 +109,7 @@ async def update_client(
 @router.delete(
     "/{client_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[require_admin()],
+    dependencies=[Depends(get_admin_user)],
 )
 async def delete_client(
     db: AsyncSessionDep,

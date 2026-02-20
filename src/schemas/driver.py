@@ -4,6 +4,18 @@ from typing import Optional
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
 
+from src.db.models.driver import (
+    ApplicationStatus,
+    ContractStatus,
+    DriverStatus,
+    DriverType,
+    DrugTestStatus,
+    HiringSource,
+    LifecycleStage,
+    OrientationStatus,
+    RoadTestStatus,
+)
+
 
 class DriverCreate(SQLModel):
     first_name: str
@@ -17,9 +29,21 @@ class DriverCreate(SQLModel):
     license_expiry: Optional[datetime] = None
     date_of_birth: Optional[datetime] = None
     date_of_hire: Optional[datetime] = None
-    status: str = "Active"
-    driver_type: str = "company"
+    status: DriverStatus = DriverStatus.active
+    driver_type: DriverType = DriverType.company
     notes: Optional[str] = None
+
+    lifecycle_stage: LifecycleStage = LifecycleStage.lead
+    recruiter_assigned: Optional[str] = None
+    contact_attempts: int = 0
+    last_contact_date: Optional[datetime] = None
+    application_status: Optional[ApplicationStatus] = None
+    drug_test_status: Optional[DrugTestStatus] = None
+    orientation_status: Optional[OrientationStatus] = None
+    road_test_status: Optional[RoadTestStatus] = None
+    contract_status: Optional[ContractStatus] = None
+    hired_date: Optional[datetime] = None
+    source: Optional[HiringSource] = None
 
 
 class DriverUpdate(SQLModel):
@@ -36,9 +60,22 @@ class DriverUpdate(SQLModel):
     license_expiry: Optional[datetime] = None
     date_of_birth: Optional[datetime] = None
     date_of_hire: Optional[datetime] = None
-    status: Optional[str] = None
-    driver_type: Optional[str] = None
+    status: Optional[DriverStatus] = None
+    driver_type: Optional[DriverType] = None
     notes: Optional[str] = None
+
+    lifecycle_stage: Optional[LifecycleStage] = None
+    recruiter_assigned: Optional[str] = None
+    contact_attempts: Optional[int] = None
+    last_contact_date: Optional[datetime] = None
+    application_status: Optional[ApplicationStatus] = None
+    application_progress: Optional[int] = None
+    drug_test_status: Optional[DrugTestStatus] = None
+    orientation_status: Optional[OrientationStatus] = None
+    road_test_status: Optional[RoadTestStatus] = None
+    contract_status: Optional[ContractStatus] = None
+    hired_date: Optional[datetime] = None
+    source: Optional[HiringSource] = None
 
 
 class DriverRead(SQLModel):
@@ -55,11 +92,24 @@ class DriverRead(SQLModel):
     license_expiry: Optional[datetime] = None
     date_of_birth: Optional[datetime] = None
     date_of_hire: Optional[datetime] = None
-    status: str
-    driver_type: str
+    status: DriverStatus
+    driver_type: DriverType
     has_password: bool
     notes: Optional[str] = None
     archived_at: Optional[datetime] = None
     archived_reason: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+    lifecycle_stage: LifecycleStage
+    recruiter_assigned: Optional[str] = None
+    contact_attempts: int
+    last_contact_date: Optional[datetime] = None
+    application_status: Optional[ApplicationStatus] = None
+    application_progress: int
+    drug_test_status: Optional[DrugTestStatus] = None
+    orientation_status: Optional[OrientationStatus] = None
+    road_test_status: Optional[RoadTestStatus] = None
+    contract_status: Optional[ContractStatus] = None
+    hired_date: Optional[datetime] = None
+    source: Optional[HiringSource] = None

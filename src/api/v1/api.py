@@ -1,14 +1,48 @@
 from fastapi import APIRouter
 
-from src.api.v1.endpoints import auth, clients, drivers, users
+from src.api.v1.endpoints import (
+    auth,
+    candidates,
+    clients,
+    documents,
+    drivers,
+    esign,
+    public,
+    users,
+    webhooks,
+)
 
 api_router = APIRouter()
 
+# Auth & Users
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 api_router.include_router(users.router, prefix="/users", tags=["users"])
+
+# Core Entities
 api_router.include_router(clients.router, prefix="/clients", tags=["clients"])
+
+# Nested under Client
 api_router.include_router(
     drivers.router,
     prefix="/clients/{client_id}/drivers",
     tags=["drivers"],
 )
+api_router.include_router(
+    candidates.router,
+    prefix="/clients/{client_id}/candidates",
+    tags=["candidates"],
+)
+api_router.include_router(
+    documents.router,
+    prefix="/clients/{client_id}/documents",
+    tags=["documents"],
+)
+api_router.include_router(
+    esign.router,
+    prefix="/clients/{client_id}/esign",
+    tags=["esign"],
+)
+
+# Public & Webhooks
+api_router.include_router(public.router, prefix="/public", tags=["public"])
+api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
