@@ -1,5 +1,4 @@
 from datetime import datetime
-from typing import Optional
 from uuid import UUID
 
 from pydantic import ConfigDict
@@ -17,33 +16,33 @@ from src.db.models.esign import (
 
 class EsignTemplateCreate(SQLModel):
     name: str
-    description: Optional[str] = None
+    description: str | None = None
     category: EsignCategory = EsignCategory.onboarding
     s3_key: str
-    fields_definition: Optional[dict] = {}
+    fields_definition: dict | None = {}
 
 
 class EsignTemplateUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    name: Optional[str] = None
-    description: Optional[str] = None
-    category: Optional[EsignCategory] = None
-    status: Optional[EsignStatus] = None
-    fields_definition: Optional[dict] = None
+    name: str | None = None
+    description: str | None = None
+    category: EsignCategory | None = None
+    status: EsignStatus | None = None
+    fields_definition: dict | None = None
 
 
 class EsignTemplateRead(SQLModel):
     id: int
     client_id: int
     name: str
-    description: Optional[str] = None
+    description: str | None = None
     category: EsignCategory
     s3_key: str
     status: EsignStatus
-    fields_definition: Optional[dict] = None
+    fields_definition: dict | None = None
     created_at: datetime
-    updated_at: Optional[datetime] = None
+    updated_at: datetime | None = None
 
 
 class EsignAgreementCreate(SQLModel):
@@ -61,9 +60,9 @@ class EsignAgreementRead(SQLModel):
     entity_type: EsignAgreementEntityType
     entity_id: int
     status: EsignAgreementStatus
-    completed_at: Optional[datetime] = None
+    completed_at: datetime | None = None
     created_at: datetime
-    updated_at: Optional[datetime] = None
+    updated_at: datetime | None = None
 
 
 class EsignSignerRead(SQLModel):
@@ -74,5 +73,11 @@ class EsignSignerRead(SQLModel):
     role: EsignSignerRole
     order: int
     status: EsignSignerStatus
-    signed_at: Optional[datetime] = None
+    signed_at: datetime | None = None
     created_at: datetime
+
+
+class EsignSignatureCreate(SQLModel):
+    signer_name: str
+    signature_data: str
+    user_agent: str
