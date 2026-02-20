@@ -18,22 +18,8 @@ if config.config_file_name is not None:
 # Import all SQLModel models so autogenerate picks them up
 from sqlmodel import SQLModel  # noqa: E402
 
-from src.db.models.client import (  # noqa: E402, F401
-    Activity,
-    Alert,
-    Client,
-    Employee,
-    Task,
-    UserClientMembership,
-)
-from src.db.models.driver import Driver, Vehicle  # noqa: E402, F401
-from src.db.models.rbac import (  # noqa: E402, F401
-    Permission,
-    Role,
-    RolePermission,
-    UserRoleAssignment,
-)
-from src.db.models.user import User  # noqa: E402, F401
+# TODO: later: import each models manually
+from src.db.models import *  # noqa: E402, F403
 from src.settings import get_settings  # noqa: E402
 
 settings = get_settings()
