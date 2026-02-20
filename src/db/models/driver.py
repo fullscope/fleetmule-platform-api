@@ -31,9 +31,13 @@ class LifecycleStage(str, Enum):
     terminated = "terminated"
 
 
+class ApplicationConsentStatus(str, Enum):
+    link_sent = "link_sent"
+    submitted = "submitted"
+
+
 class ApplicationStatus(str, Enum):
     not_started = "not_started"
-    link_sent = "link_sent"
     in_progress = "in_progress"
     submitted = "submitted"
     approved = "approved"
@@ -119,6 +123,8 @@ class DriverBase(SQLModel):
     recruiter_assigned: Optional[str] = None
     contact_attempts: int = Field(default=0)
     last_contact_date: Optional[datetime] = None
+
+    application_consent_status: Optional[ApplicationConsentStatus] = None
     application_status: Optional[ApplicationStatus] = None
     application_token: Optional[str] = Field(default=None, unique=True, index=True)
     application_progress: int = Field(default=0)  # 0-100
