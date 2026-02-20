@@ -12,8 +12,8 @@ from src.api.deps import (
 )
 from src.db.models.document import EntityDocument, EntityDocumentFile
 from src.db.models.rbac import PERMISSIONS
+from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
-    DocumentDownloadResponse,
     EntityDocumentCreate,
     EntityDocumentFileCreate,
     EntityDocumentFileRead,
@@ -131,7 +131,7 @@ async def create_document_file(
 
 @router.get(
     "/{document_id}/files/{file_id}/download",
-    response_model=DocumentDownloadResponse,
+    response_model=DownloadUrlResponse,
 )
 async def download_document_file(
     db: AsyncSessionDep,
@@ -155,7 +155,7 @@ async def download_document_file(
             detail="Could not generate download URL",
         )
 
-    return {"download_url": download_url}
+    return {"url": download_url}
 
 
 @router.delete(
