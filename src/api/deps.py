@@ -1,4 +1,5 @@
-from typing import Annotated, Callable
+from collections.abc import Callable
+from typing import Annotated
 
 import jwt
 from fastapi import Depends, HTTPException, status
@@ -8,6 +9,7 @@ from sqlmodel import select
 
 from src.core.security import ADMIN_ROLES
 from src.db.models.client import Client, UserClientMembership
+from src.db.models.document import EntityDocument
 from src.db.models.driver import Driver
 from src.db.models.user import User
 from src.db.session import get_db
@@ -48,7 +50,7 @@ async def get_current_user(
             raise credentials_exception
 
     except Exception:
-        raise credentials_exception
+        raise credentials_exception from None
 
     user = await User.find(db, id=int(user_id))
 
@@ -172,3 +174,18 @@ async def get_driver(
 
 
 DriverDep = Annotated[Driver, Depends(get_driver)]
+
+
+async def get_document(
+    client: ClientDep, db: AsyncSessionDep, document_id: int
+) -> EntityDocument:
+    """Dependency for ensuring document exists and belongs to client."""
+    document = await EntityDocument.find(db, document_id)
+    if document is None or document.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
+        )
+    return document
+
+
+DocumentDep = Annotated[EntityDocument, Depends(get_document)]
