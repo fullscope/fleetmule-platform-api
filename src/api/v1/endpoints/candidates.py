@@ -1,3 +1,4 @@
+import secrets
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -11,7 +12,12 @@ from src.api.deps import (
     require_permission,
 )
 from src.db.models.candidate import CandidateActivity
-from src.db.models.driver import Driver, LifecycleStage
+from src.db.models.driver import (
+    ApplicationConsentStatus,
+    ApplicationStatus,
+    Driver,
+    LifecycleStage,
+)
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.candidate import StageUpdate
 from src.schemas.driver import (
@@ -19,6 +25,11 @@ from src.schemas.driver import (
     DriverRead,
     DriverUpdate,
 )
+from src.services.email_service import get_email_service
+from src.settings.settings import get_settings
+
+settings = get_settings()
+email_service = get_email_service()
 
 router = APIRouter()
 
@@ -86,7 +97,7 @@ async def create_candidate(
     # Log activity
     activity = CandidateActivity(
         driver_id=candidate.id,
-        type="created",
+        type="created",  # TODO: later: make enum in CandidateActivity model column later, so far this is ok
         description=f"Candidate created by {current_user.first_name}",
         actor_id=str(current_user.id),
     )
@@ -153,5 +164,73 @@ async def advance_stage(
         actor_id=str(current_user.id),
     )
     await activity.save(db)
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/send-application",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def send_application(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Send application link to candidate."""
+    if not candidate.email:
+        raise HTTPException(status_code=400, detail="Candidate email is missing")
+
+    if not candidate.application_token:
+        candidate.application_token = secrets.token_urlsafe(32)
+
+    await candidate.save(db)
+
+    try:
+        email_service.send_application_link(candidate, client.name)
+        candidate.application_status = ApplicationStatus.not_started
+        await candidate.save(db)
+    except Exception:
+        # Roll back status
+        raise HTTPException(status_code=502, detail="Failed to send email. Try again.")
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/send-consents",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def send_consents(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Send consent request to candidate."""
+    if not candidate.email:
+        raise HTTPException(status_code=400, detail="Candidate email is missing")
+
+    # Generate token on demand - same as send_application
+    if not candidate.application_token:
+        candidate.application_token = secrets.token_urlsafe(32)
+        await candidate.save(db)
+
+    consent_url = (
+        f"{settings.FRONTEND_BASE_URL}/apply/{candidate.application_token}/consents"
+    )
+
+    try:
+        email_service.send_consent_request(candidate, consent_url)
+        candidate.application_consent_status = ApplicationConsentStatus.link_sent
+    except Exception:
+        # Since consents don't have a specific 'consent_sent' status in this model yet,
+        # we just track if the overall link token exists.
+        raise HTTPException(
+            status_code=502, detail="Failed to send consent email. Try again."
+        )
 
     return candidate
