@@ -14,6 +14,7 @@ dependencies = [
     "pwdlib[argon2]>=0.3.0",
     "pydantic-settings>=2.13.0",
     "pyjwt>=2.11.0",
+    "reportlab>=4.4.10",
     "resend>=2.0.0",
     "sqlmodel>=0.0.34",
     "structlog>=25.5.0",
@@ -63,3 +64,9 @@ markers = [
     "unit: unit tests",
 ]
 asyncio_mode = "auto"
+filterwarnings = [
+    # Suppress expected SQLAlchemy warnings from transaction rollback test
+    "ignore::sqlalchemy.exc.SAWarning:sqlalchemy.util._concurrency_py3k",
+    # Suppress InsecureKeyLengthWarning from create_access_token which uses production settings
+    "ignore:.*The HMAC key.*",
+]
