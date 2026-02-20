@@ -5,6 +5,7 @@ from pydantic import ConfigDict
 from sqlmodel import SQLModel
 
 from src.db.models.driver import (
+    ApplicationConsentStatus,
     ApplicationStatus,
     ContractStatus,
     DriverStatus,
@@ -105,6 +106,8 @@ class DriverRead(SQLModel):
     recruiter_assigned: Optional[str] = None
     contact_attempts: int
     last_contact_date: Optional[datetime] = None
+
+    application_consent_status: Optional[ApplicationConsentStatus] = None
     application_status: Optional[ApplicationStatus] = None
     application_progress: int
     drug_test_status: Optional[DrugTestStatus] = None
