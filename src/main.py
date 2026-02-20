@@ -16,7 +16,7 @@ settings = get_settings()
 
 setup_observability()
 logger = structlog.get_logger()
-
+logger.info("settings_loaded", env=settings.ENV)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
