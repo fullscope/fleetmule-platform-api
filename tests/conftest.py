@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlmodel import SQLModel
 
-from src.core.security import get_password_hash, create_access_token
+from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.db.models.user import User, UserRole
 from src.main import app
@@ -26,6 +26,10 @@ def test_settings():
     os.environ["APP_ENV"] = "test"
     os.environ["APP_DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
     os.environ["APP_DEBUG"] = "false"
+    # Use a proper 32-byte test secret key to avoid JWT warnings
+    os.environ["APP_SECRET_KEY"] = (
+        "test-secret-key-32-bytes-minimum-length-1234567890abcdef"
+    )
 
     get_settings.cache_clear()
 
@@ -36,6 +40,25 @@ def test_settings():
     os.environ.clear()
     os.environ.update(old_env)
     get_settings.cache_clear()
+
+
+@pytest.fixture(scope="function", autouse=True)
+def mock_get_settings(test_settings):
+    """Patch get_settings() globally so all code uses test settings"""
+    import src.core.security
+    import src.settings
+
+    original_get_settings = src.settings.get_settings
+
+    # Patch both modules that import get_settings
+    src.settings.get_settings = lambda: test_settings
+    src.core.security.settings = test_settings
+
+    yield
+
+    # Restore original
+    src.settings.get_settings = original_get_settings
+    src.core.security.settings = original_get_settings()
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -143,27 +166,26 @@ async def super_admin_user(db: AsyncSession):
 @pytest.fixture
 def test_token(test_user) -> str:
     """Generate a valid JWT token for test user"""
-    return create_access_token(
-        subject=test_user.id,
-        expires_delta=timedelta(hours=24)
-    )
+    from src.core.security import create_access_token
+
+    return create_access_token(subject=test_user.id, expires_delta=timedelta(hours=24))
 
 
 @pytest.fixture
 def admin_token(admin_user) -> str:
     """Generate a valid JWT token for admin user"""
-    return create_access_token(
-        subject=admin_user.id,
-        expires_delta=timedelta(hours=24)
-    )
+    from src.core.security import create_access_token
+
+    return create_access_token(subject=admin_user.id, expires_delta=timedelta(hours=24))
 
 
 @pytest.fixture
 def super_admin_token(super_admin_user) -> str:
     """Generate a valid JWT token for super admin user"""
+    from src.core.security import create_access_token
+
     return create_access_token(
-        subject=super_admin_user.id,
-        expires_delta=timedelta(hours=24)
+        subject=super_admin_user.id, expires_delta=timedelta(hours=24)
     )
 
 

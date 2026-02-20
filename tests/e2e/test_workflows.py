@@ -1,6 +1,7 @@
 """
 End-to-end tests for complete workflows.
 """
+
 import pytest
 from httpx import AsyncClient
 
@@ -12,9 +13,7 @@ class TestUserRegistrationFlow:
     """Test complete user registration and login flow"""
 
     @pytest.mark.asyncio
-    async def test_complete_signup_login_flow(
-        self, client: AsyncClient, db
-    ):
+    async def test_complete_signup_login_flow(self, client: AsyncClient, db):
         """Test signup -> login -> access protected resource flow"""
         # Step 1: Create user via API (if signup endpoint exists)
         # OR create directly for this test
@@ -82,9 +81,7 @@ class TestAuthenticationFlow:
         assert data["email"] == test_user.email
 
     @pytest.mark.asyncio
-    async def test_token_required_for_protected_endpoints(
-        self, client: AsyncClient
-    ):
+    async def test_token_required_for_protected_endpoints(self, client: AsyncClient):
         """Test that protected endpoints require token"""
         # Try without token
         response = await client.get("/api/v1/users/me")
@@ -96,8 +93,9 @@ class TestAuthenticationFlow:
         self, client: AsyncClient, test_user, admin_user
     ):
         """Test handling multiple different tokens"""
-        from src.core.security import create_access_token
         from datetime import timedelta
+
+        from src.core.security import create_access_token
 
         user_token = create_access_token(test_user.id, timedelta(hours=1))
         admin_token = create_access_token(admin_user.id, timedelta(hours=1))
