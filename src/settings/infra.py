@@ -36,7 +36,11 @@ class RDBSettings(BaseSettings):
         self.DB_ENGINE_OPTIONS = options
 
 
-class InfraSettings(RDBSettings):
+class DebuggingSettings(BaseSettings):
+    DEBUG_MOCK_EMAIL_SERVICE: bool = False
+
+
+class InfraSettings(RDBSettings, DebuggingSettings):
     REDIS_URL: str | None = "redis://localhost:6379/0"
     API_HOST: str | None = "127.0.0.1"
     API_PORT: int | None = 8000
@@ -47,4 +51,10 @@ class InfraSettings(RDBSettings):
     AWS_REGION: str = Field("us-west-2", validation_alias="AWS_REGION")
     AWS_S3_BUCKET_NAME: str = Field(
         "fleetmule-documents-dev", validation_alias="AWS_S3_BUCKET_NAME"
+    )
+
+    # Email
+    RESEND_API_KEY: str = Field("", validation_alias="APP_RESEND_API_KEY")
+    FRONTEND_BASE_URL: str = Field(
+        "http://localhost:5173", validation_alias="APP_FRONTEND_BASE_URL"
     )

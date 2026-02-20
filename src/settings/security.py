@@ -9,7 +9,6 @@ class SecuritySettings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7
 
     CORS_ORIGINS: str = ""
-    FRONTEND_BASE_URL: str = "http://localhost:5173"
 
     # Google OAuth2 Credentials
     GOOGLE_CLIENT_ID: str = ""
