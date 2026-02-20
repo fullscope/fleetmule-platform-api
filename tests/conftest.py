@@ -1,5 +1,6 @@
 # tests/conftest.py
 import os
+from datetime import timedelta
 
 import pytest
 import pytest_asyncio
@@ -11,7 +12,9 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlmodel import SQLModel
 
+from src.core.security import get_password_hash, create_access_token
 from src.db import get_db
+from src.db.models.user import User, UserRole
 from src.main import app
 from src.settings import Settings, get_settings
 
@@ -90,6 +93,78 @@ async def client(db: AsyncSession):
 def sample_user():
     """Reusable test data."""
     return {"email": "test@example.com", "first_name": "Test"}
+
+
+@pytest_asyncio.fixture
+async def test_user(db: AsyncSession):
+    """Create a test user for authentication tests"""
+    user = User(
+        email="testuser@example.com",
+        first_name="Test",
+        last_name="User",
+        hashed_password=get_password_hash("test_password_123"),
+        role=UserRole.manager,
+        is_active=True,
+    )
+    await user.save(db)
+    return user
+
+
+@pytest_asyncio.fixture
+async def admin_user(db: AsyncSession):
+    """Create a test admin user"""
+    admin = User(
+        email="admin@example.com",
+        first_name="Admin",
+        last_name="User",
+        hashed_password=get_password_hash("admin_password_123"),
+        role=UserRole.admin,
+        is_active=True,
+    )
+    await admin.save(db)
+    return admin
+
+
+@pytest_asyncio.fixture
+async def super_admin_user(db: AsyncSession):
+    """Create a test super admin user"""
+    super_admin = User(
+        email="superadmin@example.com",
+        first_name="Super",
+        last_name="Admin",
+        hashed_password=get_password_hash("super_admin_123"),
+        role=UserRole.super_admin,
+        is_active=True,
+    )
+    await super_admin.save(db)
+    return super_admin
+
+
+@pytest.fixture
+def test_token(test_user) -> str:
+    """Generate a valid JWT token for test user"""
+    return create_access_token(
+        subject=test_user.id,
+        expires_delta=timedelta(hours=24)
+    )
+
+
+@pytest.fixture
+def admin_token(admin_user) -> str:
+    """Generate a valid JWT token for admin user"""
+    return create_access_token(
+        subject=admin_user.id,
+        expires_delta=timedelta(hours=24)
+    )
+
+
+@pytest.fixture
+def super_admin_token(super_admin_user) -> str:
+    """Generate a valid JWT token for super admin user"""
+    return create_access_token(
+        subject=super_admin_user.id,
+        expires_delta=timedelta(hours=24)
+    )
 
 
 # **Test structure:**
