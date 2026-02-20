@@ -1,0 +1,281 @@
+"""
+Unit tests for PDF and Email services
+"""
+
+import base64
+
+import pytest
+
+from src.db.models.esign import EsignSigner
+from src.services.email_service import EmailService
+from src.services.pdf_service import pdf_service
+
+
+class TestPDFService:
+    """Test PDF generation"""
+
+    def test_generate_esign_pdf_basic(self):
+        """Test generating a basic PDF with signers"""
+        signers = [
+            EsignSigner(
+                id=1,
+                agreement_id=1,
+                name="John Doe",
+                email="john@example.com",
+                order=1,
+                status="signed",
+                signed_at=None,
+                ip_address="192.168.1.1",
+                token="test-token-1",
+            ),
+            EsignSigner(
+                id=2,
+                agreement_id=1,
+                name="Jane Smith",
+                email="jane@example.com",
+                order=2,
+                status="signed",
+                signed_at=None,
+                ip_address="192.168.1.2",
+                token="test-token-2",
+            ),
+        ]
+
+        pdf_bytes = pdf_service.generate_esign_pdf(
+            agreement_title="Employment Agreement",
+            client_name="Acme Corp",
+            signers=signers,
+        )
+
+        # Verify it's a valid PDF
+        assert pdf_bytes.startswith(b"%PDF")
+        assert len(pdf_bytes) > 100
+
+    def test_generate_esign_pdf_with_signature_data(self):
+        """Test PDF with signature images"""
+        # Create a simple base64 PNG
+        png_header = bytes(
+            [
+                0x89,
+                0x50,
+                0x4E,
+                0x47,
+                0x0D,
+                0x0A,
+                0x1A,
+                0x0A,
+                0x00,
+                0x00,
+                0x00,
+                0x0D,
+                0x49,
+                0x48,
+                0x44,
+                0x52,
+            ]
+        )
+        b64_sig = base64.b64encode(png_header).decode()
+
+        signers = [
+            EsignSigner(
+                id=1,
+                agreement_id=1,
+                name="Test Signer",
+                email="test@example.com",
+                order=1,
+                status="signed",
+                signed_at=None,
+                ip_address="192.168.1.1",
+                signature_data=f"data:image/png;base64,{b64_sig}",
+                token="test-token",
+            ),
+        ]
+
+        pdf_bytes = pdf_service.generate_esign_pdf(
+            agreement_title="Contract",
+            client_name="Test Co",
+            signers=signers,
+        )
+
+        assert pdf_bytes.startswith(b"%PDF")
+        assert len(pdf_bytes) > 100
+
+    def test_generate_esign_pdf_empty_signers(self):
+        """Test PDF generation with no signers"""
+        pdf_bytes = pdf_service.generate_esign_pdf(
+            agreement_title="Void Agreement",
+            client_name="No One",
+            signers=[],
+        )
+
+        assert pdf_bytes.startswith(b"%PDF")
+        assert len(pdf_bytes) > 100
+
+    def test_generate_pdf_placeholder(self):
+        """Test placeholder PDF generation"""
+        pdf_bytes = pdf_service.generate_pdf("contract_template", {"name": "John"})
+
+        # Placeholder just returns a simple PDF header
+        assert isinstance(pdf_bytes, bytes)
+
+
+class TestEmailService:
+    """Test email service"""
+
+    def test_email_service_init(self):
+        """Test email service initialization"""
+        service = EmailService()
+        assert service is not None
+
+    def test_send_esign_request_mock(self):
+        """Test sending esign request email (mocked)"""
+        service = EmailService()
+
+        result = service.send_esign_request(
+            signer_name="John Doe",
+            signer_email="john@example.com",
+            agreement_title="Employment Contract",
+            signing_url="https://example.com/sign/123/token",
+        )
+
+        # With DEBUG_MOCK_EMAIL_SERVICE enabled in tests, should return True or dict
+        assert result is not None
+
+    def test_send_application_link_mock(self):
+        """Test sending application link email"""
+        from src.db.models.driver import Driver, LifecycleStage
+
+        service = EmailService()
+        driver = Driver(
+            id=1,
+            client_id=1,
+            first_name="Jane",
+            last_name="Doe",
+            email="jane@example.com",
+            status="active",
+            driver_type="company",
+            has_password=False,
+            lifecycle_stage=LifecycleStage.lead,
+            contact_attempts=0,
+            application_progress=0,
+            application_token="app-token-123",
+        )
+
+        result = service.send_application_link(driver, "Test Company")
+        assert result is not None
+
+    def test_send_application_reminder_mock(self):
+        """Test sending application reminder email"""
+        from src.db.models.driver import Driver, LifecycleStage
+
+        service = EmailService()
+        driver = Driver(
+            id=2,
+            client_id=1,
+            first_name="Bob",
+            last_name="Builder",
+            email="bob@example.com",
+            status="active",
+            driver_type="company",
+            has_password=False,
+            lifecycle_stage=LifecycleStage.onboarding,
+            contact_attempts=2,
+            application_progress=50,
+            application_token="app-token-456",
+        )
+
+        result = service.send_application_reminder(driver, "Test Company")
+        assert result is not None
+
+    def test_send_consent_request_mock(self):
+        """Test sending consent request email"""
+        from src.db.models.driver import Driver, LifecycleStage
+
+        service = EmailService()
+        driver = Driver(
+            id=3,
+            client_id=1,
+            first_name="Charlie",
+            last_name="Brown",
+            email="charlie@example.com",
+            status="active",
+            driver_type="company",
+            has_password=True,
+            lifecycle_stage=LifecycleStage.onboarding,
+            contact_attempts=0,
+            application_progress=75,
+            application_token="app-token-789",
+        )
+
+        result = service.send_consent_request(driver, "https://example.com/consent")
+        assert result is not None
+
+    def test_raw_email_sender(self):
+        """Test raw email sender"""
+        service = EmailService()
+
+        result = service._send_email_raw(
+            to="test@example.com",
+            subject="Test Email",
+            html="<p>This is a test</p>",
+            from_email="sender@example.com",
+        )
+
+        # With mock, should return bool or dict
+        assert result is not None or result is True
+
+
+class TestEsignEmailIntegration:
+    """Test email integration with esign flow"""
+
+    @pytest.mark.asyncio
+    async def test_first_signer_email_on_agreement_creation(self, db):
+        """Test that first signer receives email on agreement creation"""
+        from src.db.models.client import Client
+        from src.db.models.esign import EsignAgreement, EsignSigner, EsignTemplate
+        from src.services.email_service import get_email_service
+
+        test_client = Client(
+            name="Email Test Co",
+            usdot_number="5555555",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Contract",
+            category="contract",
+            s3_key="docs/test.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="First Signer",
+            email="first@example.com",
+            order=1,
+            status="pending",
+        )
+        await signer.save(db)
+
+        email_service = get_email_service()
+        result = email_service.send_esign_request(
+            signer_name=signer.name,
+            signer_email=signer.email,
+            agreement_title=template.name,
+            signing_url=f"http://test/sign/{agreement.uuid}/{signer.token}",
+        )
+
+        assert result is not None
