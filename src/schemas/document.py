@@ -1,5 +1,4 @@
 from datetime import datetime
-from typing import Optional
 
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
@@ -10,37 +9,42 @@ from src.db.models.document import DocumentStatus, EntityType
 class EntityDocumentCreate(SQLModel):
     entity_type: EntityType
     entity_id: int
+    requirement_id: int | None = None
     document_type: str
-    issue_date: Optional[datetime] = None
-    expiry_date: Optional[datetime] = None
-    notes: Optional[str] = None
+    issue_date: datetime | None = None
+    expiry_date: datetime | None = None
+    notes: str | None = None
 
 
 class EntityDocumentUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    status: Optional[DocumentStatus] = None
-    issue_date: Optional[datetime] = None
-    expiry_date: Optional[datetime] = None
-    notes: Optional[str] = None
-    validation_errors: Optional[dict] = None
+    status: DocumentStatus | None = None
+    requirement_id: int | None = None
+    reviewed_by_id: str | None = None
+    issue_date: datetime | None = None
+    expiry_date: datetime | None = None
+    notes: str | None = None
+    validation_errors: dict | None = None
 
 
 class EntityDocumentRead(SQLModel):
     id: int
     client_id: int
+    requirement_id: int | None = None
     entity_type: EntityType
     entity_id: int
     document_type: str
     status: DocumentStatus
-    issue_date: Optional[datetime] = None
-    expiry_date: Optional[datetime] = None
-    extracted_data: Optional[dict] = None
-    validation_errors: Optional[dict] = None
-    reviewed_at: Optional[datetime] = None
-    notes: Optional[str] = None
+    issue_date: datetime | None = None
+    expiry_date: datetime | None = None
+    extracted_data: dict | None = None
+    validation_errors: dict | None = None
+    reviewed_at: datetime | None = None
+    reviewed_by_id: str | None = None
+    notes: str | None = None
     created_at: datetime
-    updated_at: Optional[datetime] = None
+    updated_at: datetime | None = None
 
 
 class PresignedUrlRequest(SQLModel):
@@ -49,3 +53,37 @@ class PresignedUrlRequest(SQLModel):
     entity_type: EntityType
     entity_id: int
     document_type: str
+
+
+class EntityDocumentFileCreate(SQLModel):
+    s3_key: str
+    filename: str
+    mime_type: str
+    size_bytes: int = 0
+    page_count: int | None = None
+    is_primary: bool = False
+
+
+class EntityDocumentFileRead(SQLModel):
+    id: int
+    document_id: int
+    s3_key: str
+    filename: str
+    mime_type: str
+    size_bytes: int
+    page_count: int | None = None
+    is_primary: bool
+    uploaded_at: datetime
+    uploaded_by_id: str | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+
+
+class PresignedUrlResponse(SQLModel):
+    upload_url: str
+    fields: dict
+    key: str
+
+
+class DocumentDownloadResponse(SQLModel):
+    download_url: str
