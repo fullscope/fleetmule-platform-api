@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import select
@@ -7,16 +7,21 @@ from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
+    DocumentDep,
     require_permission,
 )
-from src.db.models.document import EntityDocument
-from src.db.models.client import Client, UserClientMembership
+from src.db.models.document import EntityDocument, EntityDocumentFile
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.document import (
-    EntityDocumentRead,
+    DocumentDownloadResponse,
     EntityDocumentCreate,
+    EntityDocumentFileCreate,
+    EntityDocumentFileRead,
+    EntityDocumentRead,
     PresignedUrlRequest,
+    PresignedUrlResponse,
 )
+from src.services.s3_service import get_s3_service
 
 router = APIRouter()
 
@@ -26,8 +31,8 @@ async def list_documents(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    entity_type: Optional[str] = None,
-    entity_id: Optional[int] = None,
+    entity_type: str | None = None,
+    entity_id: int | None = None,
 ) -> Any:
     """List documents for a specific entity or all client documents."""
     stmt = select(EntityDocument).where(EntityDocument.client_id == client.id)
@@ -43,7 +48,7 @@ async def list_documents(
 
 @router.post(
     "/presign",
-    response_model=dict,
+    response_model=PresignedUrlResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
 )
@@ -54,13 +59,20 @@ async def generate_presigned_url(
     client: ClientDep,
 ) -> Any:
     """Generate a presigned S3 URL for upload."""
+    s3_key = f"clients/{client.id}/{request.entity_type}/{request.entity_id}/{request.document_type}/{request.filename}"
 
-    # TODO: Implement presigned URL generation via S3 service
-    # s3_key = f"clients/{client_id}/{request.entity_type}/{request.entity_id}/{request.filename}"
-    # url = s3_service.generate_presigned_url(key=s3_key)
-    # return {"upload_url": url, "key": s3_key}
+    s3_service = get_s3_service()
+    response = s3_service.generate_presigned_url(
+        object_name=s3_key, content_type=request.content_type
+    )
 
-    return {"upload_url": "https://fake-s3-url.com", "key": "fake-key"}
+    if not response:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not generate presigned URL",
+        )
+
+    return {"upload_url": response["url"], "fields": response["fields"], "key": s3_key}
 
 
 @router.post(
@@ -88,15 +100,73 @@ async def create_document(
 
 @router.get("/{document_id}", response_model=EntityDocumentRead)
 async def get_document(
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    document_id: int,
-    client: ClientDep,
+    document: DocumentDep,
 ) -> Any:
     """Get document details."""
-    document = await EntityDocument.find(db, document_id)
-    if document is None or document.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
-        )
     return document
+
+
+@router.post(
+    "/{document_id}/files",
+    response_model=EntityDocumentFileRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def create_document_file(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    document: DocumentDep,
+    file_in: EntityDocumentFileCreate,
+) -> Any:
+    """Record a file uploaded to S3 for a document."""
+    file_record = EntityDocumentFile(
+        document_id=document.id,
+        uploaded_by_id=str(current_user.id),
+        **file_in.model_dump(),
+    )
+    await file_record.save(db)
+
+    return file_record
+
+
+@router.get(
+    "/{document_id}/files/{file_id}/download",
+    response_model=DocumentDownloadResponse,
+)
+async def download_document_file(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    document: DocumentDep,
+    file_id: int,
+) -> Any:
+    """Get a presigned S3 download URL for the file."""
+    file_record = await EntityDocumentFile.find(db, file_id)
+    if file_record is None or file_record.document_id != document.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="File not found"
+        )
+
+    s3_service = get_s3_service()
+    download_url = s3_service.get_presigned_download_url(file_record.s3_key)
+
+    if not download_url:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not generate download URL",
+        )
+
+    return {"download_url": download_url}
+
+
+@router.delete(
+    "/{document_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def delete_document(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    document: DocumentDep,
+) -> None:
+    """Hard delete the document record and its associated EntityDocumentFile rows."""
+    await document.delete(db)
