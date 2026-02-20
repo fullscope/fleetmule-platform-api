@@ -40,3 +40,11 @@ class InfraSettings(RDBSettings):
     REDIS_URL: str | None = "redis://localhost:6379/0"
     API_HOST: str | None = "127.0.0.1"
     API_PORT: int | None = 8000
+
+    # AWS
+    AWS_ACCESS_KEY_ID: str = Field("", validation_alias="AWS_ACCESS_KEY_ID")
+    AWS_SECRET_ACCESS_KEY: str = Field("", validation_alias="AWS_SECRET_ACCESS_KEY")
+    AWS_REGION: str = Field("us-west-2", validation_alias="AWS_REGION")
+    AWS_S3_BUCKET_NAME: str = Field(
+        "fleetmule-documents-dev", validation_alias="AWS_S3_BUCKET_NAME"
+    )
