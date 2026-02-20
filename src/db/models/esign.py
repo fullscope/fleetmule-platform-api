@@ -1,6 +1,5 @@
 from datetime import datetime
 from enum import Enum
-from typing import Optional
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
@@ -66,13 +65,13 @@ class EsignTemplateBase(SQLModel):
         ),
     )
     name: str = Field(nullable=False, max_length=255)
-    description: Optional[str] = Field(default=None)
+    description: str | None = Field(default=None)
     category: EsignCategory = Field(default=EsignCategory.onboarding)
     s3_key: str = Field(nullable=False, max_length=1024)
     status: EsignStatus = Field(default=EsignStatus.active)
 
     # JSON definition of placeholders: { id, type, x, y, page, required }
-    fields_definition: Optional[dict] = Field(
+    fields_definition: dict | None = Field(
         default={},
         sa_column=Column("fields", sa.JSON, nullable=True),
     )
@@ -81,7 +80,7 @@ class EsignTemplateBase(SQLModel):
 class EsignTemplate(EsignTemplateBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "esign_templates"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
 
 class EsignAgreementBase(SQLModel):
@@ -107,7 +106,7 @@ class EsignAgreementBase(SQLModel):
     entity_id: int = Field(nullable=False, index=True)
     status: EsignAgreementStatus = Field(default=EsignAgreementStatus.pending)
 
-    completed_at: Optional[datetime] = Field(default=None)
+    completed_at: datetime | None = Field(default=None)
 
 
 class EsignAgreement(
@@ -115,7 +114,7 @@ class EsignAgreement(
 ):
     __tablename__ = "esign_agreements"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
     uuid: UUID = Field(
         default_factory=uuid4, sa_column_kwargs={"unique": True, "index": True}
     )
@@ -137,14 +136,15 @@ class EsignSignerBase(SQLModel):
     order: int = Field(default=1)  # signing order
     status: EsignSignerStatus = Field(default=EsignSignerStatus.pending)
 
-    signed_at: Optional[datetime] = Field(default=None)
-    ip_address: Optional[str] = Field(default=None, max_length=50)
+    signed_at: datetime | None = Field(default=None)
+    ip_address: str | None = Field(default=None, max_length=50)
+    signature_data: str | None = Field(default=None)
 
 
 class EsignSigner(EsignSignerBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "esign_signers"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
     token: UUID = Field(
         default_factory=uuid4, sa_column_kwargs={"unique": True, "index": True}
     )
@@ -162,14 +162,14 @@ class EsignEventBase(SQLModel):
     )
     type: EsignEventType = Field(nullable=False)
     description: str = Field(nullable=False)
-    ip_address: Optional[str] = Field(default=None, max_length=50)
-    user_agent: Optional[str] = Field(default=None, max_length=500)
+    ip_address: str | None = Field(default=None, max_length=50)
+    user_agent: str | None = Field(default=None, max_length=500)
 
 
 class EsignEvent(EsignEventBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "esign_events"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
 
 class EsignArtifactBase(SQLModel):
@@ -191,4 +191,4 @@ class EsignArtifactBase(SQLModel):
 class EsignArtifact(EsignArtifactBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "esign_artifacts"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
