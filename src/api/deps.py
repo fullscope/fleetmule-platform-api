@@ -4,10 +4,13 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 from src.core.security import ADMIN_ROLES
+from src.db.models.client import Client, UserClientMembership
+from src.db.models.driver import Driver
 from src.db.models.user import User
-from src.db.session import get_db  # Import from session, NOT from api.deps
+from src.db.session import get_db
 from src.services.rbac_service import get_user_permissions
 from src.settings import Settings, get_settings
 
@@ -98,20 +101,74 @@ def require_permission(permission: str) -> Callable:
             )
         return current_user
 
-    return Depends(_check)
+    return _check
 
 
-def require_admin() -> Callable:
+async def get_admin_user(current_user: CurrentUser) -> User:
     """
     Dependency that ensures the user is an admin or super_admin.
     """
+    if current_user.role.value not in ADMIN_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required",
+        )
+    return current_user
 
-    async def _check(current_user: CurrentUser) -> User:
-        if current_user.role.value not in ADMIN_ROLES:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin access required",
-            )
-        return current_user
 
-    return Depends(_check)
+AdminUser = Annotated[User, Depends(get_admin_user)]
+
+
+async def get_client(
+    client_id: int, current_user: CurrentUser, db: AsyncSessionDep
+) -> Client:
+    """Dependency for ensuring client access."""
+    client = await Client.find(db, client_id)
+    if client is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Client not found"
+        )
+
+    if current_user.is_admin:
+        return client
+
+    result = await db.execute(
+        select(UserClientMembership).where(
+            UserClientMembership.user_id == current_user.id,
+            UserClientMembership.client_id == client_id,
+        )
+    )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No access to this client",
+        )
+    return client
+
+
+ClientDep = Annotated[Client, Depends(get_client)]
+
+
+async def get_driver(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    driver_id: int | None = None,
+    candidate_id: int | None = None,
+) -> Driver:
+    """Dependency for ensuring driver exists and belongs to client."""
+    target_id = driver_id if driver_id is not None else candidate_id
+    if not target_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="driver_id or candidate_id required",
+        )
+
+    driver = await Driver.find(db, target_id)
+    if driver is None or driver.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Driver not found"
+        )
+    return driver
+
+
+DriverDep = Annotated[Driver, Depends(get_driver)]
