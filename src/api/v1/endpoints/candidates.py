@@ -19,7 +19,7 @@ from src.db.models.driver import (
     LifecycleStage,
 )
 from src.db.models.rbac import PERMISSIONS
-from src.schemas.candidate import StageUpdate
+from src.schemas.candidate import CandidateDetailRead, StageUpdate
 from src.schemas.driver import (
     DriverCreate,
     DriverRead,
@@ -106,14 +106,25 @@ async def create_candidate(
     return candidate
 
 
-@router.get("/{candidate_id}", response_model=DriverRead)
+@router.get("/{candidate_id}", response_model=CandidateDetailRead)
 async def get_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate: DriverDep,
 ) -> Any:
     """Get candidate detail."""
-    return candidate
+    stmt = (
+        select(CandidateActivity)
+        .where(CandidateActivity.driver_id == candidate.id)
+        .order_by(CandidateActivity.created_at.desc())
+    )
+    result = await db.execute(stmt)
+    activities = result.scalars().all()
+
+    # Create response object
+    detail = CandidateDetailRead.model_validate(candidate)
+    detail.activities = activities
+    return detail
 
 
 @router.patch(
@@ -159,7 +170,7 @@ async def advance_stage(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="stage_change",
-        description=f"Stage changed from {old_stage} to {stage_in.stage}",
+        description=f"Stage changed from <b>{old_stage.value.title()}</b> to <b>{stage_in.stage.value.title()}</b>",
         metadata_={"notes": stage_in.notes},
         actor_id=str(current_user.id),
     )
@@ -226,6 +237,7 @@ async def send_consents(
     try:
         email_service.send_consent_request(candidate, consent_url)
         candidate.application_consent_status = ApplicationConsentStatus.link_sent
+        await candidate.save(db)
     except Exception:
         # Since consents don't have a specific 'consent_sent' status in this model yet,
         # we just track if the overall link token exists.
