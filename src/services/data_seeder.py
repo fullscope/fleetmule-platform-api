@@ -1,5 +1,4 @@
 import structlog
-from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -24,6 +23,13 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
     # 1. Create Users
     users_data = [
+        {
+            "email": "admin@localhost.com",
+            "first_name": "SuperAdmin",
+            "last_name": "Localhost",
+            "role": UserRole.super_admin,
+            "password": "admin",
+        },
         {
             "email": "super@fleetmule.com",
             "first_name": "Super",
