@@ -12,6 +12,7 @@ dependencies = [
     "fastapi[standard]>=0.129.0",
     "httpx>=0.28.1",
     "itsdangerous>=2.2.0",
+    "pillow>=12.1.1",
     "pwdlib[argon2]>=0.3.0",
     "pydantic-ai-slim[google]>=1.62.0",
     "pydantic-settings>=2.13.0",
