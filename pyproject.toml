@@ -8,10 +8,12 @@ dependencies = [
     "alembic>=1.18.4",
     "authlib>=1.6.8",
     "boto3>=1.42.53",
+    "cryptography>=46.0.5",
     "fastapi[standard]>=0.129.0",
     "httpx>=0.28.1",
     "itsdangerous>=2.2.0",
     "pwdlib[argon2]>=0.3.0",
+    "pydantic-ai-slim[google]>=1.62.0",
     "pydantic-settings>=2.13.0",
     "pyjwt>=2.11.0",
     "reportlab>=4.4.10",
@@ -69,4 +71,5 @@ filterwarnings = [
     "ignore::sqlalchemy.exc.SAWarning:sqlalchemy.util._concurrency_py3k",
     # Suppress InsecureKeyLengthWarning from create_access_token which uses production settings
     "ignore:.*The HMAC key.*",
+    "ignore::sqlalchemy.exc.SAWarning"
 ]
