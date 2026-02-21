@@ -58,3 +58,7 @@ class InfraSettings(RDBSettings, DebuggingSettings):
     FRONTEND_BASE_URL: str = Field(
         "http://localhost:5173", validation_alias="APP_FRONTEND_BASE_URL"
     )
+
+    # Application Agent
+    GOOGLE_API_KEY: str = Field("", validation_alias="GOOGLE_API_KEY")
+    ENCRYPTION_KEY: str = Field("", validation_alias="APP_ENCRYPTION_KEY")
