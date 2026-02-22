@@ -177,4 +177,4 @@ async def download_agreement(
             detail="Could not generate download URL for document",
         )
 
-    return DownloadUrlResponse(url=url)
+    return dict(url=url)
