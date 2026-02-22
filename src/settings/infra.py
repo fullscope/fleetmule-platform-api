@@ -53,6 +53,10 @@ class InfraSettings(RDBSettings, DebuggingSettings):
         "fleetmule-documents-dev", validation_alias="AWS_S3_BUCKET_NAME"
     )
 
+    # Google OAuth2 Credentials
+    GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLIENT_SECRET: str = ""
+
     # Email
     RESEND_API_KEY: str = Field("", validation_alias="APP_RESEND_API_KEY")
     FRONTEND_BASE_URL: str = Field(
@@ -61,4 +65,3 @@ class InfraSettings(RDBSettings, DebuggingSettings):
 
     # Application Agent
     GOOGLE_API_KEY: str = Field("", validation_alias="GOOGLE_API_KEY")
-    ENCRYPTION_KEY: str = Field("", validation_alias="APP_ENCRYPTION_KEY")

@@ -10,9 +10,8 @@ class SecuritySettings(BaseSettings):
 
     CORS_ORIGINS: str = ""
 
-    # Google OAuth2 Credentials
-    GOOGLE_CLIENT_ID: str = ""
-    GOOGLE_CLIENT_SECRET: str = ""
+    ENCRYPTION_KEY: str = Field("", validation_alias="APP_ENCRYPTION_KEY")
+
 
     # @field_validator("SECRET_KEY")
     # @classmethod

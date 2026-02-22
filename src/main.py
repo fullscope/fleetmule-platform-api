@@ -18,6 +18,7 @@ setup_observability()
 logger = structlog.get_logger()
 logger.info("settings_loaded", env=settings.ENV)
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("application_startup")
@@ -50,6 +51,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 app.add_middleware(
