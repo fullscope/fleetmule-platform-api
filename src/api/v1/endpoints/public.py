@@ -9,6 +9,8 @@ from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.db.models.application import ApplicationSignature
+from src.db.models.candidate import CandidateActivity
+from src.db.models.client import Activity, AlertSeverity
 from src.db.models.driver import ApplicationStatus, Driver, LifecycleStage
 from src.db.models.esign import (
     EsignAgreement,
@@ -60,6 +62,9 @@ async def get_application(
     ):
         raise HTTPException(status_code=400, detail="Application already submitted")
 
+    app = await driver.get_application(db)
+    _, _, missing_fields = app.get_progress()
+
     return {
         "id": driver.id,
         "driver_id": driver.id,
@@ -67,6 +72,7 @@ async def get_application(
         "token": driver.application_token,
         "status": driver.application_status,
         "progress_percentage": driver.application_progress,
+        "missing_fields": missing_fields,
     }
 
 
@@ -99,8 +105,12 @@ async def _get_app_by_token(db, token):
 
 
 def _build_app_response(driver, app):
+    progress, _, missing_fields = app.get_progress()
     res = app.model_dump(exclude={"ssn_encrypted"})
-    res["application_progress"] = driver.application_progress
+    if app.ssn_decrypted:
+        res["ssn"] = app.ssn_decrypted
+    res["application_progress"] = progress
+    res["missing_fields"] = missing_fields
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
     res["address_history"] = [x.model_dump() for x in app.address_history]
     res["violations"] = [x.model_dump() for x in app.violations]
@@ -614,81 +624,12 @@ async def sign_application(
     """Submit final signature."""
     driver, app_obj = await _get_app_by_token(db, token)
 
-    REQUIRED_FIELDS = {
-        "first_name",
-        "last_name",
-        "date_of_birth",
-        "email",
-        "phone",
-        "street_address",
-        "city",
-        "state_province",
-        "zip_postal",
-        "country",
-        "license_number",
-        "license_state",
-        "license_class",
-        "license_expiration",
-        "is_commercial_license",
-        "dot_medical_expiration",
-        "has_cmv_disqualification",
-        "has_license_suspension",
-        "has_license_denial",
-        "has_dot_violations",
-        "has_felony",
-        "has_misdemeanor",
-        "moving_violations_count",
-        "preventable_accidents_count",
-        "was_in_military",
-        "highest_education",
-        "attended_driving_school",
-        "had_previous_orientation",
-        "residence_3plus_years",
-        "fcra_consent",
-        "psp_consent",
-        "drug_alcohol_consent",
-        "clearinghouse_consent",
-        "electronic_signature_consent",
-    }
-
-    missing_fields = []
-    for field in REQUIRED_FIELDS:
-        val = getattr(app_obj, field, None)
-        if val is None:
-            missing_fields.append(field)
-
-    if missing_fields:
+    progress, _, missing_fields = app_obj.get_progress()
+    if progress < 100:
         missing_fields_str = ", ".join(missing_fields)
         raise HTTPException(
             status_code=422,
             detail=f"Application incomplete. Missing fields: {missing_fields_str}",
-        )
-
-    from src.db.models.driver_application import EmploymentHistory
-
-    emp_result = await db.execute(
-        select(EmploymentHistory).where(
-            EmploymentHistory.driver_application_id == app_obj.id
-        )
-    )
-    if not emp_result.scalars().all():
-        raise HTTPException(
-            status_code=422,
-            detail="Application incomplete. Missing fields: employment_history",
-        )
-
-    consents = [
-        "fcra_consent",
-        "psp_consent",
-        "drug_alcohol_consent",
-        "clearinghouse_consent",
-        "electronic_signature_consent",
-    ]
-    missing_consents = [c for c in consents if not getattr(app_obj, c)]
-    if missing_consents:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Missing consents: {', '.join(missing_consents)}",
         )
 
     # Save signature (old behavior)
@@ -709,6 +650,35 @@ async def sign_application(
     driver.application_status = ApplicationStatus.submitted
     # driver.application_progress = 100
     await driver.save(db)
+
+    # Log Candidate Activity
+    candidate_activity = CandidateActivity(
+        driver_id=driver.id,
+        type="application_submitted",
+        description=f"Driver application submitted by <b>{signature_in.signer_name}</b>",
+        metadata_={
+            "signer_name": signature_in.signer_name,
+            "ip_address": request.client.host,
+        },
+    )
+    await candidate_activity.save(db)
+
+    # Log Client-wide Activity
+    client_activity = Activity(
+        client_id=driver.client_id,
+        text=f"Driver application submitted: {driver.first_name} {driver.last_name}",
+        type="driver_application_submitted",
+        category="hiring",
+        severity=AlertSeverity.info,
+        entity_type="driver",
+        entity_id=driver.id,
+        entity_name=f"{driver.first_name} {driver.last_name}",
+        metadata_={
+            "signer_name": signature_in.signer_name,
+            "ip_address": request.client.host,
+        },
+    )
+    await client_activity.save(db)
 
     # TODO: skip pdf generation, we need to generate it when it's requested (like button "Export as PDF")
 
@@ -1110,18 +1080,9 @@ async def chat_with_agent(
     )
 
     # Convert to DriverApplicationRead equivalent
-    res = app.model_dump(exclude={"ssn_encrypted"})
-    res["ssn_decrypted"] = app.ssn_decrypted
-    res["application_progress"] = driver.application_progress
-    res["employment_history"] = [x.model_dump() for x in app.employment_history]
-    res["address_history"] = [x.model_dump() for x in app.address_history]
-    res["violations"] = [x.model_dump() for x in app.violations]
-    res["accidents"] = [x.model_dump() for x in app.accidents]
-    res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
-
     return {
         "response": response_text,
-        "application": res,
+        "application": _build_app_response(driver, app),
     }
 
 
