@@ -1,5 +1,5 @@
-from datetime import datetime, timezone
-from typing import Optional, Type, TypeVar
+from datetime import UTC, datetime
+from typing import TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import Field, SQLModel, select
@@ -9,10 +9,10 @@ T = TypeVar("T", bound="SQLModel")
 
 class TimestampMixin(SQLModel):
     created_at: datetime = Field(
-        default_factory=lambda: datetime.now(timezone.utc), nullable=False
+        default_factory=lambda: datetime.now(UTC), nullable=False
     )
-    updated_at: Optional[datetime] = Field(
-        default=None, sa_column_kwargs={"onupdate": lambda: datetime.now(timezone.utc)}
+    updated_at: datetime | None = Field(
+        default=None, sa_column_kwargs={"onupdate": lambda: datetime.now(UTC)}
     )
 
 
@@ -22,12 +22,12 @@ class CRUDMixin:
     """
 
     @classmethod
-    async def find(cls: Type[T], session: AsyncSession, id: int | str) -> Optional[T]:
+    async def find(cls: type[T], session: AsyncSession, id: int | str) -> T | None:
         """Find a record by primary key."""
         return await session.get(cls, id)
 
     @classmethod
-    async def find_all(cls: Type[T], session: AsyncSession) -> list[T]:
+    async def find_all(cls: type[T], session: AsyncSession) -> list[T]:
         """Find all records."""
         statement = select(cls)
         result = await session.exec(statement)
@@ -62,7 +62,7 @@ class StatsMixin(SQLModel):
             "comply with the new token usage schema before it can be used."
         )
 
-    last_active_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_active_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     message_count: int = Field(default=0)
 
     # BigInteger is usually automatic in Python/SQLModel, but int is fine for < 2B
@@ -76,7 +76,7 @@ class StatsMixin(SQLModel):
         Updates counters in memory.
         Call .save(session) afterwards to persist.
         """
-        self.last_active_at = datetime.now(timezone.utc)
+        self.last_active_at = datetime.now(UTC)
         self.message_count += 1
         self.total_input_tokens += input_tokens
         self.total_output_tokens += output_tokens
