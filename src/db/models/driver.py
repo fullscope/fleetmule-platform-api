@@ -1,9 +1,13 @@
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from .client import Client
+    from .driver_application import DriverApplication
 
 import sqlalchemy as sa
-from sqlmodel import Column, Field, SQLModel
+from sqlmodel import Column, Field, Relationship, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
 
@@ -101,51 +105,112 @@ class DriverBase(SQLModel):
     )
     first_name: str = Field(nullable=False, max_length=100)
     last_name: str = Field(nullable=False, max_length=100)
-    middle_name: Optional[str] = Field(default=None, max_length=100)
-    email: Optional[str] = Field(default=None, max_length=255)
-    phone: Optional[str] = Field(default=None, max_length=50)
-    license_number: Optional[str] = Field(default=None, max_length=50)
-    license_state: Optional[str] = Field(default=None, max_length=5)
-    license_class: Optional[str] = Field(default=None, max_length=10)
-    license_expiry: Optional[datetime] = Field(default=None)
-    date_of_birth: Optional[datetime] = Field(default=None)
-    date_of_hire: Optional[datetime] = Field(default=None)
+    middle_name: str | None = Field(default=None, max_length=100)
+    email: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, max_length=50)
+    license_number: str | None = Field(default=None, max_length=50)
+    license_state: str | None = Field(default=None, max_length=5)
+    license_class: str | None = Field(default=None, max_length=10)
+    license_expiry: datetime | None = Field(default=None)
+    date_of_birth: datetime | None = Field(default=None)
+    date_of_hire: datetime | None = Field(default=None)
     status: DriverStatus = Field(default=DriverStatus.active)
     driver_type: DriverType = Field(default=DriverType.company)
     has_password: bool = Field(default=False)
-    notes: Optional[str] = Field(default=None)
+    notes: str | None = Field(default=None)
 
     # Lifecycle
     lifecycle_stage: LifecycleStage = Field(default=LifecycleStage.lead)
     # lead, screening, background_check, offer, onboarding, active, inactive, terminated
 
     # Hiring pipeline tracking (nullable, only used pre-hire)
-    recruiter_assigned: Optional[str] = None
+    recruiter_assigned: str | None = None
     contact_attempts: int = Field(default=0)
-    last_contact_date: Optional[datetime] = None
+    last_contact_date: datetime | None = None
 
-    application_consent_status: Optional[ApplicationConsentStatus] = None
-    application_status: Optional[ApplicationStatus] = None
-    application_token: Optional[str] = Field(default=None, unique=True, index=True)
+    # Application
+    application_token: str | None = Field(default=None, unique=True, index=True)
     application_progress: int = Field(default=0)  # 0-100
-    drug_test_status: Optional[DrugTestStatus] = None
-    orientation_status: Optional[OrientationStatus] = None
-    road_test_status: Optional[RoadTestStatus] = None
-    contract_status: Optional[ContractStatus] = None
-    hired_date: Optional[datetime] = None
-    source: Optional[HiringSource] = None
+
+    application_consent_status: ApplicationConsentStatus | None = None
+    application_consent_last_sent_at: datetime | None = Field(default=None)
+    application_consent_sent_count: int | None = Field(default=0)
+
+    application_status: ApplicationStatus | None = None
+    application_link_last_sent_at: datetime | None = Field(default=None)
+    application_link_sent_count: int | None = Field(default=0)
+
+    application_updated_at: datetime | None = Field(default=None)
+
+    # Tests status
+    drug_test_status: DrugTestStatus | None = None
+    orientation_status: OrientationStatus | None = None
+    road_test_status: RoadTestStatus | None = None
+    contract_status: ContractStatus | None = None
+    hired_date: datetime | None = None
+    source: HiringSource | None = None
 
 
 class Driver(DriverBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "drivers"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
-    hashed_password: Optional[str] = Field(default=None)
-    password_reset_token: Optional[str] = Field(default=None)
-    password_reset_expiry: Optional[datetime] = Field(default=None)
-    last_login_at: Optional[datetime] = Field(default=None)
-    archived_at: Optional[datetime] = Field(default=None)
-    archived_reason: Optional[str] = Field(default=None)
+    id: int | None = Field(default=None, primary_key=True)
+    hashed_password: str | None = Field(default=None)
+    password_reset_token: str | None = Field(default=None)
+    password_reset_expiry: datetime | None = Field(default=None)
+    last_login_at: datetime | None = Field(default=None)
+    archived_at: datetime | None = Field(default=None)
+    archived_reason: str | None = Field(default=None)
+
+    client: Optional["Client"] = Relationship(
+        back_populates="drivers",
+    )
+    application: Optional["DriverApplication"] = Relationship(
+        back_populates="driver",
+        sa_relationship_kwargs={"uselist": False, "cascade": "all, delete-orphan"},
+    )
+
+    async def get_application(
+        self, db: "sa.ext.asyncio.AsyncSession"
+    ) -> "DriverApplication":
+        from sqlmodel import select
+
+        from src.db.models.driver_application import DriverApplication
+
+        stmt = select(DriverApplication).where(DriverApplication.driver_id == self.id)
+        result = await db.execute(stmt)
+        app = result.scalars().first()
+
+        if not app:
+            app = DriverApplication(driver_id=self.id)
+            app.first_name = self.first_name
+            app.last_name = self.last_name
+            app.middle_name = self.middle_name
+            app.email = self.email
+            app.phone = self.phone
+            app.license_number = self.license_number
+            app.license_state = self.license_state
+            app.license_class = self.license_class
+
+            if self.date_of_birth:
+                app.date_of_birth = (
+                    self.date_of_birth.date()
+                    if hasattr(self.date_of_birth, "date")
+                    else self.date_of_birth
+                )
+
+            if self.license_expiry:
+                app.license_expiration = (
+                    self.license_expiry.date()
+                    if hasattr(self.license_expiry, "date")
+                    else self.license_expiry
+                )
+
+            db.add(app)
+            await db.commit()
+            await db.refresh(app)
+
+        return app
 
 
 # ---------- Vehicle ----------
@@ -162,12 +227,12 @@ class VehicleBase(SQLModel):
         ),
     )
     unit_number: str = Field(nullable=False, max_length=50)
-    vin: Optional[str] = Field(default=None, max_length=17)
-    make: Optional[str] = Field(default=None, max_length=50)
-    model: Optional[str] = Field(default=None, max_length=50)
-    year: Optional[int] = Field(default=None)
-    license_plate: Optional[str] = Field(default=None, max_length=20)
-    license_plate_state: Optional[str] = Field(default=None, max_length=5)
+    vin: str | None = Field(default=None, max_length=17)
+    make: str | None = Field(default=None, max_length=50)
+    model: str | None = Field(default=None, max_length=50)
+    year: int | None = Field(default=None)
+    license_plate: str | None = Field(default=None, max_length=20)
+    license_plate_state: str | None = Field(default=None, max_length=5)
     type: VehicleType = Field(default=VehicleType.tractor)
     status: VehicleStatus = Field(default=VehicleStatus.active)
 
@@ -175,4 +240,4 @@ class VehicleBase(SQLModel):
 class Vehicle(VehicleBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "vehicles"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
