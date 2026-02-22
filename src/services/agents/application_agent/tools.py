@@ -5,6 +5,8 @@ from typing import Any
 from pydantic_ai import RunContext
 from sqlmodel import select
 
+from src.db.models.candidate import CandidateActivity
+from src.db.models.client import Activity, AlertSeverity
 from src.db.models.driver import ApplicationStatus, Driver
 from src.db.models.driver_application import (
     Accident,
@@ -23,20 +25,6 @@ from src.schemas.driver_application import (
 
 from .deps import ApplicationDeps
 from .models import UpdateDetailsModel
-
-OPTIONAL_FIELDS = {
-    "military_service",
-    "military_branch",
-    "military_discharge_type",
-    "driving_school_name",
-    "driving_school_graduation_date",
-    "previous_orientation_company",
-    "previous_orientation_date",
-    "address_history",  # only required if < 3 years at current address
-    "violations",  # only required if has violations
-    "accidents",  # only required if has accidents
-    "unemployment_periods",  # only required if gaps in employment
-}
 
 
 async def update_details(
@@ -63,15 +51,13 @@ async def submit_application(
     app = ctx.deps.driver_application
 
     # Hard gate — check missing fields before allowing submission
-    _, _, missing = app.get_progress()
+    progress, _, missing = app.get_progress()
 
-    # Filter out optional fields that are truly optional
-    required_missing = [f for f in missing if f not in OPTIONAL_FIELDS]
-
-    if required_missing:
+    if progress < 100:
         return (
-            f"Cannot submit yet. The following required fields are still missing: "
-            f"{', '.join(required_missing)}. "
+            f"Cannot submit yet. The application is only {progress}% complete. "
+            f"The following required fields are still missing: "
+            f"{', '.join(missing)}. "
             f"Please collect this information before submitting."
         )
 
@@ -96,6 +82,35 @@ async def submit_application(
         driver.application_status = ApplicationStatus.submitted
         # driver.application_progress = 100
         await driver.save(db)
+
+        # Log Candidate Activity
+        candidate_activity = CandidateActivity(
+            driver_id=driver.id,
+            type="application_submitted",
+            description=f"Driver application submitted by <b>{signature_name}</b> (via AI Assistant)",
+            metadata_={
+                "signer_name": signature_name,
+                "submitted_via": "ai_assistant",
+            },
+        )
+        await candidate_activity.save(db)
+
+        # Log Client-wide Activity
+        client_activity = Activity(
+            client_id=driver.client_id,
+            text=f"Driver application submitted: {driver.first_name} {driver.last_name} (via AI Assistant)",
+            type="driver_application_submitted",
+            category="hiring",
+            severity=AlertSeverity.info,
+            entity_type="driver",
+            entity_id=driver.id,
+            entity_name=f"{driver.first_name} {driver.last_name}",
+            metadata_={
+                "signer_name": signature_name,
+                "submitted_via": "ai_assistant",
+            },
+        )
+        await client_activity.save(db)
 
     return "Application submitted and signed successfully! Instruct the driver that they can still click 'Review' at the top to see the finalized PDF (or application)."
 

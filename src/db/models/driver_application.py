@@ -355,47 +355,210 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
 
         self.ssn_encrypted = get_encryption_service().encrypt(value)
 
+    def get_required_fields(self) -> list[str]:
+        """Return a list of fields that are currently required based on conditional logic."""
+        required = [
+            "first_name",
+            "last_name",
+            "date_of_birth",
+            "email",
+            "phone",
+            "street_address",
+            "city",
+            "state_province",
+            "zip_postal",
+            "country",
+            "license_number",
+            "license_state",
+            "license_class",
+            "license_expiration",
+            "is_commercial_license",
+            "license_country",
+            "is_current_license",
+            "dot_medical_expiration",
+            "has_cmv_disqualification",
+            "has_license_suspension",
+            "has_license_denial",
+            "has_dot_violations",
+            "has_drug_alcohol_program",
+            "was_in_military",
+            "highest_education",
+            "attended_other_school",
+            "attended_driving_school",
+            "had_previous_orientation",
+            "has_felony",
+            "has_misdemeanor",
+            "failed_drug_test",
+            "moving_violations_count",
+            "preventable_accidents_count",
+            "reckless_driving_conviction",
+            "has_prior_fmcsr_conviction",
+            "residence_3plus_years",
+            "fcra_consent",
+            "psp_consent",
+            "drug_alcohol_consent",
+            "electronic_signature_consent",
+            "clearinghouse_consent",
+            "ssn",
+        ]
+
+        if self.was_in_military:
+            required.extend(
+                [
+                    "military_branch",
+                    "military_rank",
+                    "military_mos",
+                    "military_country",
+                    "military_start_date",
+                    "military_end_date",
+                    "can_obtain_dd214",
+                    "dd214_discharge_type",
+                    "dd214_discharge_date",
+                    "is_honorable_discharge",
+                ]
+            )
+
+        if self.attended_other_school:
+            required.extend(
+                [
+                    "school_name",
+                    "school_start_date",
+                    "school_end_date",
+                    "school_major",
+                    "graduation_date",
+                ]
+            )
+
+        if self.attended_driving_school:
+            required.extend(
+                [
+                    "driving_school_name",
+                    "driving_school_address",
+                    "driving_school_start_date",
+                    "driving_school_end_date",
+                    "driving_school_hours",
+                    "driving_school_graduated",
+                ]
+            )
+
+        if self.had_previous_orientation:
+            required.extend(
+                [
+                    "previous_orientation_date",
+                    "previous_orientation_location",
+                    "previous_orientation_not_hired_reason",
+                ]
+            )
+
+        if self.has_felony:
+            required.append("felony_explanation")
+
+        if self.has_misdemeanor:
+            required.append("misdemeanor_explanation")
+
+        if self.has_cmv_disqualification:
+            required.append("cmv_disqualification_explanation")
+
+        if self.has_license_suspension:
+            required.append("license_suspension_details")
+
+        if self.has_license_denial:
+            required.append("license_denial_details")
+
+        if self.has_dot_violations:
+            required.append("dot_violations_details")
+
+        if self.has_drug_alcohol_program:
+            required.extend(
+                ["drug_alcohol_program_details", "drug_alcohol_program_date"]
+            )
+
+        return required
+
     def get_progress(self) -> tuple[int, list[str], list[str]]:
         """Calculate application progress and return (percentage, known_fields, missing_fields)."""
+        required_fields = self.get_required_fields()
         known = []
         missing = []
 
-        skip_fields = {
-            "id",
-            "driver_id",
-            "ssn_encrypted",
-            "created_at",
-            "updated_at",
-            "driver",
-            "employment_history",
-            "address_history",
-            "violations",
-            "accidents",
-            "unemployment_periods",
-            "submitted_at",
-            "submission_ip",
-            "signature_name",
-            "messages_history",
-        }
-
-        for field in self.__class__.model_fields.keys():
-            if field in skip_fields:
+        for field in required_fields:
+            if field == "ssn":
+                if self.ssn_decrypted:
+                    known.append("ssn: [Provided]")
+                else:
+                    missing.append("ssn")
                 continue
 
-            val = getattr(self, field)
+            val = getattr(self, field, None)
             if val is None:
                 missing.append(field)
+            elif isinstance(val, str) and not val.strip():
+                missing.append(field)
+            elif isinstance(val, list) and len(val) == 0:
+                missing.append(field)
+            elif isinstance(val, bool) and not val and field.endswith("_consent"):
+                missing.append(field)
             else:
-                if isinstance(val, list) and len(val) == 0:
-                    missing.append(field)
-                else:
-                    known.append(f"{field}: {val}")
+                known.append(f"{field}: {val}")
 
-        if self.ssn_decrypted is not None:
-            known.append("ssn: [Provided]")
+        # Validate Employment History
+        if not self.employment_history:
+            missing.append("employment_history")
         else:
-            missing.append("ssn")
+            invalid_emps = []
+            for i, emp in enumerate(self.employment_history):
+                # Basic validation for an employment entry
+                is_valid = all(
+                    [
+                        emp.employer_name and emp.employer_name.strip(),
+                        emp.employer_city and emp.employer_city.strip(),
+                        emp.employer_state and emp.employer_state.strip(),
+                        emp.start_date,
+                    ]
+                )
+                if not is_valid:
+                    invalid_emps.append(i + 1)
+
+            if invalid_emps:
+                for idx in invalid_emps:
+                    missing.append(f"employment_entry_{idx}_details")
+            else:
+                known.append(
+                    f"employment_history: {len(self.employment_history)} entries"
+                )
+
+        # Validate Address History (if required)
+        if self.residence_3plus_years is False:
+            if not self.address_history:
+                missing.append("address_history")
+            else:
+                invalid_addr = []
+                for i, addr in enumerate(self.address_history):
+                    is_valid = all(
+                        [
+                            addr.street_address and addr.street_address.strip(),
+                            addr.city and addr.city.strip(),
+                            addr.state_province and addr.state_province.strip(),
+                            addr.from_date,
+                            addr.to_date,
+                        ]
+                    )
+                    if not is_valid:
+                        invalid_addr.append(i + 1)
+
+                if invalid_addr:
+                    for idx in invalid_addr:
+                        missing.append(f"address_history_entry_{idx}_details")
+                else:
+                    known.append(
+                        f"address_history: {len(self.address_history)} entries"
+                    )
 
         total = len(known) + len(missing)
-        progress = int((len(known) / total) * 100) if total > 0 else 0
+        # Ensure progress is 100 only if missing is empty
+        if not missing:
+            progress = 100
+        else:
+            progress = min(99, int((len(known) / total) * 100)) if total > 0 else 0
+
         return progress, known, missing
