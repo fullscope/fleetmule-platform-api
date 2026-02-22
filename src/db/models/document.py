@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from enum import Enum
 
 import sqlalchemy as sa
-from sqlmodel import Column, Field, SQLModel
+from sqlmodel import Column, Field, SQLModel, Relationship
 
 from .base import CRUDMixin, TimestampMixin
 
@@ -72,6 +72,11 @@ class EntityDocument(
 
     id: int | None = Field(default=None, primary_key=True)
 
+    files: list["EntityDocumentFile"] = Relationship(
+        back_populates="document",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+
 
 class EntityDocumentFileBase(SQLModel):
     document_id: int = Field(
@@ -101,3 +106,5 @@ class EntityDocumentFile(
     __tablename__ = "entity_document_files"
 
     id: int | None = Field(default=None, primary_key=True)
+
+    document: EntityDocument = Relationship(back_populates="files")
