@@ -38,12 +38,13 @@ router = APIRouter()
 
 
 def format_remaining_time(seconds: int) -> str:
-    """Format remaining seconds into readable format (e.g., '1 minute 30 seconds')."""
-    minutes = seconds // 60
+    """Format remaining seconds into readable format showing only the highest unit."""
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
     secs = seconds % 60
 
-    if minutes > 0 and secs > 0:
-        return f"{minutes} minute{'s' if minutes > 1 else ''} {secs} second{'s' if secs > 1 else ''}"
+    if hours > 0:
+        return f"{hours} hour{'s' if hours > 1 else ''}"
     elif minutes > 0:
         return f"{minutes} minute{'s' if minutes > 1 else ''}"
     else:
@@ -161,6 +162,23 @@ async def update_candidate(
 
     await candidate.save(db)
     return candidate
+
+
+@router.delete(
+    "/{candidate_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def archive_candidate(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> None:
+    """
+    Soft-delete: sets ``archived_at = utcnow()``.
+    """
+    candidate.archived_at = datetime.now(UTC)
+    await candidate.save(db)
 
 
 @router.post(
