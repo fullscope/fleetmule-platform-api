@@ -1,5 +1,3 @@
-from datetime import datetime
-from typing import Optional
 
 import boto3
 import structlog
@@ -47,7 +45,7 @@ class S3Service:
         content_type: str,
         expiration: int = 3600,
         file_type: str = "document",
-    ) -> Optional[dict]:
+    ) -> dict | None:
         """Generate a presigned URL to share an S3 object."""
         try:
             response = self.s3_client.generate_presigned_post(
@@ -67,7 +65,7 @@ class S3Service:
 
     def get_presigned_download_url(
         self, object_name: str, expiration: int = 3600
-    ) -> Optional[str]:
+    ) -> str | None:
         """Generate a presigned URL to download an S3 object."""
         try:
             response = self.s3_client.generate_presigned_url(
@@ -98,7 +96,7 @@ class S3Service:
             return False
 
 
-_s3_service_instance: Optional[S3Service] = None
+_s3_service_instance: S3Service | None = None
 
 
 def get_s3_service() -> S3Service:
