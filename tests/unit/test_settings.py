@@ -2,6 +2,7 @@
 Unit tests for application settings and configuration.
 """
 import os
+
 import pytest
 
 from src.settings import get_settings

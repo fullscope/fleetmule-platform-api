@@ -1,14 +1,15 @@
 """
 Unit tests for security module — password hashing, JWT tokens.
 """
-import pytest
 from datetime import timedelta
 
+import pytest
+
 from src.core.security import (
-    verify_password,
-    get_password_hash,
     create_access_token,
+    get_password_hash,
     password_hash,
+    verify_password,
 )
 
 
@@ -125,6 +126,7 @@ class TestTokenValidation:
     def test_token_payload_contains_subject(self):
         """Test token payload contains subject claim"""
         import jwt
+
         from src.settings import get_settings
 
         subject = "user_test_123"
@@ -142,6 +144,7 @@ class TestTokenValidation:
     def test_token_payload_contains_expiry(self):
         """Test token payload contains expiry claim"""
         import jwt
+
         from src.settings import get_settings
 
         token = create_access_token("user_123")
@@ -159,6 +162,7 @@ class TestTokenValidation:
     def test_token_payload_contains_type(self):
         """Test token type is set to 'access'"""
         import jwt
+
         from src.settings import get_settings
 
         token = create_access_token("user_123")

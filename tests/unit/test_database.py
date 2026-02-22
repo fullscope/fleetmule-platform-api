@@ -5,8 +5,8 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.db.models.user import User
 from src.core.security import get_password_hash
+from src.db.models.user import User
 
 
 class TestDatabaseSession:
@@ -116,12 +116,12 @@ class TestDatabaseSession:
             hashed_password=get_password_hash("password"),
         )
         await user2.save(db)
-        
+
         # Verify new user exists
         statement = select(User).where(User.email == "after_rollback@example.com")
         result = await db.execute(statement)
         verified_user = result.scalar_one_or_none()
-        
+
         assert verified_user is not None
 
     @pytest.mark.asyncio

@@ -4,7 +4,7 @@ Unit tests for schema validation and data serialization.
 import pytest
 from pydantic import ValidationError
 
-from src.schemas.user import UserUpdate, UserPublic
+from src.schemas.user import UserPublic, UserUpdate
 
 
 class TestUserSchemas:

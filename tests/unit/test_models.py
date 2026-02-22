@@ -1,7 +1,8 @@
 # tests/unit/test_models.py
-import pytest
 from datetime import datetime
 from uuid import UUID
+
+import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models.user import User, UserRole
