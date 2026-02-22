@@ -641,6 +641,7 @@ class DriverApplicationRead(BaseModel):
     # Submission
     signature_name: str | None = None
     submitted_at: datetime | None = None
+    updated_at: datetime | None = None
     submission_ip: str | None = None
 
     messages_history: list[dict] = Field(default_factory=list)
@@ -651,3 +652,127 @@ class DriverApplicationRead(BaseModel):
     violations: list[ViolationRead] = []
     accidents: list[AccidentRead] = []
     unemployment_periods: list[UnemploymentPeriodRead] = []
+
+
+class DriverApplicationUpdate(BaseModel):
+    # Personal
+    first_name: str | None = None
+    middle_name: str | None = None
+    last_name: str | None = None
+    date_of_birth: date | None = None
+    ssn: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    secondary_phone: str | None = None
+    preferred_contact_method: str | None = None
+    best_contact_time: str | None = None
+
+    # Address
+    street_address: str | None = None
+    city: str | None = None
+    state_province: str | None = None
+    zip_postal: str | None = None
+    country: str | None = None
+    residence_3plus_years: bool | None = None
+
+    # License
+    license_number: str | None = None
+    license_state: str | None = None
+    license_class: str | None = None
+    license_expiration: date | None = None
+    endorsements: str | None = None
+    is_commercial_license: bool | None = None
+    license_country: str | None = None
+    has_twic_card: bool | None = None
+    is_current_license: bool | None = None
+
+    # Medical
+    dot_medical_expiration: date | None = None
+    medical_examiner_name: str | None = None
+    medical_examiner_registry_number: str | None = None
+
+    # FMCSR
+    has_cmv_disqualification: bool | None = None
+    cmv_disqualification_explanation: str | None = None
+    has_license_suspension: bool | None = None
+    license_suspension_details: str | None = None
+    has_license_denial: bool | None = None
+    license_denial_details: str | None = None
+    has_dot_violations: bool | None = None
+    dot_violations_details: str | None = None
+    has_drug_alcohol_program: bool | None = None
+    drug_alcohol_program_details: str | None = None
+    drug_alcohol_program_date: date | None = None
+
+    # Military
+    was_in_military: bool | None = None
+    military_country: str | None = None
+    military_branch: str | None = None
+    military_start_date: date | None = None
+    military_end_date: date | None = None
+    military_rank: str | None = None
+    military_mos: str | None = None
+    can_obtain_dd214: bool | None = None
+    dd214_discharge_type: str | None = None
+    dd214_discharge_date: date | None = None
+    is_honorable_discharge: bool | None = None
+
+    # Education
+    highest_education: str | None = None
+    attended_other_school: bool | None = None
+    school_name: str | None = None
+    school_start_date: date | None = None
+    school_end_date: date | None = None
+    school_city: str | None = None
+    school_state: str | None = None
+    school_country: str | None = None
+    school_phone: str | None = None
+    school_major: str | None = None
+    graduation_date: date | None = None
+
+    # Driving School
+    attended_driving_school: bool | None = None
+    driving_school_name: str | None = None
+    driving_school_address: str | None = None
+    driving_school_start_date: date | None = None
+    driving_school_end_date: date | None = None
+    driving_school_city: str | None = None
+    driving_school_state: str | None = None
+    driving_school_country: str | None = None
+    driving_school_phone: str | None = None
+    driving_school_gpa: str | None = None
+    driving_school_hours: int | None = None
+    driving_school_skills: str | None = None
+    driving_school_instructor: str | None = None
+    driving_school_certificate_number: str | None = None
+    driving_school_graduated: bool | None = None
+    driving_school_expected_graduation: date | None = None
+    driving_school_subject_to_fmcsr: bool | None = None
+    driving_school_safety_sensitive: bool | None = None
+
+    # Previous Orientation
+    had_previous_orientation: bool | None = None
+    previous_orientation_date: date | None = None
+    previous_orientation_location: str | None = None
+    previous_orientation_not_hired_reason: str | None = None
+
+    # Legal
+    has_felony: bool | None = None
+    felony_explanation: str | None = None
+    has_misdemeanor: bool | None = None
+    misdemeanor_explanation: str | None = None
+    failed_drug_test: bool | None = None
+    moving_violations_count: int | None = None
+    preventable_accidents_count: int | None = None
+    reckless_driving_conviction: bool | None = None
+    conviction_year: int | None = None
+    has_prior_fmcsr_conviction: bool | None = None
+    most_recent_conviction_date: date | None = None
+
+    # Consents
+    promotional_communications_consent: bool | None = None
+    fcra_consent: bool | None = None
+    psp_consent: bool | None = None
+    drug_alcohol_consent: bool | None = None
+    electronic_signature_consent: bool | None = None
+    clearinghouse_consent: bool | None = None

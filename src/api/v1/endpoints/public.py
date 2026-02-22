@@ -22,6 +22,14 @@ from src.db.models.esign import (
     EsignTemplate,
 )
 from src.schemas.application import ApplicationSignatureCreate
+from src.schemas.driver_application import (
+    AccidentCreate,
+    AddressHistoryCreate,
+    DriverApplicationUpdate,
+    EmploymentHistoryCreate,
+    UnemploymentPeriodCreate,
+    ViolationCreate,
+)
 from src.schemas.esign import EsignSignatureCreate
 
 router = APIRouter()
@@ -62,13 +70,7 @@ async def get_application(
     }
 
 
-@router.get("/apply/{token}/application")
-async def get_driver_application(
-    db: AsyncSessionDep,
-    token: str,
-) -> Any:
-    """Get full driver application by token."""
-
+async def _get_app_by_token(db, token):
     result = await db.execute(select(Driver).where(Driver.application_token == token))
     driver = result.scalar_one_or_none()
 
@@ -78,11 +80,25 @@ async def get_driver_application(
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
+    if driver.application_status in {
+        ApplicationStatus.submitted,
+        ApplicationStatus.approved,
+    }:
+        raise HTTPException(status_code=400, detail="Application already submitted")
+
+    if driver.application_status in {None, ApplicationStatus.not_started}:
+        driver.application_status = ApplicationStatus.in_progress
+        await driver.save(db)
+
     app = await driver.get_application(db)
 
     if not app:
         raise HTTPException(status_code=404, detail="Driver application data not found")
 
+    return driver, app
+
+
+def _build_app_response(driver, app):
     res = app.model_dump(exclude={"ssn_encrypted"})
     res["application_progress"] = driver.application_progress
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
@@ -90,8 +106,502 @@ async def get_driver_application(
     res["violations"] = [x.model_dump() for x in app.violations]
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
-
     return res
+
+
+@router.patch("/apply/{token}/application")
+async def patch_application(
+    db: AsyncSessionDep,
+    token: str,
+    body: DriverApplicationUpdate,
+) -> Any:
+    """Update driver application fields."""
+    driver, app = await _get_app_by_token(db, token)
+
+    data = body.model_dump(exclude_none=True)
+    for field, value in data.items():
+        if field == "ssn":
+            app.ssn_decrypted = value
+        else:
+            setattr(app, field, value)
+
+    await app.save(db)
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+# --- Employment History CRUD ---
+
+
+@router.post("/apply/{token}/application/employment")
+async def add_employment(
+    db: AsyncSessionDep,
+    token: str,
+    body: EmploymentHistoryCreate,
+) -> Any:
+    from src.db.models.driver_application import EmploymentHistory
+
+    driver, app = await _get_app_by_token(db, token)
+    entry = EmploymentHistory(
+        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+    )
+    await entry.save(db)
+    await db.refresh(app, ["employment_history"])
+
+    # Recalculate and persist progress
+    # TODO: repetition
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.put("/apply/{token}/application/employment/{entry_id}")
+async def update_employment(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+    body: EmploymentHistoryCreate,
+) -> Any:
+    from src.db.models.driver_application import EmploymentHistory
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(EmploymentHistory).where(
+            EmploymentHistory.id == entry_id,
+            EmploymentHistory.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    data = body.model_dump(exclude_none=True)
+    for field, value in data.items():
+        setattr(entry, field, value)
+
+    await entry.save(db)
+    await db.refresh(app, ["employment_history"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.delete("/apply/{token}/application/employment/{entry_id}")
+async def delete_employment(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+) -> Any:
+    from src.db.models.driver_application import EmploymentHistory
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(EmploymentHistory).where(
+            EmploymentHistory.id == entry_id,
+            EmploymentHistory.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    await db.delete(entry)
+    await db.commit()
+    await db.refresh(app, ["employment_history"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+# --- Violations CRUD ---
+
+
+@router.post("/apply/{token}/application/violations")
+async def add_violation(
+    db: AsyncSessionDep,
+    token: str,
+    body: ViolationCreate,
+) -> Any:
+    from src.db.models.driver_application import Violation
+
+    driver, app = await _get_app_by_token(db, token)
+    entry = Violation(
+        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+    )
+    await entry.save(db)
+    await db.refresh(app, ["violations"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.put("/apply/{token}/application/violations/{entry_id}")
+async def update_violation(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+    body: ViolationCreate,
+) -> Any:
+    from src.db.models.driver_application import Violation
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(Violation).where(
+            Violation.id == entry_id,
+            Violation.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    data = body.model_dump(exclude_none=True)
+    for field, value in data.items():
+        setattr(entry, field, value)
+
+    await entry.save(db)
+    await db.refresh(app, ["violations"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.delete("/apply/{token}/application/violations/{entry_id}")
+async def delete_violation(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+) -> Any:
+    from src.db.models.driver_application import Violation
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(Violation).where(
+            Violation.id == entry_id,
+            Violation.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    await db.delete(entry)
+    await db.commit()
+    await db.refresh(app, ["violations"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+# --- Accidents CRUD ---
+
+
+@router.post("/apply/{token}/application/accidents")
+async def add_accident(
+    db: AsyncSessionDep,
+    token: str,
+    body: AccidentCreate,
+) -> Any:
+    from src.db.models.driver_application import Accident
+
+    driver, app = await _get_app_by_token(db, token)
+    entry = Accident(driver_application_id=app.id, **body.model_dump(exclude_none=True))
+    await entry.save(db)
+    await db.refresh(app, ["accidents"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.put("/apply/{token}/application/accidents/{entry_id}")
+async def update_accident(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+    body: AccidentCreate,
+) -> Any:
+    from src.db.models.driver_application import Accident
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(Accident).where(
+            Accident.id == entry_id,
+            Accident.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    data = body.model_dump(exclude_none=True)
+    for field, value in data.items():
+        setattr(entry, field, value)
+
+    await entry.save(db)
+    await db.refresh(app, ["accidents"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.delete("/apply/{token}/application/accidents/{entry_id}")
+async def delete_accident(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+) -> Any:
+    from src.db.models.driver_application import Accident
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(Accident).where(
+            Accident.id == entry_id,
+            Accident.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    await db.delete(entry)
+    await db.commit()
+    await db.refresh(app, ["accidents"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+# --- Address History CRUD ---
+
+
+@router.post("/apply/{token}/application/address-history")
+async def add_address_history(
+    db: AsyncSessionDep,
+    token: str,
+    body: AddressHistoryCreate,
+) -> Any:
+    from src.db.models.driver_application import AddressHistory
+
+    driver, app = await _get_app_by_token(db, token)
+    entry = AddressHistory(
+        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+    )
+    await entry.save(db)
+    await db.refresh(app, ["address_history"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.put("/apply/{token}/application/address-history/{entry_id}")
+async def update_address_history(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+    body: AddressHistoryCreate,
+) -> Any:
+    from src.db.models.driver_application import AddressHistory
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(AddressHistory).where(
+            AddressHistory.id == entry_id,
+            AddressHistory.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    data = body.model_dump(exclude_none=True)
+    for field, value in data.items():
+        setattr(entry, field, value)
+
+    await entry.save(db)
+    await db.refresh(app, ["address_history"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.delete("/apply/{token}/application/address-history/{entry_id}")
+async def delete_address_history(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+) -> Any:
+    from src.db.models.driver_application import AddressHistory
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(AddressHistory).where(
+            AddressHistory.id == entry_id,
+            AddressHistory.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    await db.delete(entry)
+    await db.commit()
+    await db.refresh(app, ["address_history"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+# --- Unemployment Periods CRUD ---
+
+
+@router.post("/apply/{token}/application/unemployment")
+async def add_unemployment(
+    db: AsyncSessionDep,
+    token: str,
+    body: UnemploymentPeriodCreate,
+) -> Any:
+    from src.db.models.driver_application import UnemploymentPeriod
+
+    driver, app = await _get_app_by_token(db, token)
+    entry = UnemploymentPeriod(
+        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+    )
+    await entry.save(db)
+    await db.refresh(app, ["unemployment_periods"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.put("/apply/{token}/application/unemployment/{entry_id}")
+async def update_unemployment(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+    body: UnemploymentPeriodCreate,
+) -> Any:
+    from src.db.models.driver_application import UnemploymentPeriod
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(UnemploymentPeriod).where(
+            UnemploymentPeriod.id == entry_id,
+            UnemploymentPeriod.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    data = body.model_dump(exclude_none=True)
+    for field, value in data.items():
+        setattr(entry, field, value)
+
+    await entry.save(db)
+    await db.refresh(app, ["unemployment_periods"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.delete("/apply/{token}/application/unemployment/{entry_id}")
+async def delete_unemployment(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+) -> Any:
+    from src.db.models.driver_application import UnemploymentPeriod
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(UnemploymentPeriod).where(
+            UnemploymentPeriod.id == entry_id,
+            UnemploymentPeriod.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    await db.delete(entry)
+    await db.commit()
+    await db.refresh(app, ["unemployment_periods"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.get("/apply/{token}/application")
+async def get_driver_application(
+    db: AsyncSessionDep,
+    token: str,
+) -> Any:
+    """Get full driver application by token."""
+    driver, app = await _get_app_by_token(db, token)
+    return _build_app_response(driver, app)
 
 
 @router.post("/apply/{token}/sign")
