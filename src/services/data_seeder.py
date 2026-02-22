@@ -28,7 +28,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             "first_name": "SuperAdmin",
             "last_name": "Localhost",
             "role": UserRole.super_admin,
-            "password": "admin",
+            "password": "admin123admin",
         },
         {
             "email": "super@fleetmule.com",
