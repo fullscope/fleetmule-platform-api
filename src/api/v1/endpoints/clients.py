@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import or_, select
@@ -21,7 +21,7 @@ router = APIRouter()
 async def list_clients(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    search: Optional[str] = None,
+    search: str | None = None,
 ) -> Any:
     """
     List clients.  Admins see all; others see only clients with a membership row.
@@ -94,11 +94,11 @@ async def get_client(
 async def update_client(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    client_in: ClientUpdate,
+    client_update: ClientUpdate,
     client: ClientDep,
 ) -> Any:
     """Update a client."""
-    update_data = client_in.model_dump(exclude_unset=True)
+    update_data = client_update.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(client, field, value)
 
