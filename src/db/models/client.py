@@ -1,11 +1,14 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
-from typing import Optional
+from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
-from sqlmodel import Column, Field, ForeignKey, SQLModel, UniqueConstraint
+from sqlmodel import Column, Field, Relationship, SQLModel, UniqueConstraint
 
 from .base import CRUDMixin, TimestampMixin
+
+if TYPE_CHECKING:
+    from .driver import Driver
 
 
 class AuthorityStatus(str, Enum):
@@ -35,11 +38,11 @@ class AlertStatus(str, Enum):
 class ClientBase(SQLModel):
     name: str = Field(nullable=False, max_length=255)
     usdot_number: str = Field(nullable=False, max_length=20, unique=True, index=True)
-    mc_number: Optional[str] = Field(default=None, max_length=20)
-    address: Optional[str] = Field(default=None, max_length=500)
-    city: Optional[str] = Field(default=None, max_length=100)
-    state: Optional[str] = Field(default=None, max_length=50)
-    zip_code: Optional[str] = Field(default=None, max_length=20)
+    mc_number: str | None = Field(default=None, max_length=20)
+    address: str | None = Field(default=None, max_length=500)
+    city: str | None = Field(default=None, max_length=100)
+    state: str | None = Field(default=None, max_length=50)
+    zip_code: str | None = Field(default=None, max_length=20)
     authority_status: AuthorityStatus = Field(default=AuthorityStatus.active)
     safety_rating: SafetyRating = Field(default=SafetyRating.not_rated)
     driver_count: int = Field(default=0)
@@ -49,9 +52,14 @@ class ClientBase(SQLModel):
 class Client(ClientBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "clients"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
     client_since_date: datetime = Field(
-        default_factory=lambda: datetime.now(timezone.utc)
+        default_factory=lambda: datetime.now(UTC)
+    )
+
+    drivers: list["Driver"] = Relationship(
+        back_populates="client",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
 
 
@@ -78,7 +86,7 @@ class UserClientMembership(
     __tablename__ = "user_client_memberships"
     __table_args__ = (UniqueConstraint("user_id", "client_id", name="uq_user_client"),)
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
 
 # ---------- Activity ----------
@@ -95,14 +103,14 @@ class ActivityBase(SQLModel):
     )
     text: str = Field(nullable=False)
     type: str = Field(nullable=False, max_length=50)
-    category: Optional[str] = Field(default=None, max_length=50)
-    severity: Optional[AlertSeverity] = Field(default=AlertSeverity.info)
-    actor_id: Optional[str] = Field(default=None, max_length=255)
-    actor_name: Optional[str] = Field(default=None, max_length=255)
-    entity_type: Optional[str] = Field(default=None, max_length=50)
-    entity_id: Optional[int] = Field(default=None)
-    entity_name: Optional[str] = Field(default=None, max_length=255)
-    metadata_: Optional[dict] = Field(
+    category: str | None = Field(default=None, max_length=50)
+    severity: AlertSeverity | None = Field(default=AlertSeverity.info)
+    actor_id: str | None = Field(default=None, max_length=255)
+    actor_name: str | None = Field(default=None, max_length=255)
+    entity_type: str | None = Field(default=None, max_length=50)
+    entity_id: int | None = Field(default=None)
+    entity_name: str | None = Field(default=None, max_length=255)
+    metadata_: dict | None = Field(
         default=None,
         sa_column=Column("metadata", sa.JSON, nullable=True),
     )
@@ -111,7 +119,7 @@ class ActivityBase(SQLModel):
 class Activity(ActivityBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "activities"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
 
 # ---------- Alert ----------
@@ -131,13 +139,13 @@ class AlertBase(SQLModel):
     category: str = Field(nullable=False, max_length=50)
     title: str = Field(nullable=False, max_length=500)
     message: str = Field(nullable=False)
-    entity_type: Optional[str] = Field(default=None, max_length=50)
-    entity_id: Optional[int] = Field(default=None)
-    due_date: Optional[datetime] = Field(default=None)
-    resolved_at: Optional[datetime] = Field(default=None)
+    entity_type: str | None = Field(default=None, max_length=50)
+    entity_id: int | None = Field(default=None)
+    due_date: datetime | None = Field(default=None)
+    resolved_at: datetime | None = Field(default=None)
 
 
 class Alert(AlertBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "alerts"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
