@@ -1,3 +1,5 @@
+import time
+
 import resend
 import structlog
 
@@ -24,12 +26,13 @@ class EmailService:
         try:
             if settings.DEBUG_MOCK_EMAIL_SERVICE:
                 logger.warn(
-                    "skipped_debug_email_sending_success_by_mock",
+                    "debug_skipped_email_sending_success_by_mock",
                     to=to,
                     subject=subject,
                     resend_id="mock_id",
                     html_preview=html,
                 )
+                time.sleep(2)
                 return True
             response = resend.Emails.send(
                 {
@@ -96,6 +99,7 @@ class EmailService:
             to=signer_email,
             subject=f"Signature Requested: {agreement_title}",
             html=html,
+            # TODO: hard-coded: from email value
             from_email="esign@fleetmule.com",
         )
 
