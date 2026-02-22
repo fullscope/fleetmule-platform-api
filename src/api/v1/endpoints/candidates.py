@@ -14,6 +14,7 @@ from src.api.deps import (
     require_permission,
 )
 from src.db.models.candidate import CandidateActivity
+from src.db.models.client import Activity
 from src.db.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
@@ -201,14 +202,24 @@ async def advance_stage(
     await candidate.save(db)
 
     # Log activity
-    activity = CandidateActivity(
+    candidate_activity = CandidateActivity(
         driver_id=candidate.id,
         type="stage_change",
         description=f"Stage changed from <b>{old_stage.value.title()}</b> to <b>{stage_in.stage.value.title()}</b>",
         metadata_={"notes": stage_in.notes},
         actor_id=str(current_user.id),
     )
-    await activity.save(db)
+    await candidate_activity.save(db)
+
+    if stage_in.stage in {LifecycleStage.active, LifecycleStage.inactive}:
+        activity = Activity(
+            client_id=candidate.client_id,
+            type="driver_stage_change",
+            text=f"Stage changed from <b>{old_stage.value.title()}</b> to <b>{stage_in.stage.value.title()}</b>",
+            metadata_={"notes": stage_in.notes},
+            actor_id=str(current_user.id),
+        )
+        await activity.save(db)
 
     return candidate
 
