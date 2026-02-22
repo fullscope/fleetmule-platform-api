@@ -1,5 +1,8 @@
 
 
+
+# TODO: remove:
+# We will use pydantic_ai.Agent() for vision search/extract
 class OCRService:
     def process_document(self, file_path: str, document_type: str) -> dict:
         """
