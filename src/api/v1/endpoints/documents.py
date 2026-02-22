@@ -2,6 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import select
+from sqlalchemy.orm import selectinload
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -35,7 +36,11 @@ async def list_documents(
     entity_id: int | None = None,
 ) -> Any:
     """List documents for a specific entity or all client documents."""
-    stmt = select(EntityDocument).where(EntityDocument.client_id == client.id)
+    stmt = (
+        select(EntityDocument)
+        .where(EntityDocument.client_id == client.id)
+        .options(selectinload(EntityDocument.files))
+    )
 
     if entity_type:
         stmt = stmt.where(EntityDocument.entity_type == entity_type)
