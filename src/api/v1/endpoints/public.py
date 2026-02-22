@@ -612,11 +612,84 @@ async def sign_application(
     signature_in: ApplicationSignatureCreate,
 ) -> Any:
     """Submit final signature."""
-    result = await db.execute(select(Driver).where(Driver.application_token == token))
-    driver = result.scalar_one_or_none()
+    driver, app_obj = await _get_app_by_token(db, token)
 
-    if not driver:
-        raise HTTPException(status_code=404, detail="Application not found")
+    REQUIRED_FIELDS = {
+        "first_name",
+        "last_name",
+        "date_of_birth",
+        "email",
+        "phone",
+        "street_address",
+        "city",
+        "state_province",
+        "zip_postal",
+        "country",
+        "license_number",
+        "license_state",
+        "license_class",
+        "license_expiration",
+        "is_commercial_license",
+        "dot_medical_expiration",
+        "has_cmv_disqualification",
+        "has_license_suspension",
+        "has_license_denial",
+        "has_dot_violations",
+        "has_felony",
+        "has_misdemeanor",
+        "moving_violations_count",
+        "preventable_accidents_count",
+        "was_in_military",
+        "highest_education",
+        "attended_driving_school",
+        "had_previous_orientation",
+        "residence_3plus_years",
+        "fcra_consent",
+        "psp_consent",
+        "drug_alcohol_consent",
+        "clearinghouse_consent",
+        "electronic_signature_consent",
+    }
+
+    missing_fields = []
+    for field in REQUIRED_FIELDS:
+        val = getattr(app_obj, field, None)
+        if val is None:
+            missing_fields.append(field)
+
+    if missing_fields:
+        missing_fields_str = ", ".join(missing_fields)
+        raise HTTPException(
+            status_code=422,
+            detail=f"Application incomplete. Missing fields: {missing_fields_str}",
+        )
+
+    from src.db.models.driver_application import EmploymentHistory
+
+    emp_result = await db.execute(
+        select(EmploymentHistory).where(
+            EmploymentHistory.driver_application_id == app_obj.id
+        )
+    )
+    if not emp_result.scalars().all():
+        raise HTTPException(
+            status_code=422,
+            detail="Application incomplete. Missing fields: employment_history",
+        )
+
+    consents = [
+        "fcra_consent",
+        "psp_consent",
+        "drug_alcohol_consent",
+        "clearinghouse_consent",
+        "electronic_signature_consent",
+    ]
+    missing_consents = [c for c in consents if not getattr(app_obj, c)]
+    if missing_consents:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Missing consents: {', '.join(missing_consents)}",
+        )
 
     # Save signature (old behavior)
     signature = ApplicationSignature(
@@ -627,13 +700,10 @@ async def sign_application(
     await signature.save(db)
 
     # Save logic to DriverApplication
-
-    app_obj = await driver.get_application(db)
-    if app_obj:
-        app_obj.signature_name = signature_in.signer_name
-        app_obj.submitted_at = datetime.now(UTC)
-        app_obj.submission_ip = request.client.host
-        await app_obj.save(db)
+    app_obj.signature_name = signature_in.signer_name
+    app_obj.submitted_at = datetime.now(UTC)
+    app_obj.submission_ip = request.client.host
+    await app_obj.save(db)
 
     # Mark as completed
     driver.application_status = ApplicationStatus.submitted
