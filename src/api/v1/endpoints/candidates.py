@@ -1,7 +1,9 @@
 import secrets
-from typing import Any, Optional
+from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import Response
 from sqlmodel import or_, select
 
 from src.api.deps import (
@@ -25,6 +27,7 @@ from src.schemas.driver import (
     DriverRead,
     DriverUpdate,
 )
+from src.schemas.driver_application import DriverApplicationRead
 from src.services.email_service import get_email_service
 from src.settings.settings import get_settings
 
@@ -34,14 +37,27 @@ email_service = get_email_service()
 router = APIRouter()
 
 
+def format_remaining_time(seconds: int) -> str:
+    """Format remaining seconds into readable format (e.g., '1 minute 30 seconds')."""
+    minutes = seconds // 60
+    secs = seconds % 60
+
+    if minutes > 0 and secs > 0:
+        return f"{minutes} minute{'s' if minutes > 1 else ''} {secs} second{'s' if secs > 1 else ''}"
+    elif minutes > 0:
+        return f"{minutes} minute{'s' if minutes > 1 else ''}"
+    else:
+        return f"{secs} second{'s' if secs > 1 else ''}"
+
+
 @router.get("/", response_model=list[DriverRead])
 async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    stage: Optional[str] = None,
-    status_filter: Optional[str] = None,
-    search: Optional[str] = None,
+    stage: str | None = None,
+    status_filter: str | None = None,
+    search: str | None = None,
 ) -> Any:
     """List candidates for a client."""
     stmt = (
@@ -196,16 +212,46 @@ async def send_application(
 
     if not candidate.application_token:
         candidate.application_token = secrets.token_urlsafe(32)
+        await candidate.save(db)
 
-    await candidate.save(db)
+    # Check if application link was sent recently (within last 2 minutes)
+    if candidate.application_link_last_sent_at:
+        time_since_last_send = datetime.now(
+            UTC
+        ) - candidate.application_link_last_sent_at.replace(tzinfo=UTC)
+        if time_since_last_send.total_seconds() < 120:  # 2 minutes
+            remaining_seconds = int(120 - time_since_last_send.total_seconds())
+            formatted_time = format_remaining_time(remaining_seconds)
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error_message": f"Please wait {formatted_time} before sending another application link.",
+                },
+            )
 
     try:
         email_service.send_application_link(candidate, client.name)
-        candidate.application_status = ApplicationStatus.not_started
-        await candidate.save(db)
     except Exception:
-        # Roll back status
         raise HTTPException(status_code=502, detail="Failed to send email. Try again.")
+
+    if candidate.application_status is None:
+        candidate.application_status = ApplicationStatus.not_started
+
+    candidate.application_link_last_sent_at = datetime.now(UTC)
+    candidate.application_link_sent_count = (
+        candidate.application_link_sent_count or 0
+    ) + 1
+
+    # Log activity
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="application_link_sent",
+        description=f"Application link sent by {current_user.first_name} {current_user.last_name}",
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    await candidate.save(db)
 
     return candidate
 
@@ -230,6 +276,21 @@ async def send_consents(
         candidate.application_token = secrets.token_urlsafe(32)
         await candidate.save(db)
 
+    # Check if consent link was sent recently (within last 2 minutes)
+    if candidate.application_consent_last_sent_at:
+        time_since_last_send = datetime.now(
+            UTC
+        ) - candidate.application_consent_last_sent_at.replace(tzinfo=UTC)
+        if time_since_last_send.total_seconds() < 120:  # 2 minutes
+            remaining_seconds = int(120 - time_since_last_send.total_seconds())
+            formatted_time = format_remaining_time(remaining_seconds)
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error_message": f"Please wait {formatted_time} before sending another consent request."
+                },
+            )
+
     consent_url = (
         f"{settings.FRONTEND_BASE_URL}/apply/{candidate.application_token}/consents"
     )
@@ -237,6 +298,20 @@ async def send_consents(
     try:
         email_service.send_consent_request(candidate, consent_url)
         candidate.application_consent_status = ApplicationConsentStatus.link_sent
+        candidate.application_consent_last_sent_at = datetime.now(UTC)
+        candidate.application_consent_sent_count = (
+            candidate.application_consent_sent_count or 0
+        ) + 1
+
+        # Log activity
+        activity = CandidateActivity(
+            driver_id=candidate.id,
+            type="consent_link_sent",
+            description=f"Consent request sent by {current_user.first_name} {current_user.last_name}",
+            actor_id=str(current_user.id),
+        )
+        await activity.save(db)
+
         await candidate.save(db)
     except Exception:
         # Since consents don't have a specific 'consent_sent' status in this model yet,
@@ -246,3 +321,67 @@ async def send_consents(
         )
 
     return candidate
+
+
+@router.get(
+    "/{candidate_id}/application",
+    response_model=DriverApplicationRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def get_candidate_application(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Any:
+    """Get full driver application data for a candidate."""
+
+    app = await candidate.get_application(db)
+
+    res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
+    res["ssn"] = app.ssn_decrypted
+    res["employment_history"] = [x.model_dump() for x in app.employment_history]
+    res["address_history"] = [x.model_dump() for x in app.address_history]
+    res["violations"] = [x.model_dump() for x in app.violations]
+    res["accidents"] = [x.model_dump() for x in app.accidents]
+    res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+
+    return res
+
+
+@router.get(
+    "/{candidate_id}/export-pdf",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def export_candidate_application_pdf(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Response:
+    """Generate and return a PDF of the candidate's application."""
+    from src.services.pdf_service import pdf_service
+
+    app = await candidate.get_application(db)
+
+    res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
+    res["client_name"] = app.driver.client.name
+    res["ssn_decrypted"] = app.ssn_decrypted
+    res["employment_history"] = [x.model_dump() for x in app.employment_history]
+    res["address_history"] = [x.model_dump() for x in app.address_history]
+    res["violations"] = [x.model_dump() for x in app.violations]
+    res["accidents"] = [x.model_dump() for x in app.accidents]
+    res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+
+    driver_name = f"{candidate.first_name} {candidate.last_name}"
+    pdf_bytes = pdf_service.generate_application_pdf(
+        app_data=res, driver_name=driver_name
+    )
+
+    filename = f"Application_{candidate.first_name}_{candidate.last_name}__at_{candidate.client.name}.pdf".replace(
+        " ", "_"
+    )
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
