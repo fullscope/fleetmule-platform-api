@@ -2,16 +2,13 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
-from sqlmodel import func, select
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from pydantic import BaseModel
+from sqlalchemy.orm import selectinload
+from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
-from src.db.models.application import (
-    ApplicationSection,
-    ApplicationSectionId,
-    ApplicationSectionStatus,
-    ApplicationSignature,
-)
+from src.db.models.application import ApplicationSignature
 from src.db.models.driver import ApplicationStatus, Driver, LifecycleStage
 from src.db.models.esign import (
     EsignAgreement,
@@ -24,10 +21,7 @@ from src.db.models.esign import (
     EsignSignerStatus,
     EsignTemplate,
 )
-from src.schemas.application import (
-    ApplicationSectionUpdate,
-    ApplicationSignatureCreate,
-)
+from src.schemas.application import ApplicationSignatureCreate
 from src.schemas.esign import EsignSignatureCreate
 
 router = APIRouter()
@@ -39,7 +33,11 @@ async def get_application(
     token: str,
 ) -> Any:
     """Validate token and return application link."""
-    result = await db.execute(select(Driver).where(Driver.application_token == token))
+    result = await db.execute(
+        select(Driver)
+        .where(Driver.application_token == token)
+        .options(selectinload(Driver.client))
+    )
     driver = result.scalar_one_or_none()
 
     if not driver:
@@ -57,67 +55,43 @@ async def get_application(
     return {
         "id": driver.id,
         "driver_id": driver.id,
+        "client_name": driver.client.name,
         "token": driver.application_token,
         "status": driver.application_status,
         "progress_percentage": driver.application_progress,
     }
 
 
-@router.post("/apply/{token}/section/{section_id}")
-async def save_section(
+@router.get("/apply/{token}/application")
+async def get_driver_application(
     db: AsyncSessionDep,
     token: str,
-    section_id: str,
-    section_in: ApplicationSectionUpdate,
 ) -> Any:
-    """Save progress on an application section."""
+    """Get full driver application by token."""
+
     result = await db.execute(select(Driver).where(Driver.application_token == token))
     driver = result.scalar_one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    # Update or create section
-    result = await db.execute(
-        select(ApplicationSection).where(
-            ApplicationSection.driver_id == driver.id,
-            ApplicationSection.section_id == section_id,
-        )
-    )
-    section = result.scalar_one_or_none()
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+        raise HTTPException(status_code=410, detail="Application link expired")
 
-    if not section:
-        section = ApplicationSection(
-            driver_id=driver.id,
-            section_id=section_id,
-            **section_in.model_dump(),
-        )
-    else:
-        if section.is_locked:
-            raise HTTPException(status_code=400, detail="Section is locked")
-        section.data = section_in.data
-        section.status = (
-            section_in.status
-            if section_in.status
-            else ApplicationSectionStatus.incomplete
-        )
+    app = await driver.get_application(db)
 
-    await section.save(db)
+    if not app:
+        raise HTTPException(status_code=404, detail="Driver application data not found")
 
-    # Recalculate progress (simplified)
-    completed = await db.execute(
-        select(func.count()).where(
-            ApplicationSection.driver_id == driver.id,
-            ApplicationSection.status == ApplicationSectionStatus.complete,
-        )
-    )
-    total = len(ApplicationSectionId)  # 6 sections
-    driver.application_progress = int((completed.scalar() / total) * 100)
+    res = app.model_dump(exclude={"ssn_encrypted"})
+    res["application_progress"] = driver.application_progress
+    res["employment_history"] = [x.model_dump() for x in app.employment_history]
+    res["address_history"] = [x.model_dump() for x in app.address_history]
+    res["violations"] = [x.model_dump() for x in app.violations]
+    res["accidents"] = [x.model_dump() for x in app.accidents]
+    res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
 
-    driver.application_status = ApplicationStatus.in_progress
-    await driver.save(db)
-
-    return {"status": "success"}
+    return res
 
 
 @router.post("/apply/{token}/sign")
@@ -134,7 +108,7 @@ async def sign_application(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    # Save signature
+    # Save signature (old behavior)
     signature = ApplicationSignature(
         driver_id=driver.id,
         **signature_in.model_dump(),
@@ -142,12 +116,20 @@ async def sign_application(
     )
     await signature.save(db)
 
+    # Save logic to DriverApplication
+
+    app_obj = await driver.get_application(db)
+    if app_obj:
+        app_obj.signature_name = signature_in.signer_name
+        app_obj.submitted_at = datetime.now(UTC)
+        app_obj.submission_ip = request.client.host
+        await app_obj.save(db)
+
     # Mark as completed
     driver.application_status = ApplicationStatus.submitted
-    driver.application_progress = 100
+    # driver.application_progress = 100
     await driver.save(db)
 
-    # TODO: Trigger PDF generation task
     # TODO: skip pdf generation, we need to generate it when it's requested (like button "Export as PDF")
 
     return {"status": "success"}
@@ -361,3 +343,257 @@ async def sign_esign_document(
         )
 
     return {"status": "success"}
+
+
+@router.post("/process-media")
+async def process_media_endpoint(
+    file: UploadFile = File(...),
+) -> Any:
+    """Unified endpoint for processing documents and audio transcription."""
+    from src.services.document_processor import process_document, transcribe_audio
+
+    try:
+        file_bytes = await file.read()
+
+        # Sniff magic bytes for audio
+        header = file_bytes[:12]
+        is_audio_magic = False
+        sniffed_mime = None
+
+        if header.startswith(b"OggS"):
+            is_audio_magic = True
+            sniffed_mime = "audio/ogg"
+        elif (
+            header.startswith(b"ID3")
+            or header.startswith(b"\xff\xfb")
+            or header.startswith(b"\xff\xf3")
+            or header.startswith(b"\xff\xf2")
+        ):
+            is_audio_magic = True
+            sniffed_mime = "audio/mpeg"
+        elif b"ftyp" in header[4:12]:
+            is_audio_magic = True
+            sniffed_mime = "audio/mp4"
+        elif header.startswith(b"RIFF") and header[8:12] == b"WAVE":
+            is_audio_magic = True
+            sniffed_mime = "audio/wav"
+
+        content_type = file.content_type or ""
+        is_audio_mime = any(
+            t in content_type.lower()
+            for t in [
+                "audio/ogg",
+                "audio/mpeg",
+                "audio/mp4",
+                "audio/wav",
+                "audio/x-wav",
+            ]
+        )
+
+        is_audio = is_audio_mime or is_audio_magic
+
+        if is_audio:
+            # Use sniffed mime if available, else content_type, fallback to ogg
+            audio_mime = sniffed_mime or (
+                content_type if is_audio_mime else "audio/ogg"
+            )
+            transcript = await transcribe_audio(file_bytes, media_type=audio_mime)
+            if transcript:
+                return {
+                    "extracted_text": f"[Voice Transcription]: {transcript}",
+                    "media_type": "audio",
+                    "document_type": "audio",
+                }
+            else:
+                return {
+                    "extracted_text": "",
+                    "media_type": "audio",
+                    "document_type": "audio",
+                }
+
+        # Handle as document
+        result = await process_document(file_bytes)
+
+        if isinstance(result, dict) and "error" in result:
+            return {
+                "extracted_text": "",
+                "media_type": "document",
+                "document_type": "unknown",
+                "error": result.get("error", "Unknown error"),
+            }
+
+        extracted_data = {}
+        document_type = "unknown"
+
+        if hasattr(result, "model_dump"):
+            extracted_data = result.model_dump(exclude_none=True)
+            raw_doc_type = result.__class__.__name__.replace("Extracted", "").replace(
+                "Data", ""
+            )
+            # Map to contracted values: CDL | Passport | unknown
+            if raw_doc_type in ["CDL", "Passport"]:
+                document_type = raw_doc_type
+            else:
+                document_type = "unknown"
+        elif isinstance(result, dict):
+            extracted_data = result
+
+        extracted_text = ", ".join(
+            [
+                f"{k}: {v}"
+                for k, v in extracted_data.items()
+                if v is not None
+                and k != "confidence_score"
+                and str(k).find("confidence") == -1
+            ]
+        )
+
+        return {
+            "extracted_text": f"I have uploaded a document. Extracted data: {extracted_text}",
+            "media_type": "document",
+            "document_type": document_type,
+        }
+
+    except Exception as e:
+        return {
+            "extracted_text": "",
+            "media_type": "unknown",
+            "document_type": "unknown",
+            "error": str(e),
+        }
+
+
+# --- Chat Agent & Telegram ---
+
+
+class TelegramLinkRequest(BaseModel):
+    telegram_chat_id: int
+    telegram_username: str | None = None
+
+
+@router.post("/apply/{token}/chat")
+async def chat_with_agent(
+    db: AsyncSessionDep,
+    token: str,
+    message: str = Form(...),
+    channel: str = Form(default="web"),
+    files: list[UploadFile] = File(default=[]),
+) -> Any:
+    """Chat with the Application Agent."""
+    from src.services.agents.application_agent import application_agent
+    from src.services.document_processor import process_document
+
+    result = await db.execute(select(Driver).where(Driver.application_token == token))
+    driver = result.scalar_one_or_none()
+
+    if not driver:
+        raise HTTPException(status_code=404, detail="Application not found")
+
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+        raise HTTPException(status_code=410, detail="Application link expired")
+
+    if driver.application_status in {
+        ApplicationStatus.submitted,
+        ApplicationStatus.approved,
+    }:
+        raise HTTPException(status_code=400, detail="Application already submitted")
+
+    if driver.application_status in {None, ApplicationStatus.not_started}:
+        driver.application_status = ApplicationStatus.in_progress
+        await driver.save(db)
+
+    final_message = message
+    if files:
+        for f in files:
+            file_bytes = await f.read()
+            res = await process_document(file_bytes)
+
+            extracted_data = {}
+            if hasattr(res, "model_dump"):
+                extracted_data = res.model_dump(exclude_none=True)
+            elif isinstance(res, dict) and "error" not in res:
+                extracted_data = res
+
+            extracted_text = ", ".join(
+                [
+                    f"{k}: {v}"
+                    for k, v in extracted_data.items()
+                    if v is not None
+                    and k != "confidence_score"
+                    and str(k).find("confidence") == -1
+                ]
+            )
+            final_message = f"[Attached document: {extracted_text}]\n{final_message}"
+
+    response_text, app = await application_agent.process_message(
+        driver.id, final_message, db
+    )
+
+    # Convert to DriverApplicationRead equivalent
+    res = app.model_dump(exclude={"ssn_encrypted"})
+    res["ssn_decrypted"] = app.ssn_decrypted
+    res["application_progress"] = driver.application_progress
+    res["employment_history"] = [x.model_dump() for x in app.employment_history]
+    res["address_history"] = [x.model_dump() for x in app.address_history]
+    res["violations"] = [x.model_dump() for x in app.violations]
+    res["accidents"] = [x.model_dump() for x in app.accidents]
+    res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+
+    return {
+        "response": response_text,
+        "application": res,
+    }
+
+
+@router.post("/apply/{token}/telegram/link")
+async def link_telegram_account(
+    db: AsyncSessionDep,
+    token: str,
+    body: TelegramLinkRequest,
+) -> Any:
+    """Link a Telegram chat to a driver application."""
+
+    result = await db.execute(select(Driver).where(Driver.application_token == token))
+    driver = result.scalar_one_or_none()
+
+    if not driver:
+        raise HTTPException(status_code=404, detail="Application not found")
+
+    app = await driver.get_application(db)
+
+    app.telegram_chat_id = body.telegram_chat_id
+    await app.save(db)
+
+    return {
+        "driver_name": f"{driver.first_name} {driver.last_name}",
+    }
+
+
+@router.get("/telegram/session/{telegram_chat_id}")
+async def get_telegram_session(
+    db: AsyncSessionDep,
+    telegram_chat_id: int,
+) -> Any:
+    """Lookup telegram application context."""
+    from src.db.models.driver_application import DriverApplication
+
+    result = await db.execute(
+        select(DriverApplication)
+        .where(DriverApplication.telegram_chat_id == telegram_chat_id)
+        .limit(1)
+    )
+    app = result.scalar_one_or_none()
+
+    if not app:
+        raise HTTPException(status_code=404, detail="Application context not found")
+
+    result = await db.execute(select(Driver).where(Driver.id == app.driver_id))
+    driver = result.scalar_one_or_none()
+
+    if not driver:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    return {
+        "token": driver.application_token,
+        "driver_name": f"{driver.first_name} {driver.last_name}",
+    }
