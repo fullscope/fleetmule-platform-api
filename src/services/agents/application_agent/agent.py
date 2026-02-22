@@ -98,6 +98,14 @@ class ApplicationAgent:
                     "Ask them to type their full name as their electronic signature."
                 )
 
+            prompt_parts.append(
+                "\n⚠️ IMPORTANT OVERRIDE: The CURRENTLY KNOWN INFORMATION list above is the "
+                "GROUND TRUTH from the database right now. If a field appears in CURRENTLY KNOWN "
+                "INFORMATION, it has been saved — DO NOT ask for it again, even if previous "
+                "conversation messages suggest it was missing. The driver may have filled it via "
+                "the form while chatting. Always trust the database state over conversation history."
+            )
+
             return "\n".join(prompt_parts)
 
     async def process_message(
@@ -134,8 +142,11 @@ class ApplicationAgent:
 
         deps = ApplicationDeps(driver_application=app, db=db)
 
+        # TODO: refactor: message_history param, add / fix later
         run_result = await self.agent.run(
-            message_text, deps=deps, message_history=history
+            message_text,
+            deps=deps,
+            # message_history=history
         )
         # Log agent usage
         if hasattr(run_result, "usage") and run_result.usage:
