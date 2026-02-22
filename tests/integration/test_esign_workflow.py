@@ -260,7 +260,7 @@ class TestEsignAgreementDownload:
     ):
         """Test downloading non-existent agreement"""
         response = await client.get(
-            f"/api/v1/clients/1/esign/agreements/9999/download",
+            "/api/v1/clients/1/esign/agreements/9999/download",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -306,7 +306,7 @@ class TestEsignGetAgreement:
     async def test_get_agreement_not_found(self, client: AsyncClient, admin_token: str):
         """Test getting non-existent agreement"""
         response = await client.get(
-            f"/api/v1/clients/1/esign/agreements/9999",
+            "/api/v1/clients/1/esign/agreements/9999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
