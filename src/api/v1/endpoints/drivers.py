@@ -11,7 +11,7 @@ from src.api.deps import (
     DriverDep,
     require_permission,
 )
-from src.db.models.driver import Driver
+from src.db.models.driver import Driver, LifecycleStage
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.driver import DriverCreate, DriverRead, DriverUpdate
 
@@ -24,12 +24,28 @@ async def list_drivers(
     current_user: CurrentUser,
     client: ClientDep,
     search: str | None = None,
+    lifecycle_stage: LifecycleStage | None = None,
 ) -> Any:
     """List non-archived drivers for this client."""
-    stmt = select(Driver).where(
-        Driver.client_id == client.id,
-        Driver.archived_at.is_(None),  # type: ignore[union-attr]
+    stmt = (
+        select(Driver)
+        .where(Driver.client_id == client.id)
+        .where(Driver.archived_at.is_(None))
     )
+
+    if lifecycle_stage:
+        stmt = stmt.where(Driver.lifecycle_stage == lifecycle_stage)
+    else:
+        # Default filter: only show "hired" drivers, not "leads"
+        stmt = stmt.where(
+            Driver.lifecycle_stage.in_(
+                [
+                    LifecycleStage.active,
+                    LifecycleStage.inactive,
+                    LifecycleStage.terminated,
+                ]
+            )
+        )
 
     if search:
         pattern = f"%{search}%"
@@ -92,6 +108,23 @@ async def update_driver(
     return driver
 
 
+@router.post(
+    "/{driver_id}/archive",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_DELETE))],
+)
+async def archive_driver_post(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    driver: DriverDep,
+) -> None:
+    """
+    Soft-delete via POST: sets ``archived_at = utcnow()``.
+    """
+    driver.archived_at = datetime.now(UTC)
+    await driver.save(db)
+
+
 @router.delete(
     "/{driver_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -103,8 +136,7 @@ async def archive_driver(
     driver: DriverDep,
 ) -> None:
     """
-    Soft-delete: sets ``archived_at = utcnow()``.
-    Does NOT hard-delete the row.
+    Soft-delete via DELETE: sets ``archived_at = utcnow()``.
     """
     driver.archived_at = datetime.now(UTC)
     await driver.save(db)
