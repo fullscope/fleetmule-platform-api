@@ -140,6 +140,8 @@ class DriverBase(SQLModel):
     application_link_last_sent_at: datetime | None = Field(default=None)
     application_link_sent_count: int | None = Field(default=0)
 
+    # TODO: carefully look and remove this field,
+    # we'll be using updated_at (TimestampMixin) from DriverApplication relationship
     application_updated_at: datetime | None = Field(default=None)
 
     # Tests status
