@@ -64,7 +64,7 @@ async def generate_presigned_url(
     client: ClientDep,
 ) -> Any:
     """Generate a presigned S3 URL for upload."""
-    s3_key = f"clients/{client.id}/{request.entity_type}/{request.entity_id}/{request.document_type}/{request.filename}"
+    s3_key = f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}/{request.document_type}/{request.filename}"
 
     s3_service = get_s3_service()
     response = s3_service.generate_presigned_url(
