@@ -1,5 +1,4 @@
 from .application import (
-    ApplicationSection,
     ApplicationSignature,
 )
 from .candidate import (
@@ -18,6 +17,14 @@ from .document import (
     EntityDocumentFile,
 )
 from .driver import Driver, Vehicle
+from .driver_application import (
+    Accident,
+    AddressHistory,
+    DriverApplication,
+    EmploymentHistory,
+    UnemploymentPeriod,
+    Violation,
+)
 from .esign import (
     EsignAgreement,
     EsignArtifact,
@@ -52,8 +59,13 @@ __all__ = [
     "CandidateActivity",
     "HiringFlag",
     # Application
-    "ApplicationSection",
     "ApplicationSignature",
+    "DriverApplication",
+    "EmploymentHistory",
+    "AddressHistory",
+    "Violation",
+    "Accident",
+    "UnemploymentPeriod",
     # Documents
     "EntityDocument",
     "EntityDocumentFile",
