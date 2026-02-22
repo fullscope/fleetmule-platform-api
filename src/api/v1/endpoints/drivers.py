@@ -1,7 +1,7 @@
-from datetime import datetime, timezone
-from typing import Any, Optional
+from datetime import UTC, datetime
+from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, status
 from sqlmodel import or_, select
 
 from src.api.deps import (
@@ -11,7 +11,6 @@ from src.api.deps import (
     DriverDep,
     require_permission,
 )
-from src.db.models.client import Client
 from src.db.models.driver import Driver
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.driver import DriverCreate, DriverRead, DriverUpdate
@@ -24,7 +23,7 @@ async def list_drivers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    search: Optional[str] = None,
+    search: str | None = None,
 ) -> Any:
     """List non-archived drivers for this client."""
     stmt = select(Driver).where(
@@ -107,5 +106,5 @@ async def archive_driver(
     Soft-delete: sets ``archived_at = utcnow()``.
     Does NOT hard-delete the row.
     """
-    driver.archived_at = datetime.now(timezone.utc)
+    driver.archived_at = datetime.now(UTC)
     await driver.save(db)
