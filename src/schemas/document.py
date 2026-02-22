@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import ConfigDict, FileUrl
+from pydantic import AnyUrl, ConfigDict
 from sqlmodel import SQLModel
 
 from src.db.models.document import DocumentStatus, EntityType
@@ -26,25 +26,6 @@ class EntityDocumentUpdate(SQLModel):
     expiry_date: datetime | None = None
     notes: str | None = None
     validation_errors: dict | None = None
-
-
-class EntityDocumentRead(SQLModel):
-    id: int
-    client_id: int
-    requirement_id: int | None = None
-    entity_type: EntityType
-    entity_id: int
-    document_type: str
-    status: DocumentStatus
-    issue_date: datetime | None = None
-    expiry_date: datetime | None = None
-    extracted_data: dict | None = None
-    validation_errors: dict | None = None
-    reviewed_at: datetime | None = None
-    reviewed_by_id: str | None = None
-    notes: str | None = None
-    created_at: datetime
-    updated_at: datetime | None = None
 
 
 class PresignedUrlRequest(SQLModel):
@@ -80,6 +61,27 @@ class EntityDocumentFileRead(SQLModel):
 
 
 class PresignedUrlResponse(SQLModel):
-    upload_url: FileUrl
+    upload_url: AnyUrl
     fields: dict
     key: str
+
+
+class EntityDocumentRead(SQLModel):
+    id: int
+    client_id: int
+    requirement_id: int | None = None
+    entity_type: EntityType
+    entity_id: int
+    document_type: str
+    status: DocumentStatus
+    issue_date: datetime | None = None
+    expiry_date: datetime | None = None
+    extracted_data: dict | None = None
+    validation_errors: dict | None = None
+    reviewed_at: datetime | None = None
+    reviewed_by_id: str | None = None
+    notes: str | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+
+    files: list[EntityDocumentFileRead] = []
