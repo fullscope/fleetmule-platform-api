@@ -10,10 +10,11 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 WORKDIR /application
 
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-cache --extra db-psql
+RUN uv sync --frozen --no-dev --no-cache --extra db-all
 
 COPY src/ ./src
 COPY alembic/ ./alembic
+COPY alembic.ini ./
 
 RUN mkdir -p /application/data
 
