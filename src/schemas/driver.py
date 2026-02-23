@@ -114,6 +114,7 @@ class DriverRead(SQLModel):
     application_link_last_sent_at: Optional[datetime] = None
     application_link_sent_count: int = 0
     application_progress: int
+    application_token: Optional[str] = None
     drug_test_status: Optional[DrugTestStatus] = None
     orientation_status: Optional[OrientationStatus] = None
     road_test_status: Optional[RoadTestStatus] = None
