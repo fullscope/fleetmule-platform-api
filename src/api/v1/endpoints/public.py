@@ -51,7 +51,12 @@ async def get_application(
     db: AsyncSessionDep,
     token: str,
 ) -> Any:
-    """Validate token and return application link."""
+    """Validate token and return application info.
+
+    This validates the token exists and the driver is in a valid state.
+    It does NOT gate on application_link_last_sent_at, so that consents
+    and application pages can independently decide access.
+    """
     result = await db.execute(
         select(Driver)
         .where(Driver.application_token == token)
@@ -62,14 +67,16 @@ async def get_application(
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
+    # Only block if driver is truly invalid
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
+    # Gate: candidate can only access if at least one link was sent
     if (
-        driver.application_status == ApplicationStatus.submitted
-        or driver.application_status == ApplicationStatus.approved
+        driver.application_link_last_sent_at is None
+        and driver.application_consent_last_sent_at is None
     ):
-        raise HTTPException(status_code=400, detail="Application already submitted")
+        raise HTTPException(status_code=404, detail="Application not found")
 
     app = await driver.get_application(db)
     _, _, missing_fields = app.get_progress()
@@ -77,15 +84,20 @@ async def get_application(
     return {
         "id": driver.id,
         "driver_id": driver.id,
+        "driver_name": f"{driver.first_name} {driver.last_name}",
         "client_name": driver.client.name,
         "token": driver.application_token,
         "status": driver.application_status,
         "progress_percentage": driver.application_progress,
+        "application_progress": driver.application_progress,
         "missing_fields": missing_fields,
+        "application_link_sent": driver.application_link_last_sent_at is not None,
+        "consent_link_sent": driver.application_consent_last_sent_at is not None,
     }
 
 
-async def _get_app_by_token(db, token):
+async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
+    """Lookup driver by application token with basic validation."""
     result = await db.execute(select(Driver).where(Driver.application_token == token))
     driver = result.scalar_one_or_none()
 
@@ -94,6 +106,12 @@ async def _get_app_by_token(db, token):
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
+
+    return driver
+
+
+async def _get_app_by_token(db: AsyncSessionDep, token):
+    driver = await _get_driver_by_token(db, token)
 
     if driver.application_status in {
         ApplicationStatus.submitted,
@@ -126,6 +144,40 @@ def _build_app_response(driver, app):
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
     return res
+
+
+@router.get("/apply/{token}/consents")
+async def get_consent_info(
+    db: AsyncSessionDep,
+    token: str,
+) -> Any:
+    """Validate token for consent pages.
+
+    This only requires application_consent_last_sent_at to be set.
+    It does NOT require application_link_last_sent_at, allowing recruiters
+    to send consent links independently from application links.
+    """
+    result = await db.execute(
+        select(Driver)
+        .where(Driver.application_token == token)
+        .options(selectinload(Driver.client))
+    )
+    driver = result.scalar_one_or_none()
+
+    if not driver or driver.application_consent_last_sent_at is None:
+        raise HTTPException(status_code=404, detail="Consent link not found")
+
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+        raise HTTPException(status_code=410, detail="Consent link expired")
+
+    return {
+        "id": driver.id,
+        "driver_id": driver.id,
+        "driver_name": f"{driver.first_name} {driver.last_name}",
+        "client_name": driver.client.name,
+        "token": driver.application_token,
+        "consent_link_sent": True,
+    }
 
 
 @router.patch("/apply/{token}/application")
