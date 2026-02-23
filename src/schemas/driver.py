@@ -120,3 +120,24 @@ class DriverRead(SQLModel):
     contract_status: Optional[ContractStatus] = None
     hired_date: Optional[datetime] = None
     source: Optional[HiringSource] = None
+
+    # Checkr screening
+    checkr_candidate_id: Optional[str] = None
+    checkr_report_id: Optional[str] = None
+    checkr_mvr_status: Optional[str] = None
+    checkr_mvr_result: Optional[str] = None
+    checkr_background_status: Optional[str] = None
+    checkr_background_result: Optional[str] = None
+    checkr_ordered_at: Optional[datetime] = None
+
+    # FMCSA Clearinghouse
+    clearinghouse_status: Optional[str] = None
+    clearinghouse_queried_at: Optional[datetime] = None
+
+    # CDL review
+    cdl_review_status: Optional[str] = None
+    cdl_review_notes: Optional[str] = None
+
+    # PSP
+    psp_status: Optional[str] = None
+    psp_requested_at: Optional[datetime] = None

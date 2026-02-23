@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
@@ -11,6 +11,16 @@ from src.schemas.driver import DriverRead
 class StageUpdate(SQLModel):
     stage: LifecycleStage
     notes: Optional[str] = None
+
+
+class CdlReviewUpdate(SQLModel):
+    status: Literal["verified", "failed"]
+    notes: Optional[str] = None
+
+
+class SendSmsRequest(SQLModel):
+    sms_type: str
+    custom_message: Optional[str] = None
 
 
 class CandidateActivityRead(SQLModel):

@@ -152,6 +152,27 @@ class DriverBase(SQLModel):
     hired_date: datetime | None = None
     source: HiringSource | None = None
 
+    # Checkr screening
+    checkr_candidate_id: str | None = None
+    checkr_report_id: str | None = None
+    checkr_mvr_status: str | None = None
+    checkr_mvr_result: str | None = None
+    checkr_background_status: str | None = None
+    checkr_background_result: str | None = None
+    checkr_ordered_at: datetime | None = None
+
+    # FMCSA Clearinghouse
+    clearinghouse_status: str | None = None
+    clearinghouse_queried_at: datetime | None = None
+
+    # CDL review
+    cdl_review_status: str | None = None
+    cdl_review_notes: str | None = None
+
+    # PSP (Pre-Employment Screening Program)
+    psp_status: str | None = None
+    psp_requested_at: datetime | None = None
+
 
 class Driver(DriverBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "drivers"

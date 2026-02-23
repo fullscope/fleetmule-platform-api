@@ -2,7 +2,7 @@ import secrets
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi.responses import Response
 from sqlmodel import or_, select
 
@@ -22,7 +22,12 @@ from src.db.models.driver import (
     LifecycleStage,
 )
 from src.db.models.rbac import PERMISSIONS
-from src.schemas.candidate import CandidateDetailRead, StageUpdate
+from src.schemas.candidate import (
+    CandidateDetailRead,
+    CdlReviewUpdate,
+    SendSmsRequest,
+    StageUpdate,
+)
 from src.schemas.driver import (
     DriverCreate,
     DriverRead,
@@ -414,3 +419,233 @@ async def export_candidate_application_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ──────────────────────────────────────────────
+# Screening & compliance endpoints
+# ──────────────────────────────────────────────
+
+
+@router.post(
+    "/{candidate_id}/run-mvr",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def run_mvr(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    background_tasks: BackgroundTasks,
+) -> Any:
+    """Initiate an MVR (Motor Vehicle Report) check via Checkr."""
+    from src.services.checkr_service import get_checkr_service
+    from src.services.sms_service import get_sms_service
+
+    if not candidate.license_number or not candidate.license_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Driver license number and state are required for MVR check",
+        )
+
+    if candidate.application_status != ApplicationStatus.submitted:
+        raise HTTPException(
+            status_code=400,
+            detail="Application must be submitted before running MVR",
+        )
+
+    checkr_service = get_checkr_service()
+    result = await checkr_service.initiate_mvr_check(candidate)
+
+    candidate.checkr_candidate_id = result["candidate_id"]
+    candidate.checkr_report_id = result["report_id"]
+    candidate.checkr_mvr_status = "pending"
+    candidate.checkr_ordered_at = datetime.now(UTC)
+    await candidate.save(db)
+
+    # Fire-and-forget SMS
+    sms_service = get_sms_service()
+    if sms_service.is_configured() and candidate.phone:
+        background_tasks.add_task(
+            sms_service.send_hiring_sms,
+            candidate,
+            "screening_started",
+            {
+                "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                "clientName": client.name,
+                "screeningType": "MVR",
+            },
+        )
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/run-background-check",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def run_background_check(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    background_tasks: BackgroundTasks,
+) -> Any:
+    """Initiate a background check via Checkr."""
+    from src.services.checkr_service import get_checkr_service
+    from src.services.sms_service import get_sms_service
+
+    if not candidate.license_number or not candidate.license_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Driver license number and state are required for background check",
+        )
+
+    if candidate.application_status != ApplicationStatus.submitted:
+        raise HTTPException(
+            status_code=400,
+            detail="Application must be submitted before running background check",
+        )
+
+    checkr_service = get_checkr_service()
+    result = await checkr_service.initiate_background_check(candidate)
+
+    candidate.checkr_candidate_id = result["candidate_id"]
+    candidate.checkr_report_id = result["report_id"]
+    candidate.checkr_background_status = "pending"
+    candidate.checkr_ordered_at = datetime.now(UTC)
+    await candidate.save(db)
+
+    # Fire-and-forget SMS
+    sms_service = get_sms_service()
+    if sms_service.is_configured() and candidate.phone:
+        background_tasks.add_task(
+            sms_service.send_hiring_sms,
+            candidate,
+            "screening_started",
+            {
+                "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                "clientName": client.name,
+                "screeningType": "Background Check",
+            },
+        )
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/query-clearinghouse",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def query_clearinghouse(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    background_tasks: BackgroundTasks,
+) -> Any:
+    """Query FMCSA Clearinghouse for driver status."""
+    from src.services.clearinghouse_service import get_clearinghouse_service
+    from src.services.sms_service import get_sms_service
+
+    if not candidate.license_number or not candidate.license_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Driver license number and state are required for Clearinghouse query",
+        )
+
+    ch_service = get_clearinghouse_service()
+    result = await ch_service.query_driver_status(
+        candidate.license_number, candidate.license_state
+    )
+
+    candidate.clearinghouse_status = result["status"]
+    candidate.clearinghouse_queried_at = datetime.now(UTC)
+    await candidate.save(db)
+
+    # Fire-and-forget SMS based on result (skip SMS for "not-found")
+    sms_service = get_sms_service()
+    if sms_service.is_configured() and candidate.phone:
+        sms_type = None
+        if result["status"] == "prohibited":
+            sms_type = "clearinghouse_failed"
+        elif result["status"] == "not-prohibited":
+            sms_type = "clearinghouse_passed"
+        # "not-found" — no SMS sent
+
+        if sms_type:
+            background_tasks.add_task(
+                sms_service.send_hiring_sms,
+                candidate,
+                sms_type,
+                {
+                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                    "clientName": client.name,
+                },
+            )
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/cdl-review",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def cdl_review(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: CdlReviewUpdate,
+) -> Any:
+    """Record CDL review result."""
+    candidate.cdl_review_status = body.status
+    candidate.cdl_review_notes = body.notes
+    await candidate.save(db)
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/request-psp",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def request_psp(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Any:
+    """Request a PSP (Pre-Employment Screening Program) report."""
+    candidate.psp_status = "requested"
+    candidate.psp_requested_at = datetime.now(UTC)
+    await candidate.save(db)
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/send-sms",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def send_sms(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: SendSmsRequest,
+) -> Any:
+    """Send an SMS to the candidate using a hiring template."""
+    from src.services.sms_service import get_sms_service
+
+    sms_service = get_sms_service()
+    result = await sms_service.send_hiring_sms(
+        candidate,
+        body.sms_type,
+        {
+            "candidateName": f"{candidate.first_name} {candidate.last_name}",
+            "clientName": client.name,
+            "customMessage": body.custom_message,
+        },
+    )
+    return {"success": result.get("success", False)}

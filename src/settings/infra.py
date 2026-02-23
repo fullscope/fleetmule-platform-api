@@ -65,3 +65,20 @@ class InfraSettings(RDBSettings, DebuggingSettings):
 
     # Application Agent
     GOOGLE_API_KEY: str = Field("", validation_alias="GOOGLE_API_KEY")
+
+    # Checkr
+    CHECKR_API_KEY: str = Field("", validation_alias="CHECKR_API_KEY")
+
+    # FMCSA Clearinghouse
+    FMCSA_CLEARINGHOUSE_API_KEY: str = Field(
+        "", validation_alias="FMCSA_CLEARINGHOUSE_API_KEY"
+    )
+
+    # Twilio SMS
+    TWILIO_ACCOUNT_SID: str = Field("", validation_alias="TWILIO_ACCOUNT_SID")
+    TWILIO_AUTH_TOKEN: str = Field("", validation_alias="TWILIO_AUTH_TOKEN")
+    TWILIO_PHONE_NUMBER: str = Field("", validation_alias="TWILIO_PHONE_NUMBER")
+
+    # Telegram
+    TELEGRAM_BOT_TOKEN: str = Field("", validation_alias="TELEGRAM_BOT_TOKEN")
+    TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")

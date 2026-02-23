@@ -2,7 +2,16 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+import httpx
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+)
 from pydantic import BaseModel
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
@@ -620,6 +629,7 @@ async def sign_application(
     db: AsyncSessionDep,
     token: str,
     signature_in: ApplicationSignatureCreate,
+    background_tasks: BackgroundTasks,
 ) -> Any:
     """Submit final signature."""
     driver, app_obj = await _get_app_by_token(db, token)
@@ -681,6 +691,44 @@ async def sign_application(
     await client_activity.save(db)
 
     # TODO: skip pdf generation, we need to generate it when it's requested (like button "Export as PDF")
+
+    # Telegram notification (fire-and-forget)
+    async def _send_telegram_notification() -> None:
+        try:
+            from src.settings.settings import get_settings
+
+            _settings = get_settings()
+            bot_token = _settings.TELEGRAM_BOT_TOKEN
+            chat_id = _settings.TELEGRAM_HIRING_CHAT_ID
+            if not bot_token or not chat_id:
+                return
+
+            # Resolve client name
+            client_name = "Unknown"
+            try:
+                await db.refresh(driver, ["client"])
+                if driver.client:
+                    client_name = driver.client.name
+            except Exception:
+                pass
+
+            text = (
+                f"🚛 New Application Submitted!\n"
+                f"Driver: {driver.first_name} {driver.last_name}\n"
+                f"Client: {client_name}\n"
+                f"Phone: {driver.phone or 'N/A'}\n"
+                f"Email: {driver.email or 'N/A'}"
+            )
+
+            async with httpx.AsyncClient() as client_http:
+                await client_http.post(
+                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                    json={"chat_id": chat_id, "text": text},
+                )
+        except Exception:
+            pass  # failure must not affect the response
+
+    background_tasks.add_task(_send_telegram_notification)
 
     return {"status": "success"}
 

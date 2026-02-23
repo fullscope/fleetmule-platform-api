@@ -112,7 +112,7 @@ async def submit_application(
         )
         await client_activity.save(db)
 
-    return "Application submitted and signed successfully! Instruct the driver that they can still click 'Review' at the top to see the finalized PDF (or application)."
+    return "Application submitted and signed successfully! Tell the candidate congrats and application progress is complete, with very short/clear message."
 
 
 async def add_employment(
@@ -193,11 +193,20 @@ async def get_application_summary(ctx: RunContext[ApplicationDeps]) -> dict[str,
     # Refresh app to get latest relationships
     await db.refresh(app)
 
-    res = app.model_dump(exclude={"ssn_encrypted"})
-    res["ssn_decrypted"] = app.ssn_decrypted
-    res["employment_history"] = [x.model_dump() for x in app.employment_history]
-    res["address_history"] = [x.model_dump() for x in app.address_history]
-    res["violations"] = [x.model_dump() for x in app.violations]
-    res["accidents"] = [x.model_dump() for x in app.accidents]
-    res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+    # res = app.model_dump(exclude={"ssn_encrypted"})
+    # res["ssn_decrypted"] = app.ssn_decrypted
+    # res["employment_history"] = [x.model_dump() for x in app.employment_history]
+    # res["address_history"] = [x.model_dump() for x in app.address_history]
+    # res["violations"] = [x.model_dump() for x in app.violations]
+    # res["accidents"] = [x.model_dump() for x in app.accidents]
+    # res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+    # return {"status": "success", "summary": res}
+
+    res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
+    res["ssn"] = app.ssn_decrypted
+    res["employment_history"] = f"({len(app.employment_history)})"
+    res["address_history"] = f"({len(app.address_history)})"
+    res["violations"] = f"({len(app.violations)})"
+    res["accidents"] = f"({len(app.accidents)})"
+    res["unemployment_periods"] = f"({len(app.unemployment_periods)})"
     return {"status": "success", "summary": res}

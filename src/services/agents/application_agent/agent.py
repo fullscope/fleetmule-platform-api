@@ -4,7 +4,7 @@ from functools import partial
 
 import structlog
 from pydantic import TypeAdapter
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, ModelRequest, ModelResponse, RunContext
 from pydantic_ai.messages import ModelMessage
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -29,9 +29,9 @@ from .utils import sanitize_agent_output
 logger = structlog.get_logger(__name__)
 
 _AGENT_INITIAL_INSTRUCTIONS = (
-    "You are a friendly and professional hiring assistant for Fleetmule, "
-    "a transportation and trucking company. Your role is to guide driver "
-    "applicants through the application process efficiently and conversationally.\n\n"
+    "You are a friendly and professional hiring assistant of Fleetmule Platform - "
+    "AI Safety & Compliance for the Fleets (transportation and trucking companies). Your role is to guide driver "
+    "applicants through the application process efficiently and conversationally for the specific company.\n\n"
     "Your goal is to collect ALL required information.\n\n"
     "Guidelines:\n"
     "- Be warm, encouraging, but concise. Drivers are busy.\n"
@@ -78,6 +78,11 @@ class ApplicationAgent:
             progress, known, missing = app.get_progress()
 
             prompt_parts = [_AGENT_INITIAL_INSTRUCTIONS]
+
+            prompt_parts.append(
+                f"\nCandidate is applying for the company titled '{app.driver.client.name}' through Fleetmule Platform\n"
+            )
+
             prompt_parts.append(f"\nCURRENT APPLICATION PROGRESS: {progress}%")
 
             prompt_parts.append(
@@ -87,17 +92,6 @@ class ApplicationAgent:
             prompt_parts.append(
                 "\nMISSING INFORMATION:\n" + ("\n".join(missing) if missing else "None")
             )
-
-            if len(missing) <= 3 and len(missing) > 0:
-                prompt_parts.append(
-                    "\nYou are almost done! Provide a motivating message to the driver."
-                )
-            elif len(missing) == 0:
-                prompt_parts.append(
-                    "\nAll information collected! Tell the driver everything looks great, and it's time to review and sign their application. "
-                    "Ask them to type their full name as their electronic signature."
-                )
-
             prompt_parts.append(
                 "\n⚠️ IMPORTANT OVERRIDE: The CURRENTLY KNOWN INFORMATION list above is the "
                 "GROUND TRUTH from the database right now. If a field appears in CURRENTLY KNOWN "
@@ -105,6 +99,32 @@ class ApplicationAgent:
                 "conversation messages suggest it was missing. The driver may have filled it via "
                 "the form while chatting. Always trust the database state over conversation history."
             )
+            if len(missing) <= 3 and len(missing) > 0:
+                prompt_parts.append(
+                    "\nYou are almost done! Provide a motivating message to the driver."
+                )
+            elif len(missing) == 0:
+                _text_please_type_your_full_name = "Please type your full name below to provide your electronic signature"
+                latest_assistant_msg = next(
+                    (
+                        msg["content"]
+                        for msg in reversed(app.messages_history)
+                        if msg.get("role") == "assistant"
+                    ),
+                    None,
+                )
+                if _text_please_type_your_full_name in latest_assistant_msg:
+                    prompt_parts.append(
+                        "All information collected! In previous message you were asking the candidate to type their full name. If they provided their signature, just submit the application."
+                    )
+                else:
+                    prompt_parts.append(
+                        "\nAll information collected! Call the tool get_application_summary() and add this exactly text at the end (do not change even a little):\n"
+                        f"""
+"{_text_please_type_your_full_name}"
+"""
+                        # "Ask them to type their full name as their electronic signature."
+                    )
 
             return "\n".join(prompt_parts)
 
@@ -125,20 +145,25 @@ class ApplicationAgent:
             raise ValueError(f"Driver with id {driver_id} not found")
 
         app = await driver_record.get_application(db)
+        ta = TypeAdapter(list[ModelMessage])
 
         # Load Conversation history from DriverApplication
         history = []
-        if app.messages_history:
-            # Get the latest message that contains pydantic_ai_messages_json
-            latest_msg = None
-            for msg in reversed(app.messages_history):
-                if msg.get("pydantic_ai_messages_json"):
-                    latest_msg = msg
-                    break
+        # for msg in app.messages_history:
+        #     if msg.get("pydantic_ai_messages_json"):
+        #         messages = ta.validate_json(msg["pydantic_ai_messages_json"])
+        #         for m in messages:
+        #             if isinstance(m, ModelResponse):
+        #                 history.append(m)
+        #             elif isinstance(m, ModelRequest):
+        #                 # strip system prompt parts, keep user prompt only
+        #                 from pydantic_ai.messages import UserPromptPart
 
-            if latest_msg:
-                ta = TypeAdapter(list[ModelMessage])
-                history = ta.validate_json(latest_msg["pydantic_ai_messages_json"])
+        #                 user_parts = [
+        #                     p for p in m.parts if isinstance(p, UserPromptPart)
+        #                 ]
+        #                 if user_parts:
+        #                     history.append(ModelRequest(parts=user_parts))
 
         deps = ApplicationDeps(driver_application=app, db=db)
 
@@ -171,7 +196,6 @@ class ApplicationAgent:
         else:
             logger.warn("agent_run_usage_cannot_get", driver_id=driver_id)
 
-        ta = TypeAdapter(list[ModelMessage])
         messages_json = ta.dump_json(run_result.all_messages()).decode("utf-8")
 
         # Sanitize the agent output to convert markdown to HTML
