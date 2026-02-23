@@ -38,7 +38,10 @@ async def lifespan(app: FastAPI):
     logger.info("application_shutdown")
 
 
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
 
 cors_origins = [origin.strip() for origin in settings.CORS_ORIGINS.split(",")] + [
