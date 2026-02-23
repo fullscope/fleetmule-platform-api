@@ -320,15 +320,15 @@ async def seed_rbac(db: AsyncSession) -> None:
     """
     logger.info("rbac_seed_start")
 
-    with db.no_autoflush:
-        for perm_def in PERMISSION_DEFINITIONS:
-            result = await db.execute(
-                select(Permission).where(Permission.key == perm_def["key"])
-            )
-            existing = result.scalar_one_or_none()
-            if existing is None:
-                db.add(Permission(**perm_def))
-                logger.info("rbac_permission_created", key=perm_def["key"])
+    # Get existing permission keys first
+    result = await db.execute(select(Permission.key))
+    existing_keys = {row[0] for row in result.all()}
+
+    # Only insert missing ones
+    for perm_def in PERMISSION_DEFINITIONS:
+        if perm_def["key"] not in existing_keys:
+            db.add(Permission(**perm_def))
+            logger.info("rbac_permission_created", key=perm_def["key"])
 
     await db.commit()
 
