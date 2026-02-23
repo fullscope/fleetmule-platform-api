@@ -1,3 +1,4 @@
+import secrets
 from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
@@ -129,7 +130,9 @@ class DriverBase(SQLModel):
     last_contact_date: datetime | None = None
 
     # Application
-    application_token: str | None = Field(default=None, unique=True, index=True)
+    application_token: str | None = Field(
+        default_factory=lambda: secrets.token_urlsafe(32), unique=True, index=True
+    )
     application_progress: int = Field(default=0)  # 0-100
 
     application_consent_status: ApplicationConsentStatus | None = None
