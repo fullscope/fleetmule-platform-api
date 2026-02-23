@@ -38,6 +38,7 @@ class RDBSettings(BaseSettings):
 
 class DebuggingSettings(BaseSettings):
     DEBUG_MOCK_EMAIL_SERVICE: bool = False
+    DEBUG_SEED_DEV_DUMMY_DATA: bool = False
 
 
 class InfraSettings(RDBSettings, DebuggingSettings):

@@ -28,7 +28,7 @@ async def lifespan(app: FastAPI):
     async with AsyncSessionPool() as db:
         await seed_rbac(db)
 
-        if settings.ENV == "dev":
+        if settings.ENV == "dev" or settings.DEBUG_SEED_DEV_DUMMY_DATA:
             from src.services.data_seeder import seed_dev_data
 
             await seed_dev_data(db)
