@@ -1,6 +1,6 @@
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlmodel import select
 from sqlalchemy.orm import selectinload
 
@@ -101,6 +101,89 @@ async def create_document(
     # ocr_service.process_document.delay(document.id)
 
     return document
+
+
+@router.post(
+    "/upload",
+    response_model=EntityDocumentRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def upload_document(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    file: UploadFile = File(...),
+    entity_type: str = Form(...),
+    entity_id: int = Form(...),
+    document_type: str = Form("Other"),
+) -> Any:
+    """Upload a document file directly to the backend.
+
+    The backend handles S3 upload, creates document + file records, and returns
+    the full document with file info.
+    """
+    # Validate entity_type
+    from src.db.models.document import EntityType as ET
+
+    try:
+        et = ET(entity_type)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid entity_type: {entity_type}. Must be one of: {[e.value for e in ET]}",
+        )
+
+    # Read file content
+    file_content = await file.read()
+    file_size = len(file_content)
+    filename = file.filename or "untitled"
+    content_type = file.content_type or "application/octet-stream"
+
+    # Build S3 key
+    s3_key = f"clients/{client.id}/{et.value}/{entity_id}/{document_type}/{filename}"
+
+    # Upload to S3
+    s3_service = get_s3_service()
+    success = s3_service.upload_file(
+        file_content=file_content,
+        object_name=s3_key,
+        content_type=content_type,
+    )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to upload file to storage",
+        )
+
+    # Create document record
+    document = EntityDocument(
+        client_id=client.id,
+        entity_type=et,
+        entity_id=entity_id,
+        document_type=document_type,
+        notes=f"Uploaded: {filename}",
+    )
+    await document.save(db)
+
+    # Create file record
+    file_record = EntityDocumentFile(
+        document_id=document.id,
+        s3_key=s3_key,
+        filename=filename,
+        mime_type=content_type,
+        size_bytes=file_size,
+        uploaded_by_id=str(current_user.id),
+    )
+    await file_record.save(db)
+
+    # Reload with files relationship
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
 
 
 @router.get("/{document_id}", response_model=EntityDocumentRead)
