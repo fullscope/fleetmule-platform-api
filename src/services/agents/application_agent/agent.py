@@ -135,9 +135,15 @@ class ApplicationAgent:
         db: AsyncSession,
     ) -> tuple[str, DriverApplication]:
         # Load DriverApplication via Driver model
+        from sqlalchemy.orm import selectinload
+
         from src.db.models.driver import Driver
 
-        driver_stmt = select(Driver).where(Driver.id == driver_id)
+        driver_stmt = (
+            select(Driver)
+            .options(selectinload(Driver.client))
+            .where(Driver.id == driver_id)
+        )
         driver_result = await db.execute(driver_stmt)
         driver_record = driver_result.scalars().first()
 
@@ -149,29 +155,27 @@ class ApplicationAgent:
 
         # Load Conversation history from DriverApplication
         history = []
-        # for msg in app.messages_history:
-        #     if msg.get("pydantic_ai_messages_json"):
-        #         messages = ta.validate_json(msg["pydantic_ai_messages_json"])
-        #         for m in messages:
-        #             if isinstance(m, ModelResponse):
-        #                 history.append(m)
-        #             elif isinstance(m, ModelRequest):
-        #                 # strip system prompt parts, keep user prompt only
-        #                 from pydantic_ai.messages import UserPromptPart
+        for msg in app.messages_history:
+            if msg.get("pydantic_ai_messages_json"):
+                messages = ta.validate_json(msg["pydantic_ai_messages_json"])
+                for m in messages:
+                    if isinstance(m, ModelResponse):
+                        history.append(m)
+                    elif isinstance(m, ModelRequest):
+                        from pydantic_ai.messages import UserPromptPart
 
-        #                 user_parts = [
-        #                     p for p in m.parts if isinstance(p, UserPromptPart)
-        #                 ]
-        #                 if user_parts:
-        #                     history.append(ModelRequest(parts=user_parts))
+                        user_parts = [
+                            p for p in m.parts if isinstance(p, UserPromptPart)
+                        ]
+                        if user_parts:
+                            history.append(ModelRequest(parts=user_parts))
 
+        history = history[-10:]
         deps = ApplicationDeps(driver_application=app, db=db)
 
         # TODO: refactor: message_history param, add / fix later
         run_result = await self.agent.run(
-            message_text,
-            deps=deps,
-            # message_history=history
+            message_text, deps=deps, message_history=history
         )
         # Log agent usage
         if hasattr(run_result, "usage") and run_result.usage:
