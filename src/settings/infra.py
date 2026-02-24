@@ -68,6 +68,9 @@ class InfraSettings(RDBSettings, DebuggingSettings):
     # Application Agent
     GOOGLE_API_KEY: str = Field("", validation_alias="GOOGLE_API_KEY")
 
+    # FMCSA
+    FMCSA_WEBKEY: str = ""
+
     # Checkr
     CHECKR_API_KEY: str = Field("", validation_alias="CHECKR_API_KEY")
 

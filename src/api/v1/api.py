@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from src.api.v1.endpoints import (
+    admin,
     auth,
     candidates,
     clients,
@@ -8,9 +9,9 @@ from src.api.v1.endpoints import (
     drivers,
     esign,
     public,
+    research,
     users,
     webhooks,
-    admin,
 )
 
 api_router = APIRouter()
@@ -48,3 +49,4 @@ api_router.include_router(
 # Public & Webhooks
 api_router.include_router(public.router, prefix="/public", tags=["public"])
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
+api_router.include_router(research.router, prefix="/research", tags=["research"])
