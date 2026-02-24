@@ -13,6 +13,8 @@ class UserRole(str, enum.Enum):
     manager = "manager"
     recruiter = "recruiter"
     client = "client"
+    dispatcher = "dispatcher"
+    compliance_officer = "compliance_officer"
 
 
 class UserBase(SQLModel):
