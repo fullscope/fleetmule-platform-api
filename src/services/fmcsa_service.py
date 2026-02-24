@@ -104,6 +104,31 @@ class FMCSAService:
             cargo=cargo,
         )
 
+    async def get_carriers_by_name(self, name: str) -> list[CarrierDossier]:
+        from urllib.parse import quote_plus
+
+        encoded_name = quote_plus(name)
+        data = await self._request(f"carriers/name/{encoded_name}")
+        results = []
+        if data:
+            if isinstance(data, dict) and "content" in data:
+                items = data["content"]
+            elif isinstance(data, list):
+                items = data
+            else:
+                items = []
+
+            for item in items:
+                carrier_data = (
+                    item.get("carrier", item) if isinstance(item, dict) else item
+                )
+                dossier = self._parse_dossier(carrier_data)
+                if dossier.legal_name or dossier.dot_number or dossier.mc_number:
+                    results.append(dossier)
+                if len(results) >= 10:
+                    break
+        return results
+
     async def get_carrier_basics(self, dot_number: str) -> dict:
         data = await self._request(f"carriers/{dot_number}/basics")
         if isinstance(data, dict):
