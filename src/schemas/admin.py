@@ -1,0 +1,67 @@
+from datetime import datetime
+from typing import Optional
+
+from sqlmodel import SQLModel
+from pydantic import ConfigDict
+
+from src.db.models.user import UserRole
+
+
+class PermissionRead(SQLModel):
+    id: int
+    key: str
+    name: str
+    description: str | None = None
+    category: str
+
+
+class RoleRead(SQLModel):
+    id: int
+    key: str
+    name: str
+    description: str | None = None
+    is_system: bool
+    permissions: list[PermissionRead] = []
+
+
+class RoleCreate(SQLModel):
+    key: str
+    name: str
+    description: str | None = None
+    permission_ids: list[int]
+
+
+class RolePermissionsUpdate(SQLModel):
+    permission_ids: list[int]
+
+
+class UserAdminRead(SQLModel):
+    id: int
+    email: str
+    first_name: str
+    last_name: str | None = None
+    role: UserRole
+    is_active: bool
+    created_at: datetime
+    has_google_login: bool
+
+
+class UserAdminCreate(SQLModel):
+    email: str
+    first_name: str
+    last_name: str | None = None
+    role: UserRole
+    password: str
+
+
+class UserAdminUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    role: Optional[UserRole] = None
+    is_active: Optional[bool] = None
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+
+
+class PasswordReset(SQLModel):
+    new_password: str
