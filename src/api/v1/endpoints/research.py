@@ -30,17 +30,17 @@ async def get_carrier(
 @router.get("/carrier/{dot}/inspections", response_model=List[Any])
 async def get_carrier_inspections(current_user: ActiveUser, dot: str) -> Any:
     """
-    Get carrier inspection history.
+    Get carrier inspection history. (Not supported directly by FMCSA public QCMobile API)
     """
-    return await fmcsa_service_instance.get_carrier_inspections(dot)
+    return []
 
 
 @router.get("/carrier/{dot}/crashes", response_model=List[Any])
 async def get_carrier_crashes(current_user: ActiveUser, dot: str) -> Any:
     """
-    Get carrier crash records.
+    Get carrier crash records. (Not supported directly by FMCSA public QCMobile API)
     """
-    return await fmcsa_service_instance.get_carrier_crashes(dot)
+    return []
 
 
 @router.get("/carrier/{dot}/basics", response_model=Any)

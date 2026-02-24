@@ -62,7 +62,8 @@ class FMCSAService:
             self.cache.set(url, result)
             return result
         except Exception as e:
-            logger.error(f"FMCSA API Error on {path}: {str(e)}")
+            raise
+            raise (f"FMCSA API Error on {path}: {str(e)}")
             return None
 
     async def get_carrier_by_dot(self, dot_number: str) -> CarrierDossier:
@@ -70,16 +71,12 @@ class FMCSAService:
 
         # Fetch enrichment data
         basics = await self.get_carrier_basics(dot_number)
-        inspections = await self.get_carrier_inspections(dot_number)
-        crashes = await self.get_carrier_crashes(dot_number)
         cargo = await self.get_carrier_cargo(dot_number)
 
         return self._parse_dossier(
             data,
             dot_number=dot_number,
             basics=basics,
-            inspections=inspections,
-            crashes=crashes,
             cargo=cargo,
         )
 
@@ -94,11 +91,9 @@ class FMCSAService:
             if isinstance(carrier_data, dict):
                 dot_number = str(carrier_data.get("dotNumber", ""))
 
-        basics, inspections, crashes, cargo = {}, [], [], []
+        basics, cargo = {}, []
         if dot_number:
             basics = await self.get_carrier_basics(dot_number)
-            inspections = await self.get_carrier_inspections(dot_number)
-            crashes = await self.get_carrier_crashes(dot_number)
             cargo = await self.get_carrier_cargo(dot_number)
 
         return self._parse_dossier(
@@ -106,8 +101,6 @@ class FMCSAService:
             mc_number=mc_number,
             dot_number=dot_number if dot_number else None,
             basics=basics,
-            inspections=inspections,
-            crashes=crashes,
             cargo=cargo,
         )
 
@@ -118,22 +111,6 @@ class FMCSAService:
         elif isinstance(data, list) and len(data) > 0:
             return data[0] if isinstance(data[0], dict) else {"basics": data}
         return {}
-
-    async def get_carrier_inspections(self, dot_number: str) -> list[dict]:
-        data = await self._request(f"carriers/{dot_number}/inspections")
-        if isinstance(data, list):
-            return data
-        elif isinstance(data, dict) and "inspections" in data:
-            return data["inspections"]
-        return []
-
-    async def get_carrier_crashes(self, dot_number: str) -> list[dict]:
-        data = await self._request(f"carriers/{dot_number}/crashes")
-        if isinstance(data, list):
-            return data
-        elif isinstance(data, dict) and "crashes" in data:
-            return data["crashes"]
-        return []
 
     async def get_carrier_cargo(self, dot_number: str) -> list[dict]:
         data = await self._request(f"carriers/{dot_number}/cargo-carried")
@@ -149,8 +126,6 @@ class FMCSAService:
         dot_number: Optional[str] = None,
         mc_number: Optional[str] = None,
         basics: Optional[dict] = None,
-        inspections: Optional[list] = None,
-        crashes: Optional[list] = None,
         cargo: Optional[list] = None,
     ) -> CarrierDossier:
         dossier = CarrierDossier(dot_number=dot_number, mc_number=mc_number)
@@ -180,7 +155,7 @@ class FMCSAService:
             )
 
         dossier.safety_rating = data.get("safetyRating")
-        dossier.safety_rating_date = data.get("ratingDate")
+        dossier.safety_rating_date = data.get("safetyRatingDate")
 
         try:
             dossier.total_drivers = (
@@ -215,86 +190,40 @@ class FMCSAService:
         except (ValueError, TypeError):
             pass
 
-        # We don't have crash and inspection records directly in root usually, but if we do:
+        # Crash data
+        try:
+            dossier.crashes_total = int(data.get("crashTotal", 0) or 0)
+            dossier.crashes_fatal = int(data.get("fatalCrash", 0) or 0)
+            dossier.crashes_injury = int(data.get("injCrash", 0) or 0)
+            dossier.crashes_tow = int(data.get("towawayCrash", 0) or 0)
+        except (ValueError, TypeError):
+            pass
+
+        # Inspection data
         try:
             dossier.inspections_total = (
-                int(data.get("totalInspections", 0))
-                if data.get("totalInspections")
-                else None
+                int(data.get("driverInsp", 0) or 0)
+                + int(data.get("vehicleInsp", 0) or 0)
+                + int(data.get("hazmatInsp", 0) or 0)
             )
-            dossier.crashes_total = (
-                int(data.get("totalCrashes", 0)) if data.get("totalCrashes") else None
+            dossier.inspections_vehicle_oos_rate = float(
+                data.get("vehicleOosRate", 0.0) or 0.0
+            )
+            dossier.inspections_driver_oos_rate = float(
+                data.get("driverOosRate", 0.0) or 0.0
             )
         except (ValueError, TypeError):
             pass
 
         # operation_classification mapping
         try:
-            op_class = data.get("operationClassification") if data else None
-            # Extract classification name if it's a structural field
-            if isinstance(op_class, str):
-                dossier.operation_classification = op_class
+            carrier_op = data.get("carrierOperation") or {}
+            dossier.operation_classification = carrier_op.get("carrierOperationDesc")
         except Exception:
             pass
 
         if basics:
             dossier.basics = basics
-
-        if inspections:
-            dossier.inspections_total = len(inspections)
-            # Calculate OOS rates from inspection data
-            vehicle_oos = 0
-            driver_oos = 0
-            total_vehicle = 0
-            total_driver = 0
-            for i in inspections:
-                try:
-                    insp_level_id = int(i.get("insp_level_id"))
-                except (ValueError, TypeError):
-                    insp_level_id = -1
-
-                if insp_level_id in [1, 2, 5]:  # Vehicle
-                    total_vehicle += 1
-                    if (
-                        i.get("vehicle_oos_total")
-                        and int(i.get("vehicle_oos_total", 0)) > 0
-                    ):
-                        vehicle_oos += 1
-                if insp_level_id in [1, 2, 3]:  # Driver
-                    total_driver += 1
-                    if (
-                        i.get("driver_oos_total")
-                        and int(i.get("driver_oos_total", 0)) > 0
-                    ):
-                        driver_oos += 1
-
-            if total_vehicle > 0:
-                dossier.inspections_vehicle_oos_rate = round(
-                    (vehicle_oos / total_vehicle) * 100, 2
-                )
-            if total_driver > 0:
-                dossier.inspections_driver_oos_rate = round(
-                    (driver_oos / total_driver) * 100, 2
-                )
-
-            if "totalInspections" not in data and "inspections_total" not in data:
-                dossier.inspections_total = len(inspections)
-
-        if crashes:
-            dossier.crashes_total = len(crashes)
-            crashes_fatal = 0
-            crashes_injury = 0
-            crashes_tow = 0
-
-            for crash in crashes:
-                crashes_fatal += int(crash.get("fatalities", 0) or 0)
-                crashes_injury += int(crash.get("injuries", 0) or 0)
-                if crash.get("tow_away") == "Y":
-                    crashes_tow += 1
-
-            dossier.crashes_fatal = crashes_fatal
-            dossier.crashes_injury = crashes_injury
-            dossier.crashes_tow = crashes_tow
 
         if cargo:
             cargo_carried = []
