@@ -27,6 +27,14 @@ async def get_carrier(
         )
 
 
+@router.get("/carriers/name/{name}", response_model=List[CarrierDossier])
+async def get_carriers_by_name(current_user: ActiveUser, name: str) -> Any:
+    """
+    Search for carriers by name.
+    """
+    return await fmcsa_service_instance.get_carriers_by_name(name)
+
+
 @router.get("/carrier/{dot}/inspections", response_model=List[Any])
 async def get_carrier_inspections(current_user: ActiveUser, dot: str) -> Any:
     """
