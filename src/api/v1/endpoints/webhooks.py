@@ -39,6 +39,18 @@ async def checkr_webhook(
         driver.checkr_background_result = check_result
         await driver.save(db)
 
+        # In-app notification for background check result
+        from src.services.notification_service import notify_screening_complete
+
+        await notify_screening_complete(
+            client_id=driver.client_id,
+            candidate_id=driver.id,
+            candidate_name=f"{driver.first_name} {driver.last_name}",
+            screening_type="Background Check",
+            passed=check_result == "clear",
+            db=db,
+        )
+
         # Fire-and-forget SMS for background check result
         from src.services.sms_service import get_sms_service
 
@@ -73,6 +85,18 @@ async def checkr_webhook(
         driver.checkr_mvr_status = mvr_result
         driver.checkr_mvr_result = mvr_result
         await driver.save(db)
+
+        # In-app notification for MVR result
+        from src.services.notification_service import notify_screening_complete
+
+        await notify_screening_complete(
+            client_id=driver.client_id,
+            candidate_id=driver.id,
+            candidate_name=f"{driver.first_name} {driver.last_name}",
+            screening_type="MVR",
+            passed=mvr_result == "clear",
+            db=db,
+        )
 
         # Fire-and-forget SMS for MVR result
         from src.services.sms_service import get_sms_service
