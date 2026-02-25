@@ -40,14 +40,14 @@ class PDFBase:
             "title": ParagraphStyle(
                 "CustomTitle",
                 fontSize=self.FONT_TITLE,
-                textColor=self.BRAND_COLOR,
+                textColor=self.TEXT_DARK,
                 spaceAfter=12,
                 fontName="Helvetica-Bold",
             ),
             "section_header": ParagraphStyle(
                 "SectionHeader",
                 fontSize=self.FONT_SECTION,
-                textColor=self.SECONDARY_COLOR,
+                textColor=self.TEXT_DARK,
                 spaceAfter=8,
                 spaceBefore=12,
                 fontName="Helvetica-Bold",
@@ -56,7 +56,7 @@ class PDFBase:
                 "Label",
                 fontSize=self.FONT_LABEL,
                 fontName="Helvetica-Bold",
-                textColor=self.BRAND_COLOR,
+                textColor=self.TEXT_DARK,
                 leading=12,
             ),
             "value": ParagraphStyle(
