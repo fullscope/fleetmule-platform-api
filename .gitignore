@@ -1,3 +1,9 @@
+# Current / Temporary - dev
+/alembic/versions
+/*compose*.yml
+/tasks.py
+
+
 # Current / Junk
 *.secret.*
 *.env
