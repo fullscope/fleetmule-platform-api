@@ -1,0 +1,104 @@
+"""PDF utility functions and helpers."""
+
+import html
+from datetime import date, datetime
+
+from reportlab.platypus import Table, TableStyle
+
+
+def escape_for_pdf(text: str) -> str:
+    """Escape text for safe rendering in ReportLab paragraphs."""
+    if not text:
+        return text
+    # Convert to string if not already
+    text = str(text)
+    # Remove or escape problematic HTML/XML characters
+    text = html.escape(text)
+    return text
+
+
+def format_field_label(key: str) -> str:
+    """Convert snake_case to Title Case with special-cases lookup."""
+    special_cases = {
+        "ssn": "SSN",
+        "dot_medical_expiration": "DOT Medical Expiration",
+        "fmcsr": "FMCSR",
+        "cmv": "CMV",
+        "cdl": "CDL",
+        "twic": "TWIC",
+        "dob": "Date of Birth",
+    }
+
+    if key.lower() in special_cases:
+        return special_cases[key.lower()]
+
+    # Convert snake_case to Title Case
+    return key.replace("_", " ").title()
+
+
+def format_value(v) -> str:
+    """Convert values to display strings."""
+    if v is None:
+        return "—"
+    if isinstance(v, bool):
+        return "Yes" if v else "No"
+    if isinstance(v, date):
+        # Format date as "Jan 15, 2025"
+        return v.strftime("%b %d, %Y")
+    if isinstance(v, datetime):
+        # Format datetime as "Jan 15, 2025 14:32 UTC"
+        return v.strftime("%b %d, %Y %H:%M UTC")
+
+    return str(v)
+
+
+def build_two_col_table(data: list[tuple], styles: dict, col_widths: list) -> Table:
+    """
+    Build a standard label/value Table with alternating row backgrounds.
+
+    Args:
+        data: List of (label, value) tuples
+        styles: Dict with 'label' and 'value' ParagraphStyle objects
+        col_widths: List of column widths (e.g., [1.5 * inch, 4.0 * inch])
+
+    Returns:
+        Configured Table object
+    """
+    from reportlab.lib.colors import HexColor
+    from reportlab.platypus import Paragraph
+
+    # Convert data to table format with Paragraph objects
+    # Escape all text to prevent markup injection or parsing issues
+    table_data = [
+        [
+            Paragraph(escape_for_pdf(str(label)), styles.get("label")),
+            Paragraph(escape_for_pdf(str(value)), styles.get("value")),
+        ]
+        for label, value in data
+    ]
+
+    table = Table(table_data, colWidths=col_widths, hAlign="LEFT")
+
+    # Apply alternating row backgrounds
+    light_gray = HexColor("#f9fafb")
+    white = HexColor("#ffffff")
+
+    table.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (-1, -1), 8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                (
+                    "ROWBACKGROUNDS",
+                    (0, 0),
+                    (-1, -1),
+                    [white, light_gray],
+                ),
+            ]
+        )
+    )
+
+    return table
