@@ -9,6 +9,9 @@ from .candidate import (
 from .client import (
     Activity,
     Alert,
+    AlertCategory,
+    AlertSeverity,
+    AlertStatus,
     Client,
     UserClientMembership,
 )
@@ -17,11 +20,11 @@ from .document import (
     EntityDocumentFile,
 )
 from .driver import (
+    AssignmentRole,
+    AssignmentStatus,
     Driver,
     Vehicle,
     VehicleAssignment,
-    AssignmentRole,
-    AssignmentStatus,
 )
 from .driver_application import (
     Accident,
@@ -31,12 +34,44 @@ from .driver_application import (
     UnemploymentPeriod,
     Violation,
 )
+from .fleet_maintenance import (
+    DVIRDefect,
+    DVIRDefectCategory,
+    DVIRDefectSeverity,
+    DVIRDefectStatus,
+    DVIRInspectionType,
+    DVIRItem,
+    DVIRItemStatus,
+    DVIROverallCondition,
+    DVIRReport,
+    DVIRStatus,
+    MaintenanceAlert,
+    MaintenanceAlertSeverity,
+    MaintenanceAlertType,
+    MaintenanceRecord,
+    MaintenanceServiceType,
+    OdometerEvent,
+    OdometerSource,
+    PMSchedule,
+    PMScheduleStatus,
+    ServiceCategory,
+    WorkOrder,
+    WorkOrderPriority,
+    WorkOrderSource,
+    WorkOrderStatus,
+    WorkOrderStatusEvent,
+)
 from .esign import (
     EsignAgreement,
     EsignArtifact,
     EsignEvent,
     EsignSigner,
     EsignTemplate,
+)
+from .notification import (
+    NotificationPriority,
+    NotificationType,
+    UserNotification,
 )
 from .rbac import (
     PERMISSION_CATEGORIES,
@@ -46,6 +81,7 @@ from .rbac import (
     RolePermission,
     UserRoleAssignment,
 )
+from .task import Task, TaskPriority, TaskStatus
 from .user import User, UserRole
 
 __all__ = [
@@ -57,6 +93,9 @@ __all__ = [
     "UserClientMembership",
     "Activity",
     "Alert",
+    "AlertCategory",
+    "AlertSeverity",
+    "AlertStatus",
     # Driver
     "Driver",
     "Vehicle",
@@ -78,12 +117,42 @@ __all__ = [
     # Documents
     "EntityDocument",
     "EntityDocumentFile",
+    # Fleet Maintenance
+    "OdometerEvent",
+    "OdometerSource",
+    "MaintenanceServiceType",
+    "ServiceCategory",
+    "PMSchedule",
+    "PMScheduleStatus",
+    "MaintenanceRecord",
+    "WorkOrder",
+    "WorkOrderStatus",
+    "WorkOrderPriority",
+    "WorkOrderSource",
+    "WorkOrderStatusEvent",
+    "MaintenanceAlert",
+    "MaintenanceAlertType",
+    "MaintenanceAlertSeverity",
+    "DVIRReport",
+    "DVIRInspectionType",
+    "DVIROverallCondition",
+    "DVIRStatus",
+    "DVIRItem",
+    "DVIRItemStatus",
+    "DVIRDefect",
+    "DVIRDefectCategory",
+    "DVIRDefectSeverity",
+    "DVIRDefectStatus",
     # eSign
     "EsignTemplate",
     "EsignAgreement",
     "EsignSigner",
     "EsignEvent",
     "EsignArtifact",
+    # Notifications
+    "UserNotification",
+    "NotificationType",
+    "NotificationPriority",
     # RBAC
     "Permission",
     "Role",
@@ -91,4 +160,8 @@ __all__ = [
     "UserRoleAssignment",
     "PERMISSIONS",
     "PERMISSION_CATEGORIES",
+    # Tasks
+    "Task",
+    "TaskPriority",
+    "TaskStatus",
 ]
