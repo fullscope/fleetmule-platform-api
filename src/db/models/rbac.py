@@ -20,6 +20,7 @@ PERMISSION_CATEGORIES = {
     "USERS": "users",
     "SETTINGS": "settings",
     "COMPLIANCE": "compliance",
+    "FLEET": "Fleet Management",
 }
 
 
@@ -73,6 +74,11 @@ class PERMISSIONS:
     # Compliance permissions
     COMPLIANCE_VIEW = "compliance.view"
     COMPLIANCE_MANAGE = "compliance.manage"
+
+    # Fleet permissions
+    FLEET_VIEW = "fleet.view"
+    FLEET_MANAGE = "fleet.manage"
+    FLEET_ASSIGN = "fleet.assign"
 
     @classmethod
     def all_keys(cls) -> list[str]:
