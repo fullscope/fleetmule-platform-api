@@ -10,7 +10,7 @@ from sqlmodel import select
 from src.core.security import ADMIN_ROLES
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.document import EntityDocument
-from src.db.models.driver import Driver
+from src.db.models.driver import Driver, Vehicle
 from src.db.models.user import User
 from src.db.session import get_db
 from src.services.rbac_service import get_user_permissions
@@ -174,6 +174,27 @@ async def get_driver(
 
 
 DriverDep = Annotated[Driver, Depends(get_driver)]
+
+
+async def get_vehicle(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    vehicle_id: int,
+) -> Vehicle:
+    """Dependency for ensuring vehicle exists and belongs to client."""
+    vehicle = await Vehicle.find(db, vehicle_id)
+    if vehicle is None or vehicle.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
+        )
+    if vehicle.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Vehicle is archived"
+        )
+    return vehicle
+
+
+VehicleDep = Annotated[Vehicle, Depends(get_vehicle)]
 
 
 async def get_document(
