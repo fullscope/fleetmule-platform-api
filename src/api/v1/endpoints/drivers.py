@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, Depends, status
 from sqlmodel import or_, select
 
@@ -14,6 +15,9 @@ from src.api.deps import (
 from src.db.models.driver import Driver, LifecycleStage
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.driver import DriverCreate, DriverRead, DriverUpdate
+from src.services.compliance_service import generate_client_alerts
+
+logger = structlog.get_logger()
 
 router = APIRouter()
 
@@ -75,6 +79,13 @@ async def create_driver(
     """Create a new driver under this client."""
     driver = Driver(client_id=client.id, **driver_in.model_dump())
     await driver.save(db)
+
+    # Auto-trigger compliance scan (fire-and-forget)
+    try:
+        await generate_client_alerts(client.id, db)
+    except Exception:
+        logger.warning("compliance_auto_scan_failed", client_id=client.id, exc_info=True)
+
     return driver
 
 
@@ -101,10 +112,30 @@ async def update_driver(
 ) -> Any:
     """Update a driver."""
     update_data = driver_in.model_dump(exclude_unset=True)
+
+    # Track if compliance-relevant fields changed
+    compliance_fields = {
+        "license_expiry", "license_number", "license_state", "license_class",
+        "status", "drug_test_status",
+    }
+    compliance_changed = bool(compliance_fields & update_data.keys())
+
     for field, value in update_data.items():
         setattr(driver, field, value)
 
     await driver.save(db)
+
+    # Auto-trigger compliance scan if relevant fields changed
+    if compliance_changed:
+        try:
+            await generate_client_alerts(driver.client_id, db)
+        except Exception:
+            logger.warning(
+                "compliance_auto_scan_failed",
+                client_id=driver.client_id,
+                exc_info=True,
+            )
+
     return driver
 
 
