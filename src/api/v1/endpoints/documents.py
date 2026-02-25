@@ -97,6 +97,18 @@ async def create_document(
     document = EntityDocument(client_id=client.id, **document_in.model_dump())
     await document.save(db)
 
+    # In-app notification for document upload
+    from src.services.notification_service import notify_document_uploaded
+
+    await notify_document_uploaded(
+        client_id=client.id,
+        entity_type=document_in.entity_type.value if hasattr(document_in.entity_type, "value") else str(document_in.entity_type),
+        entity_id=document_in.entity_id,
+        entity_name=f"{document_in.entity_type} #{document_in.entity_id}",
+        doc_name=document_in.document_type or "Document",
+        db=db,
+    )
+
     # Trigger OCR (async)
     # ocr_service.process_document.delay(document.id)
 
@@ -176,6 +188,18 @@ async def upload_document(
         uploaded_by_id=str(current_user.id),
     )
     await file_record.save(db)
+
+    # In-app notification for document upload
+    from src.services.notification_service import notify_document_uploaded
+
+    await notify_document_uploaded(
+        client_id=client.id,
+        entity_type=et.value,
+        entity_id=entity_id,
+        entity_name=f"{et.value} #{entity_id}",
+        doc_name=filename,
+        db=db,
+    )
 
     # Reload with files relationship
     result = await db.execute(
