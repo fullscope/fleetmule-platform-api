@@ -116,7 +116,6 @@ class ApplicationPDFMixin(PDFBase):
         "driver_id",
         "created_at",
         "updated_at",
-        "client_name",
         "messages_history",
         "pydantic_ai_messages_json",
         "ssn_encrypted",
@@ -149,7 +148,52 @@ class ApplicationPDFMixin(PDFBase):
 
         # Title
         Story.append(Paragraph("DRIVER APPLICATION", styles["title"]))
-        Story.append(Spacer(1, 0.2 * inch))
+        Story.append(Spacer(1, 0.15 * inch))
+
+        # Header Summary Section with key candidate details
+        Story.append(Paragraph("Candidate Summary", styles["section_header"]))
+
+        # Client name
+        if "client_name" in app_data:
+            Story.append(
+                Paragraph(
+                    f"<b>Company:</b> {format_value(app_data['client_name'])}",
+                    styles["value"],
+                )
+            )
+
+        # Candidate full name
+        full_name = driver_name
+        Story.append(
+            Paragraph(f"<b>Full Name:</b> {format_value(full_name)}", styles["value"])
+        )
+
+        # Email address
+        if "email" in app_data:
+            Story.append(
+                Paragraph(
+                    f"<b>Email:</b> {format_value(app_data['email'])}", styles["value"]
+                )
+            )
+
+        # Phone number
+        if "phone" in app_data:
+            Story.append(
+                Paragraph(
+                    f"<b>Phone:</b> {format_value(app_data['phone'])}", styles["value"]
+                )
+            )
+
+        # Application last updated
+        if "updated_at" in app_data:
+            Story.append(
+                Paragraph(
+                    f"<b>Last Updated:</b> {format_value(app_data['updated_at'])}",
+                    styles["value"],
+                )
+            )
+
+        Story.append(Spacer(1, 0.25 * inch))
 
         # Render named sections
         for section_title, field_keys in self.SECTIONS:
