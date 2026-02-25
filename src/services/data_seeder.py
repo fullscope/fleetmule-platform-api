@@ -17,6 +17,7 @@ from src.db.models.candidate import (
 from src.db.models.client import (
     Activity,
     Alert,
+    AlertCategory,
     AlertSeverity,
     AlertStatus,
     Client,
@@ -715,26 +716,29 @@ async def seed_dev_data(db: AsyncSession) -> None:
         # Alerts
         alert_configs = [
             (
-                "license_expiry",
-                "Driver license expiring soon",
-                "Driver: John Doe - License expires in 30 days",
+                AlertCategory.cdl,
+                "CDL Expiring in 30 Days",
+                "Driver: John Doe - CDL expires in 30 days",
                 AlertSeverity.warning,
+                "driver",
             ),
             (
-                "drug_test_due",
-                "Drug test due",
+                AlertCategory.drug_test,
+                "Drug Test Overdue",
                 "Scheduled drug tests overdue for 2 drivers",
                 AlertSeverity.critical,
+                "driver",
             ),
             (
-                "vehicle_inspection",
+                AlertCategory.general,
                 "Vehicle inspection due",
                 "Unit T-{}-1000 inspection due tomorrow",
                 AlertSeverity.warning,
+                "vehicle",
             ),
         ]
 
-        for category, title, message, severity in alert_configs:
+        for category, title, message, severity, entity_type in alert_configs:
             alert = Alert(
                 client_id=client.id,
                 severity=severity,
@@ -742,7 +746,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 category=category,
                 title=title,
                 message=message,
-                entity_type="driver" if category != "vehicle_inspection" else "vehicle",
+                entity_type=entity_type,
             )
             db.add(alert)
             count_alerts += 1
