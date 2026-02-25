@@ -6,7 +6,7 @@ from reportlab.lib.units import inch
 from reportlab.platypus import Paragraph, Spacer
 
 from .base import PDFBase
-from .utils import build_two_col_table, format_field_label, format_value
+from .utils import build_list_item_table, build_two_col_table, format_field_label, format_value
 
 
 class ApplicationPDFMixin(PDFBase):
@@ -150,9 +150,6 @@ class ApplicationPDFMixin(PDFBase):
         Story.append(Paragraph("DRIVER APPLICATION", styles["title"]))
         Story.append(Spacer(1, 0.15 * inch))
 
-        # Header Summary Section with key candidate details
-        Story.append(Paragraph("Candidate Summary", styles["section_header"]))
-
         # Client name
         if "client_name" in app_data:
             Story.append(
@@ -227,7 +224,7 @@ class ApplicationPDFMixin(PDFBase):
             items = app_data.get(field_key, [])
             if items:
                 Story.append(Paragraph(section_title, styles["section_header"]))
-                for item in items:
+                for item_num, item in enumerate(items, 1):
                     item_data = []
                     for k, v in item.items():
                         if k not in self.SKIP_KEYS and not k.endswith("_id"):
@@ -236,13 +233,15 @@ class ApplicationPDFMixin(PDFBase):
                             item_data.append((label, value))
 
                     if item_data:
-                        table = build_two_col_table(
+                        # Add numbered item header
+                        Story.append(Paragraph(f"<b>Item {item_num}</b>", styles["value"]))
+                        table = build_list_item_table(
                             item_data,
                             styles,
                             [1.5 * inch, 4.0 * inch],
                         )
                         Story.append(table)
-                        Story.append(Spacer(1, 0.1 * inch))
+                        Story.append(Spacer(1, 0.15 * inch))
 
                 Story.append(Spacer(1, 0.2 * inch))
 
