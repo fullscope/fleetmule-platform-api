@@ -42,12 +42,12 @@ def format_value(v) -> str:
         return "—"
     if isinstance(v, bool):
         return "Yes" if v else "No"
-    if isinstance(v, date):
-        # Format date as "Jan 15, 2025"
-        return v.strftime("%b %d, %Y")
     if isinstance(v, datetime):
         # Format datetime as "Jan 15, 2025 14:32 UTC"
         return v.strftime("%b %d, %Y %H:%M UTC")
+    if isinstance(v, date):
+        # Format date as "Jan 15, 2025"
+        return v.strftime("%b %d, %Y")
 
     return str(v)
 
@@ -95,6 +95,56 @@ def build_header_table(data: list[tuple], styles: dict, col_widths: list) -> Tab
                 ("BACKGROUND", (0, 0), (-1, -1), header_bg),
                 # Blue borders around all cells
                 ("GRID", (0, 0), (-1, -1), 1, border_color),
+            ]
+        )
+    )
+
+    return table
+
+
+def build_list_item_table(data: list[tuple], styles: dict, col_widths: list) -> Table:
+    """
+    Build a list item table with distinct styling for numbered items.
+    Features a light gray background to distinguish from regular sections.
+
+    Args:
+        data: List of (label, value) tuples
+        styles: Dict with 'label' and 'value' ParagraphStyle objects
+        col_widths: List of column widths (e.g., [1.5 * inch, 4.0 * inch])
+
+    Returns:
+        Configured Table object
+    """
+    from reportlab.lib.colors import HexColor
+    from reportlab.platypus import Paragraph
+
+    # Convert data to table format with Paragraph objects
+    table_data = [
+        [
+            Paragraph(escape_for_pdf(str(label)), styles.get("label")),
+            Paragraph(escape_for_pdf(str(value)), styles.get("value")),
+        ]
+        for label, value in data
+    ]
+
+    table = Table(table_data, colWidths=col_widths, hAlign="LEFT")
+
+    # Apply list item styling
+    list_bg = HexColor("#f3f4f6")  # Light gray background
+    border_color = HexColor("#9ca3af")  # Gray border
+
+    table.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                # Light gray background for all rows
+                ("BACKGROUND", (0, 0), (-1, -1), list_bg),
+                # Gray border around the item
+                ("GRID", (0, 0), (-1, -1), 0.5, border_color),
             ]
         )
     )
