@@ -30,9 +30,21 @@ class AlertSeverity(str, Enum):
     critical = "critical"
 
 
+class AlertCategory(str, Enum):
+    cdl = "cdl"
+    medical = "medical"
+    insurance = "insurance"
+    mcs150 = "mcs150"
+    ucr = "ucr"
+    boc3 = "boc3"
+    drug_test = "drug_test"
+    general = "general"
+
+
 class AlertStatus(str, Enum):
     active = "active"
     resolved = "resolved"
+    dismissed = "dismissed"
 
 
 class ClientBase(SQLModel):
@@ -53,9 +65,7 @@ class Client(ClientBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "clients"
 
     id: int | None = Field(default=None, primary_key=True)
-    client_since_date: datetime = Field(
-        default_factory=lambda: datetime.now(UTC)
-    )
+    client_since_date: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     drivers: list["Driver"] = Relationship(
         back_populates="client",
@@ -132,17 +142,24 @@ class AlertBase(SQLModel):
             sa.Integer,
             sa.ForeignKey("clients.id", ondelete="CASCADE"),
             nullable=False,
+            index=True,
         ),
     )
     severity: AlertSeverity = Field(default=AlertSeverity.warning)
     status: AlertStatus = Field(default=AlertStatus.active)
-    category: str = Field(nullable=False, max_length=50)
+    category: AlertCategory = Field(nullable=False)
     title: str = Field(nullable=False, max_length=500)
     message: str = Field(nullable=False)
     entity_type: str | None = Field(default=None, max_length=50)
     entity_id: int | None = Field(default=None)
+    entity_name: str | None = Field(default=None, max_length=255)
     due_date: datetime | None = Field(default=None)
     resolved_at: datetime | None = Field(default=None)
+    resolved_by: str | None = Field(default=None, max_length=255)
+    metadata_: dict | None = Field(
+        default=None,
+        sa_column=Column("metadata", sa.JSON, nullable=True),
+    )
 
 
 class Alert(AlertBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
