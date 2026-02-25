@@ -11,6 +11,7 @@ from src.api.v1.endpoints import (
     public,
     research,
     users,
+    vehicles,
     webhooks,
 )
 
@@ -44,6 +45,11 @@ api_router.include_router(
     esign.router,
     prefix="/clients/{client_id}/esign",
     tags=["esign"],
+)
+api_router.include_router(
+    vehicles.router,
+    prefix="/clients/{client_id}/vehicles",
+    tags=["vehicles"],
 )
 
 # Public & Webhooks
