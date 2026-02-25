@@ -16,7 +16,13 @@ from .document import (
     EntityDocument,
     EntityDocumentFile,
 )
-from .driver import Driver, Vehicle
+from .driver import (
+    Driver,
+    Vehicle,
+    VehicleAssignment,
+    AssignmentRole,
+    AssignmentStatus,
+)
 from .driver_application import (
     Accident,
     AddressHistory,
@@ -54,6 +60,9 @@ __all__ = [
     # Driver
     "Driver",
     "Vehicle",
+    "VehicleAssignment",
+    "AssignmentRole",
+    "AssignmentStatus",
     # Hiring / Candidate
     "CandidateChecklist",
     "CandidateActivity",
