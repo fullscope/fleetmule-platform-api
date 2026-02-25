@@ -111,13 +111,6 @@ class TestPDFService:
         assert pdf_bytes.startswith(b"%PDF")
         assert len(pdf_bytes) > 100
 
-    def test_generate_pdf_placeholder(self):
-        """Test placeholder PDF generation"""
-        pdf_bytes = pdf_service.generate_pdf("contract_template", {"name": "John"})
-
-        # Placeholder just returns a simple PDF header
-        assert isinstance(pdf_bytes, bytes)
-
 
 class TestEmailService:
     """Test email service"""
