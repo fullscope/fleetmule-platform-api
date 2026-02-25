@@ -52,6 +52,56 @@ def format_value(v) -> str:
     return str(v)
 
 
+def build_header_table(data: list[tuple], styles: dict, col_widths: list) -> Table:
+    """
+    Build a header/candidate summary table with distinct styling.
+    Features a light blue background with darker borders.
+
+    Args:
+        data: List of (label, value) tuples
+        styles: Dict with 'label' and 'value' ParagraphStyle objects
+        col_widths: List of column widths (e.g., [1.5 * inch, 4.0 * inch])
+
+    Returns:
+        Configured Table object
+    """
+    from reportlab.lib.colors import HexColor
+    from reportlab.platypus import Paragraph
+
+    # Convert data to table format with Paragraph objects
+    table_data = [
+        [
+            Paragraph(escape_for_pdf(str(label)), styles.get("label")),
+            Paragraph(escape_for_pdf(str(value)), styles.get("value")),
+        ]
+        for label, value in data
+    ]
+
+    table = Table(table_data, colWidths=col_widths, hAlign="LEFT")
+
+    # Apply header-specific styling
+    header_bg = HexColor("#eff6ff")  # Light blue background
+    border_color = HexColor("#3b82f6")  # Blue border
+
+    table.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                # Light blue background for all rows
+                ("BACKGROUND", (0, 0), (-1, -1), header_bg),
+                # Blue borders around all cells
+                ("GRID", (0, 0), (-1, -1), 1, border_color),
+            ]
+        )
+    )
+
+    return table
+
+
 def build_two_col_table(data: list[tuple], styles: dict, col_widths: list) -> Table:
     """
     Build a standard label/value Table with alternating row backgrounds.
@@ -80,22 +130,22 @@ def build_two_col_table(data: list[tuple], styles: dict, col_widths: list) -> Ta
     table = Table(table_data, colWidths=col_widths, hAlign="LEFT")
 
     # Apply alternating row backgrounds
-    light_gray = HexColor("#f9fafb")
     white = HexColor("#ffffff")
+    dark_gray = HexColor("#d6d6d6")
 
     table.setStyle(
         TableStyle(
             [
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
-                ("TOPPADDING", (0, 0), (-1, -1), 8),
-                ("LEFTPADDING", (0, 0), (-1, -1), 10),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
                 (
                     "ROWBACKGROUNDS",
                     (0, 0),
                     (-1, -1),
-                    [white, light_gray],
+                    [white, dark_gray],
                 ),
             ]
         )
