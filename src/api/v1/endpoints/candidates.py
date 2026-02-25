@@ -25,6 +25,8 @@ from src.db.models.rbac import PERMISSIONS
 from src.schemas.candidate import (
     CandidateDetailRead,
     CdlReviewUpdate,
+    HiringFlagCreate,
+    HiringFlagRead,
     SendSmsRequest,
     StageUpdate,
 )
@@ -649,3 +651,49 @@ async def send_sms(
         },
     )
     return {"success": result.get("success", False)}
+
+
+# ──────────────────────────────────────────────
+# Hiring Flags
+# ──────────────────────────────────────────────
+
+
+@router.post(
+    "/{candidate_id}/flags",
+    response_model=HiringFlagRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def create_flag(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    flag_in: HiringFlagCreate,
+) -> Any:
+    """Flag a candidate with a reason."""
+    from src.db.models.candidate import HiringFlag
+    from src.services.notification_service import notify_candidate_flagged
+
+    flag = HiringFlag(driver_id=candidate.id, **flag_in.model_dump())
+    await flag.save(db)
+
+    # Log activity
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="flagged",
+        description=f"Candidate flagged ({flag_in.type.value}): {flag_in.message}",
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    # Notify client users
+    await notify_candidate_flagged(
+        client_id=candidate.client_id,
+        candidate_id=candidate.id,
+        candidate_name=f"{candidate.first_name} {candidate.last_name}",
+        reason=flag_in.message,
+        db=db,
+    )
+
+    return flag
