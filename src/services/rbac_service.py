@@ -213,6 +213,31 @@ PERMISSION_DEFINITIONS: list[dict] = [
         "description": "Manage driver-vehicle assignments",
         "category": PERMISSION_CATEGORIES["FLEET"],
     },
+    # Task permissions
+    {
+        "key": PERMISSIONS.TASKS_VIEW,
+        "name": "View Tasks",
+        "description": "View tasks list and details",
+        "category": PERMISSION_CATEGORIES["TASKS"],
+    },
+    {
+        "key": PERMISSIONS.TASKS_CREATE,
+        "name": "Create Tasks",
+        "description": "Create new tasks",
+        "category": PERMISSION_CATEGORIES["TASKS"],
+    },
+    {
+        "key": PERMISSIONS.TASKS_EDIT,
+        "name": "Edit Tasks",
+        "description": "Edit and complete tasks",
+        "category": PERMISSION_CATEGORIES["TASKS"],
+    },
+    {
+        "key": PERMISSIONS.TASKS_DELETE,
+        "name": "Delete Tasks",
+        "description": "Delete tasks",
+        "category": PERMISSION_CATEGORIES["TASKS"],
+    },
 ]
 
 
@@ -265,6 +290,10 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.FLEET_VIEW,
             PERMISSIONS.FLEET_MANAGE,
             PERMISSIONS.FLEET_ASSIGN,
+            PERMISSIONS.TASKS_VIEW,
+            PERMISSIONS.TASKS_CREATE,
+            PERMISSIONS.TASKS_EDIT,
+            PERMISSIONS.TASKS_DELETE,
         ],
     },
     {
@@ -281,6 +310,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.ASSETS_VIEW,
             PERMISSIONS.COMPLIANCE_VIEW,
             PERMISSIONS.FLEET_VIEW,
+            PERMISSIONS.TASKS_VIEW,
         ],
     },
     {
@@ -295,6 +325,9 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.HIRING_APPROVE,
             PERMISSIONS.DOCUMENTS_VIEW,
             PERMISSIONS.DOCUMENTS_UPLOAD,
+            PERMISSIONS.TASKS_VIEW,
+            PERMISSIONS.TASKS_CREATE,
+            PERMISSIONS.TASKS_EDIT,
         ],
     },
     {
@@ -312,6 +345,9 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.ASSETS_EDIT,
             PERMISSIONS.FLEET_VIEW,
             PERMISSIONS.FLEET_ASSIGN,
+            PERMISSIONS.TASKS_VIEW,
+            PERMISSIONS.TASKS_CREATE,
+            PERMISSIONS.TASKS_EDIT,
         ],
     },
     {
@@ -328,6 +364,9 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.ASSETS_VIEW,
             PERMISSIONS.COMPLIANCE_VIEW,
             PERMISSIONS.COMPLIANCE_MANAGE,
+            PERMISSIONS.TASKS_VIEW,
+            PERMISSIONS.TASKS_CREATE,
+            PERMISSIONS.TASKS_EDIT,
         ],
     },
 ]
