@@ -1,0 +1,388 @@
+"""
+Integration tests for Client CRUD endpoints.
+"""
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.db.models.client import Client, UserClientMembership
+from src.db.models.user import User
+
+
+class TestClientsListEndpoint:
+    """Test GET /api/v1/clients/ list endpoint"""
+
+    @pytest.mark.asyncio
+    async def test_list_clients_empty(self, client: AsyncClient, test_token: str):
+        """Test listing clients when none exist"""
+        response = await client.get(
+            "/api/v1/clients/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) == 0
+
+    @pytest.mark.asyncio
+    async def test_list_clients_with_data(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """Test listing clients when data exists"""
+        # Create test client
+        test_client = Client(
+            name="Test Company Inc",
+            usdot_number="1234567",
+            driver_count=10,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        # Create membership for test user
+        membership = UserClientMembership(
+            user_id=test_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+
+        response = await client.get(
+            "/api/v1/clients/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["name"] == "Test Company Inc"
+        assert data[0]["usdot_number"] == "1234567"
+
+    @pytest.mark.asyncio
+    async def test_list_clients_search(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """Test searching clients by name or USDOT"""
+        # Create multiple clients
+        client1 = Client(
+            name="Acme Corporation",
+            usdot_number="1111111",
+            driver_count=5,
+            vehicle_count=3,
+        )
+        client2 = Client(
+            name="Beta Logistics",
+            usdot_number="2222222",
+            driver_count=8,
+            vehicle_count=6,
+        )
+        await client1.save(db)
+        await client2.save(db)
+
+        # Add memberships
+        for c in [client1, client2]:
+            m = UserClientMembership(
+                user_id=test_user.id,
+                client_id=c.id,
+                access_scope="full",
+            )
+            await m.save(db)
+
+        # Search by name
+        response = await client.get(
+            "/api/v1/clients/?search=Acme",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["name"] == "Acme Corporation"
+
+        # Search by USDOT
+        response = await client.get(
+            "/api/v1/clients/?search=2222222",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["usdot_number"] == "2222222"
+
+    @pytest.mark.asyncio
+    async def test_list_clients_unauthorized(self, client: AsyncClient):
+        """Test list clients without authentication"""
+        response = await client.get("/api/v1/clients/")
+
+        assert response.status_code == 401
+
+
+class TestClientsCreateEndpoint:
+    """Test POST /api/v1/clients/ create endpoint"""
+
+    @pytest.mark.asyncio
+    async def test_create_client_success(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Test creating a new client successfully"""
+        response = await client.post(
+            "/api/v1/clients/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "New Fleet Company",
+                "usdot_number": "9999999",
+                "driver_count": 25,
+                "vehicle_count": 20,
+            },
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["name"] == "New Fleet Company"
+        assert data["usdot_number"] == "9999999"
+        # Verify ID exists (created successfully)
+        assert data["id"] is not None
+
+    @pytest.mark.asyncio
+    async def test_create_client_missing_required_field(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Test creating client without required fields"""
+        response = await client.post(
+            "/api/v1/clients/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Incomplete Company",
+                # Missing usdot_number and other required fields
+            },
+        )
+
+        assert response.status_code == 422  # Validation error
+
+    @pytest.mark.asyncio
+    async def test_create_client_auto_membership(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Test that creating client auto-creates membership for creator"""
+        response = await client.post(
+            "/api/v1/clients/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Auto Membership Test",
+                "usdot_number": "3333333",
+                "driver_count": 10,
+                "vehicle_count": 8,
+            },
+        )
+
+        assert response.status_code == 201
+        client_data = response.json()
+        client_id = client_data["id"]
+
+        # Verify membership was created
+        from sqlmodel import select
+
+        stmt = select(UserClientMembership).where(
+            UserClientMembership.client_id == client_id
+        )
+        result = await db.execute(stmt)
+        memberships = result.scalars().all()
+
+        assert len(memberships) >= 1
+        assert any(m.user_id == admin_user.id for m in memberships)
+
+    @pytest.mark.asyncio
+    async def test_create_client_unauthorized(self, client: AsyncClient):
+        """Test creating client without authentication"""
+        response = await client.post(
+            "/api/v1/clients/",
+            json={
+                "name": "Unauthorized Company",
+                "usdot_number": "0000000",
+                "driver_count": 5,
+                "vehicle_count": 3,
+            },
+        )
+
+        assert response.status_code == 401
+
+
+class TestClientsGetEndpoint:
+    """Test GET /api/v1/clients/{client_id} endpoint"""
+
+    @pytest.mark.asyncio
+    async def test_get_client_success(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """Test getting a specific client"""
+        # Create client
+        test_client = Client(
+            name="Get Test Client",
+            usdot_number="5555555",
+            driver_count=15,
+            vehicle_count=10,
+        )
+        await test_client.save(db)
+
+        # Add membership
+        membership = UserClientMembership(
+            user_id=test_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == test_client.id
+        assert data["name"] == "Get Test Client"
+        assert data["usdot_number"] == "5555555"
+
+    @pytest.mark.asyncio
+    async def test_get_client_not_found(self, client: AsyncClient, test_token: str):
+        """Test getting non-existent client"""
+        response = await client.get(
+            "/api/v1/clients/99999",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_client_forbidden_no_membership(
+        self, client: AsyncClient, db: AsyncSession, test_token: str
+    ):
+        """Test user cannot access client without membership"""
+        # Create client without adding user as member
+        test_client = Client(
+            name="Forbidden Client",
+            usdot_number="7777777",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        # Should be 404 (not visible) or 403 (forbidden)
+        assert response.status_code in [403, 404]
+
+
+class TestClientsUpdateEndpoint:
+    """Test PUT/PATCH /api/v1/clients/{client_id} endpoint"""
+
+    @pytest.mark.asyncio
+    async def test_update_client_success(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Test updating client details"""
+        # Create client
+        test_client = Client(
+            name="Original Name",
+            usdot_number="6666666",
+            driver_count=10,
+            vehicle_count=8,
+        )
+        await test_client.save(db)
+
+        # Add membership
+        membership = UserClientMembership(
+            user_id=admin_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+
+        # Update client
+        response = await client.patch(
+            f"/api/v1/clients/{test_client.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Updated Name",
+                "usdot_number": "6666666",
+                "driver_count": 12,
+                "vehicle_count": 10,
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["name"] == "Updated Name"
+        assert data["driver_count"] == 12
+
+    @pytest.mark.asyncio
+    async def test_update_client_not_found(self, client: AsyncClient, admin_token: str):
+        """Test updating non-existent client"""
+        response = await client.patch(
+            "/api/v1/clients/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "New Name",
+                "usdot_number": "9999999",
+                "driver_count": 5,
+                "vehicle_count": 5,
+            },
+        )
+
+        assert response.status_code == 404
+
+
+class TestClientsDeleteEndpoint:
+    """Test DELETE /api/v1/clients/{client_id} endpoint"""
+
+    @pytest.mark.asyncio
+    async def test_delete_client_success(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str, test_token: str
+    ):
+        """Test deleting a client"""
+        # Create client
+        test_client = Client(
+            name="Delete Test Client",
+            usdot_number="8888888",
+            driver_count=5,
+            vehicle_count=3,
+        )
+        await test_client.save(db)
+        client_id = test_client.id
+
+        # Add membership
+        membership = UserClientMembership(
+            user_id=admin_user.id,
+            client_id=client_id,
+            access_scope="full",
+        )
+        await membership.save(db)
+
+        # Delete client
+        response = await client.delete(
+            f"/api/v1/clients/{client_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 204
+
+        # Verify client is deleted
+        verify_response = await client.get(
+            f"/api/v1/clients/{client_id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert verify_response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_delete_client_not_found(self, client: AsyncClient, admin_token: str):
+        """Test deleting non-existent client"""
+        response = await client.delete(
+            "/api/v1/clients/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
