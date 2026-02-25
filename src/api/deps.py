@@ -11,6 +11,8 @@ from src.core.security import ADMIN_ROLES
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.document import EntityDocument
 from src.db.models.driver import Driver, Vehicle
+from src.db.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
+from src.db.models.task import Task
 from src.db.models.user import User
 from src.db.session import get_db
 from src.services.rbac_service import get_user_permissions
@@ -210,3 +212,79 @@ async def get_document(
 
 
 DocumentDep = Annotated[EntityDocument, Depends(get_document)]
+
+
+async def get_task(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    task_id: int,
+) -> Task:
+    """Dependency for ensuring task exists and belongs to client."""
+    task = await Task.find(db, task_id)
+    if task is None or task.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
+        )
+    return task
+
+
+TaskDep = Annotated[Task, Depends(get_task)]
+
+
+# ──────────────────────────────────────────────
+# Fleet Maintenance dependencies
+# ──────────────────────────────────────────────
+
+
+async def get_pm_schedule(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    pm_schedule_id: int,
+) -> PMSchedule:
+    """Dependency for ensuring PM schedule exists and belongs to client."""
+    schedule = await PMSchedule.find(db, pm_schedule_id)
+    if schedule is None or schedule.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="PM schedule not found",
+        )
+    return schedule
+
+
+PMScheduleDep = Annotated[PMSchedule, Depends(get_pm_schedule)]
+
+
+async def get_work_order(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    work_order_id: int,
+) -> WorkOrder:
+    """Dependency for ensuring work order exists and belongs to client."""
+    wo = await WorkOrder.find(db, work_order_id)
+    if wo is None or wo.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Work order not found",
+        )
+    return wo
+
+
+WorkOrderDep = Annotated[WorkOrder, Depends(get_work_order)]
+
+
+async def get_dvir_report(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    dvir_id: int,
+) -> DVIRReport:
+    """Dependency for ensuring DVIR report exists and belongs to client."""
+    dvir = await DVIRReport.find(db, dvir_id)
+    if dvir is None or dvir.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="DVIR report not found",
+        )
+    return dvir
+
+
+DVIRReportDep = Annotated[DVIRReport, Depends(get_dvir_report)]
