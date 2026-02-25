@@ -64,6 +64,18 @@ class VehicleStatus(str, Enum):
     active = "active"
     inactive = "inactive"
     maintenance = "maintenance"
+    out_of_service = "out_of_service"
+
+
+class AssignmentRole(str, Enum):
+    primary = "primary"
+    co_driver = "co_driver"
+
+
+class AssignmentStatus(str, Enum):
+    active = "active"
+    ended = "ended"
+    on_leave = "on_leave"
 
 
 class DrugTestStatus(str, Enum):
@@ -261,9 +273,60 @@ class VehicleBase(SQLModel):
     license_plate_state: str | None = Field(default=None, max_length=5)
     type: VehicleType = Field(default=VehicleType.tractor)
     status: VehicleStatus = Field(default=VehicleStatus.active)
+    color: str | None = Field(default=None, max_length=50)
+    engine_type: str | None = Field(default=None, max_length=100)
+    odometer_miles: int | None = Field(default=None)
+    registration_expiry: datetime | None = Field(default=None)
+    inspection_expiry: datetime | None = Field(default=None)
+    registered_address: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None)
+    linked_trailer_id: int | None = Field(
+        default=None,
+        sa_column=Column(sa.Integer, sa.ForeignKey("vehicles.id"), nullable=True),
+    )
 
 
 class Vehicle(VehicleBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "vehicles"
 
     id: int | None = Field(default=None, primary_key=True)
+    archived_at: datetime | None = Field(default=None)
+    archived_reason: str | None = Field(default=None)
+
+
+class VehicleAssignment(TimestampMixin, CRUDMixin, SQLModel, table=True):
+    __tablename__ = "vehicle_assignments"
+
+    id: int | None = Field(default=None, primary_key=True)
+    vehicle_id: int = Field(
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("vehicles.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    driver_id: int = Field(
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("drivers.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    client_id: int = Field(
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("clients.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    role: AssignmentRole = Field(default=AssignmentRole.primary)
+    status: AssignmentStatus = Field(
+        default=AssignmentStatus.active, sa_column=Column(sa.String, index=True)
+    )
+    start_date: datetime = Field(default_factory=datetime.utcnow)
+    end_date: datetime | None = Field(default=None)
+    ended_by_user_id: str | None = Field(default=None)
+    notes: str | None = Field(default=None)
