@@ -194,6 +194,25 @@ PERMISSION_DEFINITIONS: list[dict] = [
         "description": "Manage compliance requirements",
         "category": PERMISSION_CATEGORIES["COMPLIANCE"],
     },
+    # Fleet permissions
+    {
+        "key": PERMISSIONS.FLEET_VIEW,
+        "name": "View Fleet Assets",
+        "description": "View vehicles and assignments",
+        "category": PERMISSION_CATEGORIES["FLEET"],
+    },
+    {
+        "key": PERMISSIONS.FLEET_MANAGE,
+        "name": "Manage Fleet Assets",
+        "description": "Create, edit, archive vehicles",
+        "category": PERMISSION_CATEGORIES["FLEET"],
+    },
+    {
+        "key": PERMISSIONS.FLEET_ASSIGN,
+        "name": "Assign Drivers to Vehicles",
+        "description": "Manage driver-vehicle assignments",
+        "category": PERMISSION_CATEGORIES["FLEET"],
+    },
 ]
 
 
@@ -243,6 +262,9 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.USERS_INVITE,
             PERMISSIONS.COMPLIANCE_VIEW,
             PERMISSIONS.COMPLIANCE_MANAGE,
+            PERMISSIONS.FLEET_VIEW,
+            PERMISSIONS.FLEET_MANAGE,
+            PERMISSIONS.FLEET_ASSIGN,
         ],
     },
     {
@@ -258,6 +280,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.DOCUMENTS_VIEW,
             PERMISSIONS.ASSETS_VIEW,
             PERMISSIONS.COMPLIANCE_VIEW,
+            PERMISSIONS.FLEET_VIEW,
         ],
     },
     {
@@ -287,6 +310,8 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.DOCUMENTS_UPLOAD,
             PERMISSIONS.ASSETS_VIEW,
             PERMISSIONS.ASSETS_EDIT,
+            PERMISSIONS.FLEET_VIEW,
+            PERMISSIONS.FLEET_ASSIGN,
         ],
     },
     {
