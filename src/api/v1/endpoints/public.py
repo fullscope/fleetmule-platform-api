@@ -742,6 +742,16 @@ async def sign_application(
     )
     await client_activity.save(db)
 
+    # In-app notifications for client users
+    from src.services.notification_service import notify_application_completed
+
+    await notify_application_completed(
+        client_id=driver.client_id,
+        candidate_id=driver.id,
+        candidate_name=f"{driver.first_name} {driver.last_name}",
+        db=db,
+    )
+
     # TODO: skip pdf generation, we need to generate it when it's requested (like button "Export as PDF")
 
     # Telegram notification (fire-and-forget)
