@@ -1,7 +1,7 @@
 import asyncio
 from logging.config import fileConfig
 
-from sqlalchemy import pool
+from sqlalchemy import Enum, pool
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import context
@@ -54,9 +54,23 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+# TODO: refactor: remove or keep
+def _compare_type(context, inspected_column, metadata_column, inspected_type, metadata_type):
+    """Skip Enum↔VARCHAR mismatches on SQLite (it stores enums as text)."""
+    if isinstance(metadata_type, Enum):
+        return False
+    return None  # fall back to default comparison
+
+
+# TODO: refactor: remove or keep
 def do_run_migrations(connection):
     """Helper that configures the context and runs migrations."""
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        render_as_batch=True,
+        compare_type=_compare_type,
+    )
 
     with context.begin_transaction():
         context.run_migrations()
