@@ -1,13 +1,13 @@
 from datetime import datetime
-from enum import Enum
 
 import sqlalchemy as sa
 from sqlmodel import Column, Field, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
+from .enums import CIEnum
 
 
-class NotificationType(str, Enum):
+class NotificationType(CIEnum):
     application_completed = "application_completed"
     screening_complete = "screening_complete"
     candidate_flagged = "candidate_flagged"
@@ -16,7 +16,7 @@ class NotificationType(str, Enum):
     system = "system"
 
 
-class NotificationPriority(str, Enum):
+class NotificationPriority(CIEnum):
     low = "low"
     normal = "normal"
     high = "high"

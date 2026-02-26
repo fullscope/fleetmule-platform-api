@@ -1,13 +1,13 @@
-import enum
 from typing import Optional
 from uuid import UUID, uuid4
 
 from sqlmodel import Field, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
+from .enums import CIEnum
 
 
-class UserRole(str, enum.Enum):
+class UserRole(CIEnum):
     super_admin = "super_admin"
     admin = "admin"
     manager = "manager"

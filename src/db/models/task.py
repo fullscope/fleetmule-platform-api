@@ -1,4 +1,3 @@
-import enum
 from datetime import UTC, datetime, date
 from typing import Optional
 
@@ -6,16 +5,17 @@ import sqlalchemy as sa
 from sqlmodel import Column, Field, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
+from .enums import CIEnum
 
 
-class TaskPriority(str, enum.Enum):
+class TaskPriority(CIEnum):
     low = "low"
     normal = "normal"
     high = "high"
     urgent = "urgent"
 
 
-class TaskStatus(str, enum.Enum):
+class TaskStatus(CIEnum):
     todo = "todo"
     in_progress = "in_progress"
     done = "done"

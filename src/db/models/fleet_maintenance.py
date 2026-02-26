@@ -1,4 +1,3 @@
-import enum
 from datetime import UTC, date, datetime
 from typing import Any, Optional
 
@@ -6,23 +5,11 @@ import sqlalchemy as sa
 from sqlmodel import Column, Field, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
+from .enums import CIEnum
 
 # ──────────────────────────────────────────────
 # Enums
 # ──────────────────────────────────────────────
-
-
-class CIEnum(str, enum.Enum):
-    """Case-insensitive string enum — accepts 'LOW', 'Low', 'low', etc."""
-
-    @classmethod
-    def _missing_(cls, value: object):
-        if isinstance(value, str):
-            lower = value.lower()
-            for member in cls:
-                if member.value == lower:
-                    return member
-        return None
 
 
 class PMScheduleStatus(CIEnum):
