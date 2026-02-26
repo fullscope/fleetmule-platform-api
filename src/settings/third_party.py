@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic_settings import BaseSettings
+
+
+# ------------------------------------------------------------------
+# Email inbox & provider config (nested models)
+# ------------------------------------------------------------------
+class EmailInboxes(BaseModel):
+    """Inbox name → email address mapping.
+
+    Defined fields provide IDE autocompletion for common inboxes.
+    ``extra="allow"`` lets you add *any* inbox via env vars, e.g.
+    ``APP_AGENTMAIL__INBOXES__CAREERS=careers@agentmail.to``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    default: str = ""
+    info: str = ""
+
+    def get(self, name: str) -> str | None:
+        """Resolve an inbox name to its email address."""
+        val = getattr(self, name, None)
+        if not val and self.model_extra:
+            val = self.model_extra.get(name)
+        return val or None
+
+    def all_inboxes(self) -> dict[str, str]:
+        """Return all non-empty inbox mappings (defined + extra)."""
+        return {k: v for k, v in self.model_dump().items() if v}
+
+
+class ResendConfig(BaseModel):
+    api_key: str = ""
+    inboxes: EmailInboxes = Field(default_factory=EmailInboxes)
+
+
+class AgentMailConfig(BaseModel):
+    api_key: str = ""
+    inboxes: EmailInboxes = Field(default_factory=EmailInboxes)
+
+
+# ------------------------------------------------------------------
+# Third-party settings
+# ------------------------------------------------------------------
+class ThirdPartySettings(BaseSettings):
+    # AWS
+    AWS_ACCESS_KEY_ID: str = Field("", validation_alias="AWS_ACCESS_KEY_ID")
+    AWS_SECRET_ACCESS_KEY: str = Field("", validation_alias="AWS_SECRET_ACCESS_KEY")
+    AWS_REGION: str = Field("us-west-2", validation_alias="AWS_REGION")
+    AWS_S3_BUCKET_NAME: str = Field(
+        "fleetmule-documents-dev", validation_alias="AWS_S3_BUCKET_NAME"
+    )
+
+    # Google OAuth2 Credentials
+    GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLIENT_SECRET: str = ""
+
+    # Email — global default inboxes (provider-agnostic fallbacks)
+    email_default_provider: Literal["resend", "agentmail"] = "agentmail"
+    email_inboxes: EmailInboxes = Field(
+        default_factory=lambda: EmailInboxes(
+            default="notifications@fleetmule.com",
+            info="info@fleetmule.com",
+        )
+    )
+
+    # Email providers
+    resend: ResendConfig = Field(default_factory=ResendConfig)
+    agentmail: AgentMailConfig = Field(default_factory=AgentMailConfig)
+
+    # Compliance — FMCSA
+    FMCSA_WEBKEY: str = ""
+    FMCSA_CLEARINGHOUSE_API_KEY: str = Field(
+        "", validation_alias="FMCSA_CLEARINGHOUSE_API_KEY"
+    )
+
+    # Background checks — Checkr
+    CHECKR_API_KEY: str = Field("", validation_alias="CHECKR_API_KEY")
+
+    # SMS — Twilio
+    TWILIO_ACCOUNT_SID: str = Field("", validation_alias="TWILIO_ACCOUNT_SID")
+    TWILIO_AUTH_TOKEN: str = Field("", validation_alias="TWILIO_AUTH_TOKEN")
+    TWILIO_PHONE_NUMBER: str = Field("", validation_alias="TWILIO_PHONE_NUMBER")
+
+    # Notifications — Telegram
+    TELEGRAM_BOT_TOKEN: str = Field("", validation_alias="TELEGRAM_BOT_TOKEN")
+    TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")

@@ -4,8 +4,10 @@ from typing import Literal
 from dotenv import load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .agents import AgentSettings
 from .infra import InfraSettings
 from .security import SecuritySettings
+from .third_party import ThirdPartySettings
 
 load_dotenv(override=False)
 
@@ -13,7 +15,9 @@ EnvironmentType = Literal["dev", "test", "prod"]
 LogLevelType = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
-class Settings(InfraSettings, SecuritySettings, BaseSettings):
+class Settings(
+    InfraSettings, ThirdPartySettings, AgentSettings, SecuritySettings, BaseSettings
+):
     APP_NAME: str = "Application"
     ENV: EnvironmentType = "dev"
     DEBUG: bool = True
@@ -23,6 +27,7 @@ class Settings(InfraSettings, SecuritySettings, BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         env_prefix="APP_",
+        env_nested_delimiter="__",
         extra="ignore",
     )
 

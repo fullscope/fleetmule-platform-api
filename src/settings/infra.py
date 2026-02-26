@@ -56,43 +56,6 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     API_HOST: str | None = "127.0.0.1"
     API_PORT: int | None = 8000
 
-    # AWS
-    AWS_ACCESS_KEY_ID: str = Field("", validation_alias="AWS_ACCESS_KEY_ID")
-    AWS_SECRET_ACCESS_KEY: str = Field("", validation_alias="AWS_SECRET_ACCESS_KEY")
-    AWS_REGION: str = Field("us-west-2", validation_alias="AWS_REGION")
-    AWS_S3_BUCKET_NAME: str = Field(
-        "fleetmule-documents-dev", validation_alias="AWS_S3_BUCKET_NAME"
-    )
-
-    # Google OAuth2 Credentials
-    GOOGLE_CLIENT_ID: str = ""
-    GOOGLE_CLIENT_SECRET: str = ""
-
-    # Email
-    RESEND_API_KEY: str = Field("", validation_alias="APP_RESEND_API_KEY")
     FRONTEND_BASE_URL: str = Field(
         "http://localhost:5173", validation_alias="APP_FRONTEND_BASE_URL"
     )
-
-    # Application Agent
-    GOOGLE_API_KEY: str = Field("", validation_alias="GOOGLE_API_KEY")
-
-    # FMCSA
-    FMCSA_WEBKEY: str = ""
-
-    # Checkr
-    CHECKR_API_KEY: str = Field("", validation_alias="CHECKR_API_KEY")
-
-    # FMCSA Clearinghouse
-    FMCSA_CLEARINGHOUSE_API_KEY: str = Field(
-        "", validation_alias="FMCSA_CLEARINGHOUSE_API_KEY"
-    )
-
-    # Twilio SMS
-    TWILIO_ACCOUNT_SID: str = Field("", validation_alias="TWILIO_ACCOUNT_SID")
-    TWILIO_AUTH_TOKEN: str = Field("", validation_alias="TWILIO_AUTH_TOKEN")
-    TWILIO_PHONE_NUMBER: str = Field("", validation_alias="TWILIO_PHONE_NUMBER")
-
-    # Telegram
-    TELEGRAM_BOT_TOKEN: str = Field("", validation_alias="TELEGRAM_BOT_TOKEN")
-    TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")
