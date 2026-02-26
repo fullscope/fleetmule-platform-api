@@ -1,9 +1,10 @@
 from datetime import datetime
 from enum import Enum
+from typing import Optional
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
-from sqlmodel import Column, Field, SQLModel
+from sqlmodel import Column, Field, Relationship, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
 
@@ -119,6 +120,14 @@ class EsignAgreement(
         default_factory=uuid4, sa_column_kwargs={"unique": True, "index": True}
     )
 
+    signers: list["EsignSigner"] = Relationship(
+        back_populates="agreement",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan", "lazy": "selectin"},
+    )
+    template: Optional["EsignTemplate"] = Relationship(
+        sa_relationship_kwargs={"lazy": "selectin"},
+    )
+
 
 class EsignSignerBase(SQLModel):
     agreement_id: int = Field(
@@ -148,6 +157,8 @@ class EsignSigner(EsignSignerBase, TimestampMixin, CRUDMixin, SQLModel, table=Tr
     token: UUID = Field(
         default_factory=uuid4, sa_column_kwargs={"unique": True, "index": True}
     )
+
+    agreement: Optional["EsignAgreement"] = Relationship(back_populates="signers")
 
 
 class EsignEventBase(SQLModel):
