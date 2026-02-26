@@ -1,0 +1,51 @@
+"""AgentMail email provider."""
+
+from __future__ import annotations
+
+import structlog
+from agentmail import AgentMail
+
+from src.services.email_service.base import BaseEmailService
+from src.settings.settings import get_settings
+
+logger = structlog.get_logger()
+settings = get_settings()
+
+
+class AgentMailEmailService(BaseEmailService):
+    def __init__(self) -> None:
+        self._client = AgentMail(api_key=settings.agentmail.api_key)
+        super().__init__(provider_inboxes=settings.agentmail.inboxes)
+
+    def _ensure_inboxes(self) -> None:
+        """Idempotently create AgentMail inboxes that don't exist yet."""
+        for name, addr in self._provider_inboxes.all_inboxes().items():
+            username, domain = addr.split("@")
+            try:
+                self._client.inboxes.create(
+                    username=username,
+                    domain=domain,
+                    display_name=f"FleetMule {name.title()}",
+                    client_id=f"fleetmule-{name}-inbox",
+                )
+                logger.info("agentmail_inbox_ensured", inbox=addr)
+            except Exception as e:
+                if "already exists" in str(e).lower():
+                    logger.debug("agentmail_inbox_exists", inbox=addr)
+                else:
+                    logger.error(
+                        "agentmail_inbox_create_failed",
+                        inbox=addr,
+                        error=str(e),
+                    )
+                    raise
+
+    def _send_raw(self, to: str, subject: str, html: str, from_email: str) -> dict:
+        # from_email maps directly to the AgentMail inbox_id
+        response = self._client.inboxes.messages.send(
+            inbox_id=from_email,
+            to=to,
+            subject=subject,
+            html=html,
+        )
+        return {"id": response.message_id, "thread_id": response.thread_id}
