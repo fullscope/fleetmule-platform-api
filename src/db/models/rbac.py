@@ -154,10 +154,10 @@ class UserRoleAssignment(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __table_args__ = (UniqueConstraint("user_id", "role_id", name="uq_user_role"),)
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    user_id: str = Field(
+    user_id: int = Field(
         default=None,
         sa_column=Column(
-            sa.String,
+            sa.Integer,
             sa.ForeignKey("users.id", ondelete="CASCADE"),
             nullable=False,
             index=True,
