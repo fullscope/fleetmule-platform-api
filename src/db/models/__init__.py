@@ -34,6 +34,14 @@ from .driver_application import (
     UnemploymentPeriod,
     Violation,
 )
+from .enums import CIEnum
+from .esign import (
+    EsignAgreement,
+    EsignArtifact,
+    EsignEvent,
+    EsignSigner,
+    EsignTemplate,
+)
 from .fleet_maintenance import (
     DVIRDefect,
     DVIRDefectCategory,
@@ -61,13 +69,6 @@ from .fleet_maintenance import (
     WorkOrderStatus,
     WorkOrderStatusEvent,
 )
-from .esign import (
-    EsignAgreement,
-    EsignArtifact,
-    EsignEvent,
-    EsignSigner,
-    EsignTemplate,
-)
 from .notification import (
     NotificationPriority,
     NotificationType,
@@ -85,6 +86,8 @@ from .task import Task, TaskPriority, TaskStatus
 from .user import User, UserRole
 
 __all__ = [
+    # Enums (base)
+    "CIEnum",
     # User / Auth
     "User",
     "UserRole",
