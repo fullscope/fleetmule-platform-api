@@ -63,9 +63,8 @@ class FMCSAService:
             self.cache.set(url, result)
             return result
         except Exception as e:
+            logger.error("FMCSA API error", path=path, error=str(e))
             raise
-            raise (f"FMCSA API Error on {path}: {str(e)}")
-            return None
 
     async def get_carrier_by_dot(self, dot_number: str) -> CarrierDossier:
         data = await self._request(f"carriers/{dot_number}")
@@ -118,9 +117,7 @@ class FMCSAService:
         data = await self._request(f"carriers/name/{encoded_name}")
         results = []
         if data:
-            if isinstance(data, dict) and "content" in data:
-                items = data["content"]
-            elif isinstance(data, list):
+            if isinstance(data, list):
                 items = data
             else:
                 items = []
@@ -176,15 +173,28 @@ class FMCSAService:
             if data.get("docketNumber")
             else dossier.mc_number
         )
+        dossier.ein = str(data.get("ein")) if data.get("ein") else None
         dossier.legal_name = data.get("legalName")
         dossier.dba_name = data.get("dbaName")
 
-        # Determine authority status. Could be in 'allowedToOperate'
+        # Entity status (A=Active, I=Inactive)
+        status_code = data.get("statusCode")
+        if status_code is not None:
+            dossier.entity_status = (
+                "active" if str(status_code).upper() == "A" else "inactive"
+            )
+
+        # Authority status from allowedToOperate
         allowed = data.get("allowedToOperate")
         if allowed is not None:
             dossier.authority_status = (
                 "active" if str(allowed).upper() in ["Y", "YES", "TRUE"] else "inactive"
             )
+
+        # Authority detail statuses
+        dossier.common_authority_status = data.get("commonAuthorityStatus")
+        dossier.contract_authority_status = data.get("contractAuthorityStatus")
+        dossier.broker_authority_status = data.get("brokerAuthorityStatus")
 
         try:
             dossier.total_drivers = (
@@ -206,11 +216,34 @@ class FMCSAService:
         dossier.city = data.get("phyCity")
         dossier.state = data.get("phyState")
         dossier.zip = data.get("phyZipcode")
+        dossier.country = data.get("phyCountry")
         dossier.phone = data.get("telephone")
 
-        # If there's out of service date
+        # Passenger carrier flag
+        passenger = data.get("isPassengerCarrier")
+        if passenger is not None:
+            dossier.is_passenger_carrier = str(passenger).upper() in [
+                "Y",
+                "YES",
+                "TRUE",
+            ]
+
+        # Insurance
+        dossier.bipd_insurance_on_file = data.get("bipdInsuranceOnFile")
+        dossier.bipd_insurance_required = data.get("bipdInsuranceRequired")
+        dossier.bipd_required_amount = data.get("bipdRequiredAmount")
+        dossier.cargo_insurance_on_file = data.get("cargoInsuranceOnFile")
+        dossier.cargo_insurance_required = data.get("cargoInsuranceRequired")
+        dossier.bond_insurance_on_file = data.get("bondInsuranceOnFile")
+        dossier.bond_insurance_required = data.get("bondInsuranceRequired")
+
+        # Safety
+        dossier.safety_rating = data.get("safetyRating")
+        dossier.safety_rating_date = data.get("safetyRatingDate")
         dossier.out_of_service_date = data.get("oosDate")
         dossier.mcs150_date = data.get("mcs150Date")
+        dossier.mcs150_outdated = data.get("mcs150Outdated")
+        dossier.iss_score = str(data.get("issScore")) if data.get("issScore") else None
 
         try:
             dossier.mcs150_mileage = (
@@ -243,6 +276,14 @@ class FMCSAService:
             )
         except (ValueError, TypeError):
             pass
+
+        # National average comparisons
+        dossier.driver_oos_rate_national_average = data.get(
+            "driverOosRateNationalAverage"
+        )
+        dossier.vehicle_oos_rate_national_average = data.get(
+            "vehicleOosRateNationalAverage"
+        )
 
         # operation_classification mapping
         try:
