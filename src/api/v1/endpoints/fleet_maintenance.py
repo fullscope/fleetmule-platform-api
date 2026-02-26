@@ -470,8 +470,9 @@ def _enrich_work_order(wo: WorkOrder, vehicle_unit: str | None = None) -> WorkOr
     data = WorkOrderRead.model_validate(wo)
     now = datetime.now(UTC)
     if wo.opened_at:
+        opened = wo.opened_at if wo.opened_at.tzinfo else wo.opened_at.replace(tzinfo=UTC)
         data.days_open = floor(
-            (now - wo.opened_at).total_seconds() / 86400
+            (now - opened).total_seconds() / 86400
         )
         data.is_overdue = (
             wo.status in (WorkOrderStatus.open, WorkOrderStatus.in_progress)
