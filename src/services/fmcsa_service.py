@@ -69,6 +69,10 @@ class FMCSAService:
     async def get_carrier_by_dot(self, dot_number: str) -> CarrierDossier:
         data = await self._request(f"carriers/{dot_number}")
 
+        # API may return a list of carriers; unwrap to first element
+        if isinstance(data, list):
+            data = data[0] if data else None
+
         # Fetch enrichment data
         basics = await self.get_carrier_basics(dot_number)
         cargo = await self.get_carrier_cargo(dot_number)
@@ -83,6 +87,10 @@ class FMCSAService:
     async def get_carrier_by_mc(self, mc_number: str) -> CarrierDossier:
         # Sometimes FMCSA requires docket-number/{mc_number}
         data = await self._request(f"carriers/docket-number/{mc_number}")
+
+        # API may return a list of carriers; unwrap to first element
+        if isinstance(data, list):
+            data = data[0] if data else None
 
         # We need dot_number to fetch enrichment data, which may be in the data payload
         dot_number = None
@@ -107,7 +115,7 @@ class FMCSAService:
     async def get_carriers_by_name(self, name: str) -> list[CarrierDossier]:
         from urllib.parse import quote_plus
 
-        encoded_name = quote_plus(name)
+        encoded_name = quote_plus(name.strip())
         data = await self._request(f"carriers/name/{encoded_name}")
         results = []
         if data:
