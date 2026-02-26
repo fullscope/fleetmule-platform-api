@@ -38,6 +38,27 @@ class S3Service:
                         "LocationConstraint": settings.AWS_REGION
                     },
                 )
+        self._configure_cors()
+
+    def _configure_cors(self):
+        """Ensure the bucket allows cross-origin GET/HEAD from the browser."""
+        try:
+            self.s3_client.put_bucket_cors(
+                Bucket=self.bucket_name,
+                CORSConfiguration={
+                    "CORSRules": [
+                        {
+                            "AllowedOrigins": ["*"],
+                            "AllowedMethods": ["GET", "HEAD"],
+                            "AllowedHeaders": ["*"],
+                            "ExposeHeaders": ["ETag", "Content-Disposition"],
+                            "MaxAgeSeconds": 3600,
+                        }
+                    ]
+                },
+            )
+        except Exception as e:
+            logger.warning("s3_cors_config_failed", error=str(e))
 
     def generate_presigned_url(
         self,
@@ -64,19 +85,37 @@ class S3Service:
             return None
 
     def get_presigned_download_url(
-        self, object_name: str, expiration: int = 3600
+        self,
+        object_name: str,
+        expiration: int = 3600,
+        filename: str | None = None,
     ) -> str | None:
         """Generate a presigned URL to download an S3 object."""
         try:
+            params: dict = {"Bucket": self.bucket_name, "Key": object_name}
+            if filename:
+                params["ResponseContentDisposition"] = (
+                    f'attachment; filename="{filename}"'
+                )
             response = self.s3_client.generate_presigned_url(
                 "get_object",
-                Params={"Bucket": self.bucket_name, "Key": object_name},
+                Params=params,
                 ExpiresIn=expiration,
             )
             return response
         except Exception as e:
             print(f"Error generating presigned download URL: {e}")
             return None
+
+    def object_exists(self, object_name: str) -> bool:
+        """Check if an object exists in the S3 bucket."""
+        try:
+            self.s3_client.head_object(Bucket=self.bucket_name, Key=object_name)
+            return True
+        except self.s3_client.exceptions.ClientError as e:
+            if e.response["Error"]["Code"] == "404":
+                return False
+            raise
 
     def upload_file(self, file_content: bytes, object_name: str, content_type: str):
         """Upload a file to an S3 bucket."""
