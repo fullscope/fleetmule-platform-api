@@ -42,7 +42,16 @@ class DebuggingSettings(BaseSettings):
     DEBUG_GRANT_ADMIN_GOOGLE_LOGINS: bool = False
 
 
-class InfraSettings(RDBSettings, DebuggingSettings):
+class LoggingSettings(BaseSettings):
+    LOG_FILE_ENABLED: bool = True
+    LOG_FILE_PATH: str = "data/logs/app.log"
+    LOG_ACCESS_FILE_PATH: str = "data/logs/access.log"
+    LOG_DEBUG_FILE_PATH: str = "data/logs/debug.log"
+    LOG_ACCESS_LOGGER_NAME: str = "access"
+    LOG_DEBUG_LOGGER_NAME: str = "debug"
+
+
+class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     REDIS_URL: str | None = "redis://localhost:6379/0"
     API_HOST: str | None = "127.0.0.1"
     API_PORT: int | None = 8000
