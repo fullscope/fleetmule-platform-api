@@ -21,6 +21,7 @@ class EmailInboxes(BaseModel):
 
     default: str = ""
     info: str = ""
+    notifications: str = ""
 
     def get(self, name: str) -> str | None:
         """Resolve an inbox name to its email address."""
@@ -66,6 +67,7 @@ class ThirdPartySettings(BaseSettings):
         default_factory=lambda: EmailInboxes(
             default="notifications@fleetmule.com",
             info="info@fleetmule.com",
+            notifications="notifications@fleetmule.com",
         )
     )
 
