@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import structlog
 from agentmail import AgentMail
+from agentmail.inboxes.types import CreateInboxRequest
 
 from src.services.email_service.base import BaseEmailService
 from src.settings.settings import get_settings
@@ -23,10 +24,12 @@ class AgentMailEmailService(BaseEmailService):
             username, domain = addr.split("@")
             try:
                 self._client.inboxes.create(
-                    username=username,
-                    domain=domain,
-                    display_name=f"FleetMule {name.title()}",
-                    client_id=f"fleetmule-{name}-inbox",
+                    request=CreateInboxRequest(
+                        username=username,
+                        domain=domain,
+                        display_name=f"Fleetmule {name.title()}",
+                        client_id=f"fleetmule-{name}-inbox",
+                    )
                 )
                 logger.info("agentmail_inbox_ensured", inbox=addr)
             except Exception as e:
@@ -43,7 +46,7 @@ class AgentMailEmailService(BaseEmailService):
     def _send_raw(self, to: str, subject: str, html: str, from_email: str) -> dict:
         # from_email maps directly to the AgentMail inbox_id
         response = self._client.inboxes.messages.send(
-            inbox_id=from_email,
+            from_email,
             to=to,
             subject=subject,
             html=html,
