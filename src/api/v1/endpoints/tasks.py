@@ -29,7 +29,7 @@ async def list_tasks(
     client: ClientDep,
     status_filter: TaskStatus | None = None,
     priority: TaskPriority | None = None,
-    assignee_id: str | None = None,
+    assignee_id: int | None = None,
     module: str | None = None,
     linked_entity_type: str | None = None,
     linked_entity_id: int | None = None,
@@ -70,13 +70,13 @@ async def create_task(
     """Create a new task under this client."""
     task = Task(
         client_id=client.id,
-        created_by=str(current_user.id),
+        created_by=current_user.id,
         **task_in.model_dump(),
     )
     # If created directly as done, set completion metadata
     if task.status == TaskStatus.done:
         task.completed_at = datetime.now(UTC)
-        task.completed_by = str(current_user.id)
+        task.completed_by = current_user.id
     await task.save(db)
     return task
 
@@ -116,7 +116,7 @@ async def update_task(
     if new_status is not None:
         if new_status == TaskStatus.done and task.completed_at is None:
             task.completed_at = datetime.now(UTC)
-            task.completed_by = str(current_user.id)
+            task.completed_by = current_user.id
         elif new_status != TaskStatus.done:
             task.completed_at = None
             task.completed_by = None
@@ -152,6 +152,6 @@ async def complete_task(
     """Mark a task as complete."""
     task.status = TaskStatus.done
     task.completed_at = datetime.now(UTC)
-    task.completed_by = str(current_user.id)
+    task.completed_by = current_user.id
     await task.save(db)
     return task
