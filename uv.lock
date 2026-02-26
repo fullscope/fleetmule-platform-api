@@ -8,6 +8,22 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "agentmail"
+version = "0.2.21"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "pydantic-core" },
+    { name = "typing-extensions" },
+    { name = "websockets" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/7f/eb/4589318c9f84582d5ec22c4444c385901aeafd9bc3689c5d58212834b75e/agentmail-0.2.21.tar.gz", hash = "sha256:27e0cb0fc867a100bdcd06562ce4345f7f3f920816221b0ef02c8c79683df420", size = 89934, upload-time = "2026-02-26T02:20:49.445Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/65/c9/94ee2237fb5aa2176c885c81609e584da8ffe02e0ea689424f8ff0b76752/agentmail-0.2.21-py3-none-any.whl", hash = "sha256:4e7f2b6e099dfc4f29e1c6a06c71d356688cc75ed9ee4ad3dddd98527d7372a1", size = 199009, upload-time = "2026-02-26T02:20:48.439Z" },
+]
+
+[[package]]
 name = "aiohappyeyeballs"
 version = "2.6.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1034,6 +1050,7 @@ name = "fleetmule-api"
 version = "2.2.7b1"
 source = { virtual = "." }
 dependencies = [
+    { name = "agentmail" },
     { name = "alembic" },
     { name = "authlib" },
     { name = "boto3" },
@@ -1077,6 +1094,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "agentmail", specifier = ">=0.2.21" },
     { name = "aiosqlite", marker = "extra == 'db-all'", specifier = ">=0.22.1" },
     { name = "aiosqlite", marker = "extra == 'db-sqlite'", specifier = ">=0.22.1" },
     { name = "alembic", specifier = ">=1.18.4" },
