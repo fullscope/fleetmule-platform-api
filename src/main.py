@@ -5,11 +5,13 @@ import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.api.v1.api import api_router
 from src.core.observability import setup_observability
 from src.db import init_db
 from src.db.session import AsyncSessionPool
+from src.middleware import AccessLogMiddleware, RequestIDMiddleware
 from src.services.rbac_service import seed_rbac
 from src.settings import get_settings
 
@@ -60,11 +62,15 @@ async def lifespan(app: FastAPI):
     logger.info("application_shutdown")
 
 
-from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-
 app = FastAPI(lifespan=lifespan)
-app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=settings.SECRET_KEY.get_secret_value(),
+    https_only=settings.ENV == "prod",  # Set to False only for local localhost dev
+    same_site="lax",  # Crucial for OAuth redirects
+)
 
 cors_origins = [origin.strip() for origin in settings.CORS_ORIGINS.split(",")] + [
     settings.FRONTEND_BASE_URL
@@ -76,15 +82,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    expose_headers=["Content-Disposition", "X-Request-ID"],
 )
 
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=settings.SECRET_KEY.get_secret_value(),
-    https_only=settings.ENV == "prod",  # Set to False only for local localhost dev
-    same_site="lax",  # Crucial for OAuth redirects
-)
+app.add_middleware(AccessLogMiddleware)
+app.add_middleware(RequestIDMiddleware)
+app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
 app.include_router(api_router, prefix="/api/v1")
 
@@ -97,7 +100,7 @@ async def root():
     return {
         "message": "Fleetmule API",
         "docs": "/docs",
-        "version": "0.1.0",
+        "version": "2.x.x",
     }
 
 
