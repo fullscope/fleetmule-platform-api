@@ -1,6 +1,6 @@
 import enum
 import secrets
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
@@ -340,7 +340,7 @@ class VehicleAssignment(TimestampMixin, CRUDMixin, SQLModel, table=True):
     status: AssignmentStatus = Field(
         default=AssignmentStatus.active, sa_column=Column(sa.String, index=True)
     )
-    start_date: datetime = Field(default_factory=datetime.utcnow)
+    start_date: datetime = Field(default_factory=lambda: datetime.now(UTC))
     end_date: datetime | None = Field(default=None)
     ended_by_user_id: str | None = Field(default=None)
     notes: str | None = Field(default=None)
