@@ -1,26 +1,26 @@
 from datetime import datetime
-from enum import Enum
 from typing import Optional
 
 import sqlalchemy as sa
 from sqlmodel import Column, Field, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
+from .enums import CIEnum
 
 
-class CandidateChecklistStatus(str, Enum):
+class CandidateChecklistStatus(CIEnum):
     pending = "pending"
     completed = "completed"
     failed = "failed"
 
 
-class FlagType(str, Enum):
+class FlagType(CIEnum):
     safety = "safety"
     compliance = "compliance"
     manual_review = "manual_review"
 
 
-class FlagStatus(str, Enum):
+class FlagStatus(CIEnum):
     open = "open"
     resolved = "resolved"
 
