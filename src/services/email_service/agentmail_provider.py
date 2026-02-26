@@ -23,11 +23,18 @@ class AgentMailEmailService(BaseEmailService):
         for name, addr in self._provider_inboxes.all_inboxes().items():
             username, domain = addr.split("@")
             try:
+                # TODO: refactor later
+                if name.lower() in {"default", "notifications"}:
+                    display_name = "Fleetmule"
+                else:
+                    display_name = f"Fleetmule {name.title()}"
+
+                display_name = "Fleetmule"
                 self._client.inboxes.create(
                     request=CreateInboxRequest(
                         username=username,
                         domain=domain,
-                        display_name=f"Fleetmule {name.title()}",
+                        display_name=display_name,
                         client_id=f"fleetmule-{name}-inbox",
                     )
                 )
