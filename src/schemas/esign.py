@@ -48,8 +48,20 @@ class EsignTemplateRead(SQLModel):
 class EsignAgreementCreate(SQLModel):
     template_id: int
     entity_type: EsignAgreementEntityType
-    entity_id: int
+    entity_id: int = 0
     signers: list[dict]  # List of {name, email, role, order}
+
+
+class EsignSignerRead(SQLModel):
+    id: int
+    agreement_id: int
+    name: str
+    email: str
+    role: EsignSignerRole
+    order: int
+    status: EsignSignerStatus
+    signed_at: datetime | None = None
+    created_at: datetime
 
 
 class EsignAgreementRead(SQLModel):
@@ -63,18 +75,8 @@ class EsignAgreementRead(SQLModel):
     completed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime | None = None
-
-
-class EsignSignerRead(SQLModel):
-    id: int
-    agreement_id: int
-    name: str
-    email: str
-    role: EsignSignerRole
-    order: int
-    status: EsignSignerStatus
-    signed_at: datetime | None = None
-    created_at: datetime
+    signers: list[EsignSignerRead] = []
+    template_name: str | None = None
 
 
 class EsignSignatureCreate(SQLModel):
