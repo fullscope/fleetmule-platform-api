@@ -1,3 +1,4 @@
+import enum
 import secrets
 from datetime import datetime
 from enum import Enum
@@ -13,19 +14,32 @@ from sqlmodel import Column, Field, Relationship, SQLModel
 from .base import CRUDMixin, TimestampMixin
 
 
-class DriverStatus(str, Enum):
+class CIEnum(str, enum.Enum):
+    """Case-insensitive string enum."""
+
+    @classmethod
+    def _missing_(cls, value: object):
+        if isinstance(value, str):
+            lower = value.lower()
+            for member in cls:
+                if member.value == lower:
+                    return member
+        return None
+
+
+class DriverStatus(CIEnum):
     active = "active"
     inactive = "inactive"
     terminated = "terminated"
 
 
-class DriverType(str, Enum):
+class DriverType(CIEnum):
     company = "company"
     owner_operator = "owner_operator"
     lease = "lease"
 
 
-class LifecycleStage(str, Enum):
+class LifecycleStage(CIEnum):
     lead = "lead"
     screening = "screening"
     background_check = "background_check"
@@ -36,70 +50,70 @@ class LifecycleStage(str, Enum):
     terminated = "terminated"
 
 
-class ApplicationConsentStatus(str, Enum):
+class ApplicationConsentStatus(CIEnum):
     link_sent = "link_sent"
     submitted = "submitted"
 
 
-class ApplicationStatus(str, Enum):
+class ApplicationStatus(CIEnum):
     not_started = "not_started"
     in_progress = "in_progress"
     submitted = "submitted"
     approved = "approved"
 
 
-class HiringSource(str, Enum):
+class HiringSource(CIEnum):
     referral = "referral"
     job_board = "job_board"
     walk_in = "walk_in"
     other = "other"
 
 
-class VehicleType(str, Enum):
+class VehicleType(CIEnum):
     tractor = "tractor"
     trailer = "trailer"
 
 
-class VehicleStatus(str, Enum):
+class VehicleStatus(CIEnum):
     active = "active"
     inactive = "inactive"
     maintenance = "maintenance"
     out_of_service = "out_of_service"
 
 
-class AssignmentRole(str, Enum):
+class AssignmentRole(CIEnum):
     primary = "primary"
     co_driver = "co_driver"
 
 
-class AssignmentStatus(str, Enum):
+class AssignmentStatus(CIEnum):
     active = "active"
     ended = "ended"
     on_leave = "on_leave"
 
 
-class DrugTestStatus(str, Enum):
+class DrugTestStatus(CIEnum):
     pending = "pending"
     scheduled = "scheduled"
     passed = "passed"
     failed = "failed"
 
 
-class OrientationStatus(str, Enum):
+class OrientationStatus(CIEnum):
     pending = "pending"
     scheduled = "scheduled"
     completed = "completed"
     no_show = "no_show"
 
 
-class RoadTestStatus(str, Enum):
+class RoadTestStatus(CIEnum):
     pending = "pending"
     scheduled = "scheduled"
     passed = "passed"
     failed = "failed"
 
 
-class ContractStatus(str, Enum):
+class ContractStatus(CIEnum):
     pending = "pending"
     sent = "sent"
     signed = "signed"
