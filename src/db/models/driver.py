@@ -1,7 +1,5 @@
-import enum
 import secrets
 from datetime import UTC, datetime
-from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -12,19 +10,7 @@ import sqlalchemy as sa
 from sqlmodel import Column, Field, Relationship, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
-
-
-class CIEnum(str, enum.Enum):
-    """Case-insensitive string enum."""
-
-    @classmethod
-    def _missing_(cls, value: object):
-        if isinstance(value, str):
-            lower = value.lower()
-            for member in cls:
-                if member.value == lower:
-                    return member
-        return None
+from .enums import CIEnum
 
 
 class DriverStatus(CIEnum):
