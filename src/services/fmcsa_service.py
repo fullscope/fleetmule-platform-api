@@ -1,5 +1,6 @@
 import time
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 import structlog
@@ -113,9 +114,7 @@ class FMCSAService:
         )
 
     async def get_carriers_by_name(self, name: str) -> list[CarrierDossier]:
-        from urllib.parse import quote_plus
-
-        encoded_name = quote_plus(name.strip())
+        encoded_name = quote(name.strip())
         data = await self._request(f"carriers/name/{encoded_name}")
         results = []
         if data:
