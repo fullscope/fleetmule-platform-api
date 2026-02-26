@@ -1,6 +1,8 @@
 # src/utils/logging.py
 import logging
+import os
 import sys
+from logging.handlers import RotatingFileHandler
 
 import structlog
 
@@ -35,12 +37,11 @@ def strip_leading_icon(logger, log_method, event_dict):
 
 
 def setup_global_logging():
-    # TODO: not production safe, uncomment the below later
     log_level_str = settings.LOG_LEVEL.upper()
     numeric_level = getattr(logging, log_level_str, logging.INFO)
-    # numeric_level = logging.WARNING
 
-    shared_processors = [
+    # ── Shared processors (applied to ALL log entries) ──
+    shared_processors: list = [
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
         structlog.processors.StackInfoRenderer(),
@@ -50,59 +51,134 @@ def setup_global_logging():
                 structlog.processors.CallsiteParameter.LINENO,
             }
         ),
+        structlog.processors.TimeStamper(
+            fmt="%Y-%m-%d %H:%M:%S" if settings.DEBUG else "iso"
+        ),
     ]
 
-    if settings.DEBUG:
-        processors = shared_processors + [
-            structlog.processors.TimeStamper(fmt="%Y-%m-%d %H:%M:%S"),
-            structlog.dev.ConsoleRenderer(),
-        ]
-    else:
-        processors = shared_processors + [
-            strip_leading_icon,
-            structlog.processors.TimeStamper(fmt="iso"),
-            structlog.processors.dict_tracebacks,
-            structlog.processors.JSONRenderer(),
-        ]
-
-    logging.basicConfig(
-        level=numeric_level,
-        stream=sys.stdout,
-        format="%(message)s",
-        force=True,
-    )
-
+    # ── Configure structlog ──
+    # Chain ends with wrap_for_formatter so each stdlib handler
+    # can apply its own final renderer via ProcessorFormatter.
     structlog.configure(
-        processors=processors,
+        processors=shared_processors
+        + [structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
         logger_factory=structlog.stdlib.LoggerFactory(),
         wrapper_class=structlog.stdlib.BoundLogger,
         cache_logger_on_first_use=True,
     )
 
+    # ── Formatters ──
+    stdout_renderer = (
+        structlog.dev.ConsoleRenderer()
+        if settings.DEBUG
+        else structlog.processors.JSONRenderer()
+    )
+    stdout_formatter = structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=shared_processors,
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            stdout_renderer,
+        ],
+    )
+    json_formatter = structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=shared_processors,
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
+
+    # ── Stdout handler (all logs) ──
+    stdout_handler = logging.StreamHandler(sys.stdout)
+    stdout_handler.setFormatter(stdout_formatter)
+
+    # ── Root logger setup ──
+    root_logger = logging.getLogger()
+    root_logger.handlers.clear()
+    root_logger.setLevel(numeric_level)
+    root_logger.addHandler(stdout_handler)
+
+    # ── File handlers (optional) ──
+    if settings.LOG_FILE_ENABLED:
+        # App log file — excludes access logs
+        app_log_dir = os.path.dirname(settings.LOG_FILE_PATH)
+        if app_log_dir:
+            os.makedirs(app_log_dir, exist_ok=True)
+
+        app_file_handler = RotatingFileHandler(
+            filename=settings.LOG_FILE_PATH,
+            maxBytes=10 * 1024 * 1024,  # 10 MB
+            backupCount=5,
+            encoding="utf-8",
+        )
+        app_file_handler.setFormatter(json_formatter)
+        _excluded = {settings.LOG_ACCESS_LOGGER_NAME, settings.LOG_DEBUG_LOGGER_NAME}
+        app_file_handler.addFilter(lambda record: record.name not in _excluded)
+        root_logger.addHandler(app_file_handler)
+
+        # Access log file — only access logs
+        access_log_dir = os.path.dirname(settings.LOG_ACCESS_FILE_PATH)
+        if access_log_dir:
+            os.makedirs(access_log_dir, exist_ok=True)
+
+        access_file_handler = RotatingFileHandler(
+            filename=settings.LOG_ACCESS_FILE_PATH,
+            maxBytes=10 * 1024 * 1024,  # 10 MB
+            backupCount=5,
+            encoding="utf-8",
+        )
+        access_file_handler.setFormatter(json_formatter)
+
+        access_logger = logging.getLogger(settings.LOG_ACCESS_LOGGER_NAME)
+        access_logger.addHandler(access_file_handler)
+        access_logger.setLevel(numeric_level)
+        access_logger.propagate = True  # Still goes to stdout via root
+
+        # Debug log file — large payloads, verbose dumps
+        debug_log_dir = os.path.dirname(settings.LOG_DEBUG_FILE_PATH)
+        if debug_log_dir:
+            os.makedirs(debug_log_dir, exist_ok=True)
+
+        debug_file_handler = RotatingFileHandler(
+            filename=settings.LOG_DEBUG_FILE_PATH,
+            maxBytes=10 * 1024 * 1024,  # 10 MB
+            backupCount=5,
+            encoding="utf-8",
+        )
+        debug_file_handler.setFormatter(json_formatter)
+
+        debug_logger = logging.getLogger(settings.LOG_DEBUG_LOGGER_NAME)
+        debug_logger.addHandler(debug_file_handler)
+        debug_logger.setLevel(numeric_level)
+        debug_logger.propagate = False  # Does NOT go to stdout (large data)
+
+    # ── Silence noisy loggers in debug mode ──
     if settings.DEBUG:
         logging.getLogger("src").setLevel(logging.DEBUG)
 
-        # Silence noisy libs (important when root level is DEBUG)
-        # @TODO: scan other libs to silence
         noisy_loggers = [
             "aiosqlite",
             "sqlite3",
             "postgres",
             "openai",
-            # "mcp",
             "sqlalchemy.engine",
             "redis",
-            "aiohttp.access",  # HTTP requests (GET / ...)
-            "aiohttp.client",  # Low-level client connection details
-            "opentelemetry",  # Internal tracing noise
-            "httpcore",  # Low-level HTTP stuff (if used)
-            "httpx",  # HTTP client (if used)
-            "asyncio",  # Event loop warnings
-            "watchfiles",  # Docker/Reload watcher
+            "aiohttp.access",
+            "aiohttp.client",
+            "opentelemetry",
+            "httpcore",
+            "httpx",
+            "asyncio",
+            "watchfiles",
         ]
 
         for logger_name in noisy_loggers:
             logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
-__all__ = ["setup_global_logging"]
+def get_debug_logger():
+    """Get the debug logger for large/verbose data. Writes to debug.log only (not stdout)."""
+    return structlog.get_logger(settings.LOG_DEBUG_LOGGER_NAME)
+
+
+__all__ = ["setup_global_logging", "get_debug_logger"]
