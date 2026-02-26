@@ -2,7 +2,7 @@ from typing import Any, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
-from src.api.deps import ActiveUser
+from src.api.deps import CurrentUser
 from src.schemas.research import CarrierDossier
 from src.services.fmcsa_service import fmcsa_service_instance
 
@@ -11,7 +11,7 @@ router = APIRouter()
 
 @router.get("/carrier", response_model=CarrierDossier)
 async def get_carrier(
-    current_user: ActiveUser, dot: Optional[str] = None, mc: Optional[str] = None
+    current_user: CurrentUser, dot: Optional[str] = None, mc: Optional[str] = None
 ) -> Any:
     """
     Look up a motor carrier by DOT number or MC number.
@@ -28,7 +28,7 @@ async def get_carrier(
 
 
 @router.get("/carriers/name/{name}", response_model=List[CarrierDossier])
-async def get_carriers_by_name(current_user: ActiveUser, name: str) -> Any:
+async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
     """
     Search for carriers by name.
     """
@@ -36,7 +36,7 @@ async def get_carriers_by_name(current_user: ActiveUser, name: str) -> Any:
 
 
 @router.get("/carrier/{dot}/inspections", response_model=List[Any])
-async def get_carrier_inspections(current_user: ActiveUser, dot: str) -> Any:
+async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
     """
     Get carrier inspection history. (Not supported directly by FMCSA public QCMobile API)
     """
@@ -44,7 +44,7 @@ async def get_carrier_inspections(current_user: ActiveUser, dot: str) -> Any:
 
 
 @router.get("/carrier/{dot}/crashes", response_model=List[Any])
-async def get_carrier_crashes(current_user: ActiveUser, dot: str) -> Any:
+async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
     """
     Get carrier crash records. (Not supported directly by FMCSA public QCMobile API)
     """
@@ -52,7 +52,7 @@ async def get_carrier_crashes(current_user: ActiveUser, dot: str) -> Any:
 
 
 @router.get("/carrier/{dot}/basics", response_model=Any)
-async def get_carrier_basics(current_user: ActiveUser, dot: str) -> Any:
+async def get_carrier_basics(current_user: CurrentUser, dot: str) -> Any:
     """
     Get SMS BASIC scores for a carrier.
     """
