@@ -1,5 +1,4 @@
 from datetime import datetime
-from enum import Enum
 from typing import Optional
 from uuid import UUID, uuid4
 
@@ -7,36 +6,37 @@ import sqlalchemy as sa
 from sqlmodel import Column, Field, Relationship, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
+from .enums import CIEnum
 
 
-class EsignCategory(str, Enum):
+class EsignCategory(CIEnum):
     onboarding = "onboarding"
     safety = "safety"
     contract = "contract"
 
 
-class EsignStatus(str, Enum):
+class EsignStatus(CIEnum):
     active = "active"
     archived = "archived"
 
 
-class EsignAgreementEntityType(str, Enum):
+class EsignAgreementEntityType(CIEnum):
     driver = "driver"
 
 
-class EsignAgreementStatus(str, Enum):
+class EsignAgreementStatus(CIEnum):
     pending = "pending"
     partially_signed = "partially_signed"
     completed = "completed"
     voided = "voided"
 
 
-class EsignSignerRole(str, Enum):
+class EsignSignerRole(CIEnum):
     signer = "signer"
     viewer = "viewer"
 
 
-class EsignSignerStatus(str, Enum):
+class EsignSignerStatus(CIEnum):
     pending = "pending"
     sent = "sent"
     viewed = "viewed"
@@ -44,13 +44,13 @@ class EsignSignerStatus(str, Enum):
     declined = "declined"
 
 
-class EsignEventType(str, Enum):
+class EsignEventType(CIEnum):
     viewed = "viewed"
     signed = "signed"
     email_sent = "email_sent"
 
 
-class EsignArtifactType(str, Enum):
+class EsignArtifactType(CIEnum):
     final_pdf = "final_pdf"
     audit_log = "audit_log"
 
