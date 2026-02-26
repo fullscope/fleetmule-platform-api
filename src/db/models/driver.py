@@ -328,5 +328,5 @@ class VehicleAssignment(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
     start_date: datetime = Field(default_factory=lambda: datetime.now(UTC))
     end_date: datetime | None = Field(default=None)
-    ended_by_user_id: str | None = Field(default=None)
+    ended_by_user_id: int | None = Field(default=None)
     notes: str | None = Field(default=None)
