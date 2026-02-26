@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 from src.db.models.driver import (
@@ -32,6 +32,16 @@ class VehicleCreate(SQLModel):
     notes: Optional[str] = None
     linked_trailer_id: Optional[int] = None
 
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_status(cls, v: object) -> object:
+        return v.lower() if isinstance(v, str) else v
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def normalize_type(cls, v: object) -> object:
+        return v.lower() if isinstance(v, str) else v
+
 
 class VehicleUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
@@ -53,6 +63,16 @@ class VehicleUpdate(SQLModel):
     registered_address: Optional[str] = None
     notes: Optional[str] = None
     linked_trailer_id: Optional[int] = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_status(cls, v: object) -> object:
+        return v.lower() if isinstance(v, str) else v
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def normalize_type(cls, v: object) -> object:
+        return v.lower() if isinstance(v, str) else v
 
 
 class VehicleRead(SQLModel):
