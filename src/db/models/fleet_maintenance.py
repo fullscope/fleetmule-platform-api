@@ -7,86 +7,98 @@ from sqlmodel import Column, Field, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
 
-
 # ──────────────────────────────────────────────
 # Enums
 # ──────────────────────────────────────────────
 
 
-class PMScheduleStatus(str, enum.Enum):
+class CIEnum(str, enum.Enum):
+    """Case-insensitive string enum — accepts 'LOW', 'Low', 'low', etc."""
+
+    @classmethod
+    def _missing_(cls, value: object):
+        if isinstance(value, str):
+            lower = value.lower()
+            for member in cls:
+                if member.value == lower:
+                    return member
+        return None
+
+
+class PMScheduleStatus(CIEnum):
     ok = "ok"
     due_soon = "due_soon"
     overdue = "overdue"
 
 
-class WorkOrderStatus(str, enum.Enum):
+class WorkOrderStatus(CIEnum):
     open = "open"
     in_progress = "in_progress"
     completed = "completed"
     cancelled = "cancelled"
 
 
-class WorkOrderPriority(str, enum.Enum):
+class WorkOrderPriority(CIEnum):
     low = "low"
     medium = "medium"
     high = "high"
     critical = "critical"
 
 
-class WorkOrderSource(str, enum.Enum):
+class WorkOrderSource(CIEnum):
     manual = "manual"
     system = "system"
     dvir_defect = "dvir_defect"
 
 
-class OdometerSource(str, enum.Enum):
+class OdometerSource(CIEnum):
     manual = "manual"
     maintenance = "maintenance"
 
 
-class ServiceCategory(str, enum.Enum):
+class ServiceCategory(CIEnum):
     oil_change = "oil_change"
     preventive = "preventive"
     repair = "repair"
     other = "other"
 
 
-class MaintenanceAlertType(str, enum.Enum):
+class MaintenanceAlertType(CIEnum):
     pm_due_soon = "pm_due_soon"
     pm_overdue = "pm_overdue"
     work_order_urgent = "work_order_urgent"
     work_order_overdue = "work_order_overdue"
 
 
-class MaintenanceAlertSeverity(str, enum.Enum):
+class MaintenanceAlertSeverity(CIEnum):
     info = "info"
     warning = "warning"
     critical = "critical"
 
 
-class DVIRInspectionType(str, enum.Enum):
+class DVIRInspectionType(CIEnum):
     pre_trip = "pre_trip"
     post_trip = "post_trip"
     en_route = "en_route"
 
 
-class DVIRStatus(str, enum.Enum):
+class DVIRStatus(CIEnum):
     satisfactory = "satisfactory"
     defects_noted = "defects_noted"
     defects_corrected = "defects_corrected"
 
 
-class DVIROverallCondition(str, enum.Enum):
+class DVIROverallCondition(CIEnum):
     ok = "ok"
     defects_found = "defects_found"
 
 
-class DVIRItemStatus(str, enum.Enum):
+class DVIRItemStatus(CIEnum):
     ok = "ok"
     defect = "defect"
 
 
-class DVIRDefectCategory(str, enum.Enum):
+class DVIRDefectCategory(CIEnum):
     brakes = "brakes"
     lights = "lights"
     tires = "tires"
@@ -99,13 +111,13 @@ class DVIRDefectCategory(str, enum.Enum):
     other = "other"
 
 
-class DVIRDefectSeverity(str, enum.Enum):
+class DVIRDefectSeverity(CIEnum):
     minor = "minor"
     major = "major"
     out_of_service = "out_of_service"
 
 
-class DVIRDefectStatus(str, enum.Enum):
+class DVIRDefectStatus(CIEnum):
     open = "open"
     acknowledged = "acknowledged"
     work_order_created = "work_order_created"
@@ -175,13 +187,41 @@ class MaintenanceServiceType(TimestampMixin, CRUDMixin, SQLModel, table=True):
 # Default service types seeded per client
 DEFAULT_SERVICE_TYPES = [
     {"name": "Oil Change", "category": "oil_change", "default_interval_miles": 25000},
-    {"name": "Tire Rotation", "category": "preventive", "default_interval_miles": 50000},
-    {"name": "Annual DOT Inspection", "category": "preventive", "default_interval_miles": None},
-    {"name": "Brake Inspection", "category": "preventive", "default_interval_miles": 100000},
-    {"name": "Transmission Service", "category": "preventive", "default_interval_miles": 150000},
-    {"name": "Coolant Flush", "category": "preventive", "default_interval_miles": 100000},
-    {"name": "Air Filter Replacement", "category": "preventive", "default_interval_miles": 50000},
-    {"name": "Fuel Filter Replacement", "category": "preventive", "default_interval_miles": 50000},
+    {
+        "name": "Tire Rotation",
+        "category": "preventive",
+        "default_interval_miles": 50000,
+    },
+    {
+        "name": "Annual DOT Inspection",
+        "category": "preventive",
+        "default_interval_miles": None,
+    },
+    {
+        "name": "Brake Inspection",
+        "category": "preventive",
+        "default_interval_miles": 100000,
+    },
+    {
+        "name": "Transmission Service",
+        "category": "preventive",
+        "default_interval_miles": 150000,
+    },
+    {
+        "name": "Coolant Flush",
+        "category": "preventive",
+        "default_interval_miles": 100000,
+    },
+    {
+        "name": "Air Filter Replacement",
+        "category": "preventive",
+        "default_interval_miles": 50000,
+    },
+    {
+        "name": "Fuel Filter Replacement",
+        "category": "preventive",
+        "default_interval_miles": 50000,
+    },
 ]
 
 
@@ -485,12 +525,8 @@ class DVIRReport(TimestampMixin, CRUDMixin, SQLModel, table=True):
         ),
     )
 
-    inspection_type: DVIRInspectionType = Field(
-        default=DVIRInspectionType.pre_trip
-    )
-    overall_condition: DVIROverallCondition = Field(
-        default=DVIROverallCondition.ok
-    )
+    inspection_type: DVIRInspectionType = Field(default=DVIRInspectionType.pre_trip)
+    overall_condition: DVIROverallCondition = Field(default=DVIROverallCondition.ok)
     status: DVIRStatus = Field(default=DVIRStatus.satisfactory)
 
     odometer: Optional[int] = Field(default=None)
