@@ -42,10 +42,10 @@ class Task(TimestampMixin, CRUDMixin, SQLModel, table=True):
     priority: TaskPriority = Field(default=TaskPriority.normal)
     status: TaskStatus = Field(default=TaskStatus.todo)
 
-    assignee_id: Optional[str] = Field(
+    assignee_id: Optional[int] = Field(
         default=None,
         sa_column=Column(
-            sa.String,
+            sa.Integer,
             sa.ForeignKey("users.id", ondelete="SET NULL"),
             nullable=True,
             index=True,
@@ -61,13 +61,20 @@ class Task(TimestampMixin, CRUDMixin, SQLModel, table=True):
 
     notes: Optional[str] = Field(default=None)
 
-    completed_by: Optional[str] = Field(default=None)
-    completed_at: Optional[datetime] = Field(default=None)
-
-    created_by: Optional[str] = Field(
+    completed_by: Optional[int] = Field(
         default=None,
         sa_column=Column(
-            sa.String,
+            sa.Integer,
+            sa.ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
+    )
+    completed_at: Optional[datetime] = Field(default=None)
+
+    created_by: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
             sa.ForeignKey("users.id", ondelete="SET NULL"),
             nullable=True,
         ),
