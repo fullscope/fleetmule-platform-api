@@ -2,6 +2,7 @@ from collections.abc import Callable
 from typing import Annotated
 
 import jwt
+import structlog
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,6 +59,8 @@ async def get_current_user(
 
     if user is None:
         raise credentials_exception
+
+    structlog.contextvars.bind_contextvars(user_id=user.id, user_email=user.email)
     return user
 
 
