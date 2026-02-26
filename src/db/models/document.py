@@ -1,26 +1,26 @@
 from datetime import UTC, datetime
-from enum import Enum
 
 import sqlalchemy as sa
-from sqlmodel import Column, Field, SQLModel, Relationship
+from sqlmodel import Column, Field, Relationship, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
+from .enums import CIEnum
 
 
-class RequiredEntityType(str, Enum):
+class RequiredEntityType(CIEnum):
     driver = "driver"
     vehicle = "vehicle"
     carrier = "carrier"
 
 
-class EntityType(str, Enum):
+class EntityType(CIEnum):
     driver = "driver"
     vehicle = "vehicle"
     candidate = "candidate"
     carrier = "carrier"
 
 
-class DocumentStatus(str, Enum):
+class DocumentStatus(CIEnum):
     pending_review = "pending_review"
     valid = "valid"
     rejected = "rejected"
