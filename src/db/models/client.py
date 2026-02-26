@@ -17,13 +17,6 @@ class AuthorityStatus(CIEnum):
     inactive = "inactive"
 
 
-class SafetyRating(CIEnum):
-    satisfactory = "satisfactory"
-    conditional = "conditional"
-    unsatisfactory = "unsatisfactory"
-    not_rated = "not_rated"
-
-
 class AlertSeverity(CIEnum):
     info = "info"
     warning = "warning"
@@ -56,7 +49,6 @@ class ClientBase(SQLModel):
     state: str | None = Field(default=None, max_length=50)
     zip_code: str | None = Field(default=None, max_length=20)
     authority_status: AuthorityStatus = Field(default=AuthorityStatus.active)
-    safety_rating: SafetyRating = Field(default=SafetyRating.not_rated)
     driver_count: int = Field(default=0)
     vehicle_count: int = Field(default=0)
 

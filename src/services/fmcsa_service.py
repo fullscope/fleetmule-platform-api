@@ -186,9 +186,6 @@ class FMCSAService:
                 "active" if str(allowed).upper() in ["Y", "YES", "TRUE"] else "inactive"
             )
 
-        dossier.safety_rating = data.get("safetyRating")
-        dossier.safety_rating_date = data.get("safetyRatingDate")
-
         try:
             dossier.total_drivers = (
                 int(data.get("totalDrivers")) if data.get("totalDrivers") else None

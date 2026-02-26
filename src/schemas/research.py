@@ -9,8 +9,6 @@ class CarrierDossier(BaseModel):
     legal_name: Optional[str] = None
     dba_name: Optional[str] = None
     authority_status: Optional[str] = None
-    safety_rating: Optional[str] = None
-    safety_rating_date: Optional[str] = None
     total_drivers: Optional[int] = None
     total_power_units: Optional[int] = None
     address: Optional[str] = None

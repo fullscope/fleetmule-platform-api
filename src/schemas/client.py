@@ -3,7 +3,7 @@ from datetime import datetime
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
 
-from src.db.models.client import AuthorityStatus, SafetyRating
+from src.db.models.client import AuthorityStatus
 
 
 class ClientCreate(SQLModel):
@@ -15,7 +15,6 @@ class ClientCreate(SQLModel):
     state: str | None = None
     zip_code: str | None = None
     authority_status: AuthorityStatus = AuthorityStatus.active
-    safety_rating: SafetyRating = SafetyRating.satisfactory
 
 
 class ClientUpdate(SQLModel):
@@ -29,7 +28,6 @@ class ClientUpdate(SQLModel):
     state: str | None = None
     zip_code: str | None = None
     authority_status: AuthorityStatus | None = None
-    safety_rating: SafetyRating | None = None
     driver_count: int | None = None
     vehicle_count: int | None = None
 
@@ -44,7 +42,6 @@ class ClientRead(SQLModel):
     state: str | None = None
     zip_code: str | None = None
     authority_status: AuthorityStatus
-    safety_rating: SafetyRating
     driver_count: int
     vehicle_count: int
     client_since_date: datetime | None = None
