@@ -1,6 +1,19 @@
 # FleetMule API - Agent Instructions
 
-FastAPI + SQLModel async API for fleet management. PostgreSQL/SQLite, JWT auth, RBAC permissions.
+## About FleetMule
+
+**FleetMule** is an AI-powered safety and compliance platform for the trucking and transportation industry. It helps fleet carriers, owner-operators, and logistics companies manage the full lifecycle of driver onboarding, DOT compliance, vehicle maintenance, and regulatory reporting — replacing manual spreadsheets and outdated legacy systems with an intelligent, automated workflow.
+
+**This repository** (`fleetmule-api`) is the backend API powering the FleetMule platform. Built with FastAPI and SQLModel (async), it handles:
+
+- **Driver hiring pipeline** - Lead tracking, application intake (AI-assisted via Pydantic-AI/Gemini chatbot), background checks (Checkr), MVR/PSP screening, FMCSA Clearinghouse queries, drug testing, orientation, and contract e-signatures
+- **Compliance monitoring** - Automated alerts for expiring CDLs, medical certificates, insurance, DOT inspections, UCR/BOC-3 filings, and MCS-150 updates. Continuous FMCSA data sync.
+- **Fleet & vehicle management** - Vehicle CRUD, driver-vehicle assignments, preventive maintenance schedules, work orders, DVIR (Driver Vehicle Inspection Reports) with defect tracking
+- **Document management** - Upload, storage (AWS S3), PDF generation (applications, e-sign packets), and OCR processing
+- **Multi-tenant client system** - Each carrier is a "client" with isolated data, user memberships, and role-based access control
+- **Notifications** - Email (Resend), SMS (Twilio), Telegram bot integrations for hiring pipeline events
+
+Tech stack: Python 3.10+, FastAPI, SQLModel, PostgreSQL/SQLite, Alembic, JWT + Google OAuth, RBAC permissions.
 
 ## Critical Rules
 
