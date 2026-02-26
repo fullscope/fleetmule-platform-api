@@ -296,6 +296,14 @@ class Vehicle(VehicleBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
 
 class VehicleAssignment(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "vehicle_assignments"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "driver_id",
+            "vehicle_id",
+            "status",
+            name="uq_active_driver_vehicle",
+        ),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     vehicle_id: int = Field(
