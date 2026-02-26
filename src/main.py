@@ -30,9 +30,18 @@ async def lifespan(app: FastAPI):
         await seed_rbac(db)
 
         if settings.ENV == "dev" or settings.DEBUG_SEED_DEV_DUMMY_DATA:
+            from sqlalchemy.exc import IntegrityError
+
             from src.services.data_seeder import seed_dev_data
 
-            await seed_dev_data(db)
+            try:
+                await seed_dev_data(db)
+            except IntegrityError:
+                await db.rollback()
+                logger.info(
+                    "seed_dev_data_conflict",
+                    message="Dummy data seed conflicted with another worker",
+                )
 
     # Run compliance scan for all clients in background (non-blocking)
     async def _run_compliance_scan() -> None:
