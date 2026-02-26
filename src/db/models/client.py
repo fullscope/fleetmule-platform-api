@@ -1,36 +1,36 @@
 from datetime import UTC, datetime
-from enum import Enum
 from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
 from sqlmodel import Column, Field, Relationship, SQLModel, UniqueConstraint
 
 from .base import CRUDMixin, TimestampMixin
+from .enums import CIEnum
 
 if TYPE_CHECKING:
     from .driver import Driver
 
 
-class AuthorityStatus(str, Enum):
+class AuthorityStatus(CIEnum):
     active = "active"
     pending = "pending"
     inactive = "inactive"
 
 
-class SafetyRating(str, Enum):
+class SafetyRating(CIEnum):
     satisfactory = "satisfactory"
     conditional = "conditional"
     unsatisfactory = "unsatisfactory"
     not_rated = "not_rated"
 
 
-class AlertSeverity(str, Enum):
+class AlertSeverity(CIEnum):
     info = "info"
     warning = "warning"
     critical = "critical"
 
 
-class AlertCategory(str, Enum):
+class AlertCategory(CIEnum):
     cdl = "cdl"
     medical = "medical"
     insurance = "insurance"
@@ -41,7 +41,7 @@ class AlertCategory(str, Enum):
     general = "general"
 
 
-class AlertStatus(str, Enum):
+class AlertStatus(CIEnum):
     active = "active"
     resolved = "resolved"
     dismissed = "dismissed"
