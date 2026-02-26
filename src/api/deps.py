@@ -74,8 +74,22 @@ async def get_current_active_user(
     return current_user
 
 
-CurrentUser = Annotated[User, Depends(get_current_user)]
-ActiveUser = Annotated[User, Depends(get_current_active_user)]
+async def get_current_inactive_user(
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> User:
+    """
+    Ensures the user is authenticated and NOT active.
+    """
+    if current_user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Active user"
+        )
+    return current_user
+
+
+CurrentAnyUser = Annotated[User, Depends(get_current_user)]
+CurrentUser = Annotated[User, Depends(get_current_active_user)]
+CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 
 
 # ──────────────────────────────────────────────
