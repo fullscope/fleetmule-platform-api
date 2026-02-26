@@ -16,7 +16,7 @@ COPY src/ ./src
 COPY alembic/ ./alembic
 COPY alembic.ini ./
 
-RUN mkdir -p /application/data
+RUN mkdir -p /application/data/logs
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()" || exit 1
