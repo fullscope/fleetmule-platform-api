@@ -2,7 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
 
-from src.api.deps import ActiveUser, AsyncSessionDep, CurrentUser
+from src.api.deps import AsyncSessionDep, CurrentUser
 from src.core.security import get_password_hash, verify_password
 from src.schemas.user import UserPublic, UserUpdate
 
