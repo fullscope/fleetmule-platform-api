@@ -189,8 +189,20 @@ async def patch_application(
     """Update driver application fields."""
     driver, app = await _get_app_by_token(db, token)
 
+    CONSENT_FIELDS = {
+        "promotional_communications_consent",
+        "fcra_consent",
+        "psp_consent",
+        "drug_alcohol_consent",
+        "electronic_signature_consent",
+        "clearinghouse_consent",
+    }
+
     data = body.model_dump(exclude_none=True)
     for field, value in data.items():
+        # Consents are irrevocable — once True, they cannot be set back to False
+        if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
+            continue
         if field == "ssn":
             app.ssn_decrypted = value
         else:
