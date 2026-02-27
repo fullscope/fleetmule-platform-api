@@ -275,6 +275,8 @@ class VehicleBase(SQLModel):
     status: VehicleStatus = Field(default=VehicleStatus.active)
     color: str | None = Field(default=None, max_length=50)
     engine_type: str | None = Field(default=None, max_length=100)
+    body_class: str | None = Field(default=None, max_length=100)
+    gvwr: str | None = Field(default=None, max_length=50)
     odometer_miles: int | None = Field(default=None)
     registration_expiry: datetime | None = Field(default=None)
     inspection_expiry: datetime | None = Field(default=None)

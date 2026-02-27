@@ -25,6 +25,8 @@ class VehicleCreate(SQLModel):
     status: VehicleStatus = VehicleStatus.active
     color: Optional[str] = None
     engine_type: Optional[str] = None
+    body_class: Optional[str] = None
+    gvwr: Optional[str] = None
     odometer_miles: Optional[int] = None
     registration_expiry: Optional[datetime] = None
     inspection_expiry: Optional[datetime] = None
@@ -57,6 +59,8 @@ class VehicleUpdate(SQLModel):
     status: Optional[VehicleStatus] = None
     color: Optional[str] = None
     engine_type: Optional[str] = None
+    body_class: Optional[str] = None
+    gvwr: Optional[str] = None
     odometer_miles: Optional[int] = None
     registration_expiry: Optional[datetime] = None
     inspection_expiry: Optional[datetime] = None
@@ -89,6 +93,8 @@ class VehicleRead(SQLModel):
     status: VehicleStatus
     color: Optional[str] = None
     engine_type: Optional[str] = None
+    body_class: Optional[str] = None
+    gvwr: Optional[str] = None
     odometer_miles: Optional[int] = None
     registration_expiry: Optional[datetime] = None
     inspection_expiry: Optional[datetime] = None
