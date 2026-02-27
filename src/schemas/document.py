@@ -36,6 +36,10 @@ class PresignedUrlRequest(SQLModel):
     document_type: str
 
 
+class EntityDocumentFileUpdate(SQLModel):
+    filename: str
+
+
 class EntityDocumentFileCreate(SQLModel):
     s3_key: str
     filename: str
@@ -71,7 +75,7 @@ class EntityDocumentRead(SQLModel):
     client_id: int
     requirement_id: int | None = None
     entity_type: EntityType
-    entity_id: int
+    entity_id: int | None = None
     document_type: str
     status: DocumentStatus
     issue_date: datetime | None = None

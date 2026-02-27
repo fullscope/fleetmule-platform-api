@@ -25,6 +25,7 @@ class DocumentStatus(CIEnum):
     valid = "valid"
     rejected = "rejected"
     expired = "expired"
+    unlinked = "unlinked"
 
 
 class EntityDocumentBase(SQLModel):
@@ -38,9 +39,19 @@ class EntityDocumentBase(SQLModel):
         ),
     )
     entity_type: EntityType = Field(nullable=False)
-    entity_id: int = Field(
-        nullable=False, index=True
-    )  # ID of the driver, vehicle, etc.
+    # Polymorphic FK: target table determined by entity_type
+    # (driver→drivers, vehicle→vehicles, candidate→candidates, carrier→clients).
+    # A single sa.ForeignKey is not possible; integrity is enforced at the
+    # application layer + a CHECK constraint (entity_id > 0 when linked).
+    # NULL = unlinked document awaiting manual entity linking.
+    entity_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            nullable=True,
+            index=True,
+        ),
+    )
 
     requirement_id: int | None = Field(default=None, index=True)
 
@@ -69,6 +80,12 @@ class EntityDocument(
     EntityDocumentBase, TimestampMixin, CRUDMixin, SQLModel, table=True
 ):
     __tablename__ = "entity_documents"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "entity_id IS NULL OR entity_id > 0",
+            name="ck_entity_documents_entity_id_positive",
+        ),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
 

@@ -19,6 +19,7 @@ from src.schemas.document import (
     EntityDocumentCreate,
     EntityDocumentFileCreate,
     EntityDocumentFileRead,
+    EntityDocumentFileUpdate,
     EntityDocumentRead,
     PresignedUrlRequest,
     PresignedUrlResponse,
@@ -271,6 +272,31 @@ async def download_document_file(
         )
 
     return {"url": download_url}
+
+
+@router.patch(
+    "/{document_id}/files/{file_id}",
+    response_model=EntityDocumentFileRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def rename_document_file(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    document: DocumentDep,
+    file_id: int,
+    file_in: EntityDocumentFileUpdate,
+) -> Any:
+    """Rename a document file."""
+    file_record = await EntityDocumentFile.find(db, file_id)
+    if file_record is None or file_record.document_id != document.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="File not found"
+        )
+
+    file_record.filename = file_in.filename
+    await file_record.save(db)
+
+    return file_record
 
 
 @router.delete(
