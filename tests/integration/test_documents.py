@@ -1,0 +1,496 @@
+"""
+Integration tests for document unlinked + link endpoints.
+"""
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.db.models.client import Client, UserClientMembership
+from src.db.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
+from src.db.models.driver import Driver, LifecycleStage, Vehicle
+from src.db.models.user import User
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_client_with_membership(
+    db: AsyncSession, user: User, *, usdot: str = "1000001"
+) -> Client:
+    c = Client(
+        name="Doc Test Client",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await c.save(db)
+    m = UserClientMembership(
+        user_id=user.id,
+        client_id=c.id,
+        access_scope="full",
+    )
+    await m.save(db)
+    return c
+
+
+async def _make_unlinked_doc(
+    db: AsyncSession,
+    client_id: int,
+    *,
+    doc_type: str = "Medical Card",
+    with_file: bool = True,
+) -> EntityDocument:
+    doc = EntityDocument(
+        client_id=client_id,
+        entity_type=EntityType.driver,
+        entity_id=None,
+        document_type=doc_type,
+        status=DocumentStatus.unlinked,
+    )
+    await doc.save(db)
+    if with_file:
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key=f"clients/{client_id}/unlinked/{doc.id}/file.pdf",
+            filename="file.pdf",
+            mime_type="application/pdf",
+            size_bytes=12345,
+        )
+        await f.save(db)
+    return doc
+
+
+async def _make_linked_doc(
+    db: AsyncSession, client_id: int, entity_id: int
+) -> EntityDocument:
+    doc = EntityDocument(
+        client_id=client_id,
+        entity_type=EntityType.driver,
+        entity_id=entity_id,
+        document_type="CDL",
+        status=DocumentStatus.valid,
+    )
+    await doc.save(db)
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# GET /unlinked
+# ---------------------------------------------------------------------------
+
+
+class TestListUnlinkedDocuments:
+    """Test GET /api/v1/clients/{client_id}/documents/unlinked"""
+
+    @pytest.mark.asyncio
+    async def test_list_unlinked_returns_only_null_entity_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Happy path: returns only docs with entity_id IS NULL."""
+        c = await _make_client_with_membership(db, admin_user, usdot="2000001")
+        driver = Driver(
+            client_id=c.id,
+            first_name="A",
+            last_name="B",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        unlinked = await _make_unlinked_doc(db, c.id)
+        await _make_linked_doc(db, c.id, driver.id)
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/documents/unlinked",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 1
+        assert data[0]["id"] == unlinked.id
+        assert data[0]["entity_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_list_unlinked_includes_nested_files(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Response contains nested file records with expected fields."""
+        c = await _make_client_with_membership(db, admin_user, usdot="2000002")
+        await _make_unlinked_doc(db, c.id, with_file=True)
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/documents/unlinked",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 1
+        files = data[0]["files"]
+        assert len(files) == 1
+        f = files[0]
+        assert f["filename"] == "file.pdf"
+        assert "s3_key" in f
+        assert f["mime_type"] == "application/pdf"
+        assert f["size_bytes"] == 12345
+
+    @pytest.mark.asyncio
+    async def test_list_unlinked_empty_when_no_unlinked_docs(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns empty list when client has no unlinked documents."""
+        c = await _make_client_with_membership(db, admin_user, usdot="2000010")
+
+        # Create only a linked doc — no unlinked docs
+        driver = Driver(
+            client_id=c.id,
+            first_name="X",
+            last_name="Y",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+        await _make_linked_doc(db, c.id, driver.id)
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/documents/unlinked",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert isinstance(data, list)
+        assert len(data) == 0
+
+    @pytest.mark.asyncio
+    async def test_list_unlinked_permission_denied(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Manager without documents.view permission is denied."""
+        c = await _make_client_with_membership(db, test_user, usdot="2000003")
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/documents/unlinked",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# PATCH /{doc_id}/link
+# ---------------------------------------------------------------------------
+
+
+class TestLinkDocument:
+    """Test PATCH /api/v1/clients/{client_id}/documents/{doc_id}/link"""
+
+    @pytest.mark.asyncio
+    async def test_link_document_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Linking sets entity_id, entity_type, status and returns nested files."""
+        c = await _make_client_with_membership(db, admin_user, usdot="3000001")
+        driver = Driver(
+            client_id=c.id,
+            first_name="Link",
+            last_name="Target",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        doc = await _make_unlinked_doc(db, c.id, with_file=True)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"entity_type": "driver", "entity_id": driver.id},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["entity_id"] == driver.id
+        assert data["entity_type"] == "driver"
+        assert data["status"] == "pending_review"
+
+        # Verify nested files are present in response
+        assert "files" in data
+        assert len(data["files"]) == 1
+        f = data["files"][0]
+        assert f["filename"] == "file.pdf"
+        assert "s3_key" in f
+        assert f["mime_type"] == "application/pdf"
+        assert f["size_bytes"] == 12345
+
+        # Verify DB state was actually updated
+        from sqlmodel import select
+
+        result = await db.execute(
+            select(EntityDocument).where(EntityDocument.id == doc.id)
+        )
+        updated_doc = result.scalar_one()
+        assert updated_doc.entity_id == driver.id
+        assert updated_doc.entity_type == EntityType.driver
+        assert updated_doc.status == DocumentStatus.pending_review
+
+    @pytest.mark.asyncio
+    async def test_link_document_to_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Linking to a vehicle entity works correctly."""
+        c = await _make_client_with_membership(db, admin_user, usdot="3000002")
+        vehicle = Vehicle(
+            client_id=c.id,
+            unit_number="V-001",
+        )
+        await vehicle.save(db)
+
+        doc = await _make_unlinked_doc(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"entity_type": "vehicle", "entity_id": vehicle.id},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["entity_id"] == vehicle.id
+        assert data["entity_type"] == "vehicle"
+
+    @pytest.mark.asyncio
+    async def test_link_document_nonexistent_entity_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Linking to an entity that does not exist returns 404."""
+        c = await _make_client_with_membership(db, admin_user, usdot="3000003")
+        doc = await _make_unlinked_doc(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"entity_type": "driver", "entity_id": 999999},
+        )
+
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_link_document_cross_client_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Linking a document that belongs to a different client returns 403."""
+        # Client A — admin is member
+        client_a = await _make_client_with_membership(
+            db, admin_user, usdot="3000004"
+        )
+        # Client B — no membership needed; we just create the doc there
+        client_b = Client(
+            name="Other Client",
+            usdot_number="3000005",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await client_b.save(db)
+
+        doc = await _make_unlinked_doc(db, client_b.id)
+
+        driver = Driver(
+            client_id=client_a.id,
+            first_name="A",
+            last_name="B",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        # Try to link client_b's document via client_a's endpoint
+        resp = await client.patch(
+            f"/api/v1/clients/{client_a.id}/documents/{doc.id}/link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"entity_type": "driver", "entity_id": driver.id},
+        )
+
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_link_document_entity_wrong_client_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Linking to an entity that belongs to a different client returns 404."""
+        client_a = await _make_client_with_membership(
+            db, admin_user, usdot="3000006"
+        )
+        client_b = Client(
+            name="Entity Owner",
+            usdot_number="3000007",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await client_b.save(db)
+
+        # Driver belongs to client_b
+        driver = Driver(
+            client_id=client_b.id,
+            first_name="Other",
+            last_name="Driver",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        # Doc belongs to client_a
+        doc = await _make_unlinked_doc(db, client_a.id)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{client_a.id}/documents/{doc.id}/link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"entity_type": "driver", "entity_id": driver.id},
+        )
+
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_link_already_linked_document(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Re-linking an already-linked document updates to the new entity."""
+        c = await _make_client_with_membership(db, admin_user, usdot="3000009")
+        driver1 = Driver(
+            client_id=c.id,
+            first_name="First",
+            last_name="Driver",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        driver2 = Driver(
+            client_id=c.id,
+            first_name="Second",
+            last_name="Driver",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver1.save(db)
+        await driver2.save(db)
+
+        # Create a document already linked to driver1
+        doc = await _make_linked_doc(db, c.id, driver1.id)
+
+        # Re-link to driver2
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"entity_type": "driver", "entity_id": driver2.id},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["entity_id"] == driver2.id
+        assert data["entity_type"] == "driver"
+        assert data["status"] == "pending_review"
+
+    @pytest.mark.asyncio
+    async def test_link_document_permission_denied(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Manager without documents.upload permission is denied."""
+        c = await _make_client_with_membership(db, test_user, usdot="3000008")
+        doc = await _make_unlinked_doc(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"entity_type": "driver", "entity_id": 1},
+        )
+
+        assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# GET / (generic list) — verify it now requires documents.view
+# ---------------------------------------------------------------------------
+
+
+class TestListDocumentsPermission:
+    """Test that GET /api/v1/clients/{client_id}/documents/ requires DOCUMENTS_VIEW."""
+
+    @pytest.mark.asyncio
+    async def test_list_documents_permission_denied(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Manager without documents.view permission is denied on generic list."""
+        c = await _make_client_with_membership(db, test_user, usdot="4000001")
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_list_documents_admin_allowed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin bypasses permissions and can list documents."""
+        c = await _make_client_with_membership(db, admin_user, usdot="4000002")
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
