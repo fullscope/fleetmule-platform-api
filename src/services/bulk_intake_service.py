@@ -341,11 +341,14 @@ def _upload_to_s3(
     content_type: str,
     client_id: int,
     entity_type: str,
-    entity_id: int,
+    entity_id: int | None,
     document_type: str,
     filename: str,
 ) -> str:
-    s3_key = f"clients/{client_id}/{entity_type}/{entity_id}/{document_type}/{filename}"
+    id_segment = str(entity_id) if entity_id is not None else "unlinked"
+    s3_key = (
+        f"clients/{client_id}/{entity_type}/{id_segment}/{document_type}/{filename}"
+    )
     s3_service = get_s3_service()
     s3_service.upload_file(raw_content, s3_key, content_type)
     return s3_key
@@ -355,7 +358,7 @@ async def _create_document_record(
     db: AsyncSession,
     client_id: int,
     entity_type: EntityType,
-    entity_id: int,
+    entity_id: int | None,
     document_type: str,
     status: DocumentStatus,
     extracted_data: dict[str, Any],
@@ -808,7 +811,7 @@ async def _handle_medical_card(
             f"{matched_driver.last_name} (ID: {matched_driver.id})"
         )
     else:
-        entity_id = 0  # Placeholder — needs manual linking
+        entity_id = None  # Unlinked — needs manual linking
         action = IntakeAction.pending_review
         warnings.append("Could not match to existing driver — requires manual linking")
 
@@ -827,7 +830,7 @@ async def _handle_medical_card(
         EntityType.driver,
         entity_id,
         "Medical Card",
-        DocumentStatus.pending_review,
+        DocumentStatus.unlinked if entity_id is None else DocumentStatus.pending_review,
         extracted,
         med_data.expiration_date,
         filename,
@@ -875,7 +878,7 @@ async def _handle_insurance_cert(
         content_type,
         client_id,
         "carrier",
-        0,
+        None,
         "Insurance Certificate",
         filename,
     )
@@ -883,9 +886,9 @@ async def _handle_insurance_cert(
         db,
         client_id,
         EntityType.carrier,
-        0,
+        None,
         "Insurance Certificate",
-        DocumentStatus.pending_review,
+        DocumentStatus.unlinked,
         extracted,
         ins_data.expiration_date,
         filename,
@@ -933,7 +936,7 @@ async def _handle_w9(
         content_type,
         client_id,
         "carrier",
-        0,
+        None,
         "W-9",
         filename,
     )
@@ -941,9 +944,9 @@ async def _handle_w9(
         db,
         client_id,
         EntityType.carrier,
-        0,
+        None,
         "W-9",
-        DocumentStatus.pending_review,
+        DocumentStatus.unlinked,
         extracted,
         None,
         filename,
@@ -989,7 +992,7 @@ async def _handle_unknown(
         content_type,
         client_id,
         "driver",
-        0,
+        None,
         "Unknown",
         filename,
     )
@@ -997,9 +1000,9 @@ async def _handle_unknown(
         db,
         client_id,
         EntityType.driver,
-        0,
+        None,
         detected_type or "Unknown",
-        DocumentStatus.pending_review,
+        DocumentStatus.unlinked,
         {},
         None,
         filename,
