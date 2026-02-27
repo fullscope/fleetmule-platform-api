@@ -21,7 +21,12 @@ audio_agent = Agent(
 
 class DocumentValidation(BaseModel):
     document_type: str = Field(
-        description="Type of the document: 'CDL', 'Passport', 'Driver License', 'State ID', 'SSN Card', 'Unknown'"
+        description=(
+            "Type of the document: 'CDL', 'Passport', 'Driver License', "
+            "'State ID', 'SSN Card', 'Vehicle Registration', 'Vehicle Title', "
+            "'Medical Card', 'Insurance Certificate', 'W-9', 'Agreement', "
+            "'Unknown'"
+        )
     )
     confidence_score: float = Field(
         description="Confidence score between 0.0 and 1.0 (0-100%)"
@@ -76,6 +81,102 @@ class ExtractedIDData(BaseModel):
     confidence_score: float
 
 
+class ExtractedVehicleRegistrationData(BaseModel):
+    vin: str | None = Field(description="Vehicle Identification Number (17 chars)")
+    make: str | None = Field(description="Vehicle make (e.g., Freightliner, Kenworth)")
+    model: str | None = Field(description="Vehicle model")
+    year: int | None = Field(description="Model year")
+    license_plate: str | None = Field(description="License plate number")
+    license_plate_state: str | None = Field(
+        description="State of plate registration (2-letter code)"
+    )
+    color: str | None = Field(description="Vehicle color")
+    vehicle_type: str | None = Field(
+        description="Vehicle type: tractor, trailer, truck, bus, etc."
+    )
+    registered_owner: str | None = Field(description="Name of registered owner")
+    registered_address: str | None = Field(description="Registration address")
+    registration_expiry: date | None = Field(
+        description="Registration expiration date in YYYY-MM-DD"
+    )
+    gross_vehicle_weight: str | None = Field(
+        description="GVW/GVWR if shown on document"
+    )
+    confidence_score: float = Field(
+        description="Overall confidence score for extraction"
+    )
+
+
+class ExtractedVehicleTitleData(BaseModel):
+    vin: str | None = Field(description="Vehicle Identification Number (17 chars)")
+    make: str | None = Field(description="Vehicle make")
+    model: str | None = Field(description="Vehicle model")
+    year: int | None = Field(description="Model year")
+    title_number: str | None = Field(description="Title document number")
+    owner_name: str | None = Field(description="Name of title holder")
+    state: str | None = Field(description="State that issued the title")
+    issue_date: date | None = Field(description="Title issue date in YYYY-MM-DD")
+    odometer_reading: int | None = Field(description="Odometer reading if shown")
+    confidence_score: float = Field(
+        description="Overall confidence score for extraction"
+    )
+
+
+class ExtractedMedicalCardData(BaseModel):
+    driver_name: str | None = Field(description="Driver full name")
+    date_of_birth: date | None = Field(description="Date of birth in YYYY-MM-DD")
+    examiner_name: str | None = Field(description="Medical examiner name")
+    exam_date: date | None = Field(description="Date of examination in YYYY-MM-DD")
+    expiration_date: date | None = Field(
+        description="Card expiration date in YYYY-MM-DD"
+    )
+    determination: str | None = Field(
+        description="Medical determination (qualified, temporarily qualified, etc.)"
+    )
+    restrictions: list[str] = Field(
+        default_factory=list, description="Medical restrictions if any"
+    )
+    confidence_score: float = Field(
+        description="Overall confidence score for extraction"
+    )
+
+
+class ExtractedInsuranceCertData(BaseModel):
+    insured_name: str | None = Field(description="Named insured party")
+    policy_number: str | None = Field(description="Insurance policy number")
+    insurer_name: str | None = Field(description="Insurance company name")
+    effective_date: date | None = Field(
+        description="Policy effective date in YYYY-MM-DD"
+    )
+    expiration_date: date | None = Field(
+        description="Policy expiration date in YYYY-MM-DD"
+    )
+    coverage_types: list[str] = Field(
+        default_factory=list,
+        description="Types of coverage (e.g., general liability, auto, cargo)",
+    )
+    vehicles_covered: list[str] = Field(
+        default_factory=list,
+        description="VINs or descriptions of covered vehicles",
+    )
+    confidence_score: float = Field(
+        description="Overall confidence score for extraction"
+    )
+
+
+class ExtractedW9Data(BaseModel):
+    name: str | None = Field(description="Name as shown on tax return")
+    business_name: str | None = Field(description="Business name or DBA")
+    tax_classification: str | None = Field(
+        description="Federal tax classification (individual, LLC, corporation, etc.)"
+    )
+    address: str | None = Field(description="Address on the form")
+    tin_last_four: str | None = Field(description="Last 4 digits of TIN/SSN/EIN only")
+    confidence_score: float = Field(
+        description="Overall confidence score for extraction"
+    )
+
+
 # --- Image Preprocessing ---
 
 
@@ -118,16 +219,22 @@ vision_agent = Agent("google-gla:gemini-2.5-flash")
 async def detect_document_type(image_bytes: bytes) -> DocumentValidation:
     """Detects the document type and quality."""
     prompt = """
-    Analyze this document and determine what type of identification document it is.
-    
+    Analyze this document and determine what type it is.
+
     Possible types:
     - Commercial Driver's License (CDL)
     - Passport (photo page)
     - State Driver's License
     - State ID Card
     - Social Security Card
+    - Vehicle Registration
+    - Vehicle Title
+    - Medical Card (DOT Medical Examiner's Certificate)
+    - Insurance Certificate (Certificate of Liability Insurance / COI)
+    - W-9 (Request for Taxpayer Identification Number)
+    - Agreement (contract, lease agreement, employment agreement)
     - Other/Unknown
-    
+
     Respond with:
     1. Document type
     2. Confidence level (0-100%)
@@ -210,6 +317,157 @@ async def extract_id_data(image_bytes: bytes) -> ExtractedIDData:
     return result.output
 
 
+async def extract_vehicle_registration_data(
+    image_bytes: bytes,
+) -> ExtractedVehicleRegistrationData:
+    """Extracts fields from a Vehicle Registration document."""
+    prompt = """
+    Extract all information from this Vehicle Registration document.
+
+    Required fields:
+    - VIN (Vehicle Identification Number, 17 characters)
+    - Make (manufacturer name)
+    - Model
+    - Year
+    - License plate number
+    - License plate state (2-letter code)
+    - Registered owner name
+    - Registration expiration date
+
+    Optional fields:
+    - Color
+    - Vehicle type (tractor, trailer, truck, bus, etc.)
+    - Registered address
+    - Gross Vehicle Weight (GVW/GVWR)
+
+    Return as structured JSON. If any field is unclear or unreadable, mark it as null.
+    Include an overall confidence score (0.0 to 1.0).
+    """
+    media_type = "application/pdf" if image_bytes.startswith(b"%PDF") else "image/jpeg"
+    result = await vision_agent.run(
+        [prompt, BinaryContent(data=image_bytes, media_type=media_type)],
+        output_type=ExtractedVehicleRegistrationData,
+    )
+    return result.output
+
+
+async def extract_vehicle_title_data(
+    image_bytes: bytes,
+) -> ExtractedVehicleTitleData:
+    """Extracts fields from a Vehicle Title document."""
+    prompt = """
+    Extract all information from this Vehicle Title document.
+
+    Required fields:
+    - VIN (Vehicle Identification Number, 17 characters)
+    - Make (manufacturer name)
+    - Model
+    - Year
+    - Title number
+    - Owner name
+    - Issuing state
+
+    Optional fields:
+    - Issue date
+    - Odometer reading
+
+    Return as structured JSON. If any field is unclear or unreadable, mark it as null.
+    Include an overall confidence score (0.0 to 1.0).
+    """
+    media_type = "application/pdf" if image_bytes.startswith(b"%PDF") else "image/jpeg"
+    result = await vision_agent.run(
+        [prompt, BinaryContent(data=image_bytes, media_type=media_type)],
+        output_type=ExtractedVehicleTitleData,
+    )
+    return result.output
+
+
+async def extract_medical_card_data(
+    image_bytes: bytes,
+) -> ExtractedMedicalCardData:
+    """Extracts fields from a DOT Medical Examiner's Certificate."""
+    prompt = """
+    Extract all information from this DOT Medical Examiner's Certificate
+    (Medical Card).
+
+    Required fields:
+    - Driver full name
+    - Date of birth
+    - Medical examiner name
+    - Examination date
+    - Expiration date
+    - Medical determination (qualified, temporarily qualified, etc.)
+
+    Optional fields:
+    - Restrictions or limitations
+
+    Return as structured JSON. If any field is unclear or unreadable, mark it as null.
+    Include an overall confidence score (0.0 to 1.0).
+    """
+    media_type = "application/pdf" if image_bytes.startswith(b"%PDF") else "image/jpeg"
+    result = await vision_agent.run(
+        [prompt, BinaryContent(data=image_bytes, media_type=media_type)],
+        output_type=ExtractedMedicalCardData,
+    )
+    return result.output
+
+
+async def extract_insurance_cert_data(
+    image_bytes: bytes,
+) -> ExtractedInsuranceCertData:
+    """Extracts fields from a Certificate of Insurance / COI."""
+    prompt = """
+    Extract all information from this Certificate of Insurance
+    (Certificate of Liability Insurance / COI).
+
+    Required fields:
+    - Named insured
+    - Policy number
+    - Insurance company name
+    - Policy effective date
+    - Policy expiration date
+
+    Optional fields:
+    - Types of coverage (general liability, auto liability, cargo, etc.)
+    - VINs or descriptions of covered vehicles
+
+    Return as structured JSON. If any field is unclear or unreadable, mark it as null.
+    Include an overall confidence score (0.0 to 1.0).
+    """
+    media_type = "application/pdf" if image_bytes.startswith(b"%PDF") else "image/jpeg"
+    result = await vision_agent.run(
+        [prompt, BinaryContent(data=image_bytes, media_type=media_type)],
+        output_type=ExtractedInsuranceCertData,
+    )
+    return result.output
+
+
+async def extract_w9_data(image_bytes: bytes) -> ExtractedW9Data:
+    """Extracts fields from a W-9 tax form."""
+    prompt = """
+    Extract information from this W-9 (Request for Taxpayer Identification
+    Number and Certification) form.
+
+    Required fields:
+    - Name (as shown on tax return)
+    - Business name / DBA (if different)
+    - Federal tax classification
+    - Address
+
+    IMPORTANT: For the TIN/SSN/EIN, extract ONLY the last 4 digits for
+    security purposes. Never return the full number.
+
+    Return as structured JSON. If any field is unclear or unreadable, mark it as null.
+    Include an overall confidence score (0.0 to 1.0).
+    """
+    media_type = "application/pdf" if image_bytes.startswith(b"%PDF") else "image/jpeg"
+    result = await vision_agent.run(
+        [prompt, BinaryContent(data=image_bytes, media_type=media_type)],
+        output_type=ExtractedW9Data,
+    )
+    return result.output
+
+
 async def process_document(image_bytes: bytes) -> dict[str, Any] | BaseModel:
     """
     Main entry point.
@@ -241,14 +499,32 @@ async def process_document(image_bytes: bytes) -> dict[str, Any] | BaseModel:
             or "STATE ID" in doc_type
             or "LICENSE" in doc_type
         ):
-            # Fallback for non-commercial license
-            data = await extract_id_data(processed_img)
-            # Map generic ID data to CDL structure if needed or keep separate
-            return data
+            return await extract_id_data(processed_img)
+
+        elif "VEHICLE REGISTRATION" in doc_type or "REGISTRATION" in doc_type:
+            return await extract_vehicle_registration_data(processed_img)
+
+        elif "VEHICLE TITLE" in doc_type or "TITLE" in doc_type:
+            return await extract_vehicle_title_data(processed_img)
+
+        elif "MEDICAL" in doc_type:
+            return await extract_medical_card_data(processed_img)
+
+        elif "INSURANCE" in doc_type:
+            return await extract_insurance_cert_data(processed_img)
+
+        elif "W-9" in doc_type or "W9" in doc_type or "TAX" in doc_type:
+            return await extract_w9_data(processed_img)
+
+        elif "AGREEMENT" in doc_type or "CONTRACT" in doc_type:
+            return {
+                "document_type": doc_type_result.document_type,
+                "details": doc_type_result.model_dump(),
+            }
 
         else:
             return {
-                "error": f"Unsupported document type: {doc_type_result.document_type}",
+                "document_type": "unknown",
                 "details": doc_type_result.model_dump(),
             }
 
