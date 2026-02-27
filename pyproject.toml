@@ -1,6 +1,6 @@
 [project]
 name = "fleetmule-api"
-version = "2.2.7b1"
+version = "2.2.9b1"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.10"
