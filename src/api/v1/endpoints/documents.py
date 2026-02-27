@@ -1,8 +1,8 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from sqlmodel import select
 from sqlalchemy.orm import selectinload
+from sqlmodel import select
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -13,6 +13,7 @@ from src.api.deps import (
 )
 from src.db.models.document import EntityDocument, EntityDocumentFile
 from src.db.models.rbac import PERMISSIONS
+from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
     EntityDocumentCreate,
@@ -102,7 +103,9 @@ async def create_document(
 
     await notify_document_uploaded(
         client_id=client.id,
-        entity_type=document_in.entity_type.value if hasattr(document_in.entity_type, "value") else str(document_in.entity_type),
+        entity_type=document_in.entity_type.value
+        if hasattr(document_in.entity_type, "value")
+        else str(document_in.entity_type),
         entity_id=document_in.entity_id,
         entity_name=f"{document_in.entity_type} #{document_in.entity_id}",
         doc_name=document_in.document_type or "Document",
@@ -282,3 +285,65 @@ async def delete_document(
 ) -> None:
     """Hard delete the document record and its associated EntityDocumentFile rows."""
     await document.delete(db)
+
+
+@router.post(
+    "/bulk-intake",
+    response_model=BulkIntakeResponse,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_BULK_INTAKE))],
+)
+async def bulk_document_intake(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    files: list[UploadFile] = File(..., description="Up to 20 document files"),
+) -> Any:
+    """Bulk document intake with AI auto-creation.
+
+    Accepts up to 20 files. For each file, the system:
+    1. Detects the document type using AI vision
+    2. Extracts relevant data
+    3. Creates or links to the corresponding entity (Driver, Vehicle)
+    4. Uploads the file to S3 and creates document records
+
+    Supports: CDL, Driver License, Vehicle Registration, Vehicle Title,
+    Insurance Certificate, Medical Card, W-9, Agreements, and general documents.
+    """
+    if len(files) > 20:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Maximum 20 files per batch",
+        )
+
+    if not files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one file is required",
+        )
+
+    MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
+    file_data: list[tuple[str, bytes, str]] = []
+    for f in files:
+        content = await f.read()
+        if len(content) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"File '{f.filename}' exceeds 10MB limit",
+            )
+        file_data.append(
+            (
+                f.filename or "untitled",
+                content,
+                f.content_type or "application/octet-stream",
+            )
+        )
+
+    from src.services.bulk_intake_service import process_bulk_intake
+
+    return await process_bulk_intake(
+        client_id=client.id,
+        files=file_data,
+        user_id=current_user.id,
+        db=db,
+    )

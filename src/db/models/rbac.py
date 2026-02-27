@@ -56,6 +56,7 @@ class PERMISSIONS:
     DOCUMENTS_VIEW = "documents.view"
     DOCUMENTS_UPLOAD = "documents.upload"
     DOCUMENTS_DELETE = "documents.delete"
+    DOCUMENTS_BULK_INTAKE = "documents.bulk_intake"
 
     # Asset permissions
     ASSETS_VIEW = "assets.view"

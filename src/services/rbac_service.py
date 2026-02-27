@@ -125,6 +125,12 @@ PERMISSION_DEFINITIONS: list[dict] = [
         "description": "Delete documents",
         "category": PERMISSION_CATEGORIES["DOCUMENTS"],
     },
+    {
+        "key": PERMISSIONS.DOCUMENTS_BULK_INTAKE,
+        "name": "Bulk Document Intake",
+        "description": "Upload multiple documents with AI auto-creation of drivers and vehicles",
+        "category": PERMISSION_CATEGORIES["DOCUMENTS"],
+    },
     # Asset permissions
     {
         "key": PERMISSIONS.ASSETS_VIEW,
@@ -280,6 +286,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.HIRING_APPROVE,
             PERMISSIONS.DOCUMENTS_VIEW,
             PERMISSIONS.DOCUMENTS_UPLOAD,
+            PERMISSIONS.DOCUMENTS_BULK_INTAKE,
             PERMISSIONS.ASSETS_VIEW,
             PERMISSIONS.ASSETS_CREATE,
             PERMISSIONS.ASSETS_EDIT,
@@ -326,6 +333,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.HIRING_APPROVE,
             PERMISSIONS.DOCUMENTS_VIEW,
             PERMISSIONS.DOCUMENTS_UPLOAD,
+            PERMISSIONS.DOCUMENTS_BULK_INTAKE,
             PERMISSIONS.TASKS_VIEW,
             PERMISSIONS.TASKS_CREATE,
             PERMISSIONS.TASKS_EDIT,
@@ -362,6 +370,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.DOCUMENTS_VIEW,
             PERMISSIONS.DOCUMENTS_UPLOAD,
             PERMISSIONS.DOCUMENTS_DELETE,
+            PERMISSIONS.DOCUMENTS_BULK_INTAKE,
             PERMISSIONS.ASSETS_VIEW,
             PERMISSIONS.COMPLIANCE_VIEW,
             PERMISSIONS.COMPLIANCE_MANAGE,
