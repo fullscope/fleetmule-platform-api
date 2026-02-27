@@ -70,6 +70,11 @@ class PresignedUrlResponse(SQLModel):
     key: str
 
 
+class DocumentLinkRequest(SQLModel):
+    entity_type: EntityType
+    entity_id: int
+
+
 class EntityDocumentRead(SQLModel):
     id: int
     client_id: int

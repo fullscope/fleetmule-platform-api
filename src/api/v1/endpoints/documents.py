@@ -11,11 +11,19 @@ from src.api.deps import (
     DocumentDep,
     require_permission,
 )
-from src.db.models.document import EntityDocument, EntityDocumentFile
+from src.db.models.client import Client
+from src.db.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
+from src.db.models.driver import Driver, Vehicle
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
+    DocumentLinkRequest,
     EntityDocumentCreate,
     EntityDocumentFileCreate,
     EntityDocumentFileRead,
@@ -29,7 +37,11 @@ from src.services.s3_service import get_s3_service
 router = APIRouter()
 
 
-@router.get("/", response_model=list[EntityDocumentRead])
+@router.get(
+    "/",
+    response_model=list[EntityDocumentRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+)
 async def list_documents(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -49,6 +61,30 @@ async def list_documents(
     if entity_id:
         stmt = stmt.where(EntityDocument.entity_id == entity_id)
 
+    result = await db.execute(stmt)
+    return result.scalars().all()
+
+
+@router.get(
+    "/unlinked",
+    response_model=list[EntityDocumentRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+)
+async def list_unlinked_documents(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """List all documents with no linked entity (entity_id IS NULL) for this client."""
+    stmt = (
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_id.is_(None),  # type: ignore[union-attr]
+        )
+        .options(selectinload(EntityDocument.files))
+        .order_by(EntityDocument.created_at.desc())  # type: ignore[union-attr]
+    )
     result = await db.execute(stmt)
     return result.scalars().all()
 
@@ -214,7 +250,11 @@ async def upload_document(
     return result.scalar_one()
 
 
-@router.get("/{document_id}", response_model=EntityDocumentRead)
+@router.get(
+    "/{document_id}",
+    response_model=EntityDocumentRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+)
 async def get_document(
     document: DocumentDep,
 ) -> Any:
@@ -248,6 +288,7 @@ async def create_document_file(
 @router.get(
     "/{document_id}/files/{file_id}/download",
     response_model=DownloadUrlResponse,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
 )
 async def download_document_file(
     db: AsyncSessionDep,
@@ -311,6 +352,80 @@ async def delete_document(
 ) -> None:
     """Hard delete the document record and its associated EntityDocumentFile rows."""
     await document.delete(db)
+
+
+@router.patch(
+    "/{document_id}/link",
+    response_model=EntityDocumentRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def link_document(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    document_id: int,
+    body: DocumentLinkRequest,
+) -> Any:
+    """Link an unlinked document to a specific entity (driver, vehicle, candidate, carrier)."""
+    # Fetch document and verify it belongs to this client
+    document = await EntityDocument.find(db, document_id)
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
+        )
+    if document.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Document does not belong to this client",
+        )
+
+    # Verify target entity exists and belongs to the same client
+    entity_model_map: dict[EntityType, type] = {
+        EntityType.driver: Driver,
+        EntityType.vehicle: Vehicle,
+        EntityType.candidate: Driver,  # candidates stored in drivers table
+        EntityType.carrier: Client,
+    }
+    model_cls = entity_model_map.get(body.entity_type)
+    if model_cls is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported entity_type: {body.entity_type}",
+        )
+
+    entity = await model_cls.find(db, body.entity_id)
+    if entity is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{body.entity_type.value} with id {body.entity_id} not found",
+        )
+    # For carrier, the entity IS the client; for others, check client_id
+    if body.entity_type == EntityType.carrier:
+        if entity.id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Carrier with id {body.entity_id} not found for this client",
+            )
+    else:
+        if getattr(entity, "client_id", None) != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
+            )
+
+    # Update the document
+    document.entity_type = body.entity_type
+    document.entity_id = body.entity_id
+    document.status = DocumentStatus.pending_review
+    await document.save(db)
+
+    # Reload with files relationship
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
 
 
 @router.post(
