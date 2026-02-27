@@ -1,19 +1,12 @@
-# FleetMule API
+# CLAUDE.md
 
-FastAPI-based fleet management platform API. Async-first, PostgreSQL/SQLite, SQLModel ORM with Active Record pattern, JWT + Google OAuth auth, granular RBAC permission system.
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What is FleetMule?
+
+AI-powered safety and compliance platform for trucking/transportation. Manages driver hiring pipelines, DOT compliance monitoring, fleet maintenance, document management, and multi-tenant carrier operations. FastAPI async backend with PostgreSQL/SQLite, SQLModel ORM (Active Record pattern), JWT + Google OAuth auth, and granular RBAC.
 
 Key integrations: Checkr (background checks), FMCSA (compliance), Twilio (SMS), Resend (email), AWS S3 (documents), Pydantic-AI/Gemini (AI agents).
-
-## Tech Stack
-
-- **Runtime**: Python 3.10+, FastAPI, Uvicorn
-- **ORM**: SQLModel (Pydantic + SQLAlchemy), async via AsyncSession
-- **Database**: PostgreSQL (asyncpg) or SQLite (aiosqlite)
-- **Migrations**: Alembic
-- **Auth**: PyJWT (HS256), Authlib (Google OAuth), pwdlib/Argon2
-- **Testing**: pytest, pytest-asyncio (auto mode), pytest-cov
-- **Linting**: Ruff (line-length=88, target py312)
-- **Logging**: structlog (JSON in prod, colored console in dev)
 
 ## Commands
 
@@ -22,11 +15,41 @@ uv sync                                          # Install dependencies
 uvicorn src.main:app --reload                    # Dev server (auto-reload)
 pytest tests/                                     # All tests
 pytest tests/unit/ tests/integration/ tests/e2e/ # By layer
+pytest tests/integration/test_clients.py::TestClientsListEndpoint  # Single class
 pytest -v --cov=src tests/                       # Verbose + coverage
 ruff check src/ && ruff format src/              # Lint + format
 alembic revision --autogenerate -m "description" # New migration
 alembic upgrade head                             # Apply migrations
 ```
+
+## Architecture
+
+### Multi-Tenant Design
+
+All resources are scoped to a `client_id` (carrier/fleet company). `ClientDep` dependency enforces tenant isolation automatically — admins bypass, non-admins must have a `UserClientMembership`. Nested routes follow `/api/v1/clients/{client_id}/...` pattern.
+
+Resource-specific dependencies (`DriverDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s.
+
+### Request Flow
+
+1. Middleware: RequestID → AccessLog → CORS → Session → ProxyHeaders
+2. Dependency injection: `AsyncSessionDep` (DB session), `CurrentUser` (JWT → active user), `ClientDep` (tenant validation)
+3. Permission check: `require_permission(PERMISSIONS.X)` on route `dependencies=[]`
+4. Admin bypass: `ADMIN_ROLES = {"super_admin", "admin"}` skip all permission checks
+
+### App Lifespan (src/main.py)
+
+Startup sequence: `init_db()` (verify connectivity only) → `seed_rbac(db)` (idempotent permissions/roles) → conditional dev data seeding (`DEBUG_SEED_DEV_DUMMY_DATA=true`) → background compliance scan task.
+
+### Settings (src/settings/)
+
+`Settings` inherits from `SecuritySettings`, `InfraSettings`, `ThirdPartySettings`, `AgentSettings`. Loaded from `.env` with prefix `APP_` and nested delimiter `__`. Singleton via `@lru_cache` on `get_settings()`.
+
+### Route Hierarchy (src/api/v1/api.py)
+
+Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/vehicles/vin-decode`
+Client-nested: `/clients/{client_id}/drivers`, `/candidates`, `/documents`, `/esign`, `/vehicles`, `/tasks`, `/compliance`, `/work-orders`
+Deep-nested: `/clients/{client_id}/vehicles/{vehicle_id}/pm-schedules`
 
 ## Code Conventions
 
@@ -36,10 +59,11 @@ alembic upgrade head                             # Apply migrations
 - Enums: use `CIEnum` from `src/db/models/enums.py` (case-insensitive). Never redefine it.
 - PK: `id: int | None = Field(default=None, primary_key=True)`
 - Timestamps: always `datetime.now(UTC)`, never `datetime.utcnow()`
+- New models must be exported in `src/db/models/__init__.py` for Alembic autogenerate to detect them
 
 ### Foreign Keys
 - Always use `sa_column=Column(sa.Integer, sa.ForeignKey("table.id", ondelete="CASCADE"), nullable=False, index=True)` pattern
-- Do NOT use the string shorthand `foreign_key="table.id"` - it lacks ondelete/index control
+- Do NOT use the string shorthand `foreign_key="table.id"` — it lacks ondelete/index control
 - FK columns pointing to `users.id` must be `int` with `sa.Integer` (not `str`/`sa.String`)
 - Always include `index=True` on FK columns
 
@@ -47,24 +71,34 @@ alembic upgrade head                             # Apply migrations
 - Table names: plural lowercase (`users`, `clients`, `drivers`)
 - Schema changes: Alembic migrations only, never `create_all()` in app code
 - All DB operations must be async
+- Session uses `expire_on_commit=False` — objects remain usable after commit
 
 ### Endpoints
 - Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep`, `AsyncSessionDep`
-- `CurrentUser` checks `is_active` - use it for all authenticated endpoints
-- `CurrentAnyUser` skips active check - avoid unless specifically needed
-- Admin bypass: `ADMIN_ROLES = {"super_admin", "admin"}` in `src/core/security.py`
+- `CurrentUser` checks `is_active` — use it for all authenticated endpoints
+- `CurrentAnyUser` skips active check — avoid unless specifically needed
 - Permission checks: `dependencies=[Depends(require_permission(PERMISSIONS.X))]`
+- Partial updates: `model_dump(exclude_unset=True)` then `setattr` loop
 - Nested routes: `/api/v1/clients/{client_id}/drivers/{driver_id}`
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
+- Update schemas use `ConfigDict(extra="ignore")` to silently drop unknown fields
 - Keep separate from SQLModel table models
 
 ### RBAC
 - Permission keys: `"domain.action"` (e.g., `"clients.view"`, `"drivers.create"`)
-- Defined in `src/db/models/rbac.py::PERMISSIONS` class
-- Seeded on startup via `seed_rbac(db)` - idempotent
+- `PERMISSIONS` class in `src/db/models/rbac.py` — static string constants
+- To add a new permission: add constant to `PERMISSIONS`, add entry to `PERMISSION_DEFINITIONS` list, add to appropriate role in `seed_rbac()`
 - Admin/super_admin bypass all permission checks
+
+### Logging
+- Use `structlog.get_logger()` throughout — JSON in prod, colored console in dev
+- User context auto-bound via `structlog.contextvars.bind_contextvars()` in auth dependencies
+
+### Linting (Ruff)
+- Line length: 88, target: py312
+- Ignored rules: E501 (line length), B008 (function call default — needed for `Depends()`), C901 (complexity)
 
 ## Testing Conventions
 
@@ -73,43 +107,18 @@ alembic upgrade head                             # Apply migrations
 - **Naming**: `test_<action>_<condition>_<expected_result>`
 - **Async**: all tests are async (asyncio_mode = "auto")
 - **Isolation**: function-scoped DB session with transaction rollback
-
-## Project Structure
-
-```
-src/
-  api/v1/endpoints/   # 16 endpoint modules (auth, clients, drivers, vehicles, ...)
-  api/deps.py         # Typed dependencies (CurrentUser, ClientDep, AsyncSessionDep, ...)
-  api/v1/api.py       # Router registry
-  core/security.py    # JWT, password hashing, ADMIN_ROLES
-  db/models/          # SQLModel table models (14 files)
-  db/models/base.py   # CRUDMixin, TimestampMixin
-  db/models/enums.py  # CIEnum base class
-  db/session.py       # AsyncSessionPool, engine creation
-  db/encryption.py    # Field-level encryption (SSN)
-  schemas/            # Pydantic request/response schemas (17 files)
-  services/           # Business logic (13 modules)
-  services/agents/    # Pydantic-AI agents (Gemini)
-  settings/           # Settings, SecuritySettings, InfraSettings
-  main.py             # FastAPI app, middleware, lifespan
-tests/
-  conftest.py         # All shared fixtures
-  unit/               # Model, service, utility tests
-  integration/        # API endpoint tests
-  e2e/                # Complete workflow tests
-alembic/              # Database migrations
-```
+- **DB**: in-memory SQLite for tests (configured in test_settings fixture)
 
 ## Git Conventions
 
 Commit format: `emoji type(scope): description`
 
-- `✨ feat(scope):` - new feature
-- `🐛 fix(scope):` - bug fix
-- `💡 refactor(scope):` - refactoring
-- `🧪 test(scope):` - tests
-- `📝 docs(scope):` - documentation
+- `✨ feat(scope):` — new feature
+- `🐛 fix(scope):` — bug fix
+- `💡 refactor(scope):` — refactoring
+- `🧪 test(scope):` — tests
+- `📝 docs(scope):` — documentation
 
 ## Known Issues
 
-See `issues_today.md` for current codebase audit findings.
+See `issues_today.x.md` for current codebase audit findings (29 open issues across critical/high/medium/low).
