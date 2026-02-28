@@ -5,16 +5,12 @@ from typing import Any
 import structlog
 from PIL import Image
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent, BinaryContent
+from pydantic_ai import BinaryContent
+
+from src.services.agents.audio_agent import audio_agent
+from src.services.agents.vision_agent import vision_agent
 
 logger = structlog.get_logger()
-
-
-# --- Audio Agent ---
-audio_agent = Agent(
-    "google-gla:gemini-2.5-flash",
-    system_prompt="You are an expert audio transcriber. Your task is to transcribe voice messages exactly as spoken.",
-)
 
 # --- Models for Structured Output (Matching Spec) ---
 
@@ -209,11 +205,6 @@ def preprocess_image(image_bytes: bytes) -> bytes:
     except Exception as e:
         print(f"Image preprocessing warning: {e}")
         return image_bytes
-
-
-# --- Vision Agent ---
-
-vision_agent = Agent("google-gla:gemini-2.5-flash")
 
 
 async def detect_document_type(image_bytes: bytes) -> DocumentValidation:
