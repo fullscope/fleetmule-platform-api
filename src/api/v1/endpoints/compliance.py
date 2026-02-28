@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -76,8 +76,6 @@ async def resolve_alert(
     """Mark an alert as resolved."""
     alert = await Alert.find(db, alert_id)
     if alert is None or alert.client_id != client.id:
-        from fastapi import HTTPException
-
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found"
         )
@@ -103,8 +101,6 @@ async def dismiss_alert(
     """Dismiss an alert."""
     alert = await Alert.find(db, alert_id)
     if alert is None or alert.client_id != client.id:
-        from fastapi import HTTPException
-
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found"
         )
