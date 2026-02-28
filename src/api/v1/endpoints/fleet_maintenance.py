@@ -456,13 +456,16 @@ async def create_maintenance_record(
 async def _generate_work_order_number(db: AsyncSessionDep, client_id: int) -> str:
     """Generate a sequential work order number like WO-000123."""
     stmt = (
-        select(func.count())
-        .select_from(WorkOrder)
+        select(func.max(WorkOrder.work_order_number))
         .where(WorkOrder.client_id == client_id)
     )
     result = await db.execute(stmt)
-    count = result.scalar_one()
-    return f"WO-{count + 1:06d}"
+    last = result.scalar_one_or_none()
+    if last:
+        seq = int(last.split("-")[1]) + 1
+    else:
+        seq = 1
+    return f"WO-{seq:06d}"
 
 
 def _enrich_work_order(wo: WorkOrder, vehicle_unit: str | None = None) -> WorkOrderRead:
