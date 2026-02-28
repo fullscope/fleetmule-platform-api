@@ -3,6 +3,7 @@ Integration tests for e-signing workflows
 """
 
 import json
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -216,10 +217,19 @@ class TestEsignAgreementDownload:
         )
         await artifact.save(db)
 
-        response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/download",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
+        with (
+            patch("src.services.s3_service.get_s3_service") as mock_get_s3,
+        ):
+            mock_s3 = mock_get_s3.return_value
+            mock_s3.object_exists.return_value = True
+            mock_s3.get_presigned_download_url.return_value = (
+                "https://s3.example.com/test.pdf?signed=1"
+            )
+
+            response = await client.get(
+                f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/download",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
 
         assert response.status_code == 200
         assert "url" in response.json()

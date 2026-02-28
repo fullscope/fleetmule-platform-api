@@ -26,6 +26,7 @@ def test_settings():
     os.environ["APP_ENV"] = "test"
     os.environ["APP_DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
     os.environ["APP_DEBUG"] = "false"
+    os.environ["APP_DEBUG_MOCK_EMAIL_SERVICE"] = "true"
     # Use a proper 32-byte test secret key to avoid JWT warnings
     os.environ["APP_SECRET_KEY"] = (
         "test-secret-key-32-bytes-minimum-length-1234567890abcdef"
@@ -46,19 +47,23 @@ def test_settings():
 def mock_get_settings(test_settings):
     """Patch get_settings() globally so all code uses test settings"""
     import src.core.security
+    import src.services.email_service.base
     import src.settings
 
     original_get_settings = src.settings.get_settings
+    original_email_settings = src.services.email_service.base.settings
 
-    # Patch both modules that import get_settings
+    # Patch all modules that capture get_settings() at import time
     src.settings.get_settings = lambda: test_settings
     src.core.security.settings = test_settings
+    src.services.email_service.base.settings = test_settings
 
     yield
 
-    # Restore original
+    # Restore originals
     src.settings.get_settings = original_get_settings
     src.core.security.settings = original_get_settings()
+    src.services.email_service.base.settings = original_email_settings
 
 
 @pytest_asyncio.fixture(scope="session")
