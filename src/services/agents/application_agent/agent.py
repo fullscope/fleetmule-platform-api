@@ -55,7 +55,7 @@ _keep_last_5_turns = partial(trim_message_history, max_turns=5)
 class ApplicationAgent:
     def __init__(self):
         self.agent = Agent(
-            "google-gla:gemini-2.5-flash",
+            "google-gla:gemini-3-flash",
             deps_type=ApplicationDeps,
             output_type=str,
             tools=[
