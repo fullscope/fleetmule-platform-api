@@ -161,6 +161,9 @@ class DriverBase(SQLModel):
 
     # Tests status
     drug_test_status: DrugTestStatus | None = None
+    drug_test_notes: dict | None = Field(
+        default=None, sa_column=Column("drug_test_notes", sa.JSON, nullable=True)
+    )
     orientation_status: OrientationStatus | None = None
     road_test_status: RoadTestStatus | None = None
     contract_status: ContractStatus | None = None

@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import func, select
 
@@ -14,6 +15,9 @@ from src.db.models.client import Alert, AlertCategory, AlertSeverity, AlertStatu
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.compliance import AlertGenerateResponse, AlertRead, AlertSummary
 from src.services.compliance_service import generate_client_alerts
+from src.services.fmcsa_service import fmcsa_service_instance
+
+logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 
@@ -140,3 +144,142 @@ async def alerts_summary(
         warning=counts.get(AlertSeverity.warning, 0),
         info=counts.get(AlertSeverity.info, 0),
     )
+
+
+# ---------- FMCSA Compliance Data ----------
+
+
+@router.get(
+    "/basics",
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+)
+async def get_basic_scores(
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get BASIC scores for this client from FMCSA SMS."""
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    try:
+        carrier = await fmcsa_service_instance.get_carrier_by_dot(
+            client.usdot_number
+        )
+        return {
+            "basics": carrier.basics or {},
+            "inspections_total": carrier.inspections_total,
+            "inspections_vehicle_oos_rate": carrier.inspections_vehicle_oos_rate,
+            "inspections_driver_oos_rate": carrier.inspections_driver_oos_rate,
+            "crashes_total": carrier.crashes_total,
+            "crashes_fatal": carrier.crashes_fatal,
+            "crashes_injury": carrier.crashes_injury,
+            "crashes_tow": carrier.crashes_tow,
+            "safety_rating": carrier.safety_rating,
+            "safety_rating_date": carrier.safety_rating_date,
+        }
+    except Exception as e:
+        logger.error("Failed to fetch BASIC scores", error=str(e))
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to fetch data from FMCSA",
+        )
+
+
+@router.get(
+    "/inspections",
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+)
+async def get_inspections(
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get inspection records for this client. Currently sourced from FMCSA."""
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    # FMCSA public API does not expose individual inspection records
+    return []
+
+
+@router.get(
+    "/crashes",
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+)
+async def get_crashes(
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get crash records for this client. Currently sourced from FMCSA."""
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    # FMCSA public API does not expose individual crash records
+    return []
+
+
+@router.get(
+    "/violations",
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+)
+async def get_violations(
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get violation records for this client. Currently sourced from FMCSA."""
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    # FMCSA public API does not expose individual violation records
+    return []
+
+
+@router.post(
+    "/sync",
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+)
+async def sync_compliance_data(
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Trigger a refresh of FMCSA compliance data for this client."""
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    try:
+        # Clear FMCSA cache for this DOT to force fresh fetch
+        fmcsa_service_instance.cache = type(fmcsa_service_instance.cache)(
+            ttl_seconds=fmcsa_service_instance.cache.ttl
+        )
+
+        carrier = await fmcsa_service_instance.get_carrier_by_dot(
+            client.usdot_number
+        )
+        return {
+            "status": "synced",
+            "dot_number": carrier.dot_number,
+            "legal_name": carrier.legal_name,
+            "basics": carrier.basics or {},
+            "inspections_total": carrier.inspections_total,
+            "crashes_total": carrier.crashes_total,
+        }
+    except Exception as e:
+        logger.error("Failed to sync FMCSA data", error=str(e))
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to sync data from FMCSA",
+        )

@@ -72,6 +72,7 @@ class DriverUpdate(SQLModel):
     application_status: Optional[ApplicationStatus] = None
     application_progress: Optional[int] = None
     drug_test_status: Optional[DrugTestStatus] = None
+    drug_test_notes: Optional[dict] = None
     orientation_status: Optional[OrientationStatus] = None
     road_test_status: Optional[RoadTestStatus] = None
     contract_status: Optional[ContractStatus] = None
@@ -116,6 +117,7 @@ class DriverRead(SQLModel):
     application_progress: int
     application_token: Optional[str] = None
     drug_test_status: Optional[DrugTestStatus] = None
+    drug_test_notes: Optional[dict] = None
     orientation_status: Optional[OrientationStatus] = None
     road_test_status: Optional[RoadTestStatus] = None
     contract_status: Optional[ContractStatus] = None
@@ -142,3 +144,20 @@ class DriverRead(SQLModel):
     # PSP
     psp_status: Optional[str] = None
     psp_requested_at: Optional[datetime] = None
+
+
+class CDLScanResult(SQLModel):
+    """Response schema for CDL scan/extraction endpoint."""
+
+    first_name: str | None = None
+    middle_name: str | None = None
+    last_name: str | None = None
+    date_of_birth: str | None = None
+    license_number: str | None = None
+    license_state: str | None = None
+    license_class: str | None = None
+    license_expiry: str | None = None
+    endorsements: list[str] = []
+    confidence_score: float = 0.0
+    document_type: str = "CDL"
+    quality_issues: list[str] = []

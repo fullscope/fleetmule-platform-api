@@ -37,6 +37,17 @@ class CdlReviewUpdate(SQLModel):
     notes: Optional[str] = None
 
 
+class DrugTestScheduleRequest(SQLModel):
+    scheduling_url: str
+    clinic_name: Optional[str] = None
+    scheduled_date: Optional[str] = None
+
+
+class DrugTestResultRequest(SQLModel):
+    result: Literal["passed", "failed", "cancelled"]
+    notes: Optional[str] = None
+
+
 class SendSmsRequest(SQLModel):
     sms_type: str
     custom_message: Optional[str] = None
@@ -49,6 +60,23 @@ class CandidateActivityRead(SQLModel):
     metadata_: Optional[dict[str, Any]] = None
     actor_id: Optional[str] = None
     created_at: datetime
+
+
+class VerificationResult(SQLModel):
+    """Unified response schema for MVR, Background Check, and Clearinghouse status."""
+
+    verification_type: str
+    status: Optional[str] = None
+    result: Optional[str] = None
+    requested_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    report_url: Optional[str] = None
+
+
+class ClearinghouseQueryRequest(SQLModel):
+    """Request payload for clearinghouse query with query type."""
+
+    query_type: Literal["full", "limited"] = "limited"
 
 
 class CandidateDetailRead(DriverRead):

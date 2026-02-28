@@ -2,7 +2,7 @@ import secrets
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import Response
 from sqlmodel import or_, select
 
@@ -25,12 +25,17 @@ from src.db.models.rbac import PERMISSIONS
 from src.schemas.candidate import (
     CandidateDetailRead,
     CdlReviewUpdate,
+    ClearinghouseQueryRequest,
+    DrugTestResultRequest,
+    DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
     SendSmsRequest,
     StageUpdate,
+    VerificationResult,
 )
 from src.schemas.driver import (
+    CDLScanResult,
     DriverCreate,
     DriverRead,
     DriverUpdate,
@@ -466,6 +471,16 @@ async def run_mvr(
     candidate.checkr_ordered_at = datetime.now(UTC)
     await candidate.save(db)
 
+    # Audit trail
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="mvr_check_initiated",
+        description=f"MVR check initiated via Checkr by {current_user.first_name} {current_user.last_name}",
+        metadata_={"report_id": result.get("report_id"), "status": "pending"},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
     # Fire-and-forget SMS
     sms_service = get_sms_service()
     if sms_service.is_configured() and candidate.phone:
@@ -520,6 +535,16 @@ async def run_background_check(
     candidate.checkr_ordered_at = datetime.now(UTC)
     await candidate.save(db)
 
+    # Audit trail
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="background_check_initiated",
+        description=f"Background check initiated via Checkr by {current_user.first_name} {current_user.last_name}",
+        metadata_={"report_id": result.get("report_id"), "status": "pending"},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
     # Fire-and-forget SMS
     sms_service = get_sms_service()
     if sms_service.is_configured() and candidate.phone:
@@ -548,9 +573,11 @@ async def query_clearinghouse(
     client: ClientDep,
     candidate: DriverDep,
     background_tasks: BackgroundTasks,
+    body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Query FMCSA Clearinghouse for driver status."""
     from src.services.clearinghouse_service import get_clearinghouse_service
+    from src.services.notification_service import notify_screening_complete
     from src.services.sms_service import get_sms_service
 
     if not candidate.license_number or not candidate.license_state:
@@ -558,6 +585,8 @@ async def query_clearinghouse(
             status_code=400,
             detail="Driver license number and state are required for Clearinghouse query",
         )
+
+    query_type = body.query_type if body else "limited"
 
     ch_service = get_clearinghouse_service()
     result = await ch_service.query_driver_status(
@@ -567,6 +596,27 @@ async def query_clearinghouse(
     candidate.clearinghouse_status = result["status"]
     candidate.clearinghouse_queried_at = datetime.now(UTC)
     await candidate.save(db)
+
+    # Audit trail
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="clearinghouse_queried",
+        description=f"FMCSA Clearinghouse {query_type} query by {current_user.first_name} {current_user.last_name} — result: {result['status']}",
+        metadata_={"query_type": query_type, "status": result["status"]},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    # In-app notification
+    passed = result["status"] == "not-prohibited"
+    await notify_screening_complete(
+        client_id=candidate.client_id,
+        candidate_id=candidate.id,
+        candidate_name=f"{candidate.first_name} {candidate.last_name}",
+        screening_type="Clearinghouse",
+        passed=passed,
+        db=db,
+    )
 
     # Fire-and-forget SMS based on result (skip SMS for "not-found")
     sms_service = get_sms_service()
@@ -592,6 +642,79 @@ async def query_clearinghouse(
     return candidate
 
 
+# ──────────────────────────────────────────────
+# Verification status GET endpoints
+# ──────────────────────────────────────────────
+
+
+@router.get(
+    "/{candidate_id}/mvr",
+    response_model=VerificationResult,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def get_mvr_status(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Any:
+    """Get current MVR verification status."""
+    report_url = None
+    if candidate.checkr_report_id:
+        report_url = f"https://dashboard.checkr.com/reports/{candidate.checkr_report_id}"
+
+    return VerificationResult(
+        verification_type="mvr",
+        status=candidate.checkr_mvr_status,
+        result=candidate.checkr_mvr_result,
+        requested_at=candidate.checkr_ordered_at,
+        report_url=report_url,
+    )
+
+
+@router.get(
+    "/{candidate_id}/background-check",
+    response_model=VerificationResult,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def get_background_check_status(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Any:
+    """Get current background check verification status."""
+    report_url = None
+    if candidate.checkr_report_id:
+        report_url = f"https://dashboard.checkr.com/reports/{candidate.checkr_report_id}"
+
+    return VerificationResult(
+        verification_type="background_check",
+        status=candidate.checkr_background_status,
+        result=candidate.checkr_background_result,
+        requested_at=candidate.checkr_ordered_at,
+        report_url=report_url,
+    )
+
+
+@router.get(
+    "/{candidate_id}/clearinghouse",
+    response_model=VerificationResult,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def get_clearinghouse_status(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Any:
+    """Get current FMCSA Clearinghouse query status."""
+    return VerificationResult(
+        verification_type="clearinghouse",
+        status=candidate.clearinghouse_status,
+        result=candidate.clearinghouse_status,
+        requested_at=candidate.clearinghouse_queried_at,
+        completed_at=candidate.clearinghouse_queried_at,
+    )
+
+
 @router.post(
     "/{candidate_id}/cdl-review",
     response_model=DriverRead,
@@ -607,6 +730,131 @@ async def cdl_review(
     candidate.cdl_review_status = body.status
     candidate.cdl_review_notes = body.notes
     await candidate.save(db)
+    return candidate
+
+
+# ──────────────────────────────────────────────
+# Drug Test Scheduling & Results
+# ──────────────────────────────────────────────
+
+
+@router.post(
+    "/{candidate_id}/drug-test/schedule",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def schedule_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: DrugTestScheduleRequest,
+    background_tasks: BackgroundTasks,
+) -> Any:
+    """Send scheduling link and update drug test status to scheduled."""
+    from src.services.sms_service import get_sms_service
+
+    # Store scheduling details in drug_test_notes JSON
+    candidate.drug_test_notes = {
+        "scheduling_url": body.scheduling_url,
+        "clinic_name": body.clinic_name,
+        "scheduled_date": body.scheduled_date,
+        "scheduled_by": f"{current_user.first_name} {current_user.last_name}",
+        "scheduled_at": datetime.now(UTC).isoformat(),
+    }
+    candidate.drug_test_status = "scheduled"
+    await candidate.save(db)
+
+    # Log activity
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="drug_test_scheduled",
+        description=f"Drug test scheduled by {current_user.first_name} {current_user.last_name}"
+        + (f" at {body.clinic_name}" if body.clinic_name else ""),
+        metadata_={
+            "scheduling_url": body.scheduling_url,
+            "clinic_name": body.clinic_name,
+            "scheduled_date": body.scheduled_date,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    # Send email with scheduling link (best-effort)
+    if candidate.email:
+        try:
+            html = (
+                f"<p>Hi {candidate.first_name},</p>"
+                f"<p>Please schedule your pre-employment drug test using the link below:</p>"
+                f"<p><a href='{body.scheduling_url}'>{body.scheduling_url}</a></p>"
+                + (f"<p><strong>Clinic:</strong> {body.clinic_name}</p>" if body.clinic_name else "")
+                + (f"<p><strong>Scheduled Date:</strong> {body.scheduled_date}</p>" if body.scheduled_date else "")
+                + f"<p>Thank you,<br/>{client.name}</p>"
+            )
+            email_service._send_email_raw(
+                to=candidate.email,
+                subject=f"Drug Test Scheduling — {client.name}",
+                html=html,
+                from_email=email_service.get_inbox("default"),
+            )
+        except Exception:
+            pass  # Email is best-effort; SMS below is primary channel
+
+    # Fire-and-forget SMS with scheduling link
+    sms_service = get_sms_service()
+    if sms_service.is_configured() and candidate.phone:
+        background_tasks.add_task(
+            sms_service.send_hiring_sms,
+            candidate,
+            "screening_started",
+            {
+                "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                "clientName": client.name,
+                "screeningType": "Drug Test",
+                "customMessage": body.scheduling_url,
+            },
+        )
+
+    return candidate
+
+
+@router.put(
+    "/{candidate_id}/drug-test/result",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def record_drug_test_result(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: DrugTestResultRequest,
+) -> Any:
+    """Record drug test result (passed/failed/cancelled)."""
+    # Update status
+    if body.result == "cancelled":
+        candidate.drug_test_status = "pending"
+    else:
+        candidate.drug_test_status = body.result
+
+    # Preserve existing notes and add result info (copy dict to ensure SQLAlchemy detects change)
+    updated_notes = dict(candidate.drug_test_notes or {})
+    updated_notes["result"] = body.result
+    updated_notes["result_notes"] = body.notes
+    updated_notes["result_recorded_by"] = f"{current_user.first_name} {current_user.last_name}"
+    updated_notes["result_recorded_at"] = datetime.now(UTC).isoformat()
+    candidate.drug_test_notes = updated_notes
+    await candidate.save(db)
+
+    # Log activity
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="drug_test_result",
+        description=f"Drug test result: <b>{body.result}</b> — recorded by {current_user.first_name} {current_user.last_name}",
+        metadata_={"result": body.result, "notes": body.notes},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
     return candidate
 
 
@@ -698,3 +946,89 @@ async def create_flag(
     )
 
     return flag
+
+
+# ──────────────────────────────────────────────
+# CDL Scan
+# ──────────────────────────────────────────────
+
+
+@router.post(
+    "/scan-cdl",
+    response_model=CDLScanResult,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def scan_cdl(
+    current_user: CurrentUser,
+    client: ClientDep,
+    front: UploadFile = File(..., description="Front of CDL image"),
+    back: UploadFile | None = File(None, description="Back of CDL image (optional)"),
+) -> Any:
+    """Scan CDL front (and optional back) to extract candidate data. No DB writes."""
+    from src.services.document_processor import (
+        detect_document_type,
+        extract_cdl_data,
+        preprocess_image,
+    )
+
+    front_bytes = await front.read()
+    if not front_bytes:
+        raise HTTPException(status_code=400, detail="Front image file is empty")
+
+    processed_front = preprocess_image(front_bytes)
+
+    # Detect document type and collect quality issues
+    doc_validation = await detect_document_type(processed_front)
+    quality_issues = list(doc_validation.quality_issues)
+
+    # Extract CDL data from front
+    cdl_data = await extract_cdl_data(processed_front)
+
+    # If back is provided, extract and merge supplemental data
+    if back:
+        back_bytes = await back.read()
+        if back_bytes:
+            processed_back = preprocess_image(back_bytes)
+            back_validation = await detect_document_type(processed_back)
+            quality_issues.extend(back_validation.quality_issues)
+
+            try:
+                back_data = await extract_cdl_data(processed_back)
+                # Merge: back supplements front (endorsements etc.)
+                if back_data.endorsements:
+                    all_e = set(cdl_data.endorsements) | set(back_data.endorsements)
+                    cdl_data.endorsements = sorted(all_e)
+                # Fill in any missing fields from back
+                supplement_fields = (
+                    "first_name", "middle_name", "last_name",
+                    "date_of_birth", "license_number", "state",
+                    "expiration_date", "cdl_class",
+                )
+                for field in supplement_fields:
+                    if not getattr(cdl_data, field) and getattr(back_data, field):
+                        setattr(cdl_data, field, getattr(back_data, field))
+            except Exception:
+                import structlog
+                structlog.get_logger().warning(
+                    "cdl_back_extraction_failed", exc_info=True
+                )
+
+    exp = cdl_data.expiration_date
+    return CDLScanResult(
+        first_name=cdl_data.first_name,
+        middle_name=cdl_data.middle_name,
+        last_name=cdl_data.last_name,
+        date_of_birth=(
+            str(cdl_data.date_of_birth)
+            if cdl_data.date_of_birth
+            else None
+        ),
+        license_number=cdl_data.license_number,
+        license_state=cdl_data.state,
+        license_class=cdl_data.cdl_class,
+        license_expiry=str(exp) if exp else None,
+        endorsements=cdl_data.endorsements,
+        confidence_score=cdl_data.confidence_score,
+        document_type=doc_validation.document_type,
+        quality_issues=quality_issues,
+    )

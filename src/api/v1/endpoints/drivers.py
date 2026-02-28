@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlmodel import or_, select
 
 from src.api.deps import (
@@ -14,7 +14,7 @@ from src.api.deps import (
 )
 from src.db.models.driver import Driver, LifecycleStage
 from src.db.models.rbac import PERMISSIONS
-from src.schemas.driver import DriverCreate, DriverRead, DriverUpdate
+from src.schemas.driver import CDLScanResult, DriverCreate, DriverRead, DriverUpdate
 from src.services.compliance_service import generate_client_alerts
 
 logger = structlog.get_logger()
@@ -171,3 +171,81 @@ async def archive_driver(
     """
     driver.archived_at = datetime.now(UTC)
     await driver.save(db)
+
+
+@router.post(
+    "/scan-cdl",
+    response_model=CDLScanResult,
+    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_CREATE))],
+)
+async def scan_cdl(
+    current_user: CurrentUser,
+    client: ClientDep,
+    front: UploadFile = File(..., description="Front of CDL image"),
+    back: UploadFile | None = File(None, description="Back of CDL image (optional)"),
+) -> Any:
+    """Scan CDL front (and optional back) to extract driver data. No DB writes."""
+    from src.services.document_processor import (
+        detect_document_type,
+        extract_cdl_data,
+        preprocess_image,
+    )
+
+    front_bytes = await front.read()
+    if not front_bytes:
+        raise HTTPException(status_code=400, detail="Front image file is empty")
+
+    processed_front = preprocess_image(front_bytes)
+
+    # Detect document type and collect quality issues
+    doc_validation = await detect_document_type(processed_front)
+    quality_issues = list(doc_validation.quality_issues)
+
+    # Extract CDL data from front
+    cdl_data = await extract_cdl_data(processed_front)
+
+    # If back is provided, extract and merge supplemental data
+    if back:
+        back_bytes = await back.read()
+        if back_bytes:
+            processed_back = preprocess_image(back_bytes)
+            back_validation = await detect_document_type(processed_back)
+            quality_issues.extend(back_validation.quality_issues)
+
+            try:
+                back_data = await extract_cdl_data(processed_back)
+                # Merge: back supplements front (endorsements etc.)
+                if back_data.endorsements:
+                    all_e = set(cdl_data.endorsements) | set(back_data.endorsements)
+                    cdl_data.endorsements = sorted(all_e)
+                # Fill in any missing fields from back
+                supplement_fields = (
+                    "first_name", "middle_name", "last_name",
+                    "date_of_birth", "license_number", "state",
+                    "expiration_date", "cdl_class",
+                )
+                for field in supplement_fields:
+                    if not getattr(cdl_data, field) and getattr(back_data, field):
+                        setattr(cdl_data, field, getattr(back_data, field))
+            except Exception:
+                logger.warning("cdl_back_extraction_failed", exc_info=True)
+
+    exp = cdl_data.expiration_date
+    return CDLScanResult(
+        first_name=cdl_data.first_name,
+        middle_name=cdl_data.middle_name,
+        last_name=cdl_data.last_name,
+        date_of_birth=(
+            str(cdl_data.date_of_birth)
+            if cdl_data.date_of_birth
+            else None
+        ),
+        license_number=cdl_data.license_number,
+        license_state=cdl_data.state,
+        license_class=cdl_data.cdl_class,
+        license_expiry=str(exp) if exp else None,
+        endorsements=cdl_data.endorsements,
+        confidence_score=cdl_data.confidence_score,
+        document_type=doc_validation.document_type,
+        quality_issues=quality_issues,
+    )
