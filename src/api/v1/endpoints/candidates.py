@@ -72,6 +72,7 @@ async def list_candidates(
     stmt = (
         select(Driver)
         .where(Driver.client_id == client.id)
+        .where(Driver.archived_at.is_(None))
         .where(
             Driver.lifecycle_stage.in_(
                 [
