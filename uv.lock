@@ -1047,7 +1047,7 @@ wheels = [
 
 [[package]]
 name = "fleetmule-api"
-version = "2.2.10a1"
+version = "2.2.12a1"
 source = { virtual = "." }
 dependencies = [
     { name = "agentmail" },
