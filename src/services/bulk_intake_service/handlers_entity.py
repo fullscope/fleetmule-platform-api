@@ -66,7 +66,7 @@ async def _handle_cdl(
             license_expiry=cdl_data.expiration_date,
             date_of_birth=cdl_data.date_of_birth,
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.onboarding,
+            lifecycle_stage=LifecycleStage.active,
             driver_type=DriverType.company,
             notes=f"Auto-created from CDL upload ({filename})",
         )
@@ -162,7 +162,7 @@ async def _handle_driver_license(
             license_expiry=id_data.expiration_date,
             date_of_birth=id_data.date_of_birth,
             status=DriverStatus.active,
-            lifecycle_stage=LifecycleStage.onboarding,
+            lifecycle_stage=LifecycleStage.active,
             driver_type=DriverType.company,
             notes=f"Auto-created from Driver License upload ({filename})",
         )
