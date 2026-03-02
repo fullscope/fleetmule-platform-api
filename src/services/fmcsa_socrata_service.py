@@ -815,7 +815,7 @@ class FMCSASocrataService:
         return [
             {
                 "data_type": log.data_type.value,
-                "last_synced_at": log.last_synced_at.isoformat(),
+                "last_synced_at": log.last_synced_at.isoformat() + ("Z" if log.last_synced_at.tzinfo is None else ""),
                 "record_count": log.record_count,
                 "status": log.status.value,
                 "error_message": log.error_message,
