@@ -859,9 +859,21 @@ async def get_esign_document(
         )
         await event.save(db)
 
+    from src.services.s3_service import get_s3_service
+
+    s3_service = get_s3_service()
+    download_url = None
+    if template.s3_key and s3_service.object_exists(template.s3_key):
+        download_url = s3_service.get_presigned_download_url(
+            object_name=template.s3_key,
+            expiration=3600,
+            filename=f"{template.name}.pdf",
+        )
+
     return {
         "agreement_title": template.name,
-        "s3_key": template.s3_key,
+        "download_url": download_url,
+        "fields_definition": template.fields_definition,
         "signer_name": signer.name,
         "status": signer.status,
     }

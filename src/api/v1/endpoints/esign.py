@@ -26,6 +26,7 @@ from src.schemas.esign import (
     EsignSignerRead,
     EsignTemplateCreate,
     EsignTemplateRead,
+    EsignTemplateUpdate,
 )
 
 router = APIRouter()
@@ -60,6 +61,30 @@ async def create_template(
 ) -> Any:
     """Create a new eSign template."""
     template = EsignTemplate(client_id=client.id, **template_in.model_dump())
+    await template.save(db)
+    return template
+
+
+@router.patch(
+    "/templates/{template_id}",
+    response_model=EsignTemplateRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def update_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+    template_in: EsignTemplateUpdate,
+    client: ClientDep,
+) -> Any:
+    """Update an eSign template."""
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or template.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+        )
+    for key, value in template_in.model_dump(exclude_unset=True).items():
+        setattr(template, key, value)
     await template.save(db)
     return template
 
@@ -234,6 +259,53 @@ async def get_agreement(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
         )
+    data = agreement.model_dump()
+    data["template_name"] = agreement.template.name if agreement.template else None
+    data["signers"] = [
+        EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
+    ]
+    return data
+
+
+@router.post(
+    "/agreements/{agreement_id}/void",
+    response_model=EsignAgreementRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def void_agreement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    agreement_id: int,
+    client: ClientDep,
+) -> Any:
+    """Void/cancel an agreement."""
+    stmt = (
+        select(EsignAgreement)
+        .where(EsignAgreement.id == agreement_id)
+        .options(
+            selectinload(EsignAgreement.signers),
+            selectinload(EsignAgreement.template),
+        )
+    )
+    result = await db.execute(stmt)
+    agreement = result.scalar_one_or_none()
+    if agreement is None or agreement.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+        )
+
+    if agreement.status in (
+        EsignAgreementStatus.completed,
+        EsignAgreementStatus.voided,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot void an agreement that is already {agreement.status.value}",
+        )
+
+    agreement.status = EsignAgreementStatus.voided
+    await agreement.save(db)
+
     data = agreement.model_dump()
     data["template_name"] = agreement.template.name if agreement.template else None
     data["signers"] = [
