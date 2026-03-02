@@ -1,7 +1,6 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import ConfigDict
 from sqlmodel import SQLModel
 
 from src.db.models.candidate import FlagStatus, FlagType
@@ -84,6 +83,16 @@ class ClearinghouseQueryRequest(SQLModel):
     """Request payload for clearinghouse query with query type."""
 
     query_type: Literal["full", "limited"] = "limited"
+
+
+class SendApplicationResponse(SQLModel):
+    candidate: DriverRead
+    warnings: list[str] = []
+
+
+class SendConsentsResponse(SQLModel):
+    candidate: DriverRead
+    warnings: list[str] = []
 
 
 class CandidateDetailRead(DriverRead):

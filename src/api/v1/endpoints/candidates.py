@@ -39,6 +39,8 @@ from src.schemas.candidate import (
     HiringFlagCreate,
     HiringFlagRead,
     SendApplicationRequest,
+    SendApplicationResponse,
+    SendConsentsResponse,
     SendSmsRequest,
     StageUpdate,
     VerificationResult,
@@ -248,7 +250,7 @@ async def advance_stage(
 
 @router.post(
     "/{candidate_id}/send-application",
-    response_model=DriverRead,
+    response_model=SendApplicationResponse,
     dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
 )
 async def send_application(
@@ -297,16 +299,15 @@ async def send_application(
             )
 
     channels: list[str] = []
+    warnings: list[str] = []
 
     # Send email if requested
     if send_email:
         try:
             email_service.send_application_link(candidate, client.name)
             channels.append("email")
-        except Exception as exc:
-            raise HTTPException(
-                status_code=502, detail="Failed to send email. Try again."
-            ) from exc
+        except Exception:
+            warnings.append("Failed to send email")
 
     # Send SMS if requested
     if send_sms:
@@ -315,19 +316,29 @@ async def send_application(
         )
         sms_service = get_sms_service()
         if sms_service.is_configured():
-            background_tasks.add_task(
-                sms_service.send_hiring_sms,
-                candidate,
-                "application_link",
-                {
-                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                    "clientName": client.name,
-                    "applicationLink": application_link,
-                },
-            )
-            channels.append("sms")
+            try:
+                background_tasks.add_task(
+                    sms_service.send_hiring_sms,
+                    candidate,
+                    "application_link",
+                    {
+                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                        "clientName": client.name,
+                        "applicationLink": application_link,
+                    },
+                )
+                channels.append("sms")
+            except Exception:
+                warnings.append("Failed to queue SMS")
         else:
-            raise HTTPException(status_code=502, detail="SMS service is not configured")
+            warnings.append("SMS service is not configured")
+
+    # If nothing succeeded, raise
+    if not channels:
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to send application link. Please try again.",
+        )
 
     if candidate.application_status is None:
         candidate.application_status = ApplicationStatus.not_started
@@ -339,6 +350,7 @@ async def send_application(
 
     # Log activity with channel info
     channel_label = " & ".join(channels)
+    candidate.application_link_last_sent_via = channel_label
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_link_sent",
@@ -350,12 +362,12 @@ async def send_application(
 
     await candidate.save(db)
 
-    return candidate
+    return SendApplicationResponse(candidate=candidate, warnings=warnings)
 
 
 @router.post(
     "/{candidate_id}/send-consents",
-    response_model=DriverRead,
+    response_model=SendConsentsResponse,
     dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
 )
 async def send_consents(
@@ -399,25 +411,25 @@ async def send_consents(
         candidate.application_consent_sent_count = (
             candidate.application_consent_sent_count or 0
         ) + 1
+        candidate.application_consent_last_sent_via = "email"
 
         # Log activity
         activity = CandidateActivity(
             driver_id=candidate.id,
             type="consent_link_sent",
-            description=f"Consent request sent by {current_user.first_name} {current_user.last_name}",
+            description=f"Consent request sent via email by {current_user.first_name} {current_user.last_name}",
+            metadata_={"channels": ["email"]},
             actor_id=str(current_user.id),
         )
         await activity.save(db)
 
         await candidate.save(db)
     except Exception:
-        # Since consents don't have a specific 'consent_sent' status in this model yet,
-        # we just track if the overall link token exists.
         raise HTTPException(
             status_code=502, detail="Failed to send consent email. Try again."
         )
 
-    return candidate
+    return SendConsentsResponse(candidate=candidate, warnings=[])
 
 
 @router.get(
