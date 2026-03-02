@@ -15,6 +15,7 @@ dependencies = [
     "humanize>=4.15.0",
     "itsdangerous>=2.2.0",
     "pillow>=12.1.1",
+    "python-dateutil>=2.9.0",
     "pwdlib[argon2]>=0.3.0",
     "pydantic-ai-slim[google]>=1.62.0",
     "pydantic-settings>=2.13.0",
