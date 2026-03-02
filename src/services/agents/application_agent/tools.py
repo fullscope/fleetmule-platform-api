@@ -41,6 +41,12 @@ async def update_details(
         for field, value in saved_data.items():
             if field == "ssn":
                 app.ssn_decrypted = value
+                # Verify encryption round-trip
+                if not app.ssn_encrypted:
+                    logger.error(
+                        "ssn_encryption_failed",
+                        msg="SSN was set but ssn_encrypted is empty",
+                    )
             else:
                 setattr(app, field, value)
         await app.save(db)

@@ -341,7 +341,14 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
             from src.db.encryption import get_encryption_service
 
             return get_encryption_service().decrypt(self.ssn_encrypted)
-        except Exception:
+        except Exception as e:
+            import structlog
+
+            structlog.get_logger().error(
+                "ssn_decryption_failed",
+                error=str(e),
+                has_encrypted_value=bool(self.ssn_encrypted),
+            )
             return None
 
     @ssn_decrypted.setter
@@ -482,7 +489,7 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
 
         for field in required_fields:
             if field == "ssn":
-                if self.ssn_decrypted:
+                if self.ssn_decrypted or self.ssn_encrypted:
                     known.append("ssn: [Provided]")
                 else:
                     missing.append("ssn")
