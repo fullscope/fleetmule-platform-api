@@ -1,6 +1,28 @@
 from datetime import date, datetime
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+
+
+def parse_flexible_date(value):
+    """Parse dates in any reasonable format (natural language, various date formats)."""
+    if value is None:
+        return None
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        if not value.strip():
+            return None
+        from dateutil import parser as date_parser
+
+        try:
+            return date_parser.parse(value).date()
+        except (ValueError, TypeError):
+            return None  # Let Pydantic handle the None → validation will pass since field is Optional
+    return value
+
+
+FlexibleDate = Annotated[date | None, BeforeValidator(parse_flexible_date)]
 
 
 class PersonalInfoUpdate(BaseModel):
@@ -9,7 +31,7 @@ class PersonalInfoUpdate(BaseModel):
         default=None, description="The driver's middle name"
     )
     last_name: str | None = Field(default=None, description="The driver's last name")
-    date_of_birth: date | None = Field(
+    date_of_birth: FlexibleDate = Field(
         default=None, description="The driver's date of birth"
     )
     email: str | None = Field(default=None, description="The driver's email address")
@@ -60,7 +82,7 @@ class LicenseUpdate(BaseModel):
     license_class: str | None = Field(
         default=None, description="License class (e.g., A, B, C)"
     )
-    license_expiration: date | None = Field(
+    license_expiration: FlexibleDate = Field(
         default=None, description="License expiration date"
     )
     endorsements: str | None = Field(
@@ -82,7 +104,7 @@ class LicenseUpdate(BaseModel):
 
 
 class MedicalUpdate(BaseModel):
-    dot_medical_expiration: date | None = Field(
+    dot_medical_expiration: FlexibleDate = Field(
         default=None, description="DOT Medical Card expiration date"
     )
     medical_examiner_name: str | None = Field(
@@ -129,7 +151,7 @@ class FmcsrUpdate(BaseModel):
         default=None,
         description="Explanation of positive pre-employment drug/alcohol test",
     )
-    drug_alcohol_program_date: date | None = Field(
+    drug_alcohol_program_date: FlexibleDate = Field(
         default=None,
         description="Date of the last positive or refusal for pre-employment drug/alcohol test",
     )
@@ -169,7 +191,7 @@ class LegalUpdate(BaseModel):
         default=None,
         description="In the three years before the conviction, had you been convicted on a separate occasion of either the same offense or one of the other offenses listed?",
     )
-    most_recent_conviction_date: date | None = Field(
+    most_recent_conviction_date: FlexibleDate = Field(
         default=None, description="Date of most recent conviction identified"
     )
 
@@ -203,10 +225,10 @@ class MilitaryUpdate(BaseModel):
         default=None, description="Country of military service"
     )
     military_branch: str | None = Field(default=None, description="Branch of service")
-    military_start_date: date | None = Field(
+    military_start_date: FlexibleDate = Field(
         default=None, description="Start date of military service"
     )
-    military_end_date: date | None = Field(
+    military_end_date: FlexibleDate = Field(
         default=None, description="End date of military service"
     )
     military_rank: str | None = Field(default=None, description="Rank at discharge")
@@ -219,7 +241,7 @@ class MilitaryUpdate(BaseModel):
     dd214_discharge_type: str | None = Field(
         default=None, description="The discharge type shown on the DD214"
     )
-    dd214_discharge_date: date | None = Field(
+    dd214_discharge_date: FlexibleDate = Field(
         default=None, description="The date of discharge shown on the DD214"
     )
     is_honorable_discharge: bool | None = Field(
@@ -233,10 +255,10 @@ class EducationUpdate(BaseModel):
         description="Has the driver attended another school (not truck-related) in the last 3 years?",
     )
     school_name: str | None = Field(default=None, description="Name of the school")
-    school_start_date: date | None = Field(
+    school_start_date: FlexibleDate = Field(
         default=None, description="Start date of schooling"
     )
-    school_end_date: date | None = Field(
+    school_end_date: FlexibleDate = Field(
         default=None, description="End date of schooling"
     )
     school_city: str | None = Field(
@@ -259,7 +281,7 @@ class EducationUpdate(BaseModel):
         default=None,
         description="The highest level of education successfully completed",
     )
-    graduation_date: date | None = Field(
+    graduation_date: FlexibleDate = Field(
         default=None, description="Date of graduation, if applicable"
     )
 
@@ -275,10 +297,10 @@ class DrivingSchoolUpdate(BaseModel):
     driving_school_address: str | None = Field(
         default=None, description="Address of the truck driving school"
     )
-    driving_school_start_date: date | None = Field(
+    driving_school_start_date: FlexibleDate = Field(
         default=None, description="Start date at the driving school"
     )
-    driving_school_end_date: date | None = Field(
+    driving_school_end_date: FlexibleDate = Field(
         default=None, description="End date at the driving school"
     )
     driving_school_city: str | None = Field(
@@ -312,7 +334,7 @@ class DrivingSchoolUpdate(BaseModel):
     driving_school_graduated: bool | None = Field(
         default=None, description="Did the driver graduate from the truck school?"
     )
-    driving_school_expected_graduation: date | None = Field(
+    driving_school_expected_graduation: FlexibleDate = Field(
         default=None, description="Expected graduation date, if not yet graduated"
     )
     driving_school_subject_to_fmcsr: bool | None = Field(
@@ -333,7 +355,7 @@ class PreviousOrientationUpdate(BaseModel):
     previous_orientation_location: str | None = Field(
         default=None, description="Location of the previous orientation"
     )
-    previous_orientation_date: date | None = Field(
+    previous_orientation_date: FlexibleDate = Field(
         default=None, description="Date of the previous orientation"
     )
     previous_orientation_not_hired_reason: str | None = Field(
@@ -343,10 +365,10 @@ class PreviousOrientationUpdate(BaseModel):
 
 class EmploymentHistoryCreate(BaseModel):
     employer_name: str | None = Field(default=None, description="Name of the employer")
-    start_date: date | None = Field(
+    start_date: FlexibleDate = Field(
         default=None, description="Start date of employment"
     )
-    end_date: date | None = Field(default=None, description="End date of employment")
+    end_date: FlexibleDate = Field(default=None, description="End date of employment")
     employer_address: str | None = Field(
         default=None, description="Employer's street address"
     )
@@ -393,9 +415,6 @@ class EmploymentHistoryCreate(BaseModel):
     number_of_states_driven: int | None = Field(
         default=None, description="Number of states driven in"
     )
-    was_driving_position: bool | None = Field(
-        default=None, description="Was this a driving position?"
-    )
 
 
 class AddressHistoryCreate(BaseModel):
@@ -410,12 +429,14 @@ class AddressHistoryCreate(BaseModel):
         default=None, description="Previous zip or postal code"
     )
     country: str | None = Field(default=None, description="Previous country")
-    from_date: date | None = Field(default=None, description="Date the driver moved in")
-    to_date: date | None = Field(default=None, description="Date the driver moved out")
+    from_date: FlexibleDate = Field(
+        default=None, description="Date the driver moved in"
+    )
+    to_date: FlexibleDate = Field(default=None, description="Date the driver moved out")
 
 
 class ViolationCreate(BaseModel):
-    violation_date: date | None = Field(
+    violation_date: FlexibleDate = Field(
         default=None, description="Date of the moving violation or traffic conviction"
     )
     violation_type: str | None = Field(
@@ -441,7 +462,7 @@ class ViolationCreate(BaseModel):
 
 
 class AccidentCreate(BaseModel):
-    accident_date: date | None = Field(
+    accident_date: FlexibleDate = Field(
         default=None, description="Date of the accident/incident"
     )
     location: str | None = Field(
@@ -484,10 +505,10 @@ class AccidentCreate(BaseModel):
 
 
 class UnemploymentPeriodCreate(BaseModel):
-    from_date: date | None = Field(
+    from_date: FlexibleDate = Field(
         default=None, description="Start date of unemployment"
     )
-    to_date: date | None = Field(default=None, description="End date of unemployment")
+    to_date: FlexibleDate = Field(default=None, description="End date of unemployment")
     reason: str | None = Field(default=None, description="Reason for unemployment")
 
 

@@ -849,7 +849,6 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 reason_for_leaving="Better opportunity" if j == 0 else None,
                 subject_to_fmcsr=True,
                 operated_cmv=True,
-                was_driving_position=True,
                 may_contact_employer=True,
             )
             db.add(emp)

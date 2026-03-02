@@ -40,7 +40,6 @@ class EmploymentHistory(CRUDMixin, TimestampMixin, SQLModel, table=True):
 
     type_of_equipment: str | None = Field(default=None, max_length=100)
     number_of_states_driven: int | None = Field(default=None)
-    was_driving_position: bool | None = Field(default=None)
 
     application: Optional["DriverApplication"] = Relationship(
         back_populates="employment_history"
