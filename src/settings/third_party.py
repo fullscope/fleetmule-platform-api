@@ -65,7 +65,7 @@ class ThirdPartySettings(BaseSettings):
     email_default_provider: Literal["resend", "agentmail"] = "agentmail"
     email_inboxes: EmailInboxes = Field(
         default_factory=lambda: EmailInboxes(
-            default="notifications@fleetmule.com",
+            default="noreply@fleetmule.com",
             info="info@fleetmule.com",
             notifications="notifications@fleetmule.com",
         )

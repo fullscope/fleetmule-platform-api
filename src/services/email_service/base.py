@@ -46,7 +46,7 @@ class BaseEmailService(ABC):
         if name != "default":
             return self.get_inbox("default")
         # 4. Hardcoded last resort
-        return "notifications@fleetmule.com"
+        return "noreply@fleetmule.com"
 
     # ------------------------------------------------------------------
     # Abstract – each provider implements only this
