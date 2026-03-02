@@ -69,6 +69,15 @@ from .fleet_maintenance import (
     WorkOrderStatus,
     WorkOrderStatusEvent,
 )
+from .fmcsa import (
+    FmcsaCrash,
+    FmcsaDataType,
+    FmcsaInspection,
+    FmcsaSyncLog,
+    FmcsaSyncStatus,
+    FmcsaViolation,
+    ViolationType,
+)
 from .notification import (
     NotificationPriority,
     NotificationType,
@@ -167,4 +176,12 @@ __all__ = [
     "Task",
     "TaskPriority",
     "TaskStatus",
+    # FMCSA
+    "FmcsaInspection",
+    "FmcsaViolation",
+    "FmcsaCrash",
+    "FmcsaSyncLog",
+    "ViolationType",
+    "FmcsaDataType",
+    "FmcsaSyncStatus",
 ]
