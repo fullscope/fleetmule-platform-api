@@ -48,6 +48,13 @@ class DrugTestResultRequest(SQLModel):
     notes: Optional[str] = None
 
 
+class SendApplicationRequest(SQLModel):
+    """Optional body for send-application endpoint to control delivery channels."""
+
+    send_email: bool = True
+    send_sms: bool = False
+
+
 class SendSmsRequest(SQLModel):
     sms_type: str
     custom_message: Optional[str] = None

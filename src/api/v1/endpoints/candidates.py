@@ -2,7 +2,15 @@ import secrets
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    UploadFile,
+    status,
+)
 from fastapi.responses import Response
 from sqlmodel import or_, select
 
@@ -30,6 +38,7 @@ from src.schemas.candidate import (
     DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
+    SendApplicationRequest,
     SendSmsRequest,
     StageUpdate,
     VerificationResult,
@@ -247,10 +256,26 @@ async def send_application(
     current_user: CurrentUser,
     client: ClientDep,
     candidate: DriverDep,
+    background_tasks: BackgroundTasks,
+    body: SendApplicationRequest | None = None,
 ) -> Any:
-    """Send application link to candidate."""
-    if not candidate.email:
+    """Send application link to candidate via email and/or SMS."""
+    from src.services.sms_service import get_sms_service
+
+    send_email = body.send_email if body else True
+    send_sms = body.send_sms if body else False
+
+    if send_email and not candidate.email:
         raise HTTPException(status_code=400, detail="Candidate email is missing")
+
+    if send_sms and not candidate.phone:
+        raise HTTPException(status_code=400, detail="Candidate phone number is missing")
+
+    if not send_email and not send_sms:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one delivery channel (email or SMS) must be enabled",
+        )
 
     if not candidate.application_token:
         candidate.application_token = secrets.token_urlsafe(32)
@@ -271,10 +296,38 @@ async def send_application(
                 },
             )
 
-    try:
-        email_service.send_application_link(candidate, client.name)
-    except Exception:
-        raise HTTPException(status_code=502, detail="Failed to send email. Try again.")
+    channels: list[str] = []
+
+    # Send email if requested
+    if send_email:
+        try:
+            email_service.send_application_link(candidate, client.name)
+            channels.append("email")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502, detail="Failed to send email. Try again."
+            ) from exc
+
+    # Send SMS if requested
+    if send_sms:
+        application_link = (
+            f"{settings.FRONTEND_BASE_URL}/apply/{candidate.application_token}"
+        )
+        sms_service = get_sms_service()
+        if sms_service.is_configured():
+            background_tasks.add_task(
+                sms_service.send_hiring_sms,
+                candidate,
+                "application_link",
+                {
+                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                    "clientName": client.name,
+                    "applicationLink": application_link,
+                },
+            )
+            channels.append("sms")
+        else:
+            raise HTTPException(status_code=502, detail="SMS service is not configured")
 
     if candidate.application_status is None:
         candidate.application_status = ApplicationStatus.not_started
@@ -284,11 +337,13 @@ async def send_application(
         candidate.application_link_sent_count or 0
     ) + 1
 
-    # Log activity
+    # Log activity with channel info
+    channel_label = " & ".join(channels)
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="application_link_sent",
-        description=f"Application link sent by {current_user.first_name} {current_user.last_name}",
+        description=f"Application link sent via {channel_label} by {current_user.first_name} {current_user.last_name}",
+        metadata_={"channels": channels},
         actor_id=str(current_user.id),
     )
     await activity.save(db)
@@ -660,7 +715,9 @@ async def get_mvr_status(
     """Get current MVR verification status."""
     report_url = None
     if candidate.checkr_report_id:
-        report_url = f"https://dashboard.checkr.com/reports/{candidate.checkr_report_id}"
+        report_url = (
+            f"https://dashboard.checkr.com/reports/{candidate.checkr_report_id}"
+        )
 
     return VerificationResult(
         verification_type="mvr",
@@ -684,7 +741,9 @@ async def get_background_check_status(
     """Get current background check verification status."""
     report_url = None
     if candidate.checkr_report_id:
-        report_url = f"https://dashboard.checkr.com/reports/{candidate.checkr_report_id}"
+        report_url = (
+            f"https://dashboard.checkr.com/reports/{candidate.checkr_report_id}"
+        )
 
     return VerificationResult(
         verification_type="background_check",
@@ -787,8 +846,16 @@ async def schedule_drug_test(
                 f"<p>Hi {candidate.first_name},</p>"
                 f"<p>Please schedule your pre-employment drug test using the link below:</p>"
                 f"<p><a href='{body.scheduling_url}'>{body.scheduling_url}</a></p>"
-                + (f"<p><strong>Clinic:</strong> {body.clinic_name}</p>" if body.clinic_name else "")
-                + (f"<p><strong>Scheduled Date:</strong> {body.scheduled_date}</p>" if body.scheduled_date else "")
+                + (
+                    f"<p><strong>Clinic:</strong> {body.clinic_name}</p>"
+                    if body.clinic_name
+                    else ""
+                )
+                + (
+                    f"<p><strong>Scheduled Date:</strong> {body.scheduled_date}</p>"
+                    if body.scheduled_date
+                    else ""
+                )
                 + f"<p>Thank you,<br/>{client.name}</p>"
             )
             email_service._send_email_raw(
@@ -840,7 +907,9 @@ async def record_drug_test_result(
     updated_notes = dict(candidate.drug_test_notes or {})
     updated_notes["result"] = body.result
     updated_notes["result_notes"] = body.notes
-    updated_notes["result_recorded_by"] = f"{current_user.first_name} {current_user.last_name}"
+    updated_notes["result_recorded_by"] = (
+        f"{current_user.first_name} {current_user.last_name}"
+    )
     updated_notes["result_recorded_at"] = datetime.now(UTC).isoformat()
     candidate.drug_test_notes = updated_notes
     await candidate.save(db)
@@ -1000,15 +1069,21 @@ async def scan_cdl(
                     cdl_data.endorsements = sorted(all_e)
                 # Fill in any missing fields from back
                 supplement_fields = (
-                    "first_name", "middle_name", "last_name",
-                    "date_of_birth", "license_number", "state",
-                    "expiration_date", "cdl_class",
+                    "first_name",
+                    "middle_name",
+                    "last_name",
+                    "date_of_birth",
+                    "license_number",
+                    "state",
+                    "expiration_date",
+                    "cdl_class",
                 )
                 for field in supplement_fields:
                     if not getattr(cdl_data, field) and getattr(back_data, field):
                         setattr(cdl_data, field, getattr(back_data, field))
             except Exception:
                 import structlog
+
                 structlog.get_logger().warning(
                     "cdl_back_extraction_failed", exc_info=True
                 )
@@ -1018,11 +1093,7 @@ async def scan_cdl(
         first_name=cdl_data.first_name,
         middle_name=cdl_data.middle_name,
         last_name=cdl_data.last_name,
-        date_of_birth=(
-            str(cdl_data.date_of_birth)
-            if cdl_data.date_of_birth
-            else None
-        ),
+        date_of_birth=(str(cdl_data.date_of_birth) if cdl_data.date_of_birth else None),
         license_number=cdl_data.license_number,
         license_state=cdl_data.state,
         license_class=cdl_data.cdl_class,

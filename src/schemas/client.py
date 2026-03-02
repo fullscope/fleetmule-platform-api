@@ -44,6 +44,8 @@ class ClientRead(SQLModel):
     authority_status: AuthorityStatus
     driver_count: int
     vehicle_count: int
+    active_driver_count: int = 0
+    active_vehicle_count: int = 0
     client_since_date: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
