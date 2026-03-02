@@ -80,6 +80,7 @@ class ThirdPartySettings(BaseSettings):
     FMCSA_CLEARINGHOUSE_API_KEY: str = Field(
         "", validation_alias="FMCSA_CLEARINGHOUSE_API_KEY"
     )
+    SOCRATA_APP_TOKEN: str = ""  # Optional - higher rate limits with token
 
     # Background checks — Checkr
     CHECKR_API_KEY: str = Field("", validation_alias="CHECKR_API_KEY")
