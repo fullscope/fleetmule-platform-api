@@ -245,6 +245,13 @@ PERMISSION_DEFINITIONS: list[dict] = [
         "description": "Delete tasks",
         "category": PERMISSION_CATEGORIES["TASKS"],
     },
+    # Research permissions
+    {
+        "key": PERMISSIONS.RESEARCH_VIEW,
+        "name": "View Research",
+        "description": "View carrier research and FMCSA data",
+        "category": PERMISSION_CATEGORIES["RESEARCH"],
+    },
 ]
 
 
@@ -302,6 +309,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.TASKS_CREATE,
             PERMISSIONS.TASKS_EDIT,
             PERMISSIONS.TASKS_DELETE,
+            PERMISSIONS.RESEARCH_VIEW,
         ],
     },
     {
