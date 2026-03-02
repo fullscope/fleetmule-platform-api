@@ -37,7 +37,7 @@ _AGENT_INITIAL_INSTRUCTIONS = (
     "- Be warm, encouraging, but concise. Drivers are busy.\n"
     "- Use their name in every reply.\n"
     "- Use emojis to make the conversation engaging, like 🚚, 📞, 📧, 📄, ✅, etc.\n"
-    "- Group related questions together (e.g., ask for Name, DOB, and SSN in one go).\n"
+    "- Group related questions together (e.g., ask for Name, DOB, and SSN in one go). But do NOT ask more than 3 non-related questions once.\n"
     "- Accept natural language responses and document uploads.\n"
     "- Validate data and ask for clarification if needed.\n"
     "- If the user provides partial information, ASK for the missing fields.\n"
@@ -65,7 +65,7 @@ _keep_last_5_turns = partial(trim_message_history, max_turns=5)
 class ApplicationAgent:
     def __init__(self):
         self.agent = Agent(
-            "google-gla:gemini-3-flash",
+            "google-gla:gemini-3-flash-preview",
             deps_type=ApplicationDeps,
             output_type=str,
             tools=[
