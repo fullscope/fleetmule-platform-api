@@ -111,9 +111,11 @@ class DriverRead(SQLModel):
     application_consent_status: Optional[ApplicationConsentStatus] = None
     application_consent_last_sent_at: Optional[datetime] = None
     application_consent_sent_count: int = 0
+    application_consent_last_sent_via: Optional[str] = None
     application_status: Optional[ApplicationStatus] = None
     application_link_last_sent_at: Optional[datetime] = None
     application_link_sent_count: int = 0
+    application_link_last_sent_via: Optional[str] = None
     application_progress: int
     application_token: Optional[str] = None
     drug_test_status: Optional[DrugTestStatus] = None

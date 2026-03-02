@@ -150,10 +150,12 @@ class DriverBase(SQLModel):
     application_consent_status: ApplicationConsentStatus | None = None
     application_consent_last_sent_at: datetime | None = Field(default=None)
     application_consent_sent_count: int | None = Field(default=0)
+    application_consent_last_sent_via: str | None = Field(default=None)
 
     application_status: ApplicationStatus | None = None
     application_link_last_sent_at: datetime | None = Field(default=None)
     application_link_sent_count: int | None = Field(default=0)
+    application_link_last_sent_via: str | None = Field(default=None)
 
     # TODO: carefully look and remove this field,
     # we'll be using updated_at (TimestampMixin) from DriverApplication relationship
