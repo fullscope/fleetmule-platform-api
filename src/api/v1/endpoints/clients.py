@@ -1,6 +1,7 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func
 from sqlmodel import or_, select
 
 from src.api.deps import (
@@ -11,10 +12,40 @@ from src.api.deps import (
     require_permission,
 )
 from src.db.models.client import Client, UserClientMembership
+from src.db.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.client import ClientCreate, ClientRead, ClientUpdate
 
 router = APIRouter()
+
+
+async def _build_client_read(db: "AsyncSessionDep", client: Client) -> ClientRead:
+    """Build a ClientRead with computed active driver/vehicle counts."""
+    driver_count_stmt = (
+        select(func.count())
+        .select_from(Driver)
+        .where(
+            Driver.client_id == client.id,
+            Driver.lifecycle_stage == LifecycleStage.active,
+        )
+    )
+    vehicle_count_stmt = (
+        select(func.count())
+        .select_from(Vehicle)
+        .where(
+            Vehicle.client_id == client.id,
+            Vehicle.status == VehicleStatus.active,
+        )
+    )
+
+    active_drivers = (await db.execute(driver_count_stmt)).scalar_one()
+    active_vehicles = (await db.execute(vehicle_count_stmt)).scalar_one()
+
+    return ClientRead(
+        **client.model_dump(),
+        active_driver_count=active_drivers,
+        active_vehicle_count=active_vehicles,
+    )
 
 
 @router.get("/", response_model=list[ClientRead])
@@ -47,7 +78,8 @@ async def list_clients(
         )
 
     result = await db.execute(stmt)
-    return result.scalars().all()
+    clients = result.scalars().all()
+    return [await _build_client_read(db, c) for c in clients]
 
 
 @router.post(
@@ -73,7 +105,7 @@ async def create_client(
     )
     await membership.save(db)
 
-    return client
+    return await _build_client_read(db, client)
 
 
 @router.get("/{client_id}", response_model=ClientRead)
@@ -83,7 +115,7 @@ async def get_client(
     client: ClientDep,
 ) -> Any:
     """Get client detail.  Verify access (membership or admin)."""
-    return client
+    return await _build_client_read(db, client)
 
 
 @router.patch(
@@ -103,7 +135,7 @@ async def update_client(
         setattr(client, field, value)
 
     await client.save(db)
-    return client
+    return await _build_client_read(db, client)
 
 
 @router.delete(

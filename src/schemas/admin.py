@@ -1,8 +1,7 @@
 from datetime import datetime
-from typing import Optional
 
-from sqlmodel import SQLModel
 from pydantic import ConfigDict
+from sqlmodel import SQLModel
 
 from src.db.models.user import UserRole
 
@@ -57,11 +56,24 @@ class UserAdminCreate(SQLModel):
 class UserAdminUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    role: Optional[UserRole] = None
-    is_active: Optional[bool] = None
-    first_name: Optional[str] = None
-    last_name: Optional[str] = None
+    role: UserRole | None = None
+    is_active: bool | None = None
+    first_name: str | None = None
+    last_name: str | None = None
 
 
 class PasswordReset(SQLModel):
     new_password: str
+
+
+class UserClientAssign(SQLModel):
+    client_ids: list[int]
+    access_scope: str | None = "full"
+
+
+class UserClientMembershipRead(SQLModel):
+    id: int
+    user_id: int
+    client_id: int
+    access_scope: str
+    created_at: datetime

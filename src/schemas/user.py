@@ -12,6 +12,7 @@ class UserPublic(UserBase):
     uuid: UUID
     google_picture: str | None
     role: UserRole
+    permissions: list[str] = []
 
 
 class UserUpdate(SQLModel):

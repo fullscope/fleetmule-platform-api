@@ -3,18 +3,27 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, status
 
 from src.api.deps import AsyncSessionDep, CurrentUser
-from src.core.security import get_password_hash, verify_password
+from src.core.security import ADMIN_ROLES, get_password_hash, verify_password
+from src.db.models.rbac import PERMISSIONS
 from src.schemas.user import UserPublic, UserUpdate
+from src.services.rbac_service import get_user_permissions
 
 router = APIRouter()
 
 
 @router.get("/me", response_model=UserPublic)
-async def read_user_me(current_user: CurrentUser) -> Any:
+async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     """
-    Get current logged-in user.
+    Get current logged-in user with their permissions.
     """
-    return current_user
+    if current_user.role.value in ADMIN_ROLES:
+        permissions = PERMISSIONS.all_keys()
+    else:
+        permissions = sorted(await get_user_permissions(db, current_user.id))
+
+    user_data = UserPublic.model_validate(current_user).model_dump()
+    user_data["permissions"] = permissions
+    return user_data
 
 
 @router.patch("/me", response_model=UserPublic)
@@ -46,4 +55,12 @@ async def update_user_me(
             setattr(current_user, field, value)
 
     await current_user.save(db)
-    return current_user
+
+    if current_user.role.value in ADMIN_ROLES:
+        permissions = PERMISSIONS.all_keys()
+    else:
+        permissions = sorted(await get_user_permissions(db, current_user.id))
+
+    user_data = UserPublic.model_validate(current_user).model_dump()
+    user_data["permissions"] = permissions
+    return user_data

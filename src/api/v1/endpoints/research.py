@@ -1,15 +1,20 @@
 from typing import Any, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
-from src.api.deps import CurrentUser
+from src.api.deps import CurrentUser, require_permission
+from src.db.models.rbac import PERMISSIONS
 from src.schemas.research import CarrierDossier
 from src.services.fmcsa_service import fmcsa_service_instance
 
 router = APIRouter()
 
 
-@router.get("/carrier", response_model=CarrierDossier)
+@router.get(
+    "/carrier",
+    response_model=CarrierDossier,
+    dependencies=[Depends(require_permission(PERMISSIONS.RESEARCH_VIEW))],
+)
 async def get_carrier(
     current_user: CurrentUser, dot: Optional[str] = None, mc: Optional[str] = None
 ) -> Any:
@@ -27,7 +32,11 @@ async def get_carrier(
         )
 
 
-@router.get("/carriers/name/{name}", response_model=List[CarrierDossier])
+@router.get(
+    "/carriers/name/{name}",
+    response_model=List[CarrierDossier],
+    dependencies=[Depends(require_permission(PERMISSIONS.RESEARCH_VIEW))],
+)
 async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
     """
     Search for carriers by name.
@@ -35,7 +44,11 @@ async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
     return await fmcsa_service_instance.get_carriers_by_name(name)
 
 
-@router.get("/carrier/{dot}/inspections", response_model=List[Any])
+@router.get(
+    "/carrier/{dot}/inspections",
+    response_model=List[Any],
+    dependencies=[Depends(require_permission(PERMISSIONS.RESEARCH_VIEW))],
+)
 async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
     """
     Get carrier inspection history. (Not supported directly by FMCSA public QCMobile API)
@@ -43,7 +56,11 @@ async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
     return []
 
 
-@router.get("/carrier/{dot}/crashes", response_model=List[Any])
+@router.get(
+    "/carrier/{dot}/crashes",
+    response_model=List[Any],
+    dependencies=[Depends(require_permission(PERMISSIONS.RESEARCH_VIEW))],
+)
 async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
     """
     Get carrier crash records. (Not supported directly by FMCSA public QCMobile API)
@@ -51,7 +68,11 @@ async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
     return []
 
 
-@router.get("/carrier/{dot}/basics", response_model=Any)
+@router.get(
+    "/carrier/{dot}/basics",
+    response_model=Any,
+    dependencies=[Depends(require_permission(PERMISSIONS.RESEARCH_VIEW))],
+)
 async def get_carrier_basics(current_user: CurrentUser, dot: str) -> Any:
     """
     Get SMS BASIC scores for a carrier.

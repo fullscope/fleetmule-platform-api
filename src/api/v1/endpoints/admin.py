@@ -1,10 +1,12 @@
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, HTTPException, status
 from sqlmodel import select
 
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.core.security import get_password_hash
+from src.db.models.client import Client, UserClientMembership
 from src.db.models.rbac import Permission, Role, RolePermission
 from src.db.models.user import User, UserRole
 from src.schemas.admin import (
@@ -16,8 +18,12 @@ from src.schemas.admin import (
     UserAdminCreate,
     UserAdminRead,
     UserAdminUpdate,
+    UserClientAssign,
+    UserClientMembershipRead,
 )
 from src.services.rbac_service import sync_user_role
+
+log = structlog.get_logger()
 
 router = APIRouter()
 
@@ -237,3 +243,107 @@ async def create_role(
     r_dict = role.model_dump()
     r_dict["permissions"] = [p.model_dump() for p in perms]
     return RoleRead(**r_dict)
+
+
+# ---------- User-Client Membership ----------
+
+
+@router.get("/users/{user_id}/clients", response_model=list[UserClientMembershipRead])
+async def list_user_clients(
+    *, db: AsyncSessionDep, current_user: AdminUser, user_id: int
+) -> Any:
+    """List all client memberships for a user."""
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    result = await db.execute(
+        select(UserClientMembership).where(UserClientMembership.user_id == user_id)
+    )
+    return result.scalars().all()
+
+
+@router.post(
+    "/users/{user_id}/clients",
+    response_model=list[UserClientMembershipRead],
+    status_code=status.HTTP_201_CREATED,
+)
+async def assign_user_to_clients(
+    *,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    user_id: int,
+    data: UserClientAssign,
+) -> Any:
+    """Assign a user to one or more clients."""
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    # Validate all client_ids exist
+    for cid in data.client_ids:
+        client = await db.get(Client, cid)
+        if not client:
+            raise HTTPException(status_code=404, detail=f"Client {cid} not found")
+
+    created = []
+    for cid in data.client_ids:
+        # Check for existing membership
+        existing = await db.execute(
+            select(UserClientMembership).where(
+                UserClientMembership.user_id == user_id,
+                UserClientMembership.client_id == cid,
+            )
+        )
+        if existing.scalar_one_or_none():
+            log.info(
+                "membership_already_exists",
+                user_id=user_id,
+                client_id=cid,
+            )
+            continue
+
+        membership = UserClientMembership(
+            user_id=user_id,
+            client_id=cid,
+            access_scope=data.access_scope or "full",
+        )
+        db.add(membership)
+        created.append(membership)
+
+    await db.commit()
+    for m in created:
+        await db.refresh(m)
+
+    # Return all memberships for the user (including pre-existing)
+    result = await db.execute(
+        select(UserClientMembership).where(UserClientMembership.user_id == user_id)
+    )
+    return result.scalars().all()
+
+
+@router.delete(
+    "/users/{user_id}/clients/{client_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def remove_user_from_client(
+    *,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    user_id: int,
+    client_id: int,
+) -> None:
+    """Remove a user's membership from a client."""
+    result = await db.execute(
+        select(UserClientMembership).where(
+            UserClientMembership.user_id == user_id,
+            UserClientMembership.client_id == client_id,
+        )
+    )
+    membership = result.scalar_one_or_none()
+    if not membership:
+        raise HTTPException(status_code=404, detail="Membership not found")
+
+    await db.delete(membership)
+    await db.commit()
+    return None
