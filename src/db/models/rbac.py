@@ -5,7 +5,6 @@ from sqlmodel import Column, Field, SQLModel, UniqueConstraint
 
 from .base import CRUDMixin, TimestampMixin
 
-
 # ──────────────────────────────────────────────
 # Permission categories for organising permissions in UI
 # ──────────────────────────────────────────────
@@ -22,6 +21,7 @@ PERMISSION_CATEGORIES = {
     "COMPLIANCE": "compliance",
     "FLEET": "Fleet Management",
     "TASKS": "tasks",
+    "RESEARCH": "research",
 }
 
 
@@ -87,6 +87,9 @@ class PERMISSIONS:
     TASKS_CREATE = "tasks.create"
     TASKS_EDIT = "tasks.edit"
     TASKS_DELETE = "tasks.delete"
+
+    # Research permissions
+    RESEARCH_VIEW = "research.view"
 
     @classmethod
     def all_keys(cls) -> list[str]:
