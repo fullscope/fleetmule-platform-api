@@ -30,15 +30,16 @@ class AgentMailEmailService(BaseEmailService):
                     display_name = f"Fleetmule {name.title()}"
 
                 display_name = "Fleetmule"
-                self._client.inboxes.create(
+                create_inbox = self._client.inboxes.create(
                     request=CreateInboxRequest(
                         username=username,
                         domain=domain,
                         display_name=display_name,
-                        client_id=f"fleetmule-{name}-inbox",
+                        client_id=f"fleetmule-{name}-{username}-inbox",
                     )
                 )
-                logger.info("agentmail_inbox_ensured", inbox=addr)
+                logger.info("agentmail_inbox_create_res", res=create_inbox.json())
+                logger.info("agentmail_inbox_ensured", inbox=addr, username=username, domain=domain, display_name=display_name)
             except Exception as e:
                 if "already exists" in str(e).lower():
                     logger.debug("agentmail_inbox_exists", inbox=addr)
@@ -52,10 +53,26 @@ class AgentMailEmailService(BaseEmailService):
 
     def _send_raw(self, to: str, subject: str, html: str, from_email: str) -> dict:
         # from_email maps directly to the AgentMail inbox_id
-        response = self._client.inboxes.messages.send(
-            from_email,
-            to=to,
-            subject=subject,
-            html=html,
-        )
+        try:
+            response = self._client.inboxes.messages.send(
+                from_email,
+                to=to,
+                subject=subject,
+                html=html,
+            )
+        except Exception as exc:
+            if "not found" in str(exc).lower():
+                logger.warning(
+                    "agentmail_inbox_not_found_retrying",
+                    inbox=from_email,
+                )   
+                self._ensure_inboxes()
+                response = self._client.inboxes.messages.send(
+                    from_email,
+                    to=to,
+                    subject=subject,
+                    html=html,
+                )
+            else:
+                raise
         return {"id": response.message_id, "thread_id": response.thread_id}
