@@ -6,10 +6,13 @@ from src.api.v1.endpoints import (
     candidates,
     clients,
     compliance,
+    credentials,
+    document_templates,
     documents,
     drivers,
     esign,
     fleet_maintenance,
+    insurance_contacts,
     notifications,
     public,
     research,
@@ -46,6 +49,11 @@ api_router.include_router(
     tags=["documents"],
 )
 api_router.include_router(
+    document_templates.generate_router,
+    prefix="/clients/{client_id}/documents",
+    tags=["documents"],
+)
+api_router.include_router(
     esign.router,
     prefix="/clients/{client_id}/esign",
     tags=["esign"],
@@ -65,6 +73,16 @@ api_router.include_router(
     prefix="/clients/{client_id}/compliance",
     tags=["compliance"],
 )
+api_router.include_router(
+    insurance_contacts.router,
+    prefix="/clients/{client_id}/insurance-contacts",
+    tags=["insurance-contacts"],
+)
+api_router.include_router(
+    credentials.router,
+    prefix="/clients/{client_id}/credentials",
+    tags=["credentials"],
+)
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)
 api_router.include_router(
@@ -83,6 +101,13 @@ api_router.include_router(
     fleet_maintenance.vin_router,
     prefix="/vehicles",
     tags=["fleet-maintenance"],
+)
+
+# Document Templates (top-level, admin)
+api_router.include_router(
+    document_templates.template_router,
+    prefix="/document-templates",
+    tags=["document-templates"],
 )
 
 # Notifications (user-scoped, not nested under client)
