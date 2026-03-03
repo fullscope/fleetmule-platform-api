@@ -31,8 +31,11 @@ from src.schemas.document import (
     EntityDocumentRead,
     PresignedUrlRequest,
     PresignedUrlResponse,
+    TelegramShareResponse,
 )
 from src.services.s3_service import get_s3_service
+from src.services.telegram_share_service import TelegramShareService
+from src.settings import get_settings
 
 router = APIRouter()
 
@@ -426,6 +429,62 @@ async def link_document(
         .options(selectinload(EntityDocument.files))
     )
     return result.scalar_one()
+
+
+@router.post(
+    "/send-telegram",
+    response_model=TelegramShareResponse,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+)
+async def send_documents_to_telegram(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Send all client documents to the current user's Telegram chat.
+
+    Requires the user to have a telegram_chat_id set on their profile and
+    APP_TELEGRAM_DOCS_BOT_TOKEN to be configured.
+    """
+    settings = get_settings()
+
+    if not current_user.telegram_chat_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No Telegram chat ID configured on your profile. "
+            "Set telegram_chat_id in your account settings first.",
+        )
+
+    bot_token = settings.TELEGRAM_DOCS_BOT_TOKEN
+    if not bot_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Telegram document sharing is not configured on this server.",
+        )
+
+    # Fetch all EntityDocumentFile records for this client
+    stmt = (
+        select(EntityDocumentFile)
+        .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
+        .where(EntityDocument.client_id == client.id)
+    )
+    result = await db.execute(stmt)
+    doc_files = list(result.scalars().all())
+
+    s3_service = get_s3_service()
+    tg_service = TelegramShareService(bot_token=bot_token)
+    share_result = await tg_service.send_all_client_documents(
+        chat_id=current_user.telegram_chat_id,
+        documents=doc_files,
+        s3_service=s3_service,
+    )
+
+    return TelegramShareResponse(
+        sent_count=share_result.sent_count,
+        failed_count=share_result.failed_count,
+        errors=share_result.errors,
+    )
 
 
 @router.post(
