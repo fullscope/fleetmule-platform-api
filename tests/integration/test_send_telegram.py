@@ -1,0 +1,325 @@
+"""
+Integration tests for POST /api/v1/clients/{client_id}/documents/send-telegram
+"""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.db.models.client import Client, UserClientMembership
+from src.db.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
+from src.db.models.user import User
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_client_with_membership(
+    db: AsyncSession, user: User, *, usdot: str = "9000001"
+) -> Client:
+    c = Client(
+        name="TG Test Client",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await c.save(db)
+    m = UserClientMembership(
+        user_id=user.id,
+        client_id=c.id,
+        access_scope="full",
+    )
+    await m.save(db)
+    return c
+
+
+async def _make_doc_with_file(
+    db: AsyncSession,
+    client_id: int,
+    *,
+    s3_key: str = "clients/1/driver/1/CDL/cdl.pdf",
+    filename: str = "cdl.pdf",
+) -> tuple[EntityDocument, EntityDocumentFile]:
+    doc = EntityDocument(
+        client_id=client_id,
+        entity_type=EntityType.driver,
+        entity_id=1,
+        document_type="CDL",
+        status=DocumentStatus.valid,
+    )
+    await doc.save(db)
+    f = EntityDocumentFile(
+        document_id=doc.id,
+        s3_key=s3_key,
+        filename=filename,
+        mime_type="application/pdf",
+        size_bytes=1024,
+    )
+    await f.save(db)
+    return doc, f
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+class TestSendTelegramEndpoint:
+    """Test POST /api/v1/clients/{client_id}/documents/send-telegram"""
+
+    @pytest.mark.asyncio
+    async def test_send_telegram_no_chat_id_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User without telegram_chat_id gets 400."""
+        # Ensure no telegram_chat_id
+        admin_user.telegram_chat_id = None
+        await admin_user.save(db)
+
+        c = await _make_client_with_membership(db, admin_user, usdot="9100001")
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/documents/send-telegram",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 400
+        assert "telegram_chat_id" in resp.json()["detail"].lower() or "telegram" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_send_telegram_no_bot_token_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Server without TELEGRAM_DOCS_BOT_TOKEN configured returns 400."""
+        admin_user.telegram_chat_id = "123456789"
+        await admin_user.save(db)
+
+        c = await _make_client_with_membership(db, admin_user, usdot="9100002")
+
+        # Patch settings so bot token is empty
+        mock_settings = MagicMock()
+        mock_settings.TELEGRAM_DOCS_BOT_TOKEN = ""
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 400
+        assert "not configured" in resp.json()["detail"].lower() or "telegram" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_send_telegram_no_documents_returns_zero_counts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Client with no documents returns sent_count=0, failed_count=0."""
+        admin_user.telegram_chat_id = "123456789"
+        await admin_user.save(db)
+
+        c = await _make_client_with_membership(db, admin_user, usdot="9100003")
+
+        mock_settings = MagicMock()
+        mock_settings.TELEGRAM_DOCS_BOT_TOKEN = "test-bot-token"
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_settings",
+            return_value=mock_settings,
+        ), patch(
+            "src.services.telegram_share_service.TelegramShareService.send_document",
+            new_callable=AsyncMock,
+            return_value=True,
+        ):
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["sent_count"] == 0
+        assert data["failed_count"] == 0
+        assert data["errors"] == []
+
+    @pytest.mark.asyncio
+    async def test_send_telegram_happy_path_all_sent(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Happy path: documents exist, S3 and Telegram succeed — sent_count equals file count."""
+        admin_user.telegram_chat_id = "123456789"
+        await admin_user.save(db)
+
+        c = await _make_client_with_membership(db, admin_user, usdot="9100004")
+        await _make_doc_with_file(db, c.id, s3_key="clients/1/driver/1/CDL/cdl.pdf", filename="cdl.pdf")
+        await _make_doc_with_file(db, c.id, s3_key="clients/1/driver/1/MedCard/med.pdf", filename="med.pdf")
+
+        mock_settings = MagicMock()
+        mock_settings.TELEGRAM_DOCS_BOT_TOKEN = "test-bot-token"
+
+        mock_s3 = MagicMock()
+        mock_s3.download_object = AsyncMock(return_value=b"fake-pdf-bytes")
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_settings",
+            return_value=mock_settings,
+        ), patch(
+            "src.api.v1.endpoints.documents.get_s3_service",
+            return_value=mock_s3,
+        ), patch(
+            "src.services.telegram_share_service.TelegramShareService.send_document",
+            new_callable=AsyncMock,
+            return_value=True,
+        ):
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["sent_count"] == 2
+        assert data["failed_count"] == 0
+        assert data["errors"] == []
+
+    @pytest.mark.asyncio
+    async def test_send_telegram_s3_failure_counts_in_failed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When S3 download returns None, the file counts as failed."""
+        admin_user.telegram_chat_id = "123456789"
+        await admin_user.save(db)
+
+        c = await _make_client_with_membership(db, admin_user, usdot="9100005")
+        await _make_doc_with_file(db, c.id, s3_key="clients/1/driver/1/CDL/cdl.pdf", filename="cdl.pdf")
+
+        mock_settings = MagicMock()
+        mock_settings.TELEGRAM_DOCS_BOT_TOKEN = "test-bot-token"
+
+        mock_s3 = MagicMock()
+        mock_s3.download_object = AsyncMock(return_value=None)
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_settings",
+            return_value=mock_settings,
+        ), patch(
+            "src.api.v1.endpoints.documents.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["sent_count"] == 0
+        assert data["failed_count"] == 1
+        assert len(data["errors"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_send_telegram_telegram_failure_counts_in_failed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When Telegram API returns failure, the file counts as failed."""
+        admin_user.telegram_chat_id = "123456789"
+        await admin_user.save(db)
+
+        c = await _make_client_with_membership(db, admin_user, usdot="9100006")
+        await _make_doc_with_file(db, c.id, s3_key="clients/1/driver/1/CDL/cdl.pdf", filename="cdl.pdf")
+
+        mock_settings = MagicMock()
+        mock_settings.TELEGRAM_DOCS_BOT_TOKEN = "test-bot-token"
+
+        mock_s3 = MagicMock()
+        mock_s3.download_object = AsyncMock(return_value=b"fake-bytes")
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_settings",
+            return_value=mock_settings,
+        ), patch(
+            "src.api.v1.endpoints.documents.get_s3_service",
+            return_value=mock_s3,
+        ), patch(
+            "src.services.telegram_share_service.TelegramShareService.send_document",
+            new_callable=AsyncMock,
+            return_value=False,
+        ):
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["sent_count"] == 0
+        assert data["failed_count"] == 1
+        assert len(data["errors"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_send_telegram_permission_denied(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Manager without documents.view permission is denied."""
+        c = await _make_client_with_membership(db, test_user, usdot="9100007")
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/documents/send-telegram",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_send_telegram_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """No auth token returns 401."""
+        c = await _make_client_with_membership(db, admin_user, usdot="9100008")
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/documents/send-telegram",
+        )
+
+        assert resp.status_code == 401
