@@ -1114,4 +1114,5 @@ async def scan_cdl(
         confidence_score=cdl_data.confidence_score,
         document_type=doc_validation.document_type,
         quality_issues=quality_issues,
+        is_limited_term=cdl_data.is_limited_term,
     )
