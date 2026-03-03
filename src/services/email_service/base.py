@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
+from datetime import date
 
 import structlog
 
@@ -170,6 +171,95 @@ class BaseEmailService(ABC):
         return self._send_email_raw(
             to=signer_email,
             subject=f"Signature Requested: {agreement_title}",
+            html=html,
+            from_email=self.get_inbox("default"),
+        )
+
+    def send_driver_termination_notice(
+        self,
+        to_email: str,
+        company_name: str,
+        usdot_number: str,
+        driver_full_name: str,
+        cdl_number: str | None,
+        cdl_state: str | None,
+        termination_date: date,
+        reason: str | None = None,
+        company_contact_email: str | None = None,
+    ):
+        """Send a driver termination notice to an insurance contact."""
+        formatted_date = termination_date.strftime("%B %d, %Y")
+        subject = f"{company_name} - Driver Termination Notice - {formatted_date}"
+
+        cdl_info = ""
+        if cdl_number or cdl_state:
+            cdl_parts = []
+            if cdl_number:
+                cdl_parts.append(f"CDL Number: {cdl_number}")
+            if cdl_state:
+                cdl_parts.append(f"CDL State: {cdl_state}")
+            cdl_info = "<br>".join(cdl_parts)
+        else:
+            cdl_info = "CDL information not on file"
+
+        reason_section = ""
+        if reason:
+            reason_section = (
+                f"<tr><td style='padding:6px 0;'><strong>Reason:</strong></td>"
+                f"<td style='padding:6px 0;'>{reason}</td></tr>"
+            )
+
+        contact_section = ""
+        if company_contact_email:
+            contact_section = (
+                f"<p>For any questions, please contact us at "
+                f"<a href='mailto:{company_contact_email}'>"
+                f"{company_contact_email}</a>.</p>"
+            )
+
+        html = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="font-family:Arial,sans-serif;color:#333;max-width:600px;margin:0 auto;">
+  <div style="background:#1a365d;padding:24px;border-radius:4px 4px 0 0;">
+    <h1 style="color:#ffffff;margin:0;font-size:20px;">Driver Termination Notice</h1>
+  </div>
+  <div style="padding:24px;border:1px solid #e2e8f0;border-top:none;border-radius:0 0 4px 4px;">
+    <p>This notice is to inform you that the following driver has been terminated
+    from employment effective the date listed below.</p>
+
+    <table style="width:100%;border-collapse:collapse;margin:16px 0;">
+      <tr><td style="padding:6px 0;width:200px;"><strong>Company Name:</strong></td>
+          <td style="padding:6px 0;">{company_name}</td></tr>
+      <tr><td style="padding:6px 0;"><strong>USDOT Number:</strong></td>
+          <td style="padding:6px 0;">{usdot_number}</td></tr>
+      <tr><td style="padding:6px 0;"><strong>Driver Name:</strong></td>
+          <td style="padding:6px 0;">{driver_full_name}</td></tr>
+      <tr><td style="padding:6px 0;"><strong>CDL Information:</strong></td>
+          <td style="padding:6px 0;">{cdl_info}</td></tr>
+      <tr><td style="padding:6px 0;"><strong>Effective Date:</strong></td>
+          <td style="padding:6px 0;">{formatted_date}</td></tr>
+      {reason_section}
+    </table>
+
+    <p>Please update your records accordingly. If any coverage adjustments are
+    required as a result of this termination, kindly process them at your earliest
+    convenience.</p>
+
+    {contact_section}
+
+    <hr style="border:none;border-top:1px solid #e2e8f0;margin:24px 0;">
+    <p style="font-size:12px;color:#718096;">
+      This is an automated notice from {company_name} via FleetMule.
+    </p>
+  </div>
+</body>
+</html>
+"""
+        return self._send_email_raw(
+            to=to_email,
+            subject=subject,
             html=html,
             from_email=self.get_inbox("default"),
         )
