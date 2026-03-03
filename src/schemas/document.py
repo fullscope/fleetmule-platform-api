@@ -94,3 +94,9 @@ class EntityDocumentRead(SQLModel):
     updated_at: datetime | None = None
 
     files: list[EntityDocumentFileRead] = []
+
+
+class TelegramShareResponse(SQLModel):
+    sent_count: int
+    failed_count: int
+    errors: list[str] = []
