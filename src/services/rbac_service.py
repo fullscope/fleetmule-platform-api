@@ -252,6 +252,31 @@ PERMISSION_DEFINITIONS: list[dict] = [
         "description": "View carrier research and FMCSA data",
         "category": PERMISSION_CATEGORIES["RESEARCH"],
     },
+    # Document template permissions
+    {
+        "key": PERMISSIONS.TEMPLATES_VIEW,
+        "name": "View Templates",
+        "description": "View document templates",
+        "category": PERMISSION_CATEGORIES["TEMPLATES"],
+    },
+    {
+        "key": PERMISSIONS.TEMPLATES_CREATE,
+        "name": "Create Templates",
+        "description": "Upload and create new document templates",
+        "category": PERMISSION_CATEGORIES["TEMPLATES"],
+    },
+    {
+        "key": PERMISSIONS.TEMPLATES_EDIT,
+        "name": "Edit Templates",
+        "description": "Edit document template details and status",
+        "category": PERMISSION_CATEGORIES["TEMPLATES"],
+    },
+    {
+        "key": PERMISSIONS.TEMPLATES_DELETE,
+        "name": "Delete Templates",
+        "description": "Delete document templates",
+        "category": PERMISSION_CATEGORIES["TEMPLATES"],
+    },
 ]
 
 
@@ -279,7 +304,7 @@ DEFAULT_ROLES: list[dict] = [
     {
         "key": "manager",
         "name": "Manager",
-        "description": "Can manage clients and operations but cannot view credentials",
+        "description": "Can manage clients and operations including credentials",
         "is_system": True,
         "permissions": [
             PERMISSIONS.CLIENTS_VIEW,
@@ -291,6 +316,8 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.HIRING_VIEW,
             PERMISSIONS.HIRING_MANAGE,
             PERMISSIONS.HIRING_APPROVE,
+            PERMISSIONS.CREDENTIALS_VIEW,
+            PERMISSIONS.CREDENTIALS_MANAGE,
             PERMISSIONS.DOCUMENTS_VIEW,
             PERMISSIONS.DOCUMENTS_UPLOAD,
             PERMISSIONS.DOCUMENTS_BULK_INTAKE,
@@ -310,6 +337,10 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.TASKS_EDIT,
             PERMISSIONS.TASKS_DELETE,
             PERMISSIONS.RESEARCH_VIEW,
+            PERMISSIONS.TEMPLATES_VIEW,
+            PERMISSIONS.TEMPLATES_CREATE,
+            PERMISSIONS.TEMPLATES_EDIT,
+            PERMISSIONS.TEMPLATES_DELETE,
         ],
     },
     {
@@ -370,11 +401,13 @@ DEFAULT_ROLES: list[dict] = [
     {
         "key": "compliance_officer",
         "name": "Compliance Officer",
-        "description": "Full access to compliance and documents",
+        "description": "Full access to compliance, documents, and credentials",
         "is_system": False,
         "permissions": [
             PERMISSIONS.CLIENTS_VIEW,
             PERMISSIONS.DRIVERS_VIEW,
+            PERMISSIONS.CREDENTIALS_VIEW,
+            PERMISSIONS.CREDENTIALS_MANAGE,
             PERMISSIONS.DOCUMENTS_VIEW,
             PERMISSIONS.DOCUMENTS_UPLOAD,
             PERMISSIONS.DOCUMENTS_DELETE,
