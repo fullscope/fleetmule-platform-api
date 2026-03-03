@@ -2,6 +2,7 @@
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.db.models.candidate import FlagType, HiringFlag
 from src.db.models.document import DocumentStatus, EntityType
 from src.db.models.driver import (
     Driver,
@@ -55,6 +56,10 @@ async def _handle_cdl(
             f"(ID: {existing.id}) — document linked to existing driver"
         )
     else:
+        notes = f"Auto-created from CDL upload ({filename})"
+        if cdl_data.is_limited_term:
+            notes += " | LIMITED TERM CDL"
+
         driver = Driver(
             client_id=client_id,
             first_name=cdl_data.first_name or "Unknown",
@@ -68,11 +73,20 @@ async def _handle_cdl(
             status=DriverStatus.active,
             lifecycle_stage=LifecycleStage.active,
             driver_type=DriverType.company,
-            notes=f"Auto-created from CDL upload ({filename})",
+            notes=notes,
         )
         db.add(driver)
         await db.flush()
         entity_id = driver.id
+
+        if cdl_data.is_limited_term:
+            flag = HiringFlag(
+                driver_id=driver.id,
+                type=FlagType.compliance,
+                severity="warning",
+                message="LIMITED TERM CDL detected",
+            )
+            db.add(flag)
 
     s3_key = _upload_to_s3(
         raw_content,
