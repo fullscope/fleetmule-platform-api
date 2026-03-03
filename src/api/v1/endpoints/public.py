@@ -133,11 +133,16 @@ async def _get_app_by_token(db: AsyncSessionDep, token):
 
 def _build_app_response(driver, app):
     progress, _, missing_fields = app.get_progress()
-    res = app.model_dump(exclude={"ssn_encrypted"})
+    res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
     if app.ssn_decrypted:
         res["ssn"] = app.ssn_decrypted
     res["application_progress"] = progress
     res["missing_fields"] = missing_fields
+    # Only send the last 5 messages, and strip internal pydantic_ai data
+    res["messages_history"] = [
+        {"role": m["role"], "content": m["content"], "timestamp": m.get("timestamp")}
+        for m in (app.messages_history or [])[-5:]
+    ]
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
     res["address_history"] = [x.model_dump() for x in app.address_history]
     res["violations"] = [x.model_dump() for x in app.violations]
