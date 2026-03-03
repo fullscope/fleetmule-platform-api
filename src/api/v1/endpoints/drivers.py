@@ -12,9 +12,23 @@ from src.api.deps import (
     DriverDep,
     require_permission,
 )
-from src.db.models.driver import Driver, LifecycleStage
+from src.db.models.client import Activity
+from src.db.models.driver import (
+    AssignmentStatus,
+    Driver,
+    DriverStatus,
+    LifecycleStage,
+    VehicleAssignment,
+)
+from src.db.models.insurance_contact import InsuranceContact
 from src.db.models.rbac import PERMISSIONS
-from src.schemas.driver import CDLScanResult, DriverCreate, DriverRead, DriverUpdate
+from src.schemas.driver import (
+    CDLScanResult,
+    DriverCreate,
+    DriverRead,
+    DriverTerminateRequest,
+    DriverUpdate,
+)
 from src.services.compliance_service import generate_client_alerts
 
 logger = structlog.get_logger()
@@ -174,6 +188,103 @@ async def archive_driver(
 
 
 @router.post(
+    "/{driver_id}/terminate",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_EDIT))],
+)
+async def terminate_driver(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver: DriverDep,
+    terminate_in: DriverTerminateRequest,
+) -> Any:
+    """Terminate a driver: update status/lifecycle, end active vehicle assignments,
+    optionally send insurance emails, and log activity."""
+    if driver.status == DriverStatus.terminated:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Driver is already terminated",
+        )
+
+    # Update driver status and lifecycle
+    driver.status = DriverStatus.terminated
+    driver.lifecycle_stage = LifecycleStage.terminated
+    await driver.save(db)
+
+    # End all active vehicle assignments for this driver
+    assignments_stmt = select(VehicleAssignment).where(
+        VehicleAssignment.driver_id == driver.id,
+        VehicleAssignment.status == AssignmentStatus.active,
+    )
+    assignments_result = await db.execute(assignments_stmt)
+    active_assignments = assignments_result.scalars().all()
+
+    termination_datetime = datetime.combine(
+        terminate_in.termination_date, datetime.min.time()
+    ).replace(tzinfo=UTC)
+
+    for assignment in active_assignments:
+        assignment.status = AssignmentStatus.ended
+        assignment.end_date = termination_datetime
+        assignment.ended_by_user_id = current_user.id
+        await assignment.save(db)
+
+    # Send insurance emails if requested
+    if terminate_in.send_insurance_email:
+        from src.services.email_service import get_email_service
+
+        email_service = get_email_service()
+        contacts_stmt = select(InsuranceContact).where(
+            InsuranceContact.client_id == client.id
+        )
+        contacts_result = await db.execute(contacts_stmt)
+        insurance_contacts = contacts_result.scalars().all()
+
+        driver_full_name = f"{driver.first_name} {driver.last_name}"
+        for contact in insurance_contacts:
+            try:
+                email_service.send_driver_termination_notice(
+                    to_email=contact.agent_email,
+                    company_name=client.name,
+                    usdot_number=client.usdot_number,
+                    driver_full_name=driver_full_name,
+                    cdl_number=driver.license_number,
+                    cdl_state=driver.license_state,
+                    termination_date=terminate_in.termination_date,
+                    reason=terminate_in.reason,
+                )
+            except Exception:
+                logger.error(
+                    "termination_email_failed",
+                    driver_id=driver.id,
+                    contact_email=contact.agent_email,
+                    exc_info=True,
+                )
+
+    # Log activity
+    driver_full_name = f"{driver.first_name} {driver.last_name}"
+    activity = Activity(
+        client_id=client.id,
+        type="driver_terminated",
+        text=f"Driver {driver_full_name} terminated",
+        entity_type="driver",
+        entity_id=driver.id,
+        entity_name=driver_full_name,
+        actor_id=str(current_user.id),
+        actor_name=f"{current_user.first_name} {current_user.last_name}",
+        metadata_={
+            "termination_date": str(terminate_in.termination_date),
+            "reason": terminate_in.reason,
+            "assignments_ended": len(active_assignments),
+        },
+    )
+    await activity.save(db)
+
+    return driver
+
+
+@router.post(
     "/scan-cdl",
     response_model=CDLScanResult,
     dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_CREATE))],
@@ -248,4 +359,5 @@ async def scan_cdl(
         confidence_score=cdl_data.confidence_score,
         document_type=doc_validation.document_type,
         quality_issues=quality_issues,
+        is_limited_term=cdl_data.is_limited_term,
     )
