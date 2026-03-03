@@ -51,6 +51,10 @@ class ExtractedCDLData(BaseModel):
     restrictions: list[str] = Field(
         default_factory=list, description="List of restriction codes"
     )
+    is_limited_term: bool = Field(
+        default=False,
+        description="Whether the CDL shows 'LIMITED TERM' designation",
+    )
     confidence_score: float = Field(
         description="Overall confidence score for extraction"
     )
@@ -247,7 +251,7 @@ async def extract_cdl_data(image_bytes: bytes) -> ExtractedCDLData:
     """Extracts fields from a CDL."""
     prompt = """
     Extract all information from this Commercial Driver's License.
-    
+
     Required fields:
     - Full name (first, middle, last)
     - Date of birth (MM/DD/YYYY)
@@ -257,10 +261,16 @@ async def extract_cdl_data(image_bytes: bytes) -> ExtractedCDLData:
     - CDL class (A, B, or C)
     - Endorsements (list all letter codes)
     - Restrictions (list all codes)
-    
+
     Optional fields:
     - Address
-    
+
+    LIMITED TERM detection:
+    - Set is_limited_term to true if the text "LIMITED TERM" appears anywhere on the
+      license (often printed as a label or stamp). This designation is used by some
+      states for non-citizen drivers whose work authorization expires before the
+      standard license renewal period.
+
     Return as structured JSON. If any field is unclear or unreadable, mark it as null.
     Include a confidence score (0-100%) for each field.
     """
