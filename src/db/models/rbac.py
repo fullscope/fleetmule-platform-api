@@ -22,6 +22,7 @@ PERMISSION_CATEGORIES = {
     "FLEET": "Fleet Management",
     "TASKS": "tasks",
     "RESEARCH": "research",
+    "TEMPLATES": "templates",
 }
 
 
@@ -90,6 +91,12 @@ class PERMISSIONS:
 
     # Research permissions
     RESEARCH_VIEW = "research.view"
+
+    # Document template permissions
+    TEMPLATES_VIEW = "templates.view"
+    TEMPLATES_CREATE = "templates.create"
+    TEMPLATES_EDIT = "templates.edit"
+    TEMPLATES_DELETE = "templates.delete"
 
     @classmethod
     def all_keys(cls) -> list[str]:
