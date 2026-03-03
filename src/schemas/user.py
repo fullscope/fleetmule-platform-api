@@ -1,4 +1,3 @@
-from typing import Optional
 from uuid import UUID
 
 from pydantic import ConfigDict
@@ -13,13 +12,15 @@ class UserPublic(UserBase):
     google_picture: str | None
     role: UserRole
     permissions: list[str] = []
+    telegram_chat_id: str | None = None
 
 
 class UserUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    email: Optional[str] = None
-    first_name: Optional[str] = None
-    last_name: Optional[str] = None
-    password: Optional[str] = None
-    current_password: Optional[str] = None
+    email: str | None = None
+    first_name: str | None = None
+    last_name: str | None = None
+    password: str | None = None
+    current_password: str | None = None
+    telegram_chat_id: str | None = None
