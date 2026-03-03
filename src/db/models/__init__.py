@@ -15,9 +15,18 @@ from .client import (
     Client,
     UserClientMembership,
 )
+from .credential import (
+    ClientCredential,
+    CredentialStatus,
+)
 from .document import (
     EntityDocument,
     EntityDocumentFile,
+)
+from .document_template import (
+    DocumentTemplate,
+    DocumentTemplateCategory,
+    DocumentTemplateStatus,
 )
 from .driver import (
     AssignmentRole,
@@ -78,6 +87,7 @@ from .fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
+from .insurance_contact import CoverageType, InsuranceContact
 from .notification import (
     NotificationPriority,
     NotificationType,
@@ -129,6 +139,10 @@ __all__ = [
     # Documents
     "EntityDocument",
     "EntityDocumentFile",
+    # Document Templates
+    "DocumentTemplate",
+    "DocumentTemplateCategory",
+    "DocumentTemplateStatus",
     # Fleet Maintenance
     "OdometerEvent",
     "OdometerSource",
@@ -172,10 +186,16 @@ __all__ = [
     "UserRoleAssignment",
     "PERMISSIONS",
     "PERMISSION_CATEGORIES",
+    # Credentials
+    "ClientCredential",
+    "CredentialStatus",
     # Tasks
     "Task",
     "TaskPriority",
     "TaskStatus",
+    # Insurance Contacts
+    "InsuranceContact",
+    "CoverageType",
     # FMCSA
     "FmcsaInspection",
     "FmcsaViolation",
