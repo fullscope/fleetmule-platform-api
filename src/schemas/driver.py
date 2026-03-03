@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from pydantic import ConfigDict
@@ -148,6 +148,12 @@ class DriverRead(SQLModel):
     psp_requested_at: Optional[datetime] = None
 
 
+class DriverTerminateRequest(SQLModel):
+    termination_date: date
+    reason: str | None = None
+    send_insurance_email: bool = False
+
+
 class CDLScanResult(SQLModel):
     """Response schema for CDL scan/extraction endpoint."""
 
@@ -163,3 +169,4 @@ class CDLScanResult(SQLModel):
     confidence_score: float = 0.0
     document_type: str = "CDL"
     quality_issues: list[str] = []
+    is_limited_term: bool = False
