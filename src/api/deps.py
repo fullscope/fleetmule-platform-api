@@ -10,9 +10,12 @@ from sqlmodel import select
 
 from src.core.security import ADMIN_ROLES
 from src.db.models.client import Client, UserClientMembership
+from src.db.models.credential import ClientCredential
 from src.db.models.document import EntityDocument
+from src.db.models.document_template import DocumentTemplate
 from src.db.models.driver import Driver, Vehicle
 from src.db.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
+from src.db.models.insurance_contact import InsuranceContact
 from src.db.models.task import Task
 from src.db.models.user import User
 from src.db.session import get_db
@@ -248,6 +251,23 @@ async def get_task(
 TaskDep = Annotated[Task, Depends(get_task)]
 
 
+async def get_credential(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    credential_id: int,
+) -> ClientCredential:
+    """Dependency for ensuring credential exists and belongs to client."""
+    credential = await ClientCredential.find(db, credential_id)
+    if credential is None or credential.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Credential not found"
+        )
+    return credential
+
+
+CredentialDep = Annotated[ClientCredential, Depends(get_credential)]
+
+
 # ──────────────────────────────────────────────
 # Fleet Maintenance dependencies
 # ──────────────────────────────────────────────
@@ -305,3 +325,52 @@ async def get_dvir_report(
 
 
 DVIRReportDep = Annotated[DVIRReport, Depends(get_dvir_report)]
+
+
+# ──────────────────────────────────────────────
+# Insurance Contact dependency
+# ──────────────────────────────────────────────
+
+
+async def get_insurance_contact(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    contact_id: int,
+) -> InsuranceContact:
+    """Dependency for ensuring insurance contact exists and belongs to client."""
+    contact = await InsuranceContact.find(db, contact_id)
+    if contact is None or contact.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Insurance contact not found",
+        )
+    return contact
+
+
+InsuranceContactDep = Annotated[InsuranceContact, Depends(get_insurance_contact)]
+
+
+# ──────────────────────────────────────────────
+# Document Template dependency
+# ──────────────────────────────────────────────
+
+
+async def get_document_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+) -> DocumentTemplate:
+    """Dependency for ensuring document template exists.
+
+    Does NOT filter by client_id since templates can be global.
+    """
+    template = await DocumentTemplate.find(db, template_id)
+    if template is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document template not found",
+        )
+    return template
+
+
+DocumentTemplateDep = Annotated[DocumentTemplate, Depends(get_document_template)]
