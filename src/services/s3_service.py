@@ -1,4 +1,3 @@
-
 import boto3
 import structlog
 from botocore.exceptions import NoCredentialsError
@@ -133,6 +132,18 @@ class S3Service:
         except Exception as e:
             print(f"Error uploading file: {e}")
             return False
+
+    async def download_object(self, object_name: str) -> bytes | None:
+        """Download an object from S3 and return its body bytes."""
+        try:
+            response = self.s3_client.get_object(
+                Bucket=self.bucket_name,
+                Key=object_name,
+            )
+            return response["Body"].read()
+        except Exception as e:
+            logger.error("s3_download_failed", object_name=object_name, error=str(e))
+            return None
 
 
 _s3_service_instance: S3Service | None = None
