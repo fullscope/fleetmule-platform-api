@@ -93,3 +93,6 @@ class ThirdPartySettings(BaseSettings):
     # Notifications — Telegram
     TELEGRAM_BOT_TOKEN: str = Field("", validation_alias="TELEGRAM_BOT_TOKEN")
     TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")
+
+    # Docs sharing — Telegram
+    TELEGRAM_DOCS_BOT_TOKEN: str = ""
