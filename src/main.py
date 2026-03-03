@@ -12,6 +12,9 @@ from src.core.observability import setup_observability
 from src.db import init_db
 from src.db.session import AsyncSessionPool
 from src.middleware import AccessLogMiddleware, RequestIDMiddleware
+from src.routes.bot import (
+    router as bot_router,  # TODO: remove — temporary bot integration
+)
 from src.services.rbac_service import seed_rbac
 from src.settings import get_settings
 
@@ -90,6 +93,7 @@ app.add_middleware(RequestIDMiddleware)
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
 app.include_router(api_router, prefix="/api/v1")
+app.include_router(bot_router, prefix="/api/v1/bot", tags=["bot"])  # TODO: remove — temporary bot integration
 
 
 @app.get("/")
