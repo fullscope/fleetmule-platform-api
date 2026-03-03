@@ -1,0 +1,64 @@
+from datetime import datetime
+
+from pydantic import ConfigDict
+from sqlmodel import SQLModel
+
+from src.db.models.credential import CredentialStatus
+
+
+class ClientCredentialCreate(SQLModel):
+    portal_name: str
+    portal_url: str | None = None
+    username: str
+    password: str
+    mfa_backup_codes: str | None = None
+    notes: str | None = None
+    status: CredentialStatus = CredentialStatus.missing
+    submitted_by: int | None = None
+    submitted_at: datetime | None = None
+    verified_by: int | None = None
+    verified_at: datetime | None = None
+    last_rotated_at: datetime | None = None
+
+
+class ClientCredentialUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    portal_name: str | None = None
+    portal_url: str | None = None
+    username: str | None = None
+    password: str | None = None
+    mfa_backup_codes: str | None = None
+    notes: str | None = None
+    status: CredentialStatus | None = None
+    submitted_by: int | None = None
+    submitted_at: datetime | None = None
+    verified_by: int | None = None
+    verified_at: datetime | None = None
+    last_rotated_at: datetime | None = None
+
+
+class ClientCredentialRead(SQLModel):
+    """List response — sensitive fields (password, mfa_backup_codes) excluded."""
+
+    id: int
+    client_id: int
+    portal_name: str
+    portal_url: str | None = None
+    username: str
+    notes: str | None = None
+    status: CredentialStatus
+    submitted_by: int | None = None
+    submitted_at: datetime | None = None
+    verified_by: int | None = None
+    verified_at: datetime | None = None
+    last_rotated_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class ClientCredentialDetailRead(ClientCredentialRead):
+    """Detail response — includes sensitive fields."""
+
+    password: str
+    mfa_backup_codes: str | None = None
