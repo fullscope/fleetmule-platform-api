@@ -1,0 +1,241 @@
+"""Document template CRUD and document generation endpoints."""
+
+from typing import Any
+
+import structlog
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from sqlalchemy.orm import selectinload
+from sqlmodel import select
+
+from src.api.deps import (
+    AsyncSessionDep,
+    ClientDep,
+    CurrentUser,
+    DocumentTemplateDep,
+    require_permission,
+)
+from src.db.models.document_template import (
+    DocumentTemplate,
+    DocumentTemplateCategory,
+    DocumentTemplateStatus,
+)
+from src.db.models.rbac import PERMISSIONS
+from src.schemas.document import EntityDocumentRead
+from src.schemas.document_template import (
+    DocumentTemplateRead,
+    DocumentTemplateUpdate,
+    GenerateDocumentRequest,
+)
+from src.services.s3_service import get_s3_service
+from src.services.template_service import template_service
+
+logger = structlog.get_logger()
+
+# Top-level admin router: /document-templates
+template_router = APIRouter()
+
+# Client-scoped generation router — registered under /clients/{client_id}/documents
+generate_router = APIRouter()
+
+
+# ---------------------------------------------------------------------------
+# Template management (top-level, admin)
+# ---------------------------------------------------------------------------
+
+
+@template_router.get(
+    "/",
+    response_model=list[DocumentTemplateRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_VIEW))],
+)
+async def list_templates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    category: DocumentTemplateCategory | None = None,
+    status: DocumentTemplateStatus | None = None,
+    client_id: int | None = None,
+) -> Any:
+    """List document templates with optional filters."""
+    stmt = select(DocumentTemplate)
+
+    if category is not None:
+        stmt = stmt.where(DocumentTemplate.category == category)
+    if status is not None:
+        stmt = stmt.where(DocumentTemplate.status == status)
+    if client_id is not None:
+        stmt = stmt.where(DocumentTemplate.client_id == client_id)
+
+    result = await db.execute(stmt)
+    return result.scalars().all()
+
+
+@template_router.post(
+    "/",
+    response_model=DocumentTemplateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_CREATE))],
+)
+async def upload_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    file: UploadFile = File(...),
+    name: str = Form(...),
+    category: DocumentTemplateCategory = Form(...),
+    description: str | None = Form(default=None),
+    client_id: int | None = Form(default=None),
+) -> Any:
+    """Upload a new .docx template and convert it to HTML."""
+    filename = file.filename or "template.docx"
+    if not filename.lower().endswith(".docx"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only .docx files are supported",
+        )
+
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty",
+        )
+
+    s3_service = get_s3_service()
+    try:
+        template = await template_service.upload_template(
+            db=db,
+            file_bytes=file_bytes,
+            filename=filename,
+            name=name,
+            category=category,
+            description=description,
+            created_by=current_user.id,
+            client_id=client_id,
+            s3_service=s3_service,
+        )
+    except Exception as exc:
+        logger.error("template_upload_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Template upload failed: {exc}",
+        ) from exc
+
+    return template
+
+
+@template_router.get(
+    "/{template_id}",
+    response_model=DocumentTemplateRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_VIEW))],
+)
+async def get_template(
+    template: DocumentTemplateDep,
+) -> Any:
+    """Get document template details."""
+    return template
+
+
+@template_router.patch(
+    "/{template_id}",
+    response_model=DocumentTemplateRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_EDIT))],
+)
+async def update_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template: DocumentTemplateDep,
+    update_in: DocumentTemplateUpdate,
+) -> Any:
+    """Update document template metadata."""
+    update_data = update_in.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(template, field, value)
+    await template.save(db)
+    logger.info("template_updated", template_id=template.id)
+    return template
+
+
+@template_router.delete(
+    "/{template_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_DELETE))],
+)
+async def archive_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template: DocumentTemplateDep,
+) -> None:
+    """Soft-delete a template by setting its status to archived."""
+    template.status = DocumentTemplateStatus.archived
+    await template.save(db)
+    logger.info("template_archived", template_id=template.id)
+
+
+@template_router.get(
+    "/{template_id}/placeholders",
+    response_model=list[str],
+    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_VIEW))],
+)
+async def get_template_placeholders(
+    template: DocumentTemplateDep,
+) -> Any:
+    """Return the list of detected placeholders for a template."""
+    return template.placeholders or []
+
+
+# ---------------------------------------------------------------------------
+# Document generation (client-scoped)
+# ---------------------------------------------------------------------------
+
+
+@generate_router.post(
+    "/generate",
+    response_model=EntityDocumentRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def generate_document(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: GenerateDocumentRequest,
+) -> Any:
+    """Generate a filled PDF document from a template and save it as an EntityDocument."""
+    s3_service = get_s3_service()
+    try:
+        document = await template_service.generate_document(
+            db=db,
+            template_id=body.template_id,
+            client_id=client.id,
+            driver_id=body.driver_id,
+            vehicle_id=body.vehicle_id,
+            financial_fields=body.financial_fields,
+            custom_fields=body.custom_fields,
+            s3_service=s3_service,
+            user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "document_generation_failed",
+            template_id=body.template_id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Document generation failed: {exc}",
+        ) from exc
+
+    # Reload with the files relationship to satisfy response_model
+    from src.db.models.document import EntityDocument
+
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
