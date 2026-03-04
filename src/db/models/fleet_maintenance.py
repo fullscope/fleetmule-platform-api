@@ -136,12 +136,13 @@ class OdometerEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
     reported_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC), nullable=False
     )
-    created_by: Optional[str] = Field(
+    created_by: Optional[int] = Field(
         default=None,
         sa_column=Column(
-            sa.String,
+            sa.Integer,
             sa.ForeignKey("users.id", ondelete="SET NULL"),
             nullable=True,
+            index=True,
         ),
     )
 
@@ -307,12 +308,13 @@ class MaintenanceRecord(TimestampMixin, CRUDMixin, SQLModel, table=True):
     description: Optional[str] = Field(default=None)
     cost_total: float = Field(default=0.0)
 
-    created_by: Optional[str] = Field(
+    created_by: Optional[int] = Field(
         default=None,
         sa_column=Column(
-            sa.String,
+            sa.Integer,
             sa.ForeignKey("users.id", ondelete="SET NULL"),
             nullable=True,
+            index=True,
         ),
     )
 
@@ -376,12 +378,13 @@ class WorkOrder(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
     completed_at: Optional[datetime] = Field(default=None)
 
-    created_by: Optional[str] = Field(
+    created_by: Optional[int] = Field(
         default=None,
         sa_column=Column(
-            sa.String,
+            sa.Integer,
             sa.ForeignKey("users.id", ondelete="SET NULL"),
             nullable=True,
+            index=True,
         ),
     )
 
@@ -610,11 +613,12 @@ class DVIRDefect(TimestampMixin, CRUDMixin, SQLModel, table=True):
         ),
     )
 
-    created_by: Optional[str] = Field(
+    created_by: Optional[int] = Field(
         default=None,
         sa_column=Column(
-            sa.String,
+            sa.Integer,
             sa.ForeignKey("users.id", ondelete="SET NULL"),
             nullable=True,
+            index=True,
         ),
     )
