@@ -3,7 +3,7 @@ from typing import TypeVar
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import Column, Field, SQLModel, select
+from sqlmodel import Field, SQLModel, select
 
 T = TypeVar("T", bound="SQLModel")
 
@@ -11,15 +11,13 @@ T = TypeVar("T", bound="SQLModel")
 class TimestampMixin(SQLModel):
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
-        sa_column=Column(sa.DateTime(timezone=True), nullable=False),
+        nullable=False,
+        sa_type=sa.DateTime(timezone=True),
     )
     updated_at: datetime | None = Field(
         default=None,
-        sa_column=Column(
-            sa.DateTime(timezone=True),
-            nullable=True,
-            onupdate=lambda: datetime.now(UTC),
-        ),
+        sa_type=sa.DateTime(timezone=True),
+        sa_column_kwargs={"onupdate": lambda: datetime.now(UTC)},
     )
 
 
