@@ -1,7 +1,7 @@
 import asyncio
 from logging.config import fileConfig
 
-from sqlalchemy import Enum, pool
+from sqlalchemy import DateTime, Enum, pool
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import context
@@ -62,6 +62,13 @@ def _compare_type(context, inspected_column, metadata_column, inspected_type, me
     return None  # fall back to default comparison
 
 
+def _render_item(type_, obj, autogen_context):
+    """Force all DateTime columns to use timezone=True for PostgreSQL compat."""
+    if type_ == "type" and isinstance(obj, DateTime):
+        return "sa.DateTime(timezone=True)"
+    return False  # fall back to default rendering
+
+
 # TODO: refactor: remove or keep
 def do_run_migrations(connection):
     """Helper that configures the context and runs migrations."""
@@ -70,6 +77,7 @@ def do_run_migrations(connection):
         target_metadata=target_metadata,
         render_as_batch=True,
         compare_type=_compare_type,
+        render_item=_render_item,
     )
 
     with context.begin_transaction():
