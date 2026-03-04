@@ -1,8 +1,8 @@
 """initial
 
-Revision ID: 7312c56925c5
+Revision ID: 4dcf71706636
 Revises: 
-Create Date: 2026-03-04 21:34:38.928569
+Create Date: 2026-03-04 21:51:51.898023
 
 """
 from typing import Sequence, Union
@@ -13,7 +13,7 @@ import sqlmodel # Added manually
 
 
 # revision identifiers, used by Alembic.
-revision: str = '7312c56925c5'
+revision: str = '4dcf71706636'
 down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
@@ -809,12 +809,13 @@ def upgrade() -> None:
     sa.Column('source', sa.Enum('manual', 'maintenance', name='odometersource'), nullable=False),
     sa.Column('source_ref_id', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True),
     sa.Column('reported_at', sa.DateTime(), nullable=False),
-    sa.Column('created_by', sa.String(), nullable=True),
+    sa.Column('created_by', sa.Integer(), nullable=True),
     sa.ForeignKeyConstraint(['created_by'], ['users.id'], ondelete='SET NULL'),
     sa.ForeignKeyConstraint(['vehicle_id'], ['vehicles.id'], ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id')
     )
     with op.batch_alter_table('odometer_events', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_odometer_events_created_by'), ['created_by'], unique=False)
         batch_op.create_index(batch_op.f('ix_odometer_events_vehicle_id'), ['vehicle_id'], unique=False)
 
     op.create_table('pm_schedules',
@@ -882,7 +883,7 @@ def upgrade() -> None:
     sa.Column('priority', sa.Enum('low', 'medium', 'high', 'critical', name='workorderpriority'), nullable=False),
     sa.Column('source', sa.Enum('manual', 'system', 'dvir_defect', name='workordersource'), nullable=False),
     sa.Column('source_ref_id', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True),
-    sa.Column('assigned_to', sa.String(), nullable=True),
+    sa.Column('assigned_to', sa.Integer(), nullable=True),
     sa.Column('vendor_name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True),
     sa.Column('estimated_cost', sa.Float(), nullable=True),
     sa.Column('actual_cost', sa.Float(), nullable=True),
@@ -890,7 +891,7 @@ def upgrade() -> None:
     sa.Column('resolution_notes', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
     sa.Column('opened_at', sa.DateTime(), nullable=False),
     sa.Column('completed_at', sa.DateTime(), nullable=True),
-    sa.Column('created_by', sa.String(), nullable=True),
+    sa.Column('created_by', sa.Integer(), nullable=True),
     sa.ForeignKeyConstraint(['assigned_to'], ['users.id'], ondelete='SET NULL'),
     sa.ForeignKeyConstraint(['client_id'], ['clients.id'], ondelete='CASCADE'),
     sa.ForeignKeyConstraint(['created_by'], ['users.id'], ondelete='SET NULL'),
@@ -900,6 +901,7 @@ def upgrade() -> None:
     with op.batch_alter_table('work_orders', schema=None) as batch_op:
         batch_op.create_index(batch_op.f('ix_work_orders_assigned_to'), ['assigned_to'], unique=False)
         batch_op.create_index(batch_op.f('ix_work_orders_client_id'), ['client_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_work_orders_created_by'), ['created_by'], unique=False)
         batch_op.create_index(batch_op.f('ix_work_orders_vehicle_id'), ['vehicle_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_work_orders_work_order_number'), ['work_order_number'], unique=True)
 
@@ -952,7 +954,7 @@ def upgrade() -> None:
     sa.Column('requires_repair', sa.Boolean(), nullable=False),
     sa.Column('status', sa.Enum('open', 'acknowledged', 'work_order_created', 'resolved', name='dvirdefectstatus'), nullable=False),
     sa.Column('work_order_id', sa.Integer(), nullable=True),
-    sa.Column('created_by', sa.String(), nullable=True),
+    sa.Column('created_by', sa.Integer(), nullable=True),
     sa.ForeignKeyConstraint(['client_id'], ['clients.id'], ondelete='CASCADE'),
     sa.ForeignKeyConstraint(['created_by'], ['users.id'], ondelete='SET NULL'),
     sa.ForeignKeyConstraint(['dvir_id'], ['dvir_reports.id'], ondelete='CASCADE'),
@@ -962,6 +964,7 @@ def upgrade() -> None:
     )
     with op.batch_alter_table('dvir_defects', schema=None) as batch_op:
         batch_op.create_index(batch_op.f('ix_dvir_defects_client_id'), ['client_id'], unique=False)
+        batch_op.create_index(batch_op.f('ix_dvir_defects_created_by'), ['created_by'], unique=False)
         batch_op.create_index(batch_op.f('ix_dvir_defects_dvir_id'), ['dvir_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_dvir_defects_vehicle_id'), ['vehicle_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_dvir_defects_work_order_id'), ['work_order_id'], unique=False)
@@ -1094,7 +1097,7 @@ def upgrade() -> None:
     sa.Column('odometer_miles', sa.Integer(), nullable=True),
     sa.Column('description', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
     sa.Column('cost_total', sa.Float(), nullable=False),
-    sa.Column('created_by', sa.String(), nullable=True),
+    sa.Column('created_by', sa.Integer(), nullable=True),
     sa.ForeignKeyConstraint(['created_by'], ['users.id'], ondelete='SET NULL'),
     sa.ForeignKeyConstraint(['service_type_id'], ['maintenance_service_types.id'], ondelete='SET NULL'),
     sa.ForeignKeyConstraint(['vehicle_id'], ['vehicles.id'], ondelete='CASCADE'),
@@ -1102,6 +1105,7 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id')
     )
     with op.batch_alter_table('maintenance_records', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_maintenance_records_created_by'), ['created_by'], unique=False)
         batch_op.create_index(batch_op.f('ix_maintenance_records_service_type_id'), ['service_type_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_maintenance_records_vehicle_id'), ['vehicle_id'], unique=False)
         batch_op.create_index(batch_op.f('ix_maintenance_records_work_order_id'), ['work_order_id'], unique=False)
@@ -1140,13 +1144,14 @@ def upgrade() -> None:
     sa.Column('from_status', sqlmodel.sql.sqltypes.AutoString(length=50), nullable=True),
     sa.Column('to_status', sqlmodel.sql.sqltypes.AutoString(length=50), nullable=False),
     sa.Column('note', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
-    sa.Column('changed_by', sa.String(), nullable=True),
+    sa.Column('changed_by', sa.Integer(), nullable=True),
     sa.Column('changed_at', sa.DateTime(), nullable=False),
     sa.ForeignKeyConstraint(['changed_by'], ['users.id'], ondelete='SET NULL'),
     sa.ForeignKeyConstraint(['work_order_id'], ['work_orders.id'], ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id')
     )
     with op.batch_alter_table('work_order_status_events', schema=None) as batch_op:
+        batch_op.create_index(batch_op.f('ix_work_order_status_events_changed_by'), ['changed_by'], unique=False)
         batch_op.create_index(batch_op.f('ix_work_order_status_events_work_order_id'), ['work_order_id'], unique=False)
 
     # ### end Alembic commands ###
@@ -1156,6 +1161,7 @@ def downgrade() -> None:
     # ### commands auto generated by Alembic - please adjust! ###
     with op.batch_alter_table('work_order_status_events', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_work_order_status_events_work_order_id'))
+        batch_op.drop_index(batch_op.f('ix_work_order_status_events_changed_by'))
 
     op.drop_table('work_order_status_events')
     op.drop_table('violations')
@@ -1164,6 +1170,7 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_maintenance_records_work_order_id'))
         batch_op.drop_index(batch_op.f('ix_maintenance_records_vehicle_id'))
         batch_op.drop_index(batch_op.f('ix_maintenance_records_service_type_id'))
+        batch_op.drop_index(batch_op.f('ix_maintenance_records_created_by'))
 
     op.drop_table('maintenance_records')
     with op.batch_alter_table('maintenance_alerts', schema=None) as batch_op:
@@ -1193,6 +1200,7 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_dvir_defects_work_order_id'))
         batch_op.drop_index(batch_op.f('ix_dvir_defects_vehicle_id'))
         batch_op.drop_index(batch_op.f('ix_dvir_defects_dvir_id'))
+        batch_op.drop_index(batch_op.f('ix_dvir_defects_created_by'))
         batch_op.drop_index(batch_op.f('ix_dvir_defects_client_id'))
 
     op.drop_table('dvir_defects')
@@ -1201,6 +1209,7 @@ def downgrade() -> None:
     with op.batch_alter_table('work_orders', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_work_orders_work_order_number'))
         batch_op.drop_index(batch_op.f('ix_work_orders_vehicle_id'))
+        batch_op.drop_index(batch_op.f('ix_work_orders_created_by'))
         batch_op.drop_index(batch_op.f('ix_work_orders_client_id'))
         batch_op.drop_index(batch_op.f('ix_work_orders_assigned_to'))
 
@@ -1220,6 +1229,7 @@ def downgrade() -> None:
     op.drop_table('pm_schedules')
     with op.batch_alter_table('odometer_events', schema=None) as batch_op:
         batch_op.drop_index(batch_op.f('ix_odometer_events_vehicle_id'))
+        batch_op.drop_index(batch_op.f('ix_odometer_events_created_by'))
 
     op.drop_table('odometer_events')
     with op.batch_alter_table('hiring_flags', schema=None) as batch_op:
