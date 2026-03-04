@@ -1,5 +1,7 @@
 # Current / Temporary - dev
-/alembic/versions
+
+# TODO: remove
+# /alembic/versions
 /*compose*.yml
 /tasks.py
 
