@@ -357,10 +357,10 @@ class WorkOrder(TimestampMixin, CRUDMixin, SQLModel, table=True):
     source: WorkOrderSource = Field(default=WorkOrderSource.manual)
     source_ref_id: Optional[str] = Field(default=None, max_length=255)
 
-    assigned_to: Optional[str] = Field(
+    assigned_to: Optional[int] = Field(
         default=None,
         sa_column=Column(
-            sa.String,
+            sa.Integer,
             sa.ForeignKey("users.id", ondelete="SET NULL"),
             nullable=True,
             index=True,
@@ -412,12 +412,13 @@ class WorkOrderStatusEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
     to_status: str = Field(nullable=False, max_length=50)
     note: Optional[str] = Field(default=None)
 
-    changed_by: Optional[str] = Field(
+    changed_by: Optional[int] = Field(
         default=None,
         sa_column=Column(
-            sa.String,
+            sa.Integer,
             sa.ForeignKey("users.id", ondelete="SET NULL"),
             nullable=True,
+            index=True,
         ),
     )
     changed_at: datetime = Field(
