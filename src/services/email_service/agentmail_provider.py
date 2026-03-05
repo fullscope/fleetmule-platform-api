@@ -39,7 +39,13 @@ class AgentMailEmailService(BaseEmailService):
                     )
                 )
                 logger.info("agentmail_inbox_create_res", res=create_inbox.json())
-                logger.info("agentmail_inbox_ensured", inbox=addr, username=username, domain=domain, display_name=display_name)
+                logger.info(
+                    "agentmail_inbox_ensured",
+                    inbox=addr,
+                    username=username,
+                    domain=domain,
+                    display_name=display_name,
+                )
             except Exception as e:
                 if "already exists" in str(e).lower():
                     logger.debug("agentmail_inbox_exists", inbox=addr)
@@ -51,7 +57,18 @@ class AgentMailEmailService(BaseEmailService):
                     )
                     raise
 
-    def _send_raw(self, to: str, subject: str, html: str, from_email: str) -> dict:
+    def _send_raw(
+        self,
+        to: str,
+        subject: str,
+        html: str,
+        from_email: str,
+        attachments: list[dict] | None = None,
+    ) -> dict:
+        if attachments:
+            logger.warning(
+                "agentmail_attachments_not_supported", attachment_count=len(attachments)
+            )
         # from_email maps directly to the AgentMail inbox_id
         try:
             response = self._client.inboxes.messages.send(
@@ -65,7 +82,7 @@ class AgentMailEmailService(BaseEmailService):
                 logger.warning(
                     "agentmail_inbox_not_found_retrying",
                     inbox=from_email,
-                )   
+                )
                 self._ensure_inboxes()
                 response = self._client.inboxes.messages.send(
                     from_email,

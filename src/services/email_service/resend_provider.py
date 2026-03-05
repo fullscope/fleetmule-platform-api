@@ -15,13 +15,24 @@ class ResendEmailService(BaseEmailService):
         resend.api_key = settings.resend.api_key
         super().__init__(provider_inboxes=settings.resend.inboxes)
 
-    def _send_raw(self, to: str, subject: str, html: str, from_email: str) -> dict:
-        response = resend.Emails.send(
-            {
-                "from": from_email,
-                "to": to,
-                "subject": subject,
-                "html": html,
-            }
-        )
+    def _send_raw(
+        self,
+        to: str,
+        subject: str,
+        html: str,
+        from_email: str,
+        attachments: list[dict] | None = None,
+    ) -> dict:
+        params: dict = {
+            "from": from_email,
+            "to": to,
+            "subject": subject,
+            "html": html,
+        }
+        if attachments:
+            params["attachments"] = [
+                {"filename": a["filename"], "content": list(a["content"])}
+                for a in attachments
+            ]
+        response = resend.Emails.send(params)
         return response
