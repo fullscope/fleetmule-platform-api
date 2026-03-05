@@ -136,6 +136,20 @@ class FmcsrUpdate(BaseModel):
     license_denial_details: str | None = Field(
         default=None, description="Details of license denial"
     )
+    has_cmv_criminal_conviction: bool | None = Field(
+        default=None,
+        description="Ever been convicted of any criminal act involving the use of a CMV or while driving a CMV?",
+    )
+    cmv_criminal_conviction_details: str | None = Field(
+        default=None, description="Details of CMV-related criminal conviction"
+    )
+    has_law_violation_conviction: bool | None = Field(
+        default=None,
+        description="Ever been convicted of any law violation? (Include ANY pleas of Guilty or No Contest except minor traffic)",
+    )
+    law_violation_conviction_details: str | None = Field(
+        default=None, description="Details of law violation conviction"
+    )
     has_dot_violations: bool | None = Field(
         default=None,
         description="Any DOT drug and alcohol testing violations, refusals, or positive tests?",
@@ -215,6 +229,16 @@ class ConsentsUpdate(BaseModel):
     clearinghouse_consent: bool | None = Field(
         default=None, description="Consent for FMCSA Clearinghouse queries"
     )
+
+
+class ConsentSubmission(BaseModel):
+    fcra_consent: bool | None = None
+    psp_consent: bool | None = None
+    drug_alcohol_consent: bool | None = None
+    clearinghouse_consent: bool | None = None
+    electronic_signature_consent: bool | None = None
+    signature_name: str | None = Field(default=None, max_length=255)
+    signature_data: str | None = None
 
 
 class MilitaryUpdate(BaseModel):
@@ -383,6 +407,9 @@ class EmploymentHistoryCreate(BaseModel):
     employer_phone: str | None = Field(
         default=None, description="Employer's phone number"
     )
+    employer_email: str | None = Field(
+        default=None, description="Employer's email address"
+    )
     position_held: str | None = Field(
         default=None, description="Position held by the driver"
     )
@@ -532,6 +559,29 @@ class UnemploymentPeriodRead(UnemploymentPeriodCreate):
     id: int
 
 
+class DrivingExperienceCreate(BaseModel):
+    equipment_type: str | None = Field(
+        default=None,
+        description="Type of equipment operated (e.g., Van, Tank, Flat, Straight Truck)",
+    )
+    date_from: FlexibleDate = Field(
+        default=None,
+        description="Approximate start date of experience with this equipment",
+    )
+    date_to: FlexibleDate = Field(
+        default=None,
+        description="Approximate end date of experience with this equipment",
+    )
+    approx_miles: int | None = Field(
+        default=None,
+        description="Approximate miles driven with this equipment type",
+    )
+
+
+class DrivingExperienceRead(DrivingExperienceCreate):
+    id: int
+
+
 class DriverApplicationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -580,6 +630,10 @@ class DriverApplicationRead(BaseModel):
     license_suspension_details: str | None = None
     has_license_denial: bool | None = None
     license_denial_details: str | None = None
+    has_cmv_criminal_conviction: bool | None = None
+    cmv_criminal_conviction_details: str | None = None
+    has_law_violation_conviction: bool | None = None
+    law_violation_conviction_details: str | None = None
     has_dot_violations: bool | None = None
     dot_violations_details: str | None = None
     has_drug_alcohol_program: bool | None = None
@@ -661,6 +715,7 @@ class DriverApplicationRead(BaseModel):
 
     # Submission
     signature_name: str | None = None
+    signature_data: str | None = None
     submitted_at: datetime | None = None
     updated_at: datetime | None = None
     submission_ip: str | None = None
@@ -673,6 +728,7 @@ class DriverApplicationRead(BaseModel):
     violations: list[ViolationRead] = []
     accidents: list[AccidentRead] = []
     unemployment_periods: list[UnemploymentPeriodRead] = []
+    driving_experience: list[DrivingExperienceRead] = []
 
 
 class DriverApplicationUpdate(BaseModel):
@@ -719,6 +775,10 @@ class DriverApplicationUpdate(BaseModel):
     license_suspension_details: str | None = None
     has_license_denial: bool | None = None
     license_denial_details: str | None = None
+    has_cmv_criminal_conviction: bool | None = None
+    cmv_criminal_conviction_details: str | None = None
+    has_law_violation_conviction: bool | None = None
+    law_violation_conviction_details: str | None = None
     has_dot_violations: bool | None = None
     dot_violations_details: str | None = None
     has_drug_alcohol_program: bool | None = None

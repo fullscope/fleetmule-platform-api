@@ -39,6 +39,7 @@ from .driver_application import (
     Accident,
     AddressHistory,
     DriverApplication,
+    DrivingExperience,
     EmploymentHistory,
     UnemploymentPeriod,
     Violation,
@@ -136,6 +137,7 @@ __all__ = [
     "Violation",
     "Accident",
     "UnemploymentPeriod",
+    "DrivingExperience",
     # Documents
     "EntityDocument",
     "EntityDocumentFile",

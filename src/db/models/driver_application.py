@@ -19,6 +19,7 @@ class EmploymentHistory(CRUDMixin, TimestampMixin, SQLModel, table=True):
     )
 
     employer_name: str | None = Field(default=None, max_length=255)
+    employer_email: str | None = Field(default=None, max_length=255)
     employer_phone: str | None = Field(default=None, max_length=20)
     employer_address: str | None = Field(default=None, max_length=255)
     employer_city: str | None = Field(default=None, max_length=100)
@@ -133,6 +134,24 @@ class UnemploymentPeriod(CRUDMixin, TimestampMixin, SQLModel, table=True):
     )
 
 
+class DrivingExperience(CRUDMixin, TimestampMixin, SQLModel, table=True):
+    __tablename__ = "driving_experience"
+
+    id: int | None = Field(default=None, primary_key=True)
+    driver_application_id: int = Field(
+        foreign_key="driver_applications.id", ondelete="CASCADE"
+    )
+
+    equipment_type: str | None = Field(default=None, max_length=100)
+    date_from: date | None = Field(default=None)
+    date_to: date | None = Field(default=None)
+    approx_miles: int | None = Field(default=None)
+
+    application: Optional["DriverApplication"] = Relationship(
+        back_populates="driving_experience"
+    )
+
+
 class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
     __tablename__ = "driver_applications"
 
@@ -191,6 +210,10 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
     license_suspension_details: str | None = Field(default=None)
     has_license_denial: bool | None = Field(default=None)
     license_denial_details: str | None = Field(default=None)
+    has_cmv_criminal_conviction: bool | None = Field(default=None)
+    cmv_criminal_conviction_details: str | None = Field(default=None)
+    has_law_violation_conviction: bool | None = Field(default=None)
+    law_violation_conviction_details: str | None = Field(default=None)
     has_dot_violations: bool | None = Field(default=None)
     dot_violations_details: str | None = Field(default=None)
     has_drug_alcohol_program: bool | None = Field(default=None)
@@ -278,6 +301,7 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
 
     # Submission
     signature_name: str | None = Field(default=None, max_length=255)
+    signature_data: str | None = Field(default=None)  # drawn signature as base64 PNG
     submitted_at: datetime | None = Field(default=None)
     submission_ip: str | None = Field(default=None, max_length=45)
 
@@ -328,6 +352,10 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
         sa_relationship_kwargs={"lazy": "selectin", "cascade": "all, delete-orphan"},
     )
     unemployment_periods: list["UnemploymentPeriod"] = Relationship(
+        back_populates="application",
+        sa_relationship_kwargs={"lazy": "selectin", "cascade": "all, delete-orphan"},
+    )
+    driving_experience: list["DrivingExperience"] = Relationship(
         back_populates="application",
         sa_relationship_kwargs={"lazy": "selectin", "cascade": "all, delete-orphan"},
     )
@@ -385,6 +413,8 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
             "has_cmv_disqualification",
             "has_license_suspension",
             "has_license_denial",
+            "has_cmv_criminal_conviction",
+            "has_law_violation_conviction",
             "has_dot_violations",
             "has_drug_alcohol_program",
             "was_in_military",
@@ -400,11 +430,6 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
             "reckless_driving_conviction",
             "has_prior_fmcsr_conviction",
             "residence_3plus_years",
-            "fcra_consent",
-            "psp_consent",
-            "drug_alcohol_consent",
-            "electronic_signature_consent",
-            "clearinghouse_consent",
             "ssn",
         ]
 
@@ -470,6 +495,12 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
 
         if self.has_license_denial:
             required.append("license_denial_details")
+
+        if self.has_cmv_criminal_conviction:
+            required.append("cmv_criminal_conviction_details")
+
+        if self.has_law_violation_conviction:
+            required.append("law_violation_conviction_details")
 
         if self.has_dot_violations:
             required.append("dot_violations_details")
