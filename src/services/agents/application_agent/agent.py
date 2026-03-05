@@ -143,6 +143,7 @@ class ApplicationAgent:
         driver_id: int,
         message_text: str,
         db: AsyncSession,
+        display_message: str | None = None,
     ) -> tuple[str, DriverApplication]:
         # Load DriverApplication via Driver model
         from sqlalchemy.orm import selectinload
@@ -216,7 +217,7 @@ class ApplicationAgent:
         sanitized_output = sanitize_agent_output(run_result.output)
 
         # Save to history via our new methods
-        app.add_message("user", message_text)
+        app.add_message("user", display_message or message_text)
         app.add_message(
             "assistant", sanitized_output, pydantic_ai_messages_json=messages_json
         )
