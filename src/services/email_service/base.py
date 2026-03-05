@@ -129,6 +129,29 @@ class BaseEmailService(ABC):
     # ------------------------------------------------------------------
     # Domain helpers (shared across all providers)
     # ------------------------------------------------------------------
+    def send_user_invite(
+        self, to_email: str, first_name: str, temporary_password: str
+    ) -> dict | bool:
+        """Send a platform invite email with temporary credentials."""
+        login_url = f"{settings.FRONTEND_BASE_URL}/login?email={to_email}"
+        html = (
+            f"<p>Hello {first_name},</p>"
+            f"<p>You have been invited to join FleetMule. "
+            f"Your temporary login credentials are below:</p>"
+            f"<p><strong>Email:</strong> {to_email}<br>"
+            f"<strong>Password:</strong> {temporary_password}</p>"
+            f"<p>Click <a href='{login_url}'>here</a> to log in.</p>"
+            f"<p>You can also sign in with Google OAuth if you prefer.</p>"
+            f"<p>For security, please change your password after your first login.</p>"
+            f"<p>Best regards,<br>The FleetMule Team</p>"
+        )
+        return self._send_email_raw(
+            to=to_email,
+            subject="You're invited to FleetMule",
+            html=html,
+            from_email=self.get_inbox("default"),
+        )
+
     def send_application_link(self, driver: Driver, client_name: str):
         link = f"{settings.FRONTEND_BASE_URL}/apply/{driver.application_token}"
         html = (

@@ -1,3 +1,5 @@
+import secrets
+import string
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -34,6 +36,11 @@ def verify_password(plain_password, hashed_password) -> bool:
 
 def get_password_hash(password) -> str:
     return password_hash.hash(password)
+
+
+def generate_password(length: int = 16) -> str:
+    alphabet = string.ascii_letters + string.digits + string.punctuation
+    return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
 def create_access_token(subject: str | Any, expires_delta: timedelta | None = None):

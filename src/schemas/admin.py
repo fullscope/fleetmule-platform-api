@@ -50,7 +50,7 @@ class UserAdminCreate(SQLModel):
     first_name: str
     last_name: str | None = None
     role: UserRole
-    password: str
+    password: str | None = None
 
 
 class UserAdminUpdate(SQLModel):

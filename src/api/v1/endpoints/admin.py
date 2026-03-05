@@ -1,11 +1,11 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from sqlmodel import select
 
 from src.api.deps import AdminUser, AsyncSessionDep
-from src.core.security import get_password_hash
+from src.core.security import generate_password, get_password_hash
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.rbac import Permission, Role, RolePermission
 from src.db.models.user import User, UserRole
@@ -43,9 +43,14 @@ async def list_users(db: AsyncSessionDep, current_user: AdminUser) -> Any:
 
 @router.post("/users", response_model=UserAdminRead)
 async def create_user(
-    *, db: AsyncSessionDep, current_user: AdminUser, user_in: UserAdminCreate
+    *,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    user_in: UserAdminCreate,
+    background_tasks: BackgroundTasks,
 ) -> Any:
-    hashed_pwd = get_password_hash(user_in.password)
+    raw_password = user_in.password or generate_password()
+    hashed_pwd = get_password_hash(raw_password)
     user = User(
         email=user_in.email,
         first_name=user_in.first_name,
@@ -58,6 +63,20 @@ async def create_user(
     await db.refresh(user)
 
     await sync_user_role(db, user.id, user.role.value)
+
+    async def _send_invite() -> None:
+        try:
+            from src.services.email_service import get_email_service
+
+            get_email_service().send_user_invite(
+                to_email=user.email,
+                first_name=user.first_name,
+                temporary_password=raw_password,
+            )
+        except Exception:
+            log.exception("user_invite_email_failed", user_id=user.id)
+
+    background_tasks.add_task(_send_invite)
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
