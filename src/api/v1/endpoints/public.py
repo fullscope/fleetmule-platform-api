@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 import httpx
+import structlog
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -49,6 +50,7 @@ from src.schemas.driver_application import (
 from src.schemas.esign import EsignSignatureCreate
 
 router = APIRouter()
+logger = structlog.get_logger()
 
 
 class ConsentType(str, Enum):
@@ -250,9 +252,14 @@ async def patch_consents(
     db: AsyncSessionDep,
     token: str,
     body: ConsentSubmission,
+    background_tasks: BackgroundTasks,
 ) -> Any:
     """Update consent fields for a driver application."""
-    result = await db.execute(select(Driver).where(Driver.application_token == token))
+    result = await db.execute(
+        select(Driver)
+        .where(Driver.application_token == token)
+        .options(selectinload(Driver.client))
+    )
     driver = result.scalar_one_or_none()
 
     if not driver or driver.application_consent_last_sent_at is None:
@@ -286,6 +293,35 @@ async def patch_consents(
     progress, _, _ = app.get_progress()
     driver.application_progress = progress
     await driver.save(db)
+
+    # Send consent confirmation email with PDF in background
+    async def _send_consent_email() -> None:
+        try:
+            if not driver.email:
+                return
+            from src.services.email_service import get_email_service
+            from src.services.pdf_service import pdf_service
+
+            client_name = driver.client.name if driver.client else "your carrier"
+            driver_name = f"{driver.first_name} {driver.last_name}"
+            signed_date = datetime.now(UTC).strftime("%Y-%m-%d")
+            pdf_bytes = pdf_service.generate_all_consents_pdf(
+                driver_name=driver_name,
+                signature_name=app.signature_name or driver_name,
+                signature_data=app.signature_data,
+                signed_date=signed_date,
+                ssn=app.ssn_decrypted,
+                license_number=driver.license_number,
+                license_state=driver.license_state,
+                company_name=client_name,
+            )
+            get_email_service().send_consents_confirmation(
+                driver, client_name, pdf_bytes
+            )
+        except Exception:
+            logger.exception("consent_email_failed", driver_id=driver.id)
+
+    background_tasks.add_task(_send_consent_email)
 
     return {
         "fcra_consent": app.fcra_consent,
@@ -1013,6 +1049,43 @@ async def sign_application(
             pass  # failure must not affect the response
 
     background_tasks.add_task(_send_telegram_notification)
+
+    # Send application confirmation email with PDF in background
+    async def _send_application_email() -> None:
+        try:
+            if not driver.email:
+                return
+            from src.services.email_service import get_email_service
+            from src.services.pdf_service import pdf_service
+
+            client_name = driver.client.name if driver.client else "your carrier"
+            driver_name = f"{driver.first_name} {driver.last_name}"
+
+            # Build app_data dict (same pattern as export-pdf endpoint)
+            res = app_obj.model_dump(exclude={"ssn_encrypted", "messages_history"})
+            res["client_name"] = client_name
+            if app_obj.ssn_decrypted:
+                res["ssn"] = app_obj.ssn_decrypted
+            res["employment_history"] = [
+                x.model_dump() for x in app_obj.employment_history
+            ]
+            res["address_history"] = [x.model_dump() for x in app_obj.address_history]
+            res["violations"] = [x.model_dump() for x in app_obj.violations]
+            res["accidents"] = [x.model_dump() for x in app_obj.accidents]
+            res["unemployment_periods"] = [
+                x.model_dump() for x in app_obj.unemployment_periods
+            ]
+
+            pdf_bytes = pdf_service.generate_application_pdf(
+                app_data=res, driver_name=driver_name
+            )
+            get_email_service().send_application_confirmation(
+                driver, client_name, pdf_bytes
+            )
+        except Exception:
+            logger.exception("application_email_failed", driver_id=driver.id)
+
+    background_tasks.add_task(_send_application_email)
 
     return {"status": "success"}
 
