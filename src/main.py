@@ -34,6 +34,12 @@ async def lifespan(app: FastAPI):
     async with AsyncSessionPool() as db:
         await seed_rbac(db)
 
+        # Ensure initial admin user exists (idempotent, all environments)
+        if settings.INITIAL_ADMIN_EMAIL:
+            from src.services.data_seeder import ensure_initial_admin
+
+            await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
+
         if settings.ENV == "dev" or settings.DEBUG_SEED_DEV_DUMMY_DATA:
             from sqlalchemy.exc import IntegrityError
 
@@ -93,7 +99,9 @@ app.add_middleware(RequestIDMiddleware)
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
 app.include_router(api_router, prefix="/api/v1")
-app.include_router(bot_router, prefix="/api/v1/bot", tags=["bot"])  # TODO: remove — temporary bot integration
+app.include_router(
+    bot_router, prefix="/api/v1/bot", tags=["bot"]
+)  # TODO: remove — temporary bot integration
 
 
 @app.get("/")

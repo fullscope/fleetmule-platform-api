@@ -49,6 +49,13 @@ async def create_user(
     user_in: UserAdminCreate,
     background_tasks: BackgroundTasks,
 ) -> Any:
+    existing = await db.execute(select(User).where(User.email == user_in.email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A user with this email already exists",
+        )
+
     raw_password = user_in.password or generate_password()
     hashed_pwd = get_password_hash(raw_password)
     user = User(

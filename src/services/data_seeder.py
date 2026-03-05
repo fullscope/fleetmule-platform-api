@@ -213,6 +213,38 @@ ESIGN_TEMPLATES_DATA = [
 ]
 
 
+async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
+    """Ensure a super_admin user exists for the given email. Idempotent."""
+    from src.core.security import generate_password
+
+    result = await db.execute(select(User).where(User.email == email))
+    existing = result.scalar_one_or_none()
+    if existing:
+        logger.info("initial_admin_exists", email=email)
+        return
+
+    raw_password = generate_password()
+    user = User(
+        email=email,
+        first_name="Admin",
+        last_name="",
+        role=UserRole.super_admin,
+        hashed_password=get_password_hash(raw_password),
+        is_active=True,
+    )
+    db.add(user)
+    await db.flush()
+    await db.refresh(user)
+    await sync_user_role(db, user.id, user.role.value)
+    await db.commit()
+
+    logger.info(
+        "initial_admin_created",
+        email=email,
+        password=raw_password,
+    )
+
+
 async def seed_dev_data(db: AsyncSession) -> None:
     """
     Seeds the database with initial development data (Users, Clients, Drivers).

@@ -11,7 +11,7 @@ from .third_party import ThirdPartySettings
 
 load_dotenv(override=False)
 
-EnvironmentType = Literal["dev", "test", "prod"]
+EnvironmentType = Literal["dev", "test", "staging", "prod"]
 LogLevelType = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
