@@ -1,130 +1,47 @@
 """Mixin for generating application PDFs."""
 
+import base64
 from io import BytesIO
 
+from reportlab.lib.colors import HexColor, white
 from reportlab.lib.units import inch
-from reportlab.platypus import Paragraph, Spacer
+from reportlab.platypus import (
+    Image,
+    KeepTogether,
+    PageBreak,
+    Paragraph,
+    Spacer,
+    Table,
+    TableStyle,
+)
 
 from .base import PDFBase
-from .utils import build_list_item_table, build_two_col_table, format_field_label, format_value
+from .utils import escape_for_pdf, format_value
+
+# Section header background color (teal/green as in reference DOT form)
+SECTION_HEADER_COLOR = HexColor("#4db6ac")
+ALT_ROW_COLOR = HexColor("#f2f2f2")
+HEADER_ROW_COLOR = HexColor("#e0f2f1")
+GRID_COLOR = HexColor("#b0bec5")
+LABEL_COLOR = HexColor("#546e7a")
+WHITE = white
+
+
+def _cell(text: str, style, bold: bool = False) -> Paragraph:
+    """Wrap text in a Paragraph for use in a table cell."""
+    safe = escape_for_pdf(str(text)) if text is not None else "—"
+    if bold:
+        safe = f"<b>{safe}</b>"
+    return Paragraph(safe, style)
 
 
 class ApplicationPDFMixin(PDFBase):
     """Mixin for application PDF generation."""
 
-    # Define sections in order
-    SECTIONS = [
-        (
-            "Personal Information",
-            [
-                "first_name",
-                "last_name",
-                "middle_name",
-                "date_of_birth",
-                "email",
-                "phone",
-                "preferred_language",
-            ],
-        ),
-        (
-            "Current Address",
-            [
-                "street_address",
-                "city",
-                "state_province",
-                "zip_postal",
-                "country",
-            ],
-        ),
-        (
-            "Driver's License",
-            [
-                "license_number",
-                "license_state",
-                "license_class",
-                "license_expiration_date",
-            ],
-        ),
-        (
-            "Medical Certification",
-            [
-                "dot_medical_expiration",
-                "medical_examiner_name",
-            ],
-        ),
-        (
-            "FMCSR Compliance",
-            [
-                "has_cmv_disqualification",
-                "has_license_suspension",
-            ],
-        ),
-        (
-            "Legal / Background",
-            [
-                "has_felony",
-                "has_misdemeanor",
-            ],
-        ),
-        (
-            "Military Service",
-            [
-                "was_in_military",
-                "military_branch",
-            ],
-        ),
-        (
-            "Education",
-            [
-                "highest_education",
-                "school_name",
-            ],
-        ),
-        (
-            "Driving School",
-            [
-                "attended_driving_school",
-                "driving_school_name",
-            ],
-        ),
-        (
-            "Previous Orientation",
-            [
-                "had_previous_orientation",
-            ],
-        ),
-        (
-            "Consents",
-            [
-                "fcra_consent",
-                "psp_consent",
-                "drug_alcohol_consent",
-            ],
-        ),
-    ]
-
-    LIST_SECTIONS = [
-        ("employment_history", "Employment History"),
-        ("address_history", "Address History"),
-        ("violations", "Traffic Violations"),
-        ("accidents", "Accidents"),
-        ("unemployment_periods", "Unemployment Periods"),
-    ]
-
-    SKIP_KEYS = {
-        "id",
-        "driver_id",
-        "created_at",
-        "updated_at",
-        "messages_history",
-        "pydantic_ai_messages_json",
-        "ssn_encrypted",
-        "ssn_decrypted",
-    }
-
     def generate_application_pdf(self, app_data: dict, driver_name: str) -> bytes:
         """
-        Generate a formatted application PDF.
+        Generate a formatted application PDF matching the reference DOT Driver
+        Application document.
 
         Args:
             app_data: Dictionary containing application data
@@ -135,140 +52,1089 @@ class ApplicationPDFMixin(PDFBase):
         """
         buffer = BytesIO()
 
-        # Build document with metadata
         doc = self._build_doc(
             buffer,
-            title=f"Driver Application — {driver_name}",
+            title=f"Driver Employment Application — {driver_name}",
             author=self.BRAND_NAME,
-            subject="Candidate Record",
+            subject="Driver Employment Application",
         )
 
         styles = self._get_styles()
-        Story = []
+        story = []
 
-        # Title
-        Story.append(Paragraph("DRIVER APPLICATION", styles["title"]))
-        Story.append(Spacer(1, 0.15 * inch))
+        # ------------------------------------------------------------------ #
+        # Derive useful page width for table layout                           #
+        # ------------------------------------------------------------------ #
+        page_width, _ = self.PAGE_SIZE
+        content_width = page_width - 2 * self.MARGIN
 
-        # Client name
-        if "client_name" in app_data:
-            Story.append(
-                Paragraph(
-                    f"<b>Company:</b> {format_value(app_data['client_name'])}",
-                    styles["value"],
-                )
-            )
-
-        # Candidate full name
-        full_name = driver_name
-        Story.append(
-            Paragraph(f"<b>Full Name:</b> {format_value(full_name)}", styles["value"])
+        # ------------------------------------------------------------------ #
+        # Header: Title + Company Info Block                                  #
+        # ------------------------------------------------------------------ #
+        story.extend(
+            self._build_header_block(app_data, driver_name, styles, content_width)
         )
 
-        # Email address
-        if "email" in app_data:
-            Story.append(
-                Paragraph(
-                    f"<b>Email:</b> {format_value(app_data['email'])}", styles["value"]
-                )
-            )
+        # ------------------------------------------------------------------ #
+        # Page 1 – Applicant Information                                      #
+        # ------------------------------------------------------------------ #
+        story.extend(self._build_applicant_info(app_data, styles, content_width))
 
-        # Phone number
-        if "phone" in app_data:
-            Story.append(
-                Paragraph(
-                    f"<b>Phone:</b> {format_value(app_data['phone'])}", styles["value"]
-                )
-            )
+        # ------------------------------------------------------------------ #
+        # Page 1 – Previous Three Years Residency                             #
+        # ------------------------------------------------------------------ #
+        story.extend(self._build_residency_section(app_data, styles, content_width))
 
-        # Application last updated
-        if "updated_at" in app_data:
-            Story.append(
-                Paragraph(
-                    f"<b>Last Updated:</b> {format_value(app_data['updated_at'])}",
-                    styles["value"],
-                )
-            )
+        # ------------------------------------------------------------------ #
+        # Page 1 – Drivers License Information                                #
+        # ------------------------------------------------------------------ #
+        story.extend(self._build_license_section(app_data, styles, content_width))
 
-        Story.append(Spacer(1, 0.25 * inch))
+        # ------------------------------------------------------------------ #
+        # Page 1 – Driver Experience                                          #
+        # ------------------------------------------------------------------ #
+        story.extend(self._build_driver_experience(app_data, styles, content_width))
 
-        # Render named sections
-        for section_title, field_keys in self.SECTIONS:
-            # Collect data for this section
-            section_data = []
+        # ------------------------------------------------------------------ #
+        # Page 2 – Accidents & Violations                                     #
+        # ------------------------------------------------------------------ #
+        story.append(PageBreak())
+        story.extend(self._build_accidents_section(app_data, styles, content_width))
+        story.extend(self._build_violations_section(app_data, styles, content_width))
 
-            # Special handling for SSN at the start of Personal Information
-            if section_title == "Personal Information" and "ssn_decrypted" in app_data:
-                section_data.append((format_field_label("ssn"), "••••••••• (on file)"))
+        # ------------------------------------------------------------------ #
+        # Page 2 – Required Questions & Education                             #
+        # ------------------------------------------------------------------ #
+        story.extend(self._build_required_questions(app_data, styles, content_width))
+        story.extend(self._build_education_section(app_data, styles, content_width))
 
-            # Add regular fields
-            for key in field_keys:
-                if key in app_data and key not in self.SKIP_KEYS:
-                    label = format_field_label(key)
-                    value = format_value(app_data[key])
-                    section_data.append((label, value))
+        # ------------------------------------------------------------------ #
+        # Pages 3-4 – Employment History                                      #
+        # ------------------------------------------------------------------ #
+        story.append(PageBreak())
+        story.extend(self._build_employment_history(app_data, styles, content_width))
 
-            # Only render section if it has data
-            if section_data:
-                Story.append(Paragraph(section_title, styles["section_header"]))
-                table = build_two_col_table(
-                    section_data,
-                    styles,
-                    [1.5 * inch, 4.0 * inch],
-                )
-                Story.append(table)
-                Story.append(Spacer(1, 0.2 * inch))
+        # ------------------------------------------------------------------ #
+        # Last Page – Certification & Signature                               #
+        # ------------------------------------------------------------------ #
+        story.append(PageBreak())
+        story.extend(self._build_signature_block(app_data, styles, content_width))
 
-        # Render list sections
-        for field_key, section_title in self.LIST_SECTIONS:
-            items = app_data.get(field_key, [])
-            if items:
-                Story.append(Paragraph(section_title, styles["section_header"]))
-                for item_num, item in enumerate(items, 1):
-                    item_data = []
-                    for k, v in item.items():
-                        if k not in self.SKIP_KEYS and not k.endswith("_id"):
-                            label = format_field_label(k)
-                            value = format_value(v)
-                            item_data.append((label, value))
-
-                    if item_data:
-                        # Add numbered item header
-                        Story.append(Paragraph(f"<b>Item {item_num}</b>", styles["value"]))
-                        table = build_list_item_table(
-                            item_data,
-                            styles,
-                            [1.5 * inch, 4.0 * inch],
-                        )
-                        Story.append(table)
-                        Story.append(Spacer(1, 0.15 * inch))
-
-                Story.append(Spacer(1, 0.2 * inch))
-
-        # Signature block
-        Story.append(Spacer(1, 0.3 * inch))
-        signature_name = format_value(app_data.get("signature_name"))
-        submitted_at = format_value(app_data.get("submitted_at"))
-        submission_ip = format_value(app_data.get("submission_ip"))
-
-        Story.append(
-            Paragraph(f"Electronically signed by: {signature_name}", styles["muted"])
-        )
-        Story.append(Paragraph(f"Date: {submitted_at}", styles["muted"]))
-        Story.append(Paragraph(f"IP Address: {submission_ip}", styles["muted"]))
-
-        # Build PDF with header and footer on all pages
+        # Build the PDF
         def page_hook(canvas, doc):
-            """Combined hook for header and footer."""
             self._draw_universal_header(canvas, doc)
             self._draw_universal_footer(canvas, doc)
 
-        doc.build(
-            Story,
-            onFirstPage=page_hook,
-            onLaterPages=page_hook,
-        )
+        doc.build(story, onFirstPage=page_hook, onLaterPages=page_hook)
 
         pdf_bytes = buffer.getvalue()
         buffer.close()
         return pdf_bytes
+
+    # ------------------------------------------------------------------ #
+    # Private section builders                                            #
+    # ------------------------------------------------------------------ #
+
+    def _section_header(self, title: str, styles: dict, content_width: float) -> Table:
+        """Return a full-width teal-background section header as a Table."""
+        style = self._make_section_header_style(styles)
+        para = Paragraph(f"<b>{escape_for_pdf(title.upper())}</b>", style)
+        t = Table([[para]], colWidths=[content_width], hAlign="LEFT")
+        t.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), SECTION_HEADER_COLOR),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ]
+            )
+        )
+        t.spaceBefore = 12
+        t.spaceAfter = 6
+        return t
+
+    def _make_section_header_style(self, styles: dict):
+        """Build a ParagraphStyle for teal section headers."""
+        from reportlab.lib.styles import ParagraphStyle
+
+        return ParagraphStyle(
+            "SectionHeaderTeal",
+            parent=styles["section_header"],
+            textColor=WHITE,
+            fontSize=10,
+            fontName="Helvetica-Bold",
+            spaceBefore=0,
+            spaceAfter=0,
+            leftIndent=0,
+            rightIndent=0,
+            leading=16,
+        )
+
+    def _make_label_style(self, styles: dict):
+        """Small gray label style used above field values."""
+        from reportlab.lib.styles import ParagraphStyle
+
+        return ParagraphStyle(
+            "FieldLabel",
+            parent=styles["muted"],
+            fontSize=7,
+            textColor=LABEL_COLOR,
+            leading=9,
+            fontName="Helvetica",
+        )
+
+    def _make_value_style(self, styles: dict):
+        """Normal black value style for field content."""
+        from reportlab.lib.styles import ParagraphStyle
+
+        return ParagraphStyle(
+            "FieldValue",
+            parent=styles["value"],
+            fontSize=9,
+            textColor=self.TEXT_DARK,
+            leading=11,
+            fontName="Helvetica",
+        )
+
+    def _make_small_value_style(self, styles: dict):
+        """Slightly smaller value style for dense tables."""
+        from reportlab.lib.styles import ParagraphStyle
+
+        return ParagraphStyle(
+            "SmallFieldValue",
+            parent=styles["value"],
+            fontSize=8,
+            textColor=self.TEXT_DARK,
+            leading=10,
+            fontName="Helvetica",
+        )
+
+    def _labeled_cell(self, label: str, value, label_style, value_style) -> Paragraph:
+        """Return a Paragraph combining a small gray label and a larger value."""
+        safe_label = escape_for_pdf(label.upper())
+        safe_value = escape_for_pdf(str(format_value(value)))
+        combined = (
+            f'<font size="7" color="#546e7a">{safe_label}</font><br/>'
+            f'<font size="9">{safe_value}</font>'
+        )
+        return Paragraph(combined, value_style)
+
+    def _grid_style(
+        self,
+        header_rows: int = 1,
+        alt_rows: bool = True,
+        total_rows: int = 0,
+    ) -> TableStyle:
+        """Return a standard TableStyle with colored header and optional alt rows."""
+        cmds = [
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
+        ]
+        if header_rows > 0:
+            cmds.append(("BACKGROUND", (0, 0), (-1, header_rows - 1), HEADER_ROW_COLOR))
+            cmds.append(("FONTNAME", (0, 0), (-1, header_rows - 1), "Helvetica-Bold"))
+            cmds.append(("FONTSIZE", (0, 0), (-1, header_rows - 1), 8))
+        if alt_rows and total_rows > header_rows:
+            for i in range(header_rows, total_rows):
+                if i % 2 == 0:
+                    cmds.append(("BACKGROUND", (0, i), (-1, i), ALT_ROW_COLOR))
+        return TableStyle(cmds)
+
+    # ------------------------------------------------------------------ #
+
+    def _build_header_block(
+        self, app_data: dict, driver_name: str, styles: dict, content_width: float
+    ) -> list:
+        """Title and company info block."""
+        elements = []
+        val_style = self._make_value_style(styles)
+
+        title_style = self._make_title_style(styles)
+        elements.append(Paragraph("Driver Employment Application", title_style))
+        elements.append(Spacer(1, 0.15 * inch))
+
+        # Company info row
+        company = format_value(app_data.get("client_name"))
+        company_email = format_value(app_data.get("client_email"))
+        company_address = format_value(app_data.get("client_address"))
+        company_phone = format_value(app_data.get("client_phone"))
+
+        info_lines = []
+        if company != "—":
+            info_lines.append(f"<b>Company:</b> {escape_for_pdf(company)}")
+        if company_email != "—":
+            info_lines.append(f"<b>Email:</b> {escape_for_pdf(company_email)}")
+        if company_address != "—":
+            info_lines.append(f"<b>Address:</b> {escape_for_pdf(company_address)}")
+        if company_phone != "—":
+            info_lines.append(f"<b>Phone:</b> {escape_for_pdf(company_phone)}")
+
+        if info_lines:
+            for line in info_lines:
+                elements.append(Paragraph(line, val_style))
+        elements.append(Spacer(1, 0.15 * inch))
+
+        return elements
+
+    def _make_title_style(self, styles: dict):
+        from reportlab.lib.styles import ParagraphStyle
+
+        return ParagraphStyle(
+            "DocTitle",
+            parent=styles["title"],
+            fontSize=18,
+            fontName="Helvetica-Bold",
+            textColor=self.TEXT_DARK,
+            spaceAfter=4,
+        )
+
+    def _build_applicant_info(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """APPLICANT INFORMATION section."""
+        elements = []
+        elements.append(self._section_header("Applicant Information", styles, content_width))
+
+        val_style = self._make_value_style(styles)
+
+        # Row 1: First Name | Middle Name | Last Name
+        col3 = content_width / 3
+        row1 = [
+            [
+                self._labeled_cell(
+                    "First Name", app_data.get("first_name"), None, val_style
+                ),
+                self._labeled_cell(
+                    "Middle Name", app_data.get("middle_name"), None, val_style
+                ),
+                self._labeled_cell(
+                    "Last Name", app_data.get("last_name"), None, val_style
+                ),
+            ]
+        ]
+        t1 = Table(row1, colWidths=[col3, col3, col3], hAlign="LEFT")
+        t1.setStyle(
+            TableStyle(
+                [
+                    ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        elements.append(t1)
+
+        # Row 2: DOB | SSN | Email
+        dob_val = format_value(app_data.get("date_of_birth"))
+        ssn_val = "••••••••• (on file)" if app_data.get("ssn_decrypted") else "—"
+        email_val = format_value(app_data.get("email"))
+
+        row2 = [
+            [
+                self._labeled_cell("Date of Birth", dob_val, None, val_style),
+                self._labeled_cell("SSN", ssn_val, None, val_style),
+                self._labeled_cell("Email", email_val, None, val_style),
+            ]
+        ]
+        t2 = Table(row2, colWidths=[col3, col3, col3], hAlign="LEFT")
+        t2.setStyle(
+            TableStyle(
+                [
+                    ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        elements.append(t2)
+
+        # Row 3: Date of Application | Date Available | Phone Number
+        submitted_at = format_value(app_data.get("submitted_at"))
+        date_available = format_value(app_data.get("date_available"))
+        phone_val = format_value(app_data.get("phone"))
+
+        row3 = [
+            [
+                self._labeled_cell(
+                    "Date of Application", submitted_at, None, val_style
+                ),
+                self._labeled_cell("Date Available", date_available, None, val_style),
+                self._labeled_cell("Phone Number", phone_val, None, val_style),
+            ]
+        ]
+        t3 = Table(row3, colWidths=[col3, col3, col3], hAlign="LEFT")
+        t3.setStyle(
+            TableStyle(
+                [
+                    ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        elements.append(t3)
+
+        # Row 4: Position Applied for | Legal right to work
+        position_val = format_value(app_data.get("position_applied"))
+        right_to_work = format_value(app_data.get("legal_right_to_work"))
+        col2a = content_width * 0.6
+        col2b = content_width * 0.4
+
+        row4 = [
+            [
+                self._labeled_cell(
+                    "Position Applied For", position_val, None, val_style
+                ),
+                self._labeled_cell(
+                    "Legal Right to Work in US", right_to_work, None, val_style
+                ),
+            ]
+        ]
+        t4 = Table(row4, colWidths=[col2a, col2b], hAlign="LEFT")
+        t4.setStyle(
+            TableStyle(
+                [
+                    ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ]
+            )
+        )
+        elements.append(t4)
+        elements.append(Spacer(1, 0.15 * inch))
+
+        return elements
+
+    def _build_residency_section(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """PREVIOUS THREE YEARS RESIDENCY section."""
+        elements = []
+        elements.append(self._section_header("Previous Three Years Residency", styles, content_width))
+
+        small_val = self._make_small_value_style(styles)
+
+        # Column widths: Street | City | State | Zip | # Years
+        col_w = [
+            content_width * 0.30,
+            content_width * 0.22,
+            content_width * 0.12,
+            content_width * 0.13,
+            content_width * 0.23,
+        ]
+        header_row = [
+            _cell("Street", small_val, bold=True),
+            _cell("City", small_val, bold=True),
+            _cell("State", small_val, bold=True),
+            _cell("Zip Code", small_val, bold=True),
+            _cell("# Years at Address", small_val, bold=True),
+        ]
+
+        rows = [header_row]
+
+        # Current address
+        street = format_value(app_data.get("street_address"))
+        city = format_value(app_data.get("city"))
+        state = format_value(app_data.get("state_province"))
+        zipcode = format_value(app_data.get("zip_postal"))
+        years = format_value(app_data.get("years_at_address"))
+        rows.append(
+            [
+                _cell(street, small_val),
+                _cell(city, small_val),
+                _cell(state, small_val),
+                _cell(zipcode, small_val),
+                _cell(years, small_val),
+            ]
+        )
+
+        # Address history entries
+        for addr in app_data.get("address_history", []):
+            rows.append(
+                [
+                    _cell(format_value(addr.get("street_address")), small_val),
+                    _cell(format_value(addr.get("city")), small_val),
+                    _cell(format_value(addr.get("state_province")), small_val),
+                    _cell(format_value(addr.get("zip_postal")), small_val),
+                    _cell(format_value(addr.get("years_at_address")), small_val),
+                ]
+            )
+
+        table = Table(rows, colWidths=col_w, hAlign="LEFT")
+        table.setStyle(self._grid_style(header_rows=1, total_rows=len(rows)))
+        elements.append(table)
+        elements.append(Spacer(1, 0.15 * inch))
+
+        return elements
+
+    def _build_license_section(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """DRIVERS LICENSE INFORMATION section."""
+        elements = []
+        elements.append(self._section_header("Drivers License Information", styles, content_width))
+
+        val_style = self._make_value_style(styles)
+        small_val = self._make_small_value_style(styles)
+
+        reg_text = (
+            "Federal Motor Carrier Safety Regulations 49 CFR 383.21 prohibits any "
+            "person from having more than one Commercial Driver License. "
+            "Check the following if applicable."
+        )
+        elements.append(Paragraph(escape_for_pdf(reg_text), val_style))
+        elements.append(Spacer(1, 0.05 * inch))
+
+        # Column widths: State | License # | Type/Class | Endorsements | Expiration
+        col_w = [
+            content_width * 0.10,
+            content_width * 0.22,
+            content_width * 0.15,
+            content_width * 0.28,
+            content_width * 0.25,
+        ]
+        header_row = [
+            _cell("State", small_val, bold=True),
+            _cell("License #", small_val, bold=True),
+            _cell("Type / Class", small_val, bold=True),
+            _cell("Endorsements", small_val, bold=True),
+            _cell("Expiration Date", small_val, bold=True),
+        ]
+
+        # Current license
+        lic_state = format_value(app_data.get("license_state"))
+        lic_num = format_value(app_data.get("license_number"))
+        lic_class = format_value(app_data.get("license_class"))
+        lic_end = format_value(app_data.get("endorsements"))
+        lic_exp = format_value(app_data.get("license_expiration"))
+
+        current_row = [
+            _cell(lic_state, small_val),
+            _cell(lic_num, small_val),
+            _cell(lic_class, small_val),
+            _cell(lic_end, small_val),
+            _cell(lic_exp, small_val),
+        ]
+
+        rows = [header_row, current_row]
+        table = Table(rows, colWidths=col_w, hAlign="LEFT")
+        table.setStyle(self._grid_style(header_rows=1, total_rows=len(rows)))
+        elements.append(table)
+        elements.append(Spacer(1, 0.15 * inch))
+
+        return elements
+
+    def _build_driver_experience(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """DRIVER EXPERIENCE section."""
+        elements = []
+        elements.append(self._section_header("Driver Experience", styles, content_width))
+
+        small_val = self._make_small_value_style(styles)
+
+        col_w = [
+            content_width * 0.35,
+            content_width * 0.20,
+            content_width * 0.20,
+            content_width * 0.25,
+        ]
+        header_row = [
+            _cell("Equipment Type", small_val, bold=True),
+            _cell("Date From", small_val, bold=True),
+            _cell("Date To", small_val, bold=True),
+            _cell("Approx. Miles", small_val, bold=True),
+        ]
+        rows = [header_row]
+
+        for exp in app_data.get("driving_experience", []):
+            rows.append(
+                [
+                    _cell(format_value(exp.get("equipment_type")), small_val),
+                    _cell(format_value(exp.get("date_from")), small_val),
+                    _cell(format_value(exp.get("date_to")), small_val),
+                    _cell(format_value(exp.get("approx_miles")), small_val),
+                ]
+            )
+
+        if len(rows) == 1:
+            rows.append(
+                [
+                    _cell("—", small_val),
+                    _cell("—", small_val),
+                    _cell("—", small_val),
+                    _cell("—", small_val),
+                ]
+            )
+
+        table = Table(rows, colWidths=col_w, hAlign="LEFT")
+        table.setStyle(self._grid_style(header_rows=1, total_rows=len(rows)))
+        elements.append(table)
+        elements.append(Spacer(1, 0.15 * inch))
+
+        return elements
+
+    def _build_accidents_section(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """ACCIDENT RECORD FOR THE PAST 3 YEARS section."""
+        elements = []
+        elements.append(
+            self._section_header("Accident Record for the Past 3 Years", styles, content_width)
+        )
+
+        small_val = self._make_small_value_style(styles)
+
+        col_w = [
+            content_width * 0.15,
+            content_width * 0.30,
+            content_width * 0.15,
+            content_width * 0.15,
+            content_width * 0.25,
+        ]
+        header_row = [
+            _cell("Date", small_val, bold=True),
+            _cell("Nature of Accident", small_val, bold=True),
+            _cell("# Fatalities", small_val, bold=True),
+            _cell("# Injuries", small_val, bold=True),
+            _cell("Chemical Spills (Yes/No)", small_val, bold=True),
+        ]
+        rows = [header_row]
+
+        for acc in app_data.get("accidents", []):
+            rows.append(
+                [
+                    _cell(format_value(acc.get("accident_date")), small_val),
+                    _cell(format_value(acc.get("nature_of_accident")), small_val),
+                    _cell(format_value(acc.get("fatalities")), small_val),
+                    _cell(format_value(acc.get("injuries")), small_val),
+                    _cell(format_value(acc.get("chemical_spill")), small_val),
+                ]
+            )
+
+        if len(rows) == 1:
+            rows.append(
+                [
+                    _cell("None", small_val),
+                    _cell("—", small_val),
+                    _cell("—", small_val),
+                    _cell("—", small_val),
+                    _cell("—", small_val),
+                ]
+            )
+
+        table = Table(rows, colWidths=col_w, hAlign="LEFT")
+        table.setStyle(self._grid_style(header_rows=1, total_rows=len(rows)))
+        elements.append(table)
+        elements.append(Spacer(1, 0.15 * inch))
+
+        return elements
+
+    def _build_violations_section(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """TRAFFIC CONVICTIONS AND FORFEITURES FOR THE PAST 3 YEARS section."""
+        elements = []
+        elements.append(
+            self._section_header(
+                "Traffic Convictions and Forfeitures for the Past 3 Years", styles, content_width
+            )
+        )
+
+        small_val = self._make_small_value_style(styles)
+
+        col_w = [
+            content_width * 0.20,
+            content_width * 0.40,
+            content_width * 0.15,
+            content_width * 0.25,
+        ]
+        header_row = [
+            _cell("Date Convicted", small_val, bold=True),
+            _cell("Violation", small_val, bold=True),
+            _cell("State", small_val, bold=True),
+            _cell("Penalty", small_val, bold=True),
+        ]
+        rows = [header_row]
+
+        for viol in app_data.get("violations", []):
+            rows.append(
+                [
+                    _cell(format_value(viol.get("violation_date")), small_val),
+                    _cell(format_value(viol.get("violation_description")), small_val),
+                    _cell(format_value(viol.get("state")), small_val),
+                    _cell(format_value(viol.get("penalty")), small_val),
+                ]
+            )
+
+        if len(rows) == 1:
+            rows.append(
+                [
+                    _cell("None", small_val),
+                    _cell("—", small_val),
+                    _cell("—", small_val),
+                    _cell("—", small_val),
+                ]
+            )
+
+        table = Table(rows, colWidths=col_w, hAlign="LEFT")
+        table.setStyle(self._grid_style(header_rows=1, total_rows=len(rows)))
+        elements.append(table)
+        elements.append(Spacer(1, 0.15 * inch))
+
+        return elements
+
+    def _build_required_questions(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """REQUIRED QUESTIONS section (Yes/No compliance questions)."""
+        elements = []
+        elements.append(self._section_header("Required Questions", styles, content_width))
+
+        small_val = self._make_small_value_style(styles)
+
+        questions = [
+            (
+                "Have you ever been denied a license, permit, or privilege to operate "
+                "a motor vehicle?",
+                app_data.get("has_license_denial"),
+            ),
+            (
+                "Has any license, permit, or privilege ever been suspended or revoked?",
+                app_data.get("has_license_suspension"),
+            ),
+            (
+                "Have you ever been convicted of a felony involving a CMV?",
+                app_data.get("has_cmv_criminal_conviction"),
+            ),
+            (
+                "Have you ever been convicted of a law violation in the last 3 years "
+                "(other than parking violations)?",
+                app_data.get("has_law_violation_conviction"),
+            ),
+            (
+                "Have you ever been subject to a CMV disqualification under FMCSR?",
+                app_data.get("has_cmv_disqualification"),
+            ),
+        ]
+
+        col_w = [content_width * 0.85, content_width * 0.15]
+        header_row = [
+            _cell("Question", small_val, bold=True),
+            _cell("Answer", small_val, bold=True),
+        ]
+        rows = [header_row]
+        for question_text, answer in questions:
+            rows.append(
+                [
+                    _cell(question_text, small_val),
+                    _cell(format_value(answer), small_val),
+                ]
+            )
+
+        table = Table(rows, colWidths=col_w, hAlign="LEFT")
+        table.setStyle(self._grid_style(header_rows=1, total_rows=len(rows)))
+        elements.append(table)
+        elements.append(Spacer(1, 0.15 * inch))
+
+        return elements
+
+    def _build_education_section(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """EDUCATION section."""
+        elements = []
+        elements.append(self._section_header("Education", styles, content_width))
+
+        small_val = self._make_small_value_style(styles)
+
+        col_w = [
+            content_width * 0.20,
+            content_width * 0.25,
+            content_width * 0.20,
+            content_width * 0.15,
+            content_width * 0.20,
+        ]
+        header_row = [
+            _cell("Level", small_val, bold=True),
+            _cell("Name and Location", small_val, bold=True),
+            _cell("Course of Study", small_val, bold=True),
+            _cell("Graduation Date", small_val, bold=True),
+            _cell("Graduate (Yes/No)", small_val, bold=True),
+        ]
+
+        school_name = format_value(app_data.get("school_name"))
+        school_city = format_value(app_data.get("school_city"))
+        school_state = format_value(app_data.get("school_state"))
+        if school_city != "—" and school_state != "—":
+            school_loc = f"{school_name}, {school_city}, {school_state}"
+        elif school_name != "—":
+            school_loc = school_name
+        else:
+            school_loc = "—"
+
+        grad_date = format_value(app_data.get("graduation_date"))
+        major = format_value(app_data.get("school_major"))
+        level = format_value(app_data.get("highest_education"))
+
+        rows = [
+            header_row,
+            [
+                _cell(level, small_val),
+                _cell(school_loc, small_val),
+                _cell(major, small_val),
+                _cell(grad_date, small_val),
+                _cell("—", small_val),
+            ],
+        ]
+
+        table = Table(rows, colWidths=col_w, hAlign="LEFT")
+        table.setStyle(self._grid_style(header_rows=1, total_rows=len(rows)))
+        elements.append(table)
+        elements.append(Spacer(1, 0.15 * inch))
+
+        return elements
+
+    def _build_employment_history(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """EMPLOYMENT HISTORY section (pages 3-4)."""
+        elements = []
+        elements.append(self._section_header("Employment History", styles, content_width))
+
+        val_style = self._make_value_style(styles)
+        small_val = self._make_small_value_style(styles)
+
+        reg_text = (
+            "List all employment for the past 10 years. "
+            "You must account for all time. "
+            "Start with your most recent employer. "
+            "(Per FMCSR 49 CFR 391.21)"
+        )
+        elements.append(Paragraph(escape_for_pdf(reg_text), val_style))
+
+        bold_notice = (
+            "A TOTAL OF 10 YEARS WORK HISTORY IS REQUIRED. "
+            "ALL GAPS IN TIME MUST BE SHOWN."
+        )
+        from reportlab.lib.styles import ParagraphStyle
+
+        bold_style = ParagraphStyle(
+            "BoldNotice",
+            parent=val_style,
+            fontName="Helvetica-Bold",
+            fontSize=9,
+            spaceBefore=4,
+            spaceAfter=6,
+        )
+        elements.append(Paragraph(escape_for_pdf(bold_notice), bold_style))
+
+        employment_list = app_data.get("employment_history", [])
+        unemployment_list = app_data.get("unemployment_periods", [])
+
+        if not employment_list and not unemployment_list:
+            elements.append(Paragraph("No employment history provided.", small_val))
+            elements.append(Spacer(1, 0.15 * inch))
+            return elements
+
+        for idx, emp in enumerate(employment_list, 1):
+            block = self._build_employment_block(
+                idx, emp, small_val, content_width, "Employment"
+            )
+            elements.append(KeepTogether(block))
+
+        for idx, unemp in enumerate(unemployment_list, 1):
+            block = self._build_unemployment_block(idx, unemp, small_val, content_width)
+            elements.append(KeepTogether(block))
+
+        return elements
+
+    def _build_employment_block(
+        self,
+        idx: int,
+        emp: dict,
+        small_val,
+        content_width: float,
+        label: str = "Employment",
+    ) -> list:
+        """Build a single employment history block."""
+        from reportlab.lib.styles import ParagraphStyle
+
+        block_header_style = ParagraphStyle(
+            f"BlockHeader{idx}",
+            parent=small_val,
+            fontName="Helvetica-Bold",
+            fontSize=9,
+            spaceBefore=6,
+            spaceAfter=2,
+            backColor=HexColor("#e0f2f1"),
+        )
+        elements = [
+            Paragraph(
+                f"<b>{label} #{idx}</b>",
+                block_header_style,
+            )
+        ]
+
+        third = content_width / 3
+
+        # Row 1: Business Name | Supervisor | Phone
+        r1 = [
+            [
+                self._labeled_cell(
+                    "Business Name", emp.get("employer_name"), None, small_val
+                ),
+                self._labeled_cell(
+                    "Supervisor", emp.get("supervisor_name"), None, small_val
+                ),
+                self._labeled_cell("Phone", emp.get("employer_phone"), None, small_val),
+            ]
+        ]
+        t1 = Table(r1, colWidths=[third, third, third], hAlign="LEFT")
+        t1.setStyle(self._row_table_style())
+        elements.append(t1)
+
+        # Row 2: Start Date | End Date | Position | Salary
+        quarter = content_width / 4
+        r2 = [
+            [
+                self._labeled_cell(
+                    "Start Date", emp.get("start_date"), None, small_val
+                ),
+                self._labeled_cell("End Date", emp.get("end_date"), None, small_val),
+                self._labeled_cell("Position", emp.get("position"), None, small_val),
+                self._labeled_cell("Salary", emp.get("salary"), None, small_val),
+            ]
+        ]
+        t2 = Table(r2, colWidths=[quarter, quarter, quarter, quarter], hAlign="LEFT")
+        t2.setStyle(self._row_table_style())
+        elements.append(t2)
+
+        # Row 3: Address | City | State | Zip
+        r3 = [
+            [
+                self._labeled_cell(
+                    "Address", emp.get("employer_address"), None, small_val
+                ),
+                self._labeled_cell("City", emp.get("employer_city"), None, small_val),
+                self._labeled_cell("State", emp.get("employer_state"), None, small_val),
+                self._labeled_cell("Zip", emp.get("employer_zip"), None, small_val),
+            ]
+        ]
+        t3 = Table(
+            r3,
+            colWidths=[quarter * 1.5, quarter * 1.0, quarter * 0.75, quarter * 0.75],
+            hAlign="LEFT",
+        )
+        t3.setStyle(self._row_table_style())
+        elements.append(t3)
+
+        # Row 4: Reason for Leaving | DOT D&A Testing | Subject to FMCSR
+        r4_widths = [content_width * 0.40, content_width * 0.30, content_width * 0.30]
+        dot_da = format_value(emp.get("dot_drug_alcohol_testing"))
+        fmcsr = format_value(emp.get("subject_to_fmcsr"))
+        r4 = [
+            [
+                self._labeled_cell(
+                    "Reason for Leaving",
+                    emp.get("reason_for_leaving"),
+                    None,
+                    small_val,
+                ),
+                self._labeled_cell(
+                    "DOT D&A Testing? (Yes/No)", dot_da, None, small_val
+                ),
+                self._labeled_cell(
+                    "Subject to FMCSR? (Yes/No)", fmcsr, None, small_val
+                ),
+            ]
+        ]
+        t4 = Table(r4, colWidths=r4_widths, hAlign="LEFT")
+        t4.setStyle(self._row_table_style())
+        elements.append(t4)
+
+        elements.append(Spacer(1, 0.08 * inch))
+        return elements
+
+    def _build_unemployment_block(
+        self, idx: int, unemp: dict, small_val, content_width: float
+    ) -> list:
+        """Build a single unemployment/gap period block."""
+        from reportlab.lib.styles import ParagraphStyle
+
+        block_header_style = ParagraphStyle(
+            f"UnempHeader{idx}",
+            parent=small_val,
+            fontName="Helvetica-Bold",
+            fontSize=9,
+            spaceBefore=6,
+            spaceAfter=2,
+            backColor=HexColor("#fff8e1"),
+        )
+        elements = [Paragraph(f"<b>Gap Period #{idx}</b>", block_header_style)]
+
+        third = content_width / 3
+        r1 = [
+            [
+                self._labeled_cell(
+                    "Start Date", unemp.get("start_date"), None, small_val
+                ),
+                self._labeled_cell("End Date", unemp.get("end_date"), None, small_val),
+                self._labeled_cell(
+                    "Reason / Description",
+                    unemp.get("reason") or unemp.get("description"),
+                    None,
+                    small_val,
+                ),
+            ]
+        ]
+        t1 = Table(r1, colWidths=[third, third, third], hAlign="LEFT")
+        t1.setStyle(self._row_table_style())
+        elements.append(t1)
+        elements.append(Spacer(1, 0.08 * inch))
+        return elements
+
+    def _row_table_style(self) -> TableStyle:
+        """Compact table style for multi-column field rows inside employment blocks."""
+        return TableStyle(
+            [
+                ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]
+        )
+
+    def _build_signature_block(
+        self, app_data: dict, styles: dict, content_width: float
+    ) -> list:
+        """TO BE READ AND SIGNED BY APPLICANT section."""
+        elements = []
+        elements.append(
+            self._section_header("To Be Read and Signed by Applicant", styles, content_width)
+        )
+
+        val_style = self._make_value_style(styles)
+        small_val = self._make_small_value_style(styles)
+
+        certification_text = (
+            "This certifies that this application was completed by me, and that all "
+            "entries on it and information in it are true and complete to the best of "
+            "my knowledge. I authorize you to make such investigations and inquiries of "
+            "my personal, employment, financial or medical history and other related "
+            "matters as may be necessary in arriving at an employment decision. "
+            "(Generally, inquiries regarding medical history will be made only if and "
+            "after a conditional offer of employment has been extended.) I hereby "
+            "release employers, schools, health care providers and other persons from "
+            "all liability in responding to inquiries and releasing information in "
+            "connection with my application.\n\n"
+            "In the event of employment, I understand that false or misleading "
+            "information given in my application or interview(s) may result in "
+            "discharge. I understand, also, that I am required to abide by all rules "
+            "and regulations of the Company."
+        )
+        elements.append(Paragraph(escape_for_pdf(certification_text), val_style))
+        elements.append(Spacer(1, 0.2 * inch))
+
+        # Signature image and printed name side by side
+        signature_name = format_value(app_data.get("signature_name"))
+        submitted_at = format_value(app_data.get("submitted_at"))
+        submission_ip = format_value(app_data.get("submission_ip"))
+        signature_data = app_data.get("signature_data")
+
+        sig_col_left = content_width * 0.60
+        sig_col_right = content_width * 0.40
+
+        # Build left signature cell content
+        left_cell_content = []
+
+        if signature_data:
+            try:
+                b64_str = signature_data
+                if "," in b64_str:
+                    b64_str = b64_str.split(",")[1]
+                img_data = base64.b64decode(b64_str)
+                img_buffer = BytesIO(img_data)
+                img = Image(img_buffer)
+                img.drawWidth = 2 * inch
+                if img.imageWidth:
+                    img.drawHeight = img.drawWidth * (img.imageHeight / img.imageWidth)
+                else:
+                    img.drawHeight = inch
+                left_cell_content.append(img)
+            except Exception:
+                left_cell_content.append(
+                    Paragraph("(Signature not available)", small_val)
+                )
+        else:
+            # Blank signature line
+            left_cell_content.append(Spacer(1, 0.5 * inch))
+
+        left_cell_content.append(
+            Paragraph(
+                '<font size="7" color="#546e7a">APPLICANT SIGNATURE</font>',
+                val_style,
+            )
+        )
+
+        right_cell_content = [
+            Paragraph(
+                f'<font size="7" color="#546e7a">DATE</font><br/>'
+                f'<font size="9">{escape_for_pdf(submitted_at)}</font>',
+                val_style,
+            ),
+            Spacer(1, 0.15 * inch),
+            Paragraph(
+                f'<font size="7" color="#546e7a">PRINT NAME</font><br/>'
+                f'<font size="9">{escape_for_pdf(signature_name)}</font>',
+                val_style,
+            ),
+            Spacer(1, 0.15 * inch),
+            Paragraph(
+                f'<font size="7" color="#546e7a">IP ADDRESS</font><br/>'
+                f'<font size="9">{escape_for_pdf(submission_ip)}</font>',
+                val_style,
+            ),
+        ]
+
+        sig_table_data = [[left_cell_content, right_cell_content]]
+        sig_table = Table(
+            sig_table_data,
+            colWidths=[sig_col_left, sig_col_right],
+            hAlign="LEFT",
+        )
+        sig_table.setStyle(
+            TableStyle(
+                [
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
+                    ("TOPPADDING", (0, 0), (-1, -1), 8),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ]
+            )
+        )
+        elements.append(sig_table)
+
+        return elements
