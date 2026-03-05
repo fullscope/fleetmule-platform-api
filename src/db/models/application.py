@@ -17,7 +17,7 @@ class ApplicationSignatureBase(SQLModel):
         ),
     )
     signer_name: str = Field(nullable=False, max_length=255)
-    signature_data: str = Field(nullable=False)  # base64 image or similar
+    signature_data: str | None = Field(default=None)  # drawn signature as base64 PNG
     ip_address: str | None = Field(default=None, max_length=50)
     user_agent: str | None = Field(default=None, max_length=500)
     signed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
