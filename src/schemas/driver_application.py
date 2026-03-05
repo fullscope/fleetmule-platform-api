@@ -239,6 +239,7 @@ class ConsentSubmission(BaseModel):
     electronic_signature_consent: bool | None = None
     signature_name: str | None = Field(default=None, max_length=255)
     signature_data: str | None = None
+    send_copy_email: str | None = None
 
 
 class MilitaryUpdate(BaseModel):

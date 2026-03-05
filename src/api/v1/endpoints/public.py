@@ -283,7 +283,7 @@ async def patch_consents(
         "electronic_signature_consent",
     }
 
-    data = body.model_dump(exclude_unset=True)
+    data = body.model_dump(exclude_unset=True, exclude={"send_copy_email"})
     for field, value in data.items():
         if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
             continue  # irrevocable: True cannot go back to False
@@ -299,7 +299,7 @@ async def patch_consents(
     # Send consent confirmation email with PDF in background
     async def _send_consent_email() -> None:
         try:
-            app_email = app.email or driver.email
+            app_email = body.send_copy_email
             if not app_email:
                 return
             from src.services.email_service import get_email_service
