@@ -305,7 +305,11 @@ async def patch_consents(
             from src.services.email_service import get_email_service
             from src.services.pdf_service import pdf_service
 
-            client_name = driver.client.name if driver.client else "your carrier"
+            try:
+                await db.refresh(driver, ["client"])
+                client_name = driver.client.name if driver.client else "your carrier"
+            except Exception:
+                client_name = "your carrier"
             driver_name = f"{driver.first_name} {driver.last_name}"
             signed_date = datetime.now(UTC).strftime("%Y-%m-%d")
             pdf_bytes = pdf_service.generate_all_consents_pdf(
@@ -1056,13 +1060,17 @@ async def sign_application(
     # Send application confirmation email with PDF in background
     async def _send_application_email() -> None:
         try:
-            app_email = app_obj.email or driver.email
+            app_email = signature_in.send_copy_email
             if not app_email:
                 return
             from src.services.email_service import get_email_service
             from src.services.pdf_service import pdf_service
 
-            client_name = driver.client.name if driver.client else "your carrier"
+            try:
+                await db.refresh(driver, ["client"])
+                client_name = driver.client.name if driver.client else "your carrier"
+            except Exception:
+                client_name = "your carrier"
             driver_name = f"{driver.first_name} {driver.last_name}"
 
             # Build app_data dict (same pattern as export-pdf endpoint)
