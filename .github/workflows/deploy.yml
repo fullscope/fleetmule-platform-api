@@ -1,25 +1,28 @@
-# Required GitHub Secrets:
-# AWS_ACCESS_KEY_ID     - CI/CD IAM user access key
-# AWS_SECRET_ACCESS_KEY - CI/CD IAM user secret key
-# EC2_SSH_KEY           - Private SSH key for 'deploy' user on EC2
-# EC2_PROD_HOST         - Production EC2 public IP or hostname
-# EC2_STAGING_HOST      - Staging EC2 public IP or hostname
+# Required GitHub Secrets (repository-level):
+# AWS_ROLE_ARN - IAM role ARN for OIDC authentication
+#
+# No environment variables needed — EC2 instances are targeted by tag
+# (Environment=staging or Environment=production) via SSM Run Command.
 
-name: Deploy
+name: Deploy API
 
 on:
   push:
     branches:
-      - main
+      - production
       - staging
 
 concurrency:
-  group: deploy-${{ github.ref_name }}
+  group: deploy-api-${{ github.ref_name }}
   cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
 
 env:
   AWS_REGION: us-west-2
-  ECR_REPOSITORY: fleetmule-api
+  ECR_REPOSITORY: fleetmule-platform-api
 
 jobs:
   build-and-push:
@@ -31,18 +34,22 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Configure AWS credentials
-        id: aws-creds
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Set ECR registry
-        run: echo "ECR_REGISTRY=${{ steps.aws-creds.outputs.aws-account-id }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com" >> $GITHUB_ENV
-
       - name: Login to ECR
+        id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Ensure ECR repository exists
+        run: |
+          aws ecr describe-repositories --repository-names ${{ env.ECR_REPOSITORY }} 2>/dev/null || \
+          aws ecr create-repository \
+            --repository-name ${{ env.ECR_REPOSITORY }} \
+            --image-scanning-configuration scanOnPush=true \
+            --tags Key=Project,Value=fleetmule-platform Key=ManagedBy,Value=github-actions
 
       - name: Set up QEMU (for ARM64 cross-compilation)
         uses: docker/setup-qemu-action@v3
@@ -60,33 +67,72 @@ jobs:
           platforms: linux/arm64
           push: true
           tags: |
-            ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
-            ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.ref_name }}
+          cache-from: type=gha,scope=fleetmule-platform-api
+          cache-to: type=gha,mode=max,scope=fleetmule-platform-api
 
   deploy:
     needs: build-and-push
     runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
 
     steps:
-      - name: Set environment
-        id: env
-        run: |
-          if [ "${{ github.ref_name }}" = "main" ]; then
-            echo "environment=prod" >> $GITHUB_OUTPUT
-            echo "host=${{ secrets.EC2_PROD_HOST }}" >> $GITHUB_OUTPUT
-          else
-            echo "environment=dev" >> $GITHUB_OUTPUT
-            echo "host=${{ secrets.EC2_STAGING_HOST }}" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Deploy via SSH
-        uses: appleboy/ssh-action@v1
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          host: ${{ steps.env.outputs.host }}
-          username: deploy
-          key: ${{ secrets.EC2_SSH_KEY }}
-          script: |
-            cd /opt/fleetmule
-            ./deploy.sh --env ${{ steps.env.outputs.environment }} --tag ${{ github.sha }} --service api
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy via SSM Run Command
+        run: |
+          DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
+
+          # Target EC2 by tags — no hardcoded instance IDs needed.
+          # Survives instance replacement (terraform destroy/apply).
+          COMMAND_ID=$(aws ssm send-command \
+            --document-name "AWS-RunShellScript" \
+            --targets "Key=tag:Environment,Values=${DEPLOY_ENV}" "Key=tag:Project,Values=fleetmule-platform" \
+            --comment "Deploy fleetmule-platform-api:${{ github.sha }} to ${DEPLOY_ENV}" \
+            --parameters 'commands=["cd /opt/fleetmule && ./deploy.sh --env '"${DEPLOY_ENV}"' --tag ${{ github.sha }} --service fleetmule-platform-api"]' \
+            --timeout-seconds 300 \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: ${COMMAND_ID}"
+
+          # Resolve the instance ID from the command for status polling
+          sleep 2
+          INSTANCE_ID=$(aws ssm list-command-invocations \
+            --command-id "${COMMAND_ID}" \
+            --query "CommandInvocations[0].InstanceId" \
+            --output text)
+
+          echo "Target instance: ${INSTANCE_ID}"
+
+          # Poll for completion
+          while true; do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "${COMMAND_ID}" \
+              --instance-id "${INSTANCE_ID}" \
+              --query "Status" --output text 2>/dev/null || echo "Pending")
+
+            case "${STATUS}" in
+              Success)
+                echo "Deployment successful"
+                break
+                ;;
+              Failed|TimedOut|Cancelled)
+                echo "Deployment ${STATUS}"
+                aws ssm get-command-invocation \
+                  --command-id "${COMMAND_ID}" \
+                  --instance-id "${INSTANCE_ID}" \
+                  --query "StandardErrorContent" --output text
+                exit 1
+                ;;
+              *)
+                echo "Status: ${STATUS}..."
+                sleep 5
+                ;;
+            esac
+          done
