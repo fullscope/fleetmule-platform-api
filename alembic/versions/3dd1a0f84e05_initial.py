@@ -1,8 +1,8 @@
 """initial
 
-Revision ID: 1254ce77db2f
+Revision ID: 3dd1a0f84e05
 Revises: 
-Create Date: 2026-03-04 22:21:04.958303
+Create Date: 2026-03-05 18:54:45.608051
 
 """
 from typing import Sequence, Union
@@ -13,7 +13,7 @@ import sqlmodel # Added manually
 
 
 # revision identifiers, used by Alembic.
-revision: str = '1254ce77db2f'
+revision: str = '3dd1a0f84e05'
 down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
@@ -536,7 +536,7 @@ def upgrade() -> None:
     sa.Column('updated_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('driver_id', sa.Integer(), nullable=False),
     sa.Column('signer_name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=False),
-    sa.Column('signature_data', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+    sa.Column('signature_data', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
     sa.Column('ip_address', sqlmodel.sql.sqltypes.AutoString(length=50), nullable=True),
     sa.Column('user_agent', sqlmodel.sql.sqltypes.AutoString(length=500), nullable=True),
     sa.Column('signed_at', sa.DateTime(timezone=True), nullable=False),
@@ -617,6 +617,10 @@ def upgrade() -> None:
     sa.Column('license_suspension_details', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
     sa.Column('has_license_denial', sa.Boolean(), nullable=True),
     sa.Column('license_denial_details', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+    sa.Column('has_cmv_criminal_conviction', sa.Boolean(), nullable=True),
+    sa.Column('cmv_criminal_conviction_details', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+    sa.Column('has_law_violation_conviction', sa.Boolean(), nullable=True),
+    sa.Column('law_violation_conviction_details', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
     sa.Column('has_dot_violations', sa.Boolean(), nullable=True),
     sa.Column('dot_violations_details', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
     sa.Column('has_drug_alcohol_program', sa.Boolean(), nullable=True),
@@ -685,6 +689,7 @@ def upgrade() -> None:
     sa.Column('electronic_signature_consent', sa.Boolean(), nullable=True),
     sa.Column('clearinghouse_consent', sa.Boolean(), nullable=True),
     sa.Column('signature_name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True),
+    sa.Column('signature_data', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
     sa.Column('submitted_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('submission_ip', sqlmodel.sql.sqltypes.AutoString(length=45), nullable=True),
     sa.Column('messages_history', sa.JSON(), nullable=True),
@@ -941,6 +946,18 @@ def upgrade() -> None:
     sa.ForeignKeyConstraint(['driver_application_id'], ['driver_applications.id'], ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('id')
     )
+    op.create_table('driving_experience',
+    sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('updated_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('driver_application_id', sa.Integer(), nullable=False),
+    sa.Column('equipment_type', sqlmodel.sql.sqltypes.AutoString(length=100), nullable=True),
+    sa.Column('date_from', sa.Date(), nullable=True),
+    sa.Column('date_to', sa.Date(), nullable=True),
+    sa.Column('approx_miles', sa.Integer(), nullable=True),
+    sa.ForeignKeyConstraint(['driver_application_id'], ['driver_applications.id'], ondelete='CASCADE'),
+    sa.PrimaryKeyConstraint('id')
+    )
     op.create_table('dvir_defects',
     sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
     sa.Column('updated_at', sa.DateTime(timezone=True), nullable=True),
@@ -990,6 +1007,7 @@ def upgrade() -> None:
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('driver_application_id', sa.Integer(), nullable=False),
     sa.Column('employer_name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True),
+    sa.Column('employer_email', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True),
     sa.Column('employer_phone', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=True),
     sa.Column('employer_address', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True),
     sa.Column('employer_city', sqlmodel.sql.sqltypes.AutoString(length=100), nullable=True),
@@ -1204,6 +1222,7 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_dvir_defects_client_id'))
 
     op.drop_table('dvir_defects')
+    op.drop_table('driving_experience')
     op.drop_table('address_history')
     op.drop_table('accidents')
     with op.batch_alter_table('work_orders', schema=None) as batch_op:
