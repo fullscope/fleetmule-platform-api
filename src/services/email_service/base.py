@@ -281,7 +281,11 @@ class BaseEmailService(ABC):
         )
 
     def send_consents_confirmation(
-        self, driver: Driver, client_name: str, pdf_bytes: bytes
+        self,
+        driver: Driver,
+        client_name: str,
+        pdf_bytes: bytes,
+        to_email: str | None = None,
     ) -> dict | bool:
         """Send confirmation email with signed consent forms PDF attached."""
         safe_name = f"{driver.first_name}_{driver.last_name}".replace(" ", "_")
@@ -294,7 +298,7 @@ class BaseEmailService(ABC):
             f"<p>Best regards,<br>The FleetMule Team</p>"
         )
         return self._send_email_raw(
-            to=driver.email,
+            to=to_email or driver.email,
             subject=f"Your Signed Consent Forms - {client_name}",
             html=html,
             from_email=self.get_inbox("default"),
@@ -304,7 +308,11 @@ class BaseEmailService(ABC):
         )
 
     def send_application_confirmation(
-        self, driver: Driver, client_name: str, pdf_bytes: bytes
+        self,
+        driver: Driver,
+        client_name: str,
+        pdf_bytes: bytes,
+        to_email: str | None = None,
     ) -> dict | bool:
         """Send confirmation email with submitted application PDF attached."""
         safe_name = f"{driver.first_name}_{driver.last_name}".replace(" ", "_")
@@ -318,7 +326,7 @@ class BaseEmailService(ABC):
             f"<p>Best regards,<br>The FleetMule Team</p>"
         )
         return self._send_email_raw(
-            to=driver.email,
+            to=to_email or driver.email,
             subject=f"Application Submitted - {client_name}",
             html=html,
             from_email=self.get_inbox("default"),

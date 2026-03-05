@@ -235,6 +235,7 @@ async def get_consent_values(
             "clearinghouse_consent": None,
             "electronic_signature_consent": None,
             "signature_name": None,
+            "email": None,
         }
 
     return {
@@ -244,6 +245,7 @@ async def get_consent_values(
         "clearinghouse_consent": app.clearinghouse_consent,
         "electronic_signature_consent": app.electronic_signature_consent,
         "signature_name": app.signature_name,
+        "email": app.email,
     }
 
 
@@ -297,7 +299,8 @@ async def patch_consents(
     # Send consent confirmation email with PDF in background
     async def _send_consent_email() -> None:
         try:
-            if not driver.email:
+            app_email = app.email or driver.email
+            if not app_email:
                 return
             from src.services.email_service import get_email_service
             from src.services.pdf_service import pdf_service
@@ -316,7 +319,7 @@ async def patch_consents(
                 company_name=client_name,
             )
             get_email_service().send_consents_confirmation(
-                driver, client_name, pdf_bytes
+                driver, client_name, pdf_bytes, to_email=app_email
             )
         except Exception:
             logger.exception("consent_email_failed", driver_id=driver.id)
@@ -1053,7 +1056,8 @@ async def sign_application(
     # Send application confirmation email with PDF in background
     async def _send_application_email() -> None:
         try:
-            if not driver.email:
+            app_email = app_obj.email or driver.email
+            if not app_email:
                 return
             from src.services.email_service import get_email_service
             from src.services.pdf_service import pdf_service
@@ -1080,7 +1084,7 @@ async def sign_application(
                 app_data=res, driver_name=driver_name
             )
             get_email_service().send_application_confirmation(
-                driver, client_name, pdf_bytes
+                driver, client_name, pdf_bytes, to_email=app_email
             )
         except Exception:
             logger.exception("application_email_failed", driver_id=driver.id)
