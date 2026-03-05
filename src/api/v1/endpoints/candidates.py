@@ -1,5 +1,6 @@
 import secrets
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Any
 
 from fastapi import (
@@ -8,11 +9,13 @@ from fastapi import (
     Depends,
     File,
     HTTPException,
+    Query,
     UploadFile,
     status,
 )
 from fastapi.responses import Response
 from sqlmodel import or_, select
+from starlette.responses import StreamingResponse
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -59,6 +62,14 @@ settings = get_settings()
 email_service = get_email_service()
 
 router = APIRouter()
+
+
+class ConsentType(str, Enum):
+    fcra = "fcra"
+    psp = "psp"
+    clearinghouse = "clearinghouse"
+    drug_alcohol = "drug_alcohol"
+    all = "all"
 
 
 def format_remaining_time(seconds: int) -> str:
@@ -491,6 +502,121 @@ async def export_candidate_application_pdf(
 
     return Response(
         content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get(
+    "/{candidate_id}/consents/export-pdf",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def export_candidate_consent_pdf(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    client: ClientDep,
+    consent_type: ConsentType = Query(..., description="Consent form type to export"),
+) -> StreamingResponse:
+    """Generate and return a PDF of the candidate's signed consent form(s)."""
+    from io import BytesIO
+
+    from src.services.pdf_service import pdf_service
+
+    app = await candidate.get_application(db)
+
+    # Map consent_type to the boolean field that must be True
+    consent_field_map = {
+        ConsentType.fcra: "fcra_consent",
+        ConsentType.psp: "psp_consent",
+        ConsentType.clearinghouse: "clearinghouse_consent",
+        ConsentType.drug_alcohol: "drug_alcohol_consent",
+    }
+
+    if consent_type != ConsentType.all:
+        field = consent_field_map[consent_type]
+        if not getattr(app, field):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Consent '{consent_type.value}' has not been signed yet.",
+            )
+    else:
+        # For "all", require at least one consent to be signed
+        any_signed = any(getattr(app, f) for f in consent_field_map.values())
+        if not any_signed:
+            raise HTTPException(
+                status_code=400,
+                detail="No consents have been signed yet.",
+            )
+
+    driver_name = f"{candidate.first_name} {candidate.last_name}"
+    signature_name = app.signature_name or driver_name
+    signature_data = app.signature_data
+    signed_date = (
+        app.submitted_at.strftime("%Y-%m-%d")
+        if app.submitted_at
+        else datetime.now(UTC).strftime("%Y-%m-%d")
+    )
+    ssn = app.ssn_decrypted
+    license_number = candidate.license_number
+    license_state = candidate.license_state
+    company_name = client.name
+
+    if consent_type == ConsentType.fcra:
+        pdf_bytes = pdf_service.generate_fcra_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            ssn=ssn,
+        )
+        label = "fcra_consent"
+    elif consent_type == ConsentType.psp:
+        pdf_bytes = pdf_service.generate_psp_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            company_name=company_name,
+        )
+        label = "psp_consent"
+    elif consent_type == ConsentType.clearinghouse:
+        pdf_bytes = pdf_service.generate_clearinghouse_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            license_number=license_number,
+            license_state=license_state,
+        )
+        label = "clearinghouse_consent"
+    elif consent_type == ConsentType.drug_alcohol:
+        pdf_bytes = pdf_service.generate_drug_alcohol_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            ssn=ssn,
+        )
+        label = "drug_alcohol_consent"
+    else:  # all
+        pdf_bytes = pdf_service.generate_all_consents_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            ssn=ssn,
+            license_number=license_number,
+            license_state=license_state,
+            company_name=company_name,
+        )
+        label = "all_consents"
+
+    safe_name = driver_name.replace(" ", "_")
+    filename = f"{safe_name}_{label}.pdf"
+
+    return StreamingResponse(
+        BytesIO(pdf_bytes),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

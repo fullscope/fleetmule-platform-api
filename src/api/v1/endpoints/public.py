@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Any
 from uuid import UUID
 
@@ -9,12 +10,14 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     Request,
     UploadFile,
 )
 from pydantic import BaseModel
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
+from starlette.responses import StreamingResponse
 
 from src.api.deps import AsyncSessionDep
 from src.db.models.application import ApplicationSignature
@@ -36,7 +39,9 @@ from src.schemas.application import ApplicationSignatureCreate
 from src.schemas.driver_application import (
     AccidentCreate,
     AddressHistoryCreate,
+    ConsentSubmission,
     DriverApplicationUpdate,
+    DrivingExperienceCreate,
     EmploymentHistoryCreate,
     UnemploymentPeriodCreate,
     ViolationCreate,
@@ -44,6 +49,14 @@ from src.schemas.driver_application import (
 from src.schemas.esign import EsignSignatureCreate
 
 router = APIRouter()
+
+
+class ConsentType(str, Enum):
+    fcra = "fcra"
+    psp = "psp"
+    clearinghouse = "clearinghouse"
+    drug_alcohol = "drug_alcohol"
+    all = "all"
 
 
 @router.get("/apply/{token}")
@@ -148,6 +161,7 @@ def _build_app_response(driver, app):
     res["violations"] = [x.model_dump() for x in app.violations]
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+    res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
     return res
 
 
@@ -182,6 +196,104 @@ async def get_consent_info(
         "client_name": driver.client.name,
         "token": driver.application_token,
         "consent_link_sent": True,
+    }
+
+
+@router.get("/apply/{token}/consents/values")
+async def get_consent_values(
+    db: AsyncSessionDep,
+    token: str,
+) -> Any:
+    """Return the current consent field values for a driver's application.
+
+    Uses the same token validation as get_consent_info — requires
+    application_consent_last_sent_at to be set but does NOT check
+    application status, so it works even before the app has been submitted.
+    """
+    result = await db.execute(
+        select(Driver)
+        .where(Driver.application_token == token)
+        .options(selectinload(Driver.client))
+    )
+    driver = result.scalar_one_or_none()
+
+    if not driver or driver.application_consent_last_sent_at is None:
+        raise HTTPException(status_code=404, detail="Consent link not found")
+
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+        raise HTTPException(status_code=410, detail="Consent link expired")
+
+    app = await driver.get_application(db)
+
+    if not app:
+        return {
+            "fcra_consent": None,
+            "psp_consent": None,
+            "drug_alcohol_consent": None,
+            "clearinghouse_consent": None,
+            "electronic_signature_consent": None,
+            "signature_name": None,
+        }
+
+    return {
+        "fcra_consent": app.fcra_consent,
+        "psp_consent": app.psp_consent,
+        "drug_alcohol_consent": app.drug_alcohol_consent,
+        "clearinghouse_consent": app.clearinghouse_consent,
+        "electronic_signature_consent": app.electronic_signature_consent,
+        "signature_name": app.signature_name,
+    }
+
+
+@router.patch("/apply/{token}/consents")
+async def patch_consents(
+    db: AsyncSessionDep,
+    token: str,
+    body: ConsentSubmission,
+) -> Any:
+    """Update consent fields for a driver application."""
+    result = await db.execute(select(Driver).where(Driver.application_token == token))
+    driver = result.scalar_one_or_none()
+
+    if not driver or driver.application_consent_last_sent_at is None:
+        raise HTTPException(status_code=404, detail="Consent link not found")
+
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+        raise HTTPException(status_code=410, detail="Consent link expired")
+
+    app = await driver.get_application(db)
+
+    if not app:
+        raise HTTPException(status_code=404, detail="Driver application data not found")
+
+    CONSENT_FIELDS = {
+        "fcra_consent",
+        "psp_consent",
+        "drug_alcohol_consent",
+        "clearinghouse_consent",
+        "electronic_signature_consent",
+    }
+
+    data = body.model_dump(exclude_unset=True)
+    for field, value in data.items():
+        if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
+            continue  # irrevocable: True cannot go back to False
+        setattr(app, field, value)
+
+    await app.save(db)
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return {
+        "fcra_consent": app.fcra_consent,
+        "psp_consent": app.psp_consent,
+        "drug_alcohol_consent": app.drug_alcohol_consent,
+        "clearinghouse_consent": app.clearinghouse_consent,
+        "electronic_signature_consent": app.electronic_signature_consent,
+        "signature_name": app.signature_name,
     }
 
 
@@ -682,6 +794,98 @@ async def delete_unemployment(
     return _build_app_response(driver, app)
 
 
+# --- Driving Experience CRUD ---
+
+
+@router.post("/apply/{token}/application/driving-experience")
+async def add_driving_experience(
+    db: AsyncSessionDep,
+    token: str,
+    body: DrivingExperienceCreate,
+) -> Any:
+    from src.db.models.driver_application import DrivingExperience
+
+    driver, app = await _get_app_by_token(db, token)
+    entry = DrivingExperience(
+        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+    )
+    await entry.save(db)
+    await db.refresh(app, ["driving_experience"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.put("/apply/{token}/application/driving-experience/{entry_id}")
+async def update_driving_experience(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+    body: DrivingExperienceCreate,
+) -> Any:
+    from src.db.models.driver_application import DrivingExperience
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(DrivingExperience).where(
+            DrivingExperience.id == entry_id,
+            DrivingExperience.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    data = body.model_dump(exclude_none=True)
+    for field, value in data.items():
+        setattr(entry, field, value)
+
+    await entry.save(db)
+    await db.refresh(app, ["driving_experience"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
+@router.delete("/apply/{token}/application/driving-experience/{entry_id}")
+async def delete_driving_experience(
+    db: AsyncSessionDep,
+    token: str,
+    entry_id: int,
+) -> Any:
+    from src.db.models.driver_application import DrivingExperience
+
+    driver, app = await _get_app_by_token(db, token)
+    result = await db.execute(
+        select(DrivingExperience).where(
+            DrivingExperience.id == entry_id,
+            DrivingExperience.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalar_one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    await db.delete(entry)
+    await db.commit()
+    await db.refresh(app, ["driving_experience"])
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+    return _build_app_response(driver, app)
+
+
 @router.get("/apply/{token}/application")
 async def get_driver_application(
     db: AsyncSessionDep,
@@ -721,6 +925,7 @@ async def sign_application(
 
     # Save logic to DriverApplication
     app_obj.signature_name = signature_in.signer_name
+    app_obj.signature_data = signature_in.signature_data
     app_obj.submitted_at = datetime.now(UTC)
     app_obj.submission_ip = request.client.host
     await app_obj.save(db)
@@ -1192,8 +1397,10 @@ async def chat_with_agent(
         await driver.save(db)
 
     final_message = message
+    display_message = message
     if files:
         for f in files:
+            filename = f.filename or "document"
             file_bytes = await f.read()
             res = await process_document(file_bytes)
 
@@ -1212,10 +1419,17 @@ async def chat_with_agent(
                     and str(k).find("confidence") == -1
                 ]
             )
-            final_message = f"[Attached document: {extracted_text}]\n{final_message}"
+            final_message = (
+                f"[Attached file: {filename}. Extracted data: {extracted_text}]\n"
+                f"{final_message}"
+            )
+            if display_message.strip():
+                display_message = f"{display_message}\n[Attached file: {filename}]"
+            else:
+                display_message = f"[Attached file: {filename}]"
 
     response_text, app = await application_agent.process_message(
-        driver.id, final_message, db
+        driver.id, final_message, db, display_message=display_message
     )
 
     # Convert to DriverApplicationRead equivalent
@@ -1277,3 +1491,174 @@ async def get_telegram_session(
         "token": driver.application_token,
         "driver_name": f"{driver.first_name} {driver.last_name}",
     }
+
+
+@router.get("/apply/{token}/consents/export-pdf")
+async def export_public_consent_pdf(
+    db: AsyncSessionDep,
+    token: str,
+    consent_type: ConsentType = Query(..., description="Consent form type to export"),
+) -> StreamingResponse:
+    """Download a signed consent PDF via application token.
+
+    Only available after the specific consent has been signed.
+    """
+    from io import BytesIO
+
+    from src.services.pdf_service import pdf_service
+
+    result = await db.execute(
+        select(Driver)
+        .where(Driver.application_token == token)
+        .options(selectinload(Driver.client))
+    )
+    driver = result.scalar_one_or_none()
+
+    if not driver:
+        raise HTTPException(status_code=404, detail="Application not found")
+
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+        raise HTTPException(status_code=410, detail="Application link expired")
+
+    app = await driver.get_application(db)
+
+    consent_field_map = {
+        ConsentType.fcra: "fcra_consent",
+        ConsentType.psp: "psp_consent",
+        ConsentType.clearinghouse: "clearinghouse_consent",
+        ConsentType.drug_alcohol: "drug_alcohol_consent",
+    }
+
+    if consent_type != ConsentType.all:
+        field = consent_field_map[consent_type]
+        if not getattr(app, field):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Consent '{consent_type.value}' has not been signed yet.",
+            )
+    else:
+        any_signed = any(getattr(app, f) for f in consent_field_map.values())
+        if not any_signed:
+            raise HTTPException(
+                status_code=400,
+                detail="No consents have been signed yet.",
+            )
+
+    driver_name = f"{driver.first_name} {driver.last_name}"
+    signature_name = app.signature_name or driver_name
+    signature_data = app.signature_data
+    signed_date = (
+        app.submitted_at.strftime("%Y-%m-%d")
+        if app.submitted_at
+        else datetime.now(UTC).strftime("%Y-%m-%d")
+    )
+    ssn = app.ssn_decrypted
+    license_number = driver.license_number
+    license_state = driver.license_state
+    company_name = driver.client.name if driver.client else None
+
+    if consent_type == ConsentType.fcra:
+        pdf_bytes = pdf_service.generate_fcra_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            ssn=ssn,
+        )
+        label = "fcra_consent"
+    elif consent_type == ConsentType.psp:
+        pdf_bytes = pdf_service.generate_psp_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            company_name=company_name,
+        )
+        label = "psp_consent"
+    elif consent_type == ConsentType.clearinghouse:
+        pdf_bytes = pdf_service.generate_clearinghouse_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            license_number=license_number,
+            license_state=license_state,
+        )
+        label = "clearinghouse_consent"
+    elif consent_type == ConsentType.drug_alcohol:
+        pdf_bytes = pdf_service.generate_drug_alcohol_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            ssn=ssn,
+        )
+        label = "drug_alcohol_consent"
+    else:  # all
+        pdf_bytes = pdf_service.generate_all_consents_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            ssn=ssn,
+            license_number=license_number,
+            license_state=license_state,
+            company_name=company_name,
+        )
+        label = "all_consents"
+
+    safe_name = driver_name.replace(" ", "_")
+    filename = f"{safe_name}_{label}.pdf"
+
+    return StreamingResponse(
+        BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/apply/{token}/application/export-pdf")
+async def export_public_application_pdf(
+    db: AsyncSessionDep,
+    token: str,
+) -> StreamingResponse:
+    """Download the submitted driver application as a PDF via application token.
+
+    Only available after the application has been submitted.
+    """
+    from io import BytesIO
+
+    from src.services.pdf_service import pdf_service
+
+    driver = await _get_driver_by_token(db, token)
+
+    app = await driver.get_application(db)
+
+    if app.submitted_at is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Application has not been submitted yet.",
+        )
+
+    res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
+    res["client_name"] = driver.client.name if driver.client else ""
+    res["ssn_decrypted"] = app.ssn_decrypted
+    res["employment_history"] = [x.model_dump() for x in app.employment_history]
+    res["address_history"] = [x.model_dump() for x in app.address_history]
+    res["violations"] = [x.model_dump() for x in app.violations]
+    res["accidents"] = [x.model_dump() for x in app.accidents]
+    res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+
+    driver_name = f"{driver.first_name} {driver.last_name}"
+    pdf_bytes = pdf_service.generate_application_pdf(
+        app_data=res, driver_name=driver_name
+    )
+
+    safe_name = driver_name.replace(" ", "_")
+    filename = f"{safe_name}_application.pdf"
+
+    return StreamingResponse(
+        BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
