@@ -53,7 +53,14 @@ class BaseEmailService(ABC):
     # Abstract – each provider implements only this
     # ------------------------------------------------------------------
     @abstractmethod
-    def _send_raw(self, to: str, subject: str, html: str, from_email: str) -> dict:
+    def _send_raw(
+        self,
+        to: str,
+        subject: str,
+        html: str,
+        from_email: str,
+        attachments: list[dict] | None = None,
+    ) -> dict:
         """Send a raw email through the concrete provider.
 
         Returns a dict that must contain at least ``{"id": "<message-id>"}``.
@@ -69,7 +76,12 @@ class BaseEmailService(ABC):
     # Shared entry-point (mock-mode + logging live here)
     # ------------------------------------------------------------------
     def _send_email_raw(
-        self, to: str, subject: str, html: str, from_email: str
+        self,
+        to: str,
+        subject: str,
+        html: str,
+        from_email: str,
+        attachments: list[dict] | None = None,
     ) -> dict | bool:
         logger.debug(
             "email_sending_start",
@@ -77,6 +89,7 @@ class BaseEmailService(ABC):
             subject=subject,
             from_email=from_email,
             provider=self.__class__.__name__,
+            attachment_count=len(attachments) if attachments else 0,
             html_preview=html[:100] + "..." if len(html) > 100 else html,
         )
         try:
@@ -86,12 +99,15 @@ class BaseEmailService(ABC):
                     to=to,
                     subject=subject,
                     resend_id="mock_id",
+                    attachment_count=len(attachments) if attachments else 0,
                     html_preview=html,
                 )
                 time.sleep(2)
                 return True
 
-            response = self._send_raw(to, subject, html, from_email)
+            response = self._send_raw(
+                to, subject, html, from_email, attachments=attachments
+            )
             logger.debug(
                 "email_sending_success",
                 to=to,
@@ -262,4 +278,51 @@ class BaseEmailService(ABC):
             subject=subject,
             html=html,
             from_email=self.get_inbox("default"),
+        )
+
+    def send_consents_confirmation(
+        self, driver: Driver, client_name: str, pdf_bytes: bytes
+    ) -> dict | bool:
+        """Send confirmation email with signed consent forms PDF attached."""
+        safe_name = f"{driver.first_name}_{driver.last_name}".replace(" ", "_")
+        html = (
+            f"<p>Hello {driver.first_name},</p>"
+            f"<p>Thank you for signing your consent forms for <b>{client_name}</b>. "
+            f"A copy of your signed consent documents is attached to this email "
+            f"for your records.</p>"
+            f"<p>If you have any questions, please contact your recruiter.</p>"
+            f"<p>Best regards,<br>The FleetMule Team</p>"
+        )
+        return self._send_email_raw(
+            to=driver.email,
+            subject=f"Your Signed Consent Forms - {client_name}",
+            html=html,
+            from_email=self.get_inbox("default"),
+            attachments=[
+                {"filename": f"{safe_name}_consents.pdf", "content": pdf_bytes}
+            ],
+        )
+
+    def send_application_confirmation(
+        self, driver: Driver, client_name: str, pdf_bytes: bytes
+    ) -> dict | bool:
+        """Send confirmation email with submitted application PDF attached."""
+        safe_name = f"{driver.first_name}_{driver.last_name}".replace(" ", "_")
+        html = (
+            f"<p>Hello {driver.first_name},</p>"
+            f"<p>Your driver application for <b>{client_name}</b> has been "
+            f"submitted successfully. A copy of your completed application is "
+            f"attached to this email for your records.</p>"
+            f"<p>We'll be in touch soon. If you have any questions, please "
+            f"contact your recruiter.</p>"
+            f"<p>Best regards,<br>The FleetMule Team</p>"
+        )
+        return self._send_email_raw(
+            to=driver.email,
+            subject=f"Application Submitted - {client_name}",
+            html=html,
+            from_email=self.get_inbox("default"),
+            attachments=[
+                {"filename": f"{safe_name}_application.pdf", "content": pdf_bytes}
+            ],
         )
