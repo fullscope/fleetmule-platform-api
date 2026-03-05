@@ -6,6 +6,7 @@ from sqlmodel import SQLModel
 class ApplicationSignatureCreate(SQLModel):
     signer_name: str
     signature_data: str | None = None
+    send_copy_email: str | None = None
 
 
 class ApplicationSignatureRead(SQLModel):
