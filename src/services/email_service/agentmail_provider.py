@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+
 import structlog
 from agentmail import AgentMail
 from agentmail.inboxes.types import CreateInboxRequest
@@ -65,10 +67,18 @@ class AgentMailEmailService(BaseEmailService):
         from_email: str,
         attachments: list[dict] | None = None,
     ) -> dict:
+        # Convert attachments to AgentMail format (base64-encoded content)
+        am_attachments = None
         if attachments:
-            logger.warning(
-                "agentmail_attachments_not_supported", attachment_count=len(attachments)
-            )
+            am_attachments = [
+                {
+                    "content": base64.b64encode(a["content"]).decode(),
+                    "filename": a.get("filename", "attachment"),
+                    "content_type": a.get("content_type", "application/pdf"),
+                }
+                for a in attachments
+            ]
+
         # from_email maps directly to the AgentMail inbox_id
         try:
             response = self._client.inboxes.messages.send(
@@ -76,6 +86,7 @@ class AgentMailEmailService(BaseEmailService):
                 to=to,
                 subject=subject,
                 html=html,
+                attachments=am_attachments,
             )
         except Exception as exc:
             if "not found" in str(exc).lower():
@@ -89,6 +100,7 @@ class AgentMailEmailService(BaseEmailService):
                     to=to,
                     subject=subject,
                     html=html,
+                    attachments=am_attachments,
                 )
             else:
                 raise
