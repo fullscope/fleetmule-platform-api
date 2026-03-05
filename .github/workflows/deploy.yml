@@ -97,7 +97,7 @@ jobs:
             --document-name "AWS-RunShellScript" \
             --targets "Key=tag:Environment,Values=${DEPLOY_ENV}" "Key=tag:Project,Values=fleetmule-platform" \
             --comment "Deploy fleetmule-platform-api:${{ github.sha }} to ${DEPLOY_ENV}" \
-            --parameters 'commands=["cd /opt/fleetmule && ./deploy.sh --env '"${DEPLOY_ENV}"' --tag ${{ github.sha }} --service fleetmule-platform-api"]' \
+            --parameters 'commands=["cd /opt/fleetmule-platform && ./deploy.sh --env '"${DEPLOY_ENV}"' --tag ${{ github.sha }} --service fleetmule-platform-api"]' \
             --timeout-seconds 300 \
             --query "Command.CommandId" \
             --output text)
