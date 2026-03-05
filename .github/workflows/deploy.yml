@@ -1,7 +1,9 @@
-# Required GitHub Secrets (repository-level):
+# Required GitHub Environment Variables:
 # AWS_ROLE_ARN - IAM role ARN for OIDC authentication
+#                Set per-environment (staging / production) in repo Settings →
+#                Environments → <env> → Environment variables.
 #
-# No environment variables needed — EC2 instances are targeted by tag
+# No other variables needed — EC2 instances are targeted by tag
 # (Environment=staging or Environment=production) via SSM Run Command.
 
 name: Deploy API
@@ -27,6 +29,7 @@ env:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
     outputs:
       image_tag: ${{ github.sha }}
 
@@ -36,7 +39,7 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to ECR
@@ -81,7 +84,7 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Deploy via SSM Run Command
