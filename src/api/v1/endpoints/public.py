@@ -1109,8 +1109,13 @@ async def sign_application(
             driver_name = f"{driver.first_name} {driver.last_name}"
 
             # Build app_data dict (same pattern as export-pdf endpoint)
+            await db.refresh(app_obj, ["driving_experience"])
             res = app_obj.model_dump(exclude={"ssn_encrypted", "messages_history"})
             res["client_name"] = client_name
+            if driver.client:
+                res["client_address"] = driver.client.address
+                res["client_phone"] = None
+                res["client_email"] = None
             if app_obj.ssn_decrypted:
                 res["ssn"] = app_obj.ssn_decrypted
             res["employment_history"] = [
@@ -1121,6 +1126,9 @@ async def sign_application(
             res["accidents"] = [x.model_dump() for x in app_obj.accidents]
             res["unemployment_periods"] = [
                 x.model_dump() for x in app_obj.unemployment_periods
+            ]
+            res["driving_experience"] = [
+                x.model_dump() for x in app_obj.driving_experience
             ]
 
             pdf_bytes = pdf_service.generate_application_pdf(
@@ -1808,6 +1816,7 @@ async def export_public_application_pdf(
     driver = await _get_driver_by_token(db, token)
 
     app = await driver.get_application(db)
+    await db.refresh(app, ["driving_experience"])
 
     if app.submitted_at is None:
         raise HTTPException(
@@ -1817,12 +1826,17 @@ async def export_public_application_pdf(
 
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
     res["client_name"] = driver.client.name if driver.client else ""
+    if driver.client:
+        res["client_address"] = driver.client.address
+        res["client_phone"] = None
+        res["client_email"] = None
     res["ssn_decrypted"] = app.ssn_decrypted
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
     res["address_history"] = [x.model_dump() for x in app.address_history]
     res["violations"] = [x.model_dump() for x in app.violations]
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+    res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
 
     driver_name = f"{driver.first_name} {driver.last_name}"
     pdf_bytes = pdf_service.generate_application_pdf(

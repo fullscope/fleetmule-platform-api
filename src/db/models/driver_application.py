@@ -169,6 +169,8 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
     secondary_phone: str | None = Field(default=None, max_length=20)
     preferred_contact_method: str | None = Field(default=None, max_length=20)
     best_contact_time: str | None = Field(default=None, max_length=50)
+    date_available: date | None = Field(default=None)
+    legal_right_to_work: bool | None = Field(default=None)
 
     # Current Address
     street_address: str | None = Field(default=None, max_length=255)

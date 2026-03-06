@@ -256,7 +256,37 @@ class ApplicationPDFMixin(PDFBase):
         val_style = self._make_value_style(styles)
 
         title_style = self._make_title_style(styles)
-        elements.append(Paragraph("Driver Employment Application", title_style))
+
+        # Status label: green if submitted, blue if still in progress
+        if app_data.get("submitted_at") is not None:
+            status_text = "Application Submitted"
+            status_color = HexColor("#2E7D32")
+        else:
+            status_text = "Application In Progress"
+            status_color = HexColor("#1976D2")
+        status_style = self._make_status_label_style(styles, status_color)
+
+        # Title + status on the same line (title left, status right)
+        title_para = Paragraph("Driver Employment Application", title_style)
+        status_para = Paragraph(f"<i>{escape_for_pdf(status_text)}</i>", status_style)
+        title_row = Table(
+            [[title_para, status_para]],
+            colWidths=[content_width * 0.65, content_width * 0.35],
+            hAlign="LEFT",
+        )
+        title_row.setStyle(
+            TableStyle(
+                [
+                    ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
+                    ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ("TOPPADDING", (0, 0), (-1, -1), 0),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+                ]
+            )
+        )
+        elements.append(title_row)
         elements.append(Spacer(1, 0.15 * inch))
 
         # Company info row
@@ -294,12 +324,29 @@ class ApplicationPDFMixin(PDFBase):
             spaceAfter=4,
         )
 
+    def _make_status_label_style(self, styles: dict, color: HexColor):
+        """Italic colored status label placed just below the document title."""
+        from reportlab.lib.styles import ParagraphStyle
+
+        return ParagraphStyle(
+            "StatusLabel",
+            parent=styles["value"],
+            fontSize=9,
+            fontName="Helvetica-Oblique",
+            textColor=color,
+            leading=11,
+            spaceAfter=0,
+            alignment=2,  # TA_RIGHT
+        )
+
     def _build_applicant_info(
         self, app_data: dict, styles: dict, content_width: float
     ) -> list:
         """APPLICANT INFORMATION section."""
         elements = []
-        elements.append(self._section_header("Applicant Information", styles, content_width))
+        elements.append(
+            self._section_header("Applicant Information", styles, content_width)
+        )
 
         val_style = self._make_value_style(styles)
 
@@ -389,16 +436,16 @@ class ApplicationPDFMixin(PDFBase):
         )
         elements.append(t3)
 
-        # Row 4: Position Applied for | Legal right to work
-        position_val = format_value(app_data.get("position_applied"))
+        # Row 4: Secondary Phone | Legal Right to Work in US
+        secondary_phone_val = format_value(app_data.get("secondary_phone"))
         right_to_work = format_value(app_data.get("legal_right_to_work"))
-        col2a = content_width * 0.6
-        col2b = content_width * 0.4
+        col2a = content_width * 0.5
+        col2b = content_width * 0.5
 
         row4 = [
             [
                 self._labeled_cell(
-                    "Position Applied For", position_val, None, val_style
+                    "Secondary Phone", secondary_phone_val, None, val_style
                 ),
                 self._labeled_cell(
                     "Legal Right to Work in US", right_to_work, None, val_style
@@ -428,7 +475,11 @@ class ApplicationPDFMixin(PDFBase):
     ) -> list:
         """PREVIOUS THREE YEARS RESIDENCY section."""
         elements = []
-        elements.append(self._section_header("Previous Three Years Residency", styles, content_width))
+        elements.append(
+            self._section_header(
+                "Previous Three Years Residency", styles, content_width
+            )
+        )
 
         small_val = self._make_small_value_style(styles)
 
@@ -455,7 +506,14 @@ class ApplicationPDFMixin(PDFBase):
         city = format_value(app_data.get("city"))
         state = format_value(app_data.get("state_province"))
         zipcode = format_value(app_data.get("zip_postal"))
-        years = format_value(app_data.get("years_at_address"))
+        # Bug 14 fix: derive years for current address from residence_3plus_years boolean
+        residence_3plus = app_data.get("residence_3plus_years")
+        if residence_3plus is True:
+            years = "3+"
+        elif residence_3plus is False:
+            years = "Less than 3"
+        else:
+            years = "—"
         rows.append(
             [
                 _cell(street, small_val),
@@ -468,13 +526,33 @@ class ApplicationPDFMixin(PDFBase):
 
         # Address history entries
         for addr in app_data.get("address_history", []):
+            # Compute years from from_date/to_date if available
+            addr_from = addr.get("from_date")
+            addr_to = addr.get("to_date")
+            if addr_from and addr_to:
+                try:
+                    from datetime import date as _date
+
+                    def _parse_date(d):
+                        if isinstance(d, _date):
+                            return d
+                        return _date.fromisoformat(str(d))
+
+                    fd = _parse_date(addr_from)
+                    td = _parse_date(addr_to)
+                    delta_years = (td - fd).days / 365.25
+                    addr_years = f"{delta_years:.1f} yr"
+                except Exception:
+                    addr_years = "—"
+            else:
+                addr_years = "—"
             rows.append(
                 [
                     _cell(format_value(addr.get("street_address")), small_val),
                     _cell(format_value(addr.get("city")), small_val),
                     _cell(format_value(addr.get("state_province")), small_val),
                     _cell(format_value(addr.get("zip_postal")), small_val),
-                    _cell(format_value(addr.get("years_at_address")), small_val),
+                    _cell(addr_years, small_val),
                 ]
             )
 
@@ -490,7 +568,9 @@ class ApplicationPDFMixin(PDFBase):
     ) -> list:
         """DRIVERS LICENSE INFORMATION section."""
         elements = []
-        elements.append(self._section_header("Drivers License Information", styles, content_width))
+        elements.append(
+            self._section_header("Drivers License Information", styles, content_width)
+        )
 
         val_style = self._make_value_style(styles)
         small_val = self._make_small_value_style(styles)
@@ -547,7 +627,9 @@ class ApplicationPDFMixin(PDFBase):
     ) -> list:
         """DRIVER EXPERIENCE section."""
         elements = []
-        elements.append(self._section_header("Driver Experience", styles, content_width))
+        elements.append(
+            self._section_header("Driver Experience", styles, content_width)
+        )
 
         small_val = self._make_small_value_style(styles)
 
@@ -598,7 +680,9 @@ class ApplicationPDFMixin(PDFBase):
         """ACCIDENT RECORD FOR THE PAST 3 YEARS section."""
         elements = []
         elements.append(
-            self._section_header("Accident Record for the Past 3 Years", styles, content_width)
+            self._section_header(
+                "Accident Record for the Past 3 Years", styles, content_width
+            )
         )
 
         small_val = self._make_small_value_style(styles)
@@ -623,10 +707,10 @@ class ApplicationPDFMixin(PDFBase):
             rows.append(
                 [
                     _cell(format_value(acc.get("accident_date")), small_val),
-                    _cell(format_value(acc.get("nature_of_accident")), small_val),
+                    _cell(format_value(acc.get("description")), small_val),
                     _cell(format_value(acc.get("fatalities")), small_val),
                     _cell(format_value(acc.get("injuries")), small_val),
-                    _cell(format_value(acc.get("chemical_spill")), small_val),
+                    _cell(format_value(acc.get("hazmat_spill")), small_val),
                 ]
             )
 
@@ -655,7 +739,9 @@ class ApplicationPDFMixin(PDFBase):
         elements = []
         elements.append(
             self._section_header(
-                "Traffic Convictions and Forfeitures for the Past 3 Years", styles, content_width
+                "Traffic Convictions and Forfeitures for the Past 3 Years",
+                styles,
+                content_width,
             )
         )
 
@@ -679,8 +765,8 @@ class ApplicationPDFMixin(PDFBase):
             rows.append(
                 [
                     _cell(format_value(viol.get("violation_date")), small_val),
-                    _cell(format_value(viol.get("violation_description")), small_val),
-                    _cell(format_value(viol.get("state")), small_val),
+                    _cell(format_value(viol.get("violation_type")), small_val),
+                    _cell(format_value(viol.get("state_province")), small_val),
                     _cell(format_value(viol.get("penalty")), small_val),
                 ]
             )
@@ -707,7 +793,9 @@ class ApplicationPDFMixin(PDFBase):
     ) -> list:
         """REQUIRED QUESTIONS section (Yes/No compliance questions)."""
         elements = []
-        elements.append(self._section_header("Required Questions", styles, content_width))
+        elements.append(
+            self._section_header("Required Questions", styles, content_width)
+        )
 
         small_val = self._make_small_value_style(styles)
 
@@ -795,6 +883,14 @@ class ApplicationPDFMixin(PDFBase):
         major = format_value(app_data.get("school_major"))
         level = format_value(app_data.get("highest_education"))
 
+        # Bug 6 fix: derive "Graduate (Yes/No)" from graduation_date / attended_other_school
+        if app_data.get("graduation_date") is not None:
+            graduated = "Yes"
+        elif app_data.get("attended_other_school") is True:
+            graduated = "No"
+        else:
+            graduated = "—"
+
         rows = [
             header_row,
             [
@@ -802,7 +898,7 @@ class ApplicationPDFMixin(PDFBase):
                 _cell(school_loc, small_val),
                 _cell(major, small_val),
                 _cell(grad_date, small_val),
-                _cell("—", small_val),
+                _cell(graduated, small_val),
             ],
         ]
 
@@ -818,7 +914,9 @@ class ApplicationPDFMixin(PDFBase):
     ) -> list:
         """EMPLOYMENT HISTORY section (pages 3-4)."""
         elements = []
-        elements.append(self._section_header("Employment History", styles, content_width))
+        elements.append(
+            self._section_header("Employment History", styles, content_width)
+        )
 
         val_style = self._make_value_style(styles)
         small_val = self._make_small_value_style(styles)
@@ -896,39 +994,38 @@ class ApplicationPDFMixin(PDFBase):
 
         third = content_width / 3
 
-        # Row 1: Business Name | Supervisor | Phone
+        # Row 1: Business Name | Phone | Email
         r1 = [
             [
                 self._labeled_cell(
                     "Business Name", emp.get("employer_name"), None, small_val
                 ),
-                self._labeled_cell(
-                    "Supervisor", emp.get("supervisor_name"), None, small_val
-                ),
                 self._labeled_cell("Phone", emp.get("employer_phone"), None, small_val),
+                self._labeled_cell("Email", emp.get("employer_email"), None, small_val),
             ]
         ]
         t1 = Table(r1, colWidths=[third, third, third], hAlign="LEFT")
         t1.setStyle(self._row_table_style())
         elements.append(t1)
 
-        # Row 2: Start Date | End Date | Position | Salary
-        quarter = content_width / 4
+        # Row 2: Start Date | End Date | Position
         r2 = [
             [
                 self._labeled_cell(
                     "Start Date", emp.get("start_date"), None, small_val
                 ),
                 self._labeled_cell("End Date", emp.get("end_date"), None, small_val),
-                self._labeled_cell("Position", emp.get("position"), None, small_val),
-                self._labeled_cell("Salary", emp.get("salary"), None, small_val),
+                self._labeled_cell(
+                    "Position", emp.get("position_held"), None, small_val
+                ),
             ]
         ]
-        t2 = Table(r2, colWidths=[quarter, quarter, quarter, quarter], hAlign="LEFT")
+        t2 = Table(r2, colWidths=[third, third, third], hAlign="LEFT")
         t2.setStyle(self._row_table_style())
         elements.append(t2)
 
         # Row 3: Address | City | State | Zip
+        quarter = content_width / 4
         r3 = [
             [
                 self._labeled_cell(
@@ -947,9 +1044,9 @@ class ApplicationPDFMixin(PDFBase):
         t3.setStyle(self._row_table_style())
         elements.append(t3)
 
-        # Row 4: Reason for Leaving | DOT D&A Testing | Subject to FMCSR
+        # Row 4: Reason for Leaving | Operated CMV | Subject to FMCSR
         r4_widths = [content_width * 0.40, content_width * 0.30, content_width * 0.30]
-        dot_da = format_value(emp.get("dot_drug_alcohol_testing"))
+        operated_cmv = format_value(emp.get("operated_cmv"))
         fmcsr = format_value(emp.get("subject_to_fmcsr"))
         r4 = [
             [
@@ -960,7 +1057,7 @@ class ApplicationPDFMixin(PDFBase):
                     small_val,
                 ),
                 self._labeled_cell(
-                    "DOT D&A Testing? (Yes/No)", dot_da, None, small_val
+                    "Operated CMV? (Yes/No)", operated_cmv, None, small_val
                 ),
                 self._labeled_cell(
                     "Subject to FMCSR? (Yes/No)", fmcsr, None, small_val
@@ -970,6 +1067,26 @@ class ApplicationPDFMixin(PDFBase):
         t4 = Table(r4, colWidths=r4_widths, hAlign="LEFT")
         t4.setStyle(self._row_table_style())
         elements.append(t4)
+
+        # Bug 15 fix: add may_contact_employer row
+        may_contact = format_value(emp.get("may_contact_employer"))
+        r5_widths = [content_width * 0.40, content_width * 0.60]
+        r5 = [
+            [
+                self._labeled_cell(
+                    "May Contact? (Yes/No)", may_contact, None, small_val
+                ),
+                self._labeled_cell(
+                    "Terminated / Discharged? (Yes/No)",
+                    format_value(emp.get("terminated_discharged")),
+                    None,
+                    small_val,
+                ),
+            ]
+        ]
+        t5 = Table(r5, colWidths=r5_widths, hAlign="LEFT")
+        t5.setStyle(self._row_table_style())
+        elements.append(t5)
 
         elements.append(Spacer(1, 0.08 * inch))
         return elements
@@ -995,9 +1112,9 @@ class ApplicationPDFMixin(PDFBase):
         r1 = [
             [
                 self._labeled_cell(
-                    "Start Date", unemp.get("start_date"), None, small_val
+                    "Start Date", unemp.get("from_date"), None, small_val
                 ),
-                self._labeled_cell("End Date", unemp.get("end_date"), None, small_val),
+                self._labeled_cell("End Date", unemp.get("to_date"), None, small_val),
                 self._labeled_cell(
                     "Reason / Description",
                     unemp.get("reason") or unemp.get("description"),
@@ -1031,29 +1148,60 @@ class ApplicationPDFMixin(PDFBase):
         """TO BE READ AND SIGNED BY APPLICANT section."""
         elements = []
         elements.append(
-            self._section_header("To Be Read and Signed by Applicant", styles, content_width)
+            self._section_header(
+                "To Be Read and Signed by Applicant", styles, content_width
+            )
         )
 
         val_style = self._make_value_style(styles)
         small_val = self._make_small_value_style(styles)
 
-        certification_text = (
-            "This certifies that this application was completed by me, and that all "
-            "entries on it and information in it are true and complete to the best of "
-            "my knowledge. I authorize you to make such investigations and inquiries of "
-            "my personal, employment, financial or medical history and other related "
-            "matters as may be necessary in arriving at an employment decision. "
-            "(Generally, inquiries regarding medical history will be made only if and "
-            "after a conditional offer of employment has been extended.) I hereby "
-            "release employers, schools, health care providers and other persons from "
-            "all liability in responding to inquiries and releasing information in "
-            "connection with my application.\n\n"
-            "In the event of employment, I understand that false or misleading "
-            "information given in my application or interview(s) may result in "
-            "discharge. I understand, also, that I am required to abide by all rules "
-            "and regulations of the Company."
-        )
-        elements.append(Paragraph(escape_for_pdf(certification_text), val_style))
+        # Bug 17 fix: updated certification text to include 49 CFR 391.23 language
+        certification_paragraphs = [
+            (
+                "This certifies that this application was completed by me, and that all "
+                "entries on it and information in it are true and complete to the best of "
+                "my knowledge."
+            ),
+            (
+                "I authorize you to make such investigations and inquiries of my personal, "
+                "employment, financial or medical history and other related matters as may "
+                "be necessary in arriving at an employment decision. (Generally, inquiries "
+                "regarding medical history will be made only if and after a conditional "
+                "offer of employment has been extended.) I hereby release employers, "
+                "schools, health care providers and other persons from all liability in "
+                "responding to inquiries and releasing information in connection with my "
+                "application."
+            ),
+            (
+                "I understand that the information I provide regarding my current and/or "
+                "prior employers may be used, and those employer(s) will be contacted for "
+                "the purpose of investigating my safety performance history as required by "
+                "49 CFR 391.23. I understand that I have the right to:"
+            ),
+            (
+                "- Review information provided by current/previous employers;\n"
+                "- Have errors in the information corrected by previous employers, and for "
+                "those previous employers to resend the corrected information to the "
+                "prospective employer; and\n"
+                "- Have a rebuttal statement attached to the alleged erroneous information, "
+                "if the previous employer(s) and I cannot agree on the accuracy of the "
+                "information."
+            ),
+            (
+                "In the event of employment, I understand that false or misleading "
+                "information given in my application or interview(s) may result in "
+                "discharge. I understand, also, that I am required to abide by all rules "
+                "and regulations of the Company."
+            ),
+            (
+                "Note: A motor carrier may require an applicant to provide more information "
+                "than that required by the Federal Motor Carrier Safety Regulations."
+            ),
+        ]
+        for para_text in certification_paragraphs:
+            elements.append(Paragraph(escape_for_pdf(para_text), val_style))
+            elements.append(Spacer(1, 0.06 * inch))
         elements.append(Spacer(1, 0.2 * inch))
 
         # Signature image and printed name side by side

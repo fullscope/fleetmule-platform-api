@@ -491,15 +491,21 @@ async def export_candidate_application_pdf(
     from src.services.pdf_service import pdf_service
 
     app = await candidate.get_application(db)
+    await db.refresh(app, ["driving_experience"])
 
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
     res["client_name"] = app.driver.client.name
+    if app.driver.client:
+        res["client_address"] = app.driver.client.address
+        res["client_phone"] = None
+        res["client_email"] = None
     res["ssn_decrypted"] = app.ssn_decrypted
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
     res["address_history"] = [x.model_dump() for x in app.address_history]
     res["violations"] = [x.model_dump() for x in app.violations]
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+    res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
 
     driver_name = f"{candidate.first_name} {candidate.last_name}"
     pdf_bytes = pdf_service.generate_application_pdf(

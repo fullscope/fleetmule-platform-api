@@ -49,6 +49,13 @@ class PersonalInfoUpdate(BaseModel):
         default=None,
         description="Best time to contact the driver (Any/Morning/Afternoon/Night)",
     )
+    date_available: FlexibleDate = Field(
+        default=None, description="The date the driver is available to start work"
+    )
+    legal_right_to_work: bool | None = Field(
+        default=None,
+        description="Does the driver have legal right to work in the US?",
+    )
     ssn: str | None = Field(
         default=None, description="The driver's Social Security Number (SSN) or SIN"
     )
@@ -653,6 +660,8 @@ class DriverApplicationRead(BaseModel):
     secondary_phone: str | None = None
     preferred_contact_method: str | None = None
     best_contact_time: str | None = None
+    date_available: date | None = None
+    legal_right_to_work: bool | None = None
 
     # Address
     street_address: str | None = None
@@ -803,6 +812,8 @@ class DriverApplicationUpdate(BaseModel):
     secondary_phone: str | None = None
     preferred_contact_method: str | None = None
     best_contact_time: str | None = None
+    date_available: date | None = None
+    legal_right_to_work: bool | None = None
 
     # Address
     street_address: str | None = None

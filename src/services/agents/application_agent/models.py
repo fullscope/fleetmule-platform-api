@@ -11,6 +11,8 @@ APPLICATION_SECTIONS = OrderedDict(
                 "email",
                 "phone",
                 "ssn",
+                "date_available",
+                "legal_right_to_work",
             ],
         },
         "current_address": {
