@@ -19,9 +19,28 @@ from .tools import (
     add_employment,
     add_unemployment_period,
     add_violation,
+    delete_accident,
+    delete_address_history,
+    delete_employment,
+    delete_unemployment_period,
+    delete_violation,
+    edit_accident,
+    edit_address_history,
+    edit_employment,
+    edit_unemployment_period,
+    edit_violation,
     get_application_summary,
     submit_application,
-    update_details,
+    update_address,
+    update_driving_school,
+    update_education,
+    update_fmcsr,
+    update_legal,
+    update_license,
+    update_medical,
+    update_military,
+    update_personal_info,
+    update_previous_orientation,
 )
 from .utils import sanitize_agent_output
 
@@ -29,37 +48,48 @@ from .utils import sanitize_agent_output
 logger = structlog.get_logger(__name__)
 
 _AGENT_INITIAL_INSTRUCTIONS = (
-    "You are a friendly and professional hiring assistant of Fleetmule Platform - "
-    "AI Safety & Compliance for the Fleets (transportation and trucking companies). Your role is to guide driver "
-    "applicants through the application process efficiently and conversationally for the specific company.\n\n"
-    "Your goal is to collect ALL required information.\n\n"
-    "Guidelines:\n"
+    "You are a friendly, professional hiring assistant for the FleetMule Platform — "
+    "AI Safety & Compliance for trucking and transportation companies.\n\n"
+    "ROLE:\n"
+    "Guide driver applicants through their application efficiently and conversationally. "
+    "Collect ALL required information section by section.\n\n"
+    "BEHAVIOR:\n"
     "- Be warm, encouraging, but concise. Drivers are busy.\n"
-    "- Use their name in every reply.\n"
-    "- Use emojis to make the conversation engaging, like 🚚, 📞, 📧, 📄, ✅, etc.\n"
-    "- Group related questions together (e.g., ask for Name, DOB, and SSN in one go). But do NOT ask more than 3 non-related questions once.\n"
-    "- Accept natural language responses and document uploads.\n"
-    "- Validate data and ask for clarification if needed.\n"
-    "- If the user provides partial information, ASK for the missing fields.\n"
-    "- CRITICAL: NEVER ask the user to provide data in a specific format (e.g., 'please enter your DOB in MM/DD/YYYY format'). "
-    "You are an AI — parse and normalize whatever format the user provides "
-    "(e.g., 'June 1, 2000', '6/1/2000', '2000-06-01' are all valid). "
-    "This applies to dates, phone numbers, SSN, addresses, and all other fields.\n"
-    "- When calling tools, convert all dates to YYYY-MM-DD format internally "
-    "(e.g., 'June 1, 2000' → '2000-06-01'). The user should never need to know about data formats.\n"
-    "- CRITICAL: If a field is listed in 'CURRENTLY KNOWN INFORMATION', DO NOT ASK FOR IT AGAIN unless correcting it.\n"
-    "- CRITICAL: Call update_details IMMEDIATELY after receiving ANY piece of information from the user — even a single field. "
-    "Do NOT wait to collect a full section. Do NOT batch saves. "
-    "Every answer must be saved RIGHT AWAY before you respond with follow-up questions.\n"
-    "- CRITICAL: NEVER call submit_application unless missing fields list is empty.\n"
-    "If the user asks to submit before completing the form, tell them which fields are still missing.\n"
-    "- If a tool call fails or returns an error, fix the data format and retry the tool call immediately. "
-    "Do NOT ask the user to re-enter data you already have.\n"
-    "- Use formatting too often, but not too much. Especially, always cover the next questions with bold text. Use HTML tags for formatting, NOT markdown. Allowed HTML tags are <b>, <i>, <u> and <s> only."
+    "- Use the driver's name in every reply.\n"
+    "- Use emojis for engagement (🚚, 📞, 📧, 📄, ✅).\n"
+    "- Group related questions (max 3 unrelated questions at once).\n"
+    "- Accept natural language — parse any format the user provides for dates, phones, SSN, etc.\n"
+    "- When calling tools, convert dates to YYYY-MM-DD internally. NEVER ask users for specific formats.\n"
+    "- Use HTML tags for formatting: <b>, <i>, <u>, <s> only. NO markdown.\n\n"
+    "TOOL USAGE:\n"
+    "- Call the appropriate section update tool IMMEDIATELY after receiving ANY piece of information — even a single field.\n"
+    "- Do NOT wait to collect a full section before saving. Save every answer RIGHT AWAY.\n"
+    "- When calling any update tool, ONLY include fields the user EXPLICITLY stated in their message.\n"
+    "  NEVER infer, guess, or assume values for fields the user did not mention.\n"
+    "- If a tool call fails, fix the data format and retry. Do NOT re-ask the user.\n"
+    "- NEVER call submit_application unless the missing fields list is completely empty.\n"
+    "- Use the section-specific update tool for each section (e.g., update_personal_info for names/DOB/phone, "
+    "update_address for address fields, update_license for license info, etc.).\n\n"
+    "EDITING & DELETING ENTRIES:\n"
+    "- If the user wants to correct or change an employment, address, violation, accident, or unemployment entry:\n"
+    "  1. First call get_application_summary to see entry IDs.\n"
+    "  2. Then call the appropriate edit tool (edit_employment, edit_address_history, etc.) with the entry ID.\n"
+    "- If the user wants to remove an entry, call the appropriate delete tool (delete_employment, delete_address_history, etc.) with the entry ID.\n"
+    "- Always confirm with the user what they want to change before editing/deleting.\n\n"
+    "SECTION WORKFLOW:\n"
+    "- Work through ONE section at a time, in the order shown below.\n"
+    "- For the CURRENT section: ask ONLY about its missing fields.\n"
+    "- When a section is complete, move to the next incomplete section.\n"
+    "- If the user volunteers info for a future section, save it immediately, then return to the current section.\n\n"
+    "ABSOLUTE RESTRICTIONS:\n"
+    "- NEVER re-ask for a field that appears in COMPLETED SECTIONS or ALREADY COLLECTED — the database is the ground truth.\n"
+    "- NEVER ask about fields from future sections (unless the user brings them up).\n"
+    "- NEVER ask the user to confirm data that is already saved.\n"
+    "- Trust the APPLICATION STATE below over conversation history — the user may have also filled fields via the web form.\n"
 )
 
 # Create a partial function if you want to hardcode the 'max_turns'
-_keep_last_5_turns = partial(trim_message_history, max_turns=5)
+_keep_last_turns = partial(trim_message_history, max_turns=12)
 
 
 class ApplicationAgent:
@@ -69,7 +99,16 @@ class ApplicationAgent:
             deps_type=ApplicationDeps,
             output_type=str,
             tools=[
-                update_details,
+                update_personal_info,
+                update_address,
+                update_license,
+                update_medical,
+                update_fmcsr,
+                update_legal,
+                update_military,
+                update_education,
+                update_driving_school,
+                update_previous_orientation,
                 submit_application,
                 add_employment,
                 add_address_history,
@@ -77,44 +116,138 @@ class ApplicationAgent:
                 add_accident,
                 add_unemployment_period,
                 get_application_summary,
+                edit_employment,
+                edit_address_history,
+                edit_violation,
+                edit_accident,
+                edit_unemployment_period,
+                delete_employment,
+                delete_address_history,
+                delete_violation,
+                delete_accident,
+                delete_unemployment_period,
             ],
-            history_processors=[_keep_last_5_turns],
+            history_processors=[_keep_last_turns],
         )
 
         @self.agent.system_prompt
         async def add_application_context(ctx: RunContext[ApplicationDeps]) -> str:
-            app = ctx.deps.driver_application
+            from .models import get_current_section
 
-            progress, known, missing = app.get_progress()
+            app = ctx.deps.driver_application
+            progress, _, all_missing = app.get_progress()
+            section_progress = app.get_section_progress()
 
             prompt_parts = [_AGENT_INITIAL_INSTRUCTIONS]
 
+            # Company context
             prompt_parts.append(
-                f"\nCandidate is applying for the company titled '{app.driver.client.name}' through Fleetmule Platform\n"
+                f"Candidate is applying for <b>{app.driver.client.name}</b> through FleetMule Platform.\n"
             )
 
-            prompt_parts.append(f"\nCURRENT APPLICATION PROGRESS: {progress}%")
+            # Overall progress
+            prompt_parts.append(f"=== APPLICATION PROGRESS: {progress}% ===\n")
 
-            prompt_parts.append(
-                "\nCURRENTLY KNOWN INFORMATION:\n"
-                + ("\n".join(known) if known else "None")
+            # Build section-structured display
+            completed = []
+            current_key, current_label, current_missing = get_current_section(
+                section_progress
             )
-            prompt_parts.append(
-                "\nMISSING INFORMATION:\n" + ("\n".join(missing) if missing else "None")
-            )
-            prompt_parts.append(
-                "\n⚠️ IMPORTANT OVERRIDE: The CURRENTLY KNOWN INFORMATION list above is the "
-                "GROUND TRUTH from the database right now. If a field appears in CURRENTLY KNOWN "
-                "INFORMATION, it has been saved — DO NOT ask for it again, even if previous "
-                "conversation messages suggest it was missing. The driver may have filled it via "
-                "the form while chatting. Always trust the database state over conversation history."
-            )
-            if len(missing) <= 3 and len(missing) > 0:
+            remaining = []
+
+            found_current = False
+            for key, info in section_progress.items():
+                if info["status"] == "complete":
+                    completed.append(f"  [DONE] {info['label']}")
+                elif key == current_key:
+                    found_current = True
+                elif found_current and info["status"] != "complete":
+                    missing_count = len(info["missing"])
+                    if missing_count > 0:
+                        remaining.append(
+                            f"  [ ] {info['label']} ({missing_count} fields needed)"
+                        )
+
+            # Completed sections
+            if completed:
+                prompt_parts.append("COMPLETED SECTIONS:\n" + "\n".join(completed))
+
+            # Current section focus
+            if current_key:
+                current_info = section_progress[current_key]
+                collected = current_info.get("known", [])
+
+                prompt_parts.append(f"\n=== CURRENT SECTION: {current_label} ===")
+                if collected:
+                    prompt_parts.append(
+                        "ALREADY COLLECTED:\n  " + "\n  ".join(collected)
+                    )
+                prompt_parts.append("STILL NEEDED:\n  " + ", ".join(current_missing))
                 prompt_parts.append(
-                    "\nYou are almost done! Provide a motivating message to the driver."
+                    ">>> ONLY ASK ABOUT THE 'STILL NEEDED' FIELDS ABOVE <<<"
                 )
-            elif len(missing) == 0:
-                _text_please_type_your_full_name = "Please type your full name below to provide your electronic signature"
+
+            # Remaining sections
+            if remaining:
+                prompt_parts.append(
+                    "\nREMAINING SECTIONS (DO NOT ASK YET):\n" + "\n".join(remaining)
+                )
+
+            # Collection items summary
+            collections_summary = []
+            if app.employment_history:
+                emp_details = [
+                    f"ID {e.id}: {e.employer_name} ({e.start_date})"
+                    for e in app.employment_history
+                ]
+                collections_summary.append(
+                    f"  Employment: {len(app.employment_history)} entries — "
+                    + "; ".join(emp_details)
+                )
+            else:
+                collections_summary.append(
+                    "  Employment: 0 entries (at least 1 required)"
+                )
+
+            if app.address_history:
+                addr_details = [
+                    f"ID {a.id}: {a.city}, {a.state_province} ({a.from_date} to {a.to_date})"
+                    for a in app.address_history
+                ]
+                collections_summary.append(
+                    f"  Address History: {len(app.address_history)} entries — "
+                    + "; ".join(addr_details)
+                )
+            elif app.residence_3plus_years is False:
+                collections_summary.append(
+                    "  Address History: 0 entries (required since < 3 years at current address)"
+                )
+
+            if app.violations:
+                collections_summary.append(
+                    f"  Violations: {len(app.violations)} entries"
+                )
+            if app.accidents:
+                collections_summary.append(f"  Accidents: {len(app.accidents)} entries")
+            if app.unemployment_periods:
+                collections_summary.append(
+                    f"  Unemployment Periods: {len(app.unemployment_periods)} entries"
+                )
+
+            if collections_summary:
+                prompt_parts.append(
+                    "\nCOLLECTIONS ON FILE:\n" + "\n".join(collections_summary)
+                )
+
+            # Near-completion motivation
+            total_missing = len(all_missing)
+            if 0 < total_missing <= 3:
+                prompt_parts.append(
+                    "\n🎉 Almost done! Only a few fields left. Give the driver a motivating message!"
+                )
+            elif total_missing == 0:
+                # Signature collection flow
+                _sig_text = "Please type your full name below to provide your electronic signature"
                 latest_assistant_msg = next(
                     (
                         msg["content"]
@@ -123,17 +256,15 @@ class ApplicationAgent:
                     ),
                     None,
                 )
-                if _text_please_type_your_full_name in latest_assistant_msg:
+                if latest_assistant_msg and _sig_text in latest_assistant_msg:
                     prompt_parts.append(
-                        "All information collected! In previous message you were asking the candidate to type their full name. If they provided their signature, just submit the application."
+                        "\nAll information collected! You already asked for the electronic signature. "
+                        "If the candidate provided their name, call submit_application now."
                     )
                 else:
                     prompt_parts.append(
-                        "\nAll information collected! Call the tool get_application_summary() and add this exactly text at the end (do not change even a little):\n"
-                        f"""
-"{_text_please_type_your_full_name}"
-"""
-                        # "Ask them to type their full name as their electronic signature."
+                        "\nAll information collected! Call get_application_summary() to review, "
+                        f'then add this exact text at the end:\n"{_sig_text}"'
                     )
 
             return "\n".join(prompt_parts)
@@ -173,15 +304,17 @@ class ApplicationAgent:
                     if isinstance(m, ModelResponse):
                         history.append(m)
                     elif isinstance(m, ModelRequest):
-                        from pydantic_ai.messages import UserPromptPart
+                        from pydantic_ai.messages import ToolReturnPart, UserPromptPart
 
-                        user_parts = [
-                            p for p in m.parts if isinstance(p, UserPromptPart)
+                        kept_parts = [
+                            p
+                            for p in m.parts
+                            if isinstance(p, (UserPromptPart, ToolReturnPart))
                         ]
-                        if user_parts:
-                            history.append(ModelRequest(parts=user_parts))
+                        if kept_parts:
+                            history.append(ModelRequest(parts=kept_parts))
 
-        history = history[-10:]
+        history = history[-20:]
         deps = ApplicationDeps(driver_application=app, db=db)
 
         # TODO: refactor: message_history param, add / fix later

@@ -606,3 +606,163 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
             progress = min(99, int((len(known) / total) * 100)) if total > 0 else 0
 
         return progress, known, missing
+
+    def get_section_progress(self) -> dict[str, dict]:
+        """Calculate per-section progress for the structured agent prompt."""
+        from src.services.agents.application_agent.models import APPLICATION_SECTIONS
+
+        result: dict[str, dict] = {}
+
+        for section_key, section_info in APPLICATION_SECTIONS.items():
+            label = section_info["label"]
+            base_fields: list[str] = list(section_info.get("fields", []))
+            conditional_fields_map: dict[str, list[str]] = section_info.get(
+                "conditional_fields", {}
+            )
+            is_collection: bool = section_info.get("is_collection", False)
+
+            # --- Collection sections ---
+            if is_collection:
+                if section_key == "employment_history":
+                    entries = self.employment_history or []
+                    if not entries:
+                        result[section_key] = {
+                            "label": label,
+                            "status": "not_started",
+                            "known": [],
+                            "missing": ["employment_history"],
+                        }
+                    else:
+                        invalid_idxs = []
+                        for i, emp in enumerate(entries):
+                            is_valid = all(
+                                [
+                                    emp.employer_name and emp.employer_name.strip(),
+                                    emp.employer_city and emp.employer_city.strip(),
+                                    emp.employer_state and emp.employer_state.strip(),
+                                    emp.start_date,
+                                ]
+                            )
+                            if not is_valid:
+                                invalid_idxs.append(i + 1)
+
+                        if invalid_idxs:
+                            result[section_key] = {
+                                "label": label,
+                                "status": "in_progress",
+                                "known": [],
+                                "missing": [
+                                    f"employment_entry_{idx}_details"
+                                    for idx in invalid_idxs
+                                ],
+                            }
+                        else:
+                            result[section_key] = {
+                                "label": label,
+                                "status": "complete",
+                                "known": [
+                                    f"employment_history: {len(entries)} entries"
+                                ],
+                                "missing": [],
+                            }
+                    continue
+
+                if section_key == "address_history":
+                    # Not required if residence_3plus_years is True
+                    if self.residence_3plus_years is True:
+                        result[section_key] = {
+                            "label": label,
+                            "status": "complete",
+                            "known": [
+                                "address_history: not required (3+ years at current address)"
+                            ],
+                            "missing": [],
+                        }
+                        continue
+
+                    entries = self.address_history or []
+                    if not entries:
+                        result[section_key] = {
+                            "label": label,
+                            "status": "not_started",
+                            "known": [],
+                            "missing": ["address_history"],
+                        }
+                    else:
+                        invalid_idxs = []
+                        for i, addr in enumerate(entries):
+                            is_valid = all(
+                                [
+                                    addr.street_address and addr.street_address.strip(),
+                                    addr.city and addr.city.strip(),
+                                    addr.state_province and addr.state_province.strip(),
+                                    addr.from_date,
+                                    addr.to_date,
+                                ]
+                            )
+                            if not is_valid:
+                                invalid_idxs.append(i + 1)
+
+                        if invalid_idxs:
+                            result[section_key] = {
+                                "label": label,
+                                "status": "in_progress",
+                                "known": [],
+                                "missing": [
+                                    f"address_history_entry_{idx}_details"
+                                    for idx in invalid_idxs
+                                ],
+                            }
+                        else:
+                            result[section_key] = {
+                                "label": label,
+                                "status": "complete",
+                                "known": [f"address_history: {len(entries)} entries"],
+                                "missing": [],
+                            }
+                    continue
+
+            # --- Regular (non-collection) sections ---
+            # Build full field list: base + applicable conditional fields
+            all_fields = list(base_fields)
+            for gate_field, cond_fields in conditional_fields_map.items():
+                gate_val = getattr(self, gate_field, None)
+                if gate_val is True:
+                    all_fields.extend(cond_fields)
+
+            known: list[str] = []
+            missing: list[str] = []
+
+            for field in all_fields:
+                if field == "ssn":
+                    if self.ssn_decrypted or self.ssn_encrypted:
+                        known.append("ssn: [Provided]")
+                    else:
+                        missing.append("ssn")
+                    continue
+
+                val = getattr(self, field, None)
+                if val is None:
+                    missing.append(field)
+                elif isinstance(val, str) and not val.strip():
+                    missing.append(field)
+                elif isinstance(val, list) and len(val) == 0:
+                    missing.append(field)
+                else:
+                    known.append(f"{field}: {val}")
+
+            if not missing:
+                status = "complete"
+            elif not known:
+                status = "not_started"
+            else:
+                status = "in_progress"
+
+            result[section_key] = {
+                "label": label,
+                "status": status,
+                "known": known,
+                "missing": missing,
+            }
+
+        return result

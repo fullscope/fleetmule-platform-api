@@ -564,6 +564,36 @@ class UnemploymentPeriodCreate(BaseModel):
     reason: str | None = Field(default=None, description="Reason for unemployment")
 
 
+class EmploymentHistoryUpdate(EmploymentHistoryCreate):
+    """Update an existing employment history entry by its ID."""
+
+    id: int = Field(description="ID of the employment entry to update")
+
+
+class AddressHistoryUpdate(AddressHistoryCreate):
+    """Update an existing address history entry by its ID."""
+
+    id: int = Field(description="ID of the address entry to update")
+
+
+class ViolationUpdate(ViolationCreate):
+    """Update an existing violation entry by its ID."""
+
+    id: int = Field(description="ID of the violation entry to update")
+
+
+class AccidentUpdate(AccidentCreate):
+    """Update an existing accident entry by its ID."""
+
+    id: int = Field(description="ID of the accident entry to update")
+
+
+class UnemploymentPeriodUpdate(UnemploymentPeriodCreate):
+    """Update an existing unemployment period entry by its ID."""
+
+    id: int = Field(description="ID of the unemployment period entry to update")
+
+
 class EmploymentHistoryRead(EmploymentHistoryCreate):
     id: int
 
