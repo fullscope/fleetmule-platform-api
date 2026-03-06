@@ -160,7 +160,7 @@ class FmcsaSyncLog(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
 
     data_type: FmcsaDataType = Field(nullable=False)
-    last_synced_at: datetime = Field(nullable=False)
+    last_synced_at: datetime = Field(nullable=False, sa_type=sa.DateTime(timezone=True))
     record_count: int = Field(default=0)
     status: FmcsaSyncStatus = Field(nullable=False)
     error_message: str | None = Field(default=None, max_length=1000)

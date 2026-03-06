@@ -57,7 +57,7 @@ class Client(ClientBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "clients"
 
     id: int | None = Field(default=None, primary_key=True)
-    client_since_date: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    client_since_date: datetime = Field(default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True))
 
     drivers: list["Driver"] = Relationship(
         back_populates="client",
@@ -145,8 +145,8 @@ class AlertBase(SQLModel):
     entity_type: str | None = Field(default=None, max_length=50)
     entity_id: int | None = Field(default=None)
     entity_name: str | None = Field(default=None, max_length=255)
-    due_date: datetime | None = Field(default=None)
-    resolved_at: datetime | None = Field(default=None)
+    due_date: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    resolved_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     resolved_by: str | None = Field(default=None, max_length=255)
     metadata_: dict | None = Field(
         default=None,

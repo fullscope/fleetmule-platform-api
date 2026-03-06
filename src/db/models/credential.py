@@ -52,7 +52,7 @@ class ClientCredential(TimestampMixin, CRUDMixin, SQLModel, table=True):
             index=True,
         ),
     )
-    submitted_at: datetime | None = Field(default=None)
+    submitted_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
     verified_by: int | None = Field(
         default=None,
@@ -63,6 +63,6 @@ class ClientCredential(TimestampMixin, CRUDMixin, SQLModel, table=True):
             index=True,
         ),
     )
-    verified_at: datetime | None = Field(default=None)
+    verified_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
-    last_rotated_at: datetime | None = Field(default=None)
+    last_rotated_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))

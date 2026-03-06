@@ -38,7 +38,7 @@ class CandidateChecklistBase(SQLModel):
     stage: str = Field(nullable=False, max_length=50)
     item_key: str = Field(nullable=False, max_length=100)
     status: CandidateChecklistStatus = Field(default=CandidateChecklistStatus.pending)
-    completed_at: Optional[datetime] = Field(default=None)
+    completed_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
     completed_by_id: Optional[str] = Field(default=None, max_length=255)
 
 
@@ -91,7 +91,7 @@ class HiringFlagBase(SQLModel):
     severity: str = Field(default="warning", max_length=20)
     message: str = Field(nullable=False)
     status: FlagStatus = Field(default=FlagStatus.open)
-    resolved_at: Optional[datetime] = Field(default=None)
+    resolved_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
     resolved_by_id: Optional[str] = Field(default=None, max_length=255)
 
 

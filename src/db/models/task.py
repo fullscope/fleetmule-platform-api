@@ -69,7 +69,7 @@ class Task(TimestampMixin, CRUDMixin, SQLModel, table=True):
             nullable=True,
         ),
     )
-    completed_at: Optional[datetime] = Field(default=None)
+    completed_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
     created_by: Optional[int] = Field(
         default=None,

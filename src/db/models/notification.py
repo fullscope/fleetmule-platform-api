@@ -50,7 +50,7 @@ class UserNotificationBase(SQLModel):
     entity_type: str | None = Field(default=None, max_length=50)
     entity_id: int | None = Field(default=None)
     entity_name: str | None = Field(default=None, max_length=255)
-    read_at: datetime | None = Field(default=None)
+    read_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
 
 class UserNotification(

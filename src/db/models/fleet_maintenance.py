@@ -134,7 +134,7 @@ class OdometerEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
     source: OdometerSource = Field(default=OdometerSource.manual)
     source_ref_id: Optional[str] = Field(default=None, max_length=255)
     reported_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC), nullable=False
+        default_factory=lambda: datetime.now(UTC), nullable=False, sa_type=sa.DateTime(timezone=True)
     )
     created_by: Optional[int] = Field(
         default=None,
@@ -303,7 +303,7 @@ class MaintenanceRecord(TimestampMixin, CRUDMixin, SQLModel, table=True):
         ),
     )
 
-    performed_at: datetime = Field(nullable=False)
+    performed_at: datetime = Field(nullable=False, sa_type=sa.DateTime(timezone=True))
     odometer_miles: Optional[int] = Field(default=None)
     description: Optional[str] = Field(default=None)
     cost_total: float = Field(default=0.0)
@@ -374,9 +374,9 @@ class WorkOrder(TimestampMixin, CRUDMixin, SQLModel, table=True):
     resolution_notes: Optional[str] = Field(default=None)
 
     opened_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC), nullable=False
+        default_factory=lambda: datetime.now(UTC), nullable=False, sa_type=sa.DateTime(timezone=True)
     )
-    completed_at: Optional[datetime] = Field(default=None)
+    completed_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
     created_by: Optional[int] = Field(
         default=None,
@@ -422,7 +422,7 @@ class WorkOrderStatusEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
         ),
     )
     changed_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC), nullable=False
+        default_factory=lambda: datetime.now(UTC), nullable=False, sa_type=sa.DateTime(timezone=True)
     )
 
 
@@ -531,9 +531,9 @@ class DVIRReport(TimestampMixin, CRUDMixin, SQLModel, table=True):
 
     driver_signature: Optional[str] = Field(default=None, max_length=500)
     mechanic_signature: Optional[str] = Field(default=None, max_length=500)
-    certified_at: Optional[datetime] = Field(default=None)
+    certified_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
     submitted_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC), nullable=False
+        default_factory=lambda: datetime.now(UTC), nullable=False, sa_type=sa.DateTime(timezone=True)
     )
 
 

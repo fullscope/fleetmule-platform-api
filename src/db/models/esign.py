@@ -107,7 +107,7 @@ class EsignAgreementBase(SQLModel):
     entity_id: int = Field(nullable=False, index=True)
     status: EsignAgreementStatus = Field(default=EsignAgreementStatus.pending)
 
-    completed_at: datetime | None = Field(default=None)
+    completed_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
 
 class EsignAgreement(
@@ -145,7 +145,7 @@ class EsignSignerBase(SQLModel):
     order: int = Field(default=1)  # signing order
     status: EsignSignerStatus = Field(default=EsignSignerStatus.pending)
 
-    signed_at: datetime | None = Field(default=None)
+    signed_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     ip_address: str | None = Field(default=None, max_length=50)
     signature_data: str | None = Field(default=None)
 

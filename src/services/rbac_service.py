@@ -517,7 +517,7 @@ async def get_user_permissions(db: AsyncSession, user_id: str | int) -> set[str]
         select(Permission.key)
         .join(RolePermission, RolePermission.permission_id == Permission.id)
         .join(UserRoleAssignment, UserRoleAssignment.role_id == RolePermission.role_id)
-        .where(UserRoleAssignment.user_id == str(user_id))
+        .where(UserRoleAssignment.user_id == int(user_id))
     )
     result = await db.execute(stmt)
     return {row[0] for row in result.all()}
@@ -535,12 +535,12 @@ async def sync_user_role(db: AsyncSession, user_id: str | int, role_key: str) ->
 
     result = await db.execute(
         select(UserRoleAssignment).where(
-            UserRoleAssignment.user_id == str(user_id),
+            UserRoleAssignment.user_id == int(user_id),
             UserRoleAssignment.role_id == role.id,
         )
     )
     existing = result.scalar_one_or_none()
 
     if existing is None:
-        db.add(UserRoleAssignment(user_id=str(user_id), role_id=role.id))
+        db.add(UserRoleAssignment(user_id=int(user_id), role_id=role.id))
         await db.commit()

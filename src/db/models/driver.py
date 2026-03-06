@@ -124,9 +124,9 @@ class DriverBase(SQLModel):
     license_number: str | None = Field(default=None, max_length=50)
     license_state: str | None = Field(default=None, max_length=5)
     license_class: str | None = Field(default=None, max_length=10)
-    license_expiry: datetime | None = Field(default=None)
-    date_of_birth: datetime | None = Field(default=None)
-    date_of_hire: datetime | None = Field(default=None)
+    license_expiry: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    date_of_birth: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    date_of_hire: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     status: DriverStatus = Field(default=DriverStatus.active)
     driver_type: DriverType = Field(default=DriverType.company)
     has_password: bool = Field(default=False)
@@ -139,7 +139,7 @@ class DriverBase(SQLModel):
     # Hiring pipeline tracking (nullable, only used pre-hire)
     recruiter_assigned: str | None = None
     contact_attempts: int = Field(default=0)
-    last_contact_date: datetime | None = None
+    last_contact_date: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
     # Application
     application_token: str | None = Field(
@@ -148,18 +148,18 @@ class DriverBase(SQLModel):
     application_progress: int = Field(default=0)  # 0-100
 
     application_consent_status: ApplicationConsentStatus | None = None
-    application_consent_last_sent_at: datetime | None = Field(default=None)
+    application_consent_last_sent_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     application_consent_sent_count: int | None = Field(default=0)
     application_consent_last_sent_via: str | None = Field(default=None)
 
     application_status: ApplicationStatus | None = None
-    application_link_last_sent_at: datetime | None = Field(default=None)
+    application_link_last_sent_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     application_link_sent_count: int | None = Field(default=0)
     application_link_last_sent_via: str | None = Field(default=None)
 
     # TODO: carefully look and remove this field,
     # we'll be using updated_at (TimestampMixin) from DriverApplication relationship
-    application_updated_at: datetime | None = Field(default=None)
+    application_updated_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
     # Tests status
     drug_test_status: DrugTestStatus | None = None
@@ -169,7 +169,7 @@ class DriverBase(SQLModel):
     orientation_status: OrientationStatus | None = None
     road_test_status: RoadTestStatus | None = None
     contract_status: ContractStatus | None = None
-    hired_date: datetime | None = None
+    hired_date: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     source: HiringSource | None = None
 
     # Checkr screening
@@ -179,11 +179,11 @@ class DriverBase(SQLModel):
     checkr_mvr_result: str | None = None
     checkr_background_status: str | None = None
     checkr_background_result: str | None = None
-    checkr_ordered_at: datetime | None = None
+    checkr_ordered_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
     # FMCSA Clearinghouse
     clearinghouse_status: str | None = None
-    clearinghouse_queried_at: datetime | None = None
+    clearinghouse_queried_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
     # CDL review
     cdl_review_status: str | None = None
@@ -191,7 +191,7 @@ class DriverBase(SQLModel):
 
     # PSP (Pre-Employment Screening Program)
     psp_status: str | None = None
-    psp_requested_at: datetime | None = None
+    psp_requested_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
 
 
 class Driver(DriverBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
@@ -200,9 +200,9 @@ class Driver(DriverBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     hashed_password: str | None = Field(default=None)
     password_reset_token: str | None = Field(default=None)
-    password_reset_expiry: datetime | None = Field(default=None)
-    last_login_at: datetime | None = Field(default=None)
-    archived_at: datetime | None = Field(default=None)
+    password_reset_expiry: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    last_login_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    archived_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     archived_reason: str | None = Field(default=None)
 
     client: Optional["Client"] = Relationship(
@@ -283,8 +283,8 @@ class VehicleBase(SQLModel):
     body_class: str | None = Field(default=None, max_length=100)
     gvwr: str | None = Field(default=None, max_length=50)
     odometer_miles: int | None = Field(default=None)
-    registration_expiry: datetime | None = Field(default=None)
-    inspection_expiry: datetime | None = Field(default=None)
+    registration_expiry: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    inspection_expiry: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     registered_address: str | None = Field(default=None, max_length=255)
     notes: str | None = Field(default=None)
     linked_trailer_id: int | None = Field(
@@ -297,7 +297,7 @@ class Vehicle(VehicleBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "vehicles"
 
     id: int | None = Field(default=None, primary_key=True)
-    archived_at: datetime | None = Field(default=None)
+    archived_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     archived_reason: str | None = Field(default=None)
 
 
@@ -341,7 +341,7 @@ class VehicleAssignment(TimestampMixin, CRUDMixin, SQLModel, table=True):
     status: AssignmentStatus = Field(
         default=AssignmentStatus.active, sa_column=Column(sa.String, index=True)
     )
-    start_date: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    end_date: datetime | None = Field(default=None)
+    start_date: datetime = Field(default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True))
+    end_date: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     ended_by_user_id: int | None = Field(default=None)
     notes: str | None = Field(default=None)

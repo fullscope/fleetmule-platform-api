@@ -302,7 +302,7 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
     # Submission
     signature_name: str | None = Field(default=None, max_length=255)
     signature_data: str | None = Field(default=None)  # drawn signature as base64 PNG
-    submitted_at: datetime | None = Field(default=None)
+    submitted_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     submission_ip: str | None = Field(default=None, max_length=45)
 
     # Chat & Application Session Tracking
