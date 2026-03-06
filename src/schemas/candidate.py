@@ -47,6 +47,41 @@ class DrugTestResultRequest(SQLModel):
     notes: Optional[str] = None
 
 
+class MarkStepCompleteRequest(SQLModel):
+    step: Literal[
+        "cdl_review",
+        "clearinghouse",
+        "psp",
+        "mvr",
+        "background",
+        "drug_test",
+        "contracts",
+        "orientation",
+        "road_test",
+    ]
+    notes: Optional[str] = None
+
+
+class OrientationScheduleRequest(SQLModel):
+    scheduled_date: str
+    notes: Optional[str] = None
+
+
+class OrientationResultRequest(SQLModel):
+    result: Literal["completed", "no_show"]
+    notes: Optional[str] = None
+
+
+class RoadTestScheduleRequest(SQLModel):
+    scheduled_date: str
+    notes: Optional[str] = None
+
+
+class RoadTestResultRequest(SQLModel):
+    result: Literal["passed", "failed"]
+    notes: Optional[str] = None
+
+
 class SendApplicationRequest(SQLModel):
     """Optional body for send-application endpoint to control delivery channels."""
 

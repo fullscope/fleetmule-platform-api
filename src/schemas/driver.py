@@ -74,7 +74,11 @@ class DriverUpdate(SQLModel):
     drug_test_status: Optional[DrugTestStatus] = None
     drug_test_notes: Optional[dict] = None
     orientation_status: Optional[OrientationStatus] = None
+    orientation_date: Optional[str] = None
+    orientation_notes: Optional[dict] = None
     road_test_status: Optional[RoadTestStatus] = None
+    road_test_date: Optional[str] = None
+    road_test_notes: Optional[dict] = None
     contract_status: Optional[ContractStatus] = None
     hired_date: Optional[datetime] = None
     source: Optional[HiringSource] = None
@@ -121,7 +125,11 @@ class DriverRead(SQLModel):
     drug_test_status: Optional[DrugTestStatus] = None
     drug_test_notes: Optional[dict] = None
     orientation_status: Optional[OrientationStatus] = None
+    orientation_date: Optional[str] = None
+    orientation_notes: Optional[dict] = None
     road_test_status: Optional[RoadTestStatus] = None
+    road_test_date: Optional[str] = None
+    road_test_notes: Optional[dict] = None
     contract_status: Optional[ContractStatus] = None
     hired_date: Optional[datetime] = None
     source: Optional[HiringSource] = None

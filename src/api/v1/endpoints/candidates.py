@@ -41,6 +41,11 @@ from src.schemas.candidate import (
     DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
+    MarkStepCompleteRequest,
+    OrientationResultRequest,
+    OrientationScheduleRequest,
+    RoadTestResultRequest,
+    RoadTestScheduleRequest,
     SendApplicationRequest,
     SendApplicationResponse,
     SendConsentsResponse,
@@ -1137,6 +1142,208 @@ async def request_psp(
     candidate.psp_status = "requested"
     candidate.psp_requested_at = datetime.now(UTC)
     await candidate.save(db)
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/complete-step",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def complete_step_manually(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: MarkStepCompleteRequest,
+) -> Any:
+    """Manually mark any hiring pipeline step as complete."""
+    step_map = {
+        "cdl_review": {"cdl_review_status": "verified"},
+        "clearinghouse": {
+            "clearinghouse_status": "not-prohibited",
+            "clearinghouse_queried_at": datetime.now(UTC),
+        },
+        "psp": {
+            "psp_status": "clear",
+            "psp_requested_at": datetime.now(UTC),
+        },
+        "mvr": {
+            "checkr_mvr_status": "clear",
+            "checkr_mvr_result": "clear",
+        },
+        "background": {
+            "checkr_background_status": "clear",
+            "checkr_background_result": "clear",
+        },
+        "drug_test": {"drug_test_status": "passed"},
+        "contracts": {"contract_status": "signed"},
+        "orientation": {"orientation_status": "completed"},
+        "road_test": {"road_test_status": "passed"},
+    }
+
+    fields = step_map[body.step]
+    for field, value in fields.items():
+        setattr(candidate, field, value)
+
+    # Store notes in relevant notes field where applicable
+    if body.notes:
+        notes_field_map = {
+            "cdl_review": "cdl_review_notes",
+        }
+        notes_field = notes_field_map.get(body.step)
+        if notes_field:
+            setattr(candidate, notes_field, body.notes)
+
+    await candidate.save(db)
+
+    # Audit log
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="step_manually_completed",
+        description=f"Step <b>{body.step}</b> manually marked as complete by {current_user.first_name} {current_user.last_name}",
+        metadata_={"step": body.step, "notes": body.notes},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/orientation/schedule",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def schedule_orientation(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: OrientationScheduleRequest,
+) -> Any:
+    """Schedule orientation for a candidate."""
+    candidate.orientation_status = "scheduled"
+    candidate.orientation_date = body.scheduled_date
+    candidate.orientation_notes = {
+        "scheduled_by": f"{current_user.first_name} {current_user.last_name}",
+        "scheduled_at": datetime.now(UTC).isoformat(),
+        "notes": body.notes,
+    }
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="orientation_scheduled",
+        description=f"Orientation scheduled for {body.scheduled_date} by {current_user.first_name} {current_user.last_name}",
+        metadata_={"scheduled_date": body.scheduled_date, "notes": body.notes},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
+
+
+@router.put(
+    "/{candidate_id}/orientation/result",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def record_orientation_result(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: OrientationResultRequest,
+) -> Any:
+    """Record orientation result (completed or no_show)."""
+    candidate.orientation_status = body.result
+
+    updated_notes = dict(candidate.orientation_notes or {})
+    updated_notes["result"] = body.result
+    updated_notes["result_notes"] = body.notes
+    updated_notes["result_recorded_by"] = (
+        f"{current_user.first_name} {current_user.last_name}"
+    )
+    updated_notes["result_recorded_at"] = datetime.now(UTC).isoformat()
+    candidate.orientation_notes = updated_notes
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="orientation_result",
+        description=f"Orientation result: <b>{body.result}</b> — recorded by {current_user.first_name} {current_user.last_name}",
+        metadata_={"result": body.result, "notes": body.notes},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/road-test/schedule",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def schedule_road_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: RoadTestScheduleRequest,
+) -> Any:
+    """Schedule road test for a candidate."""
+    candidate.road_test_status = "scheduled"
+    candidate.road_test_date = body.scheduled_date
+    candidate.road_test_notes = {
+        "scheduled_by": f"{current_user.first_name} {current_user.last_name}",
+        "scheduled_at": datetime.now(UTC).isoformat(),
+        "notes": body.notes,
+    }
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="road_test_scheduled",
+        description=f"Road test scheduled for {body.scheduled_date} by {current_user.first_name} {current_user.last_name}",
+        metadata_={"scheduled_date": body.scheduled_date, "notes": body.notes},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
+
+
+@router.put(
+    "/{candidate_id}/road-test/result",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def record_road_test_result(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: RoadTestResultRequest,
+) -> Any:
+    """Record road test result (passed or failed)."""
+    candidate.road_test_status = body.result
+
+    updated_notes = dict(candidate.road_test_notes or {})
+    updated_notes["result"] = body.result
+    updated_notes["result_notes"] = body.notes
+    updated_notes["result_recorded_by"] = (
+        f"{current_user.first_name} {current_user.last_name}"
+    )
+    updated_notes["result_recorded_at"] = datetime.now(UTC).isoformat()
+    candidate.road_test_notes = updated_notes
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="road_test_result",
+        description=f"Road test result: <b>{body.result}</b> — recorded by {current_user.first_name} {current_user.last_name}",
+        metadata_={"result": body.result, "notes": body.notes},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
     return candidate
 
 
