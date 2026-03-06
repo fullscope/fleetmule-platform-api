@@ -30,7 +30,10 @@ router = APIRouter()
 
 @router.get("/users", response_model=list[UserAdminRead])
 async def list_users(db: AsyncSessionDep, current_user: AdminUser) -> Any:
-    result = await db.execute(select(User))
+    stmt = select(User)
+    if current_user.role != UserRole.super_admin:
+        stmt = stmt.where(User.role != UserRole.super_admin)
+    result = await db.execute(stmt)
     users = result.scalars().all()
 
     ret = []
@@ -54,6 +57,16 @@ async def create_user(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A user with this email already exists",
+        )
+
+    # Prevent admin from creating admin or super_admin users
+    if current_user.role != UserRole.super_admin and user_in.role in {
+        UserRole.super_admin,
+        UserRole.admin,
+    }:
+        raise HTTPException(
+            status_code=403,
+            detail="Only super_admin can create admin-level users",
         )
 
     raw_password = user_in.password or generate_password()
@@ -102,6 +115,34 @@ async def update_user(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    # Admin cannot modify admin-level users (except themselves for non-role fields)
+    if current_user.role == UserRole.admin:
+        if (
+            user.role in {UserRole.admin, UserRole.super_admin}
+            and user.id != current_user.id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Admins cannot modify other admin-level users",
+            )
+
+    # Only super_admin can promote to super_admin
+    if (
+        user_in.role == UserRole.super_admin
+        and current_user.role != UserRole.super_admin
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only super_admin can assign super_admin role",
+        )
+
+    # Admin cannot promote to admin
+    if user_in.role == UserRole.admin and current_user.role != UserRole.super_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Only super_admin can assign admin role",
+        )
+
     if user_in.role is not None and user_id == current_user.id:
         raise HTTPException(status_code=403, detail="Cannot change your own role")
 
@@ -146,6 +187,15 @@ async def delete_user(
     if user.role == UserRole.super_admin:
         raise HTTPException(status_code=403, detail="Cannot delete super_admin")
 
+    if current_user.role == UserRole.admin and user.role in {
+        UserRole.admin,
+        UserRole.super_admin,
+    }:
+        raise HTTPException(
+            status_code=403,
+            detail="Admins cannot deactivate admin-level users",
+        )
+
     user.is_active = False
     db.add(user)
     await db.commit()
@@ -159,6 +209,15 @@ async def reset_password(
     user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+
+    if current_user.role == UserRole.admin and user.role in {
+        UserRole.admin,
+        UserRole.super_admin,
+    }:
+        raise HTTPException(
+            status_code=403,
+            detail="Admins cannot reset admin-level passwords",
+        )
 
     user.hashed_password = get_password_hash(data.new_password)
     db.add(user)
