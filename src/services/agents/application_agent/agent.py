@@ -314,7 +314,7 @@ class ApplicationAgent:
                         if kept_parts:
                             history.append(ModelRequest(parts=kept_parts))
 
-        history = history[-20:]
+        history = trim_message_history(history, max_turns=12)
         deps = ApplicationDeps(driver_application=app, db=db)
 
         # TODO: refactor: message_history param, add / fix later
@@ -342,7 +342,7 @@ class ApplicationAgent:
                 all_messages=len(run_result.all_messages()),
             )
         else:
-            logger.warn("agent_run_usage_cannot_get", driver_id=driver_id)
+            logger.warning("agent_run_usage_cannot_get", driver_id=driver_id)
 
         messages_json = ta.dump_json(run_result.all_messages()).decode("utf-8")
 

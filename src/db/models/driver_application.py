@@ -680,6 +680,17 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
                         }
                         continue
 
+                    # Not yet determined — don't show as missing until
+                    # residence_3plus_years question is answered
+                    if self.residence_3plus_years is None:
+                        result[section_key] = {
+                            "label": label,
+                            "status": "complete",
+                            "known": [],
+                            "missing": [],
+                        }
+                        continue
+
                     entries = self.address_history or []
                     if not entries:
                         result[section_key] = {
