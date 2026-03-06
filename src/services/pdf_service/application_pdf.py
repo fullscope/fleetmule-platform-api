@@ -18,10 +18,10 @@ from reportlab.platypus import (
 from .base import PDFBase
 from .utils import escape_for_pdf, format_value
 
-# Section header background color (teal/green as in reference DOT form)
-SECTION_HEADER_COLOR = HexColor("#4db6ac")
+# Section header background color (brand purple-blue)
+SECTION_HEADER_COLOR = HexColor("#6c79ff")
 ALT_ROW_COLOR = HexColor("#f2f2f2")
-HEADER_ROW_COLOR = HexColor("#e0f2f1")
+HEADER_ROW_COLOR = HexColor("#eef0ff")
 GRID_COLOR = HexColor("#b0bec5")
 LABEL_COLOR = HexColor("#546e7a")
 WHITE = white
@@ -136,7 +136,7 @@ class ApplicationPDFMixin(PDFBase):
     # ------------------------------------------------------------------ #
 
     def _section_header(self, title: str, styles: dict, content_width: float) -> Table:
-        """Return a full-width teal-background section header as a Table."""
+        """Return a full-width brand-colored section header as a Table."""
         style = self._make_section_header_style(styles)
         para = Paragraph(f"<b>{escape_for_pdf(title.upper())}</b>", style)
         t = Table([[para]], colWidths=[content_width], hAlign="LEFT")
@@ -156,7 +156,7 @@ class ApplicationPDFMixin(PDFBase):
         return t
 
     def _make_section_header_style(self, styles: dict):
-        """Build a ParagraphStyle for teal section headers."""
+        """Build a ParagraphStyle for brand-colored section headers."""
         from reportlab.lib.styles import ParagraphStyle
 
         return ParagraphStyle(
@@ -260,7 +260,7 @@ class ApplicationPDFMixin(PDFBase):
         # Status label: green if submitted, blue if still in progress
         if app_data.get("submitted_at") is not None:
             status_text = "Application Submitted"
-            status_color = HexColor("#2E7D32")
+            status_color = HexColor("#6c79ff")
         else:
             status_text = "Application In Progress"
             status_color = HexColor("#1976D2")
@@ -983,7 +983,7 @@ class ApplicationPDFMixin(PDFBase):
             fontSize=9,
             spaceBefore=6,
             spaceAfter=2,
-            backColor=HexColor("#e0f2f1"),
+            backColor=HexColor("#eef0ff"),
         )
         elements = [
             Paragraph(

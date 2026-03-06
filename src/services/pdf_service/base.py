@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from io import BytesIO
+from pathlib import Path
 
 from reportlab.lib.colors import HexColor
 from reportlab.lib.pagesizes import letter
@@ -13,11 +14,16 @@ from reportlab.platypus import SimpleDocTemplate
 class PDFBase:
     """Base class for PDF generation with brand constants and shared styles."""
 
+    # Logo
+    ASSETS_DIR = Path(__file__).parent / "assets"
+    LOGO_PATH = ASSETS_DIR / "logo.png"
+    LOGO_HEIGHT = 16
+
     # Brand Constants
     BRAND_NAME = "Fleetmule"
     BRAND_COLOR = HexColor("#4F46E5")
     SECONDARY_COLOR = HexColor("#6366f1")
-    ACCENT_COLOR = HexColor("#10b981")
+    ACCENT_COLOR = HexColor("#6c79ff")
     TEXT_DARK = HexColor("#1f2937")
     TEXT_MUTED = HexColor("#6b7280")
     LIGHT_GRAY = HexColor("#f9fafb")
@@ -84,7 +90,7 @@ class PDFBase:
         return styles
 
     def _draw_universal_header(self, canvas, doc):
-        """Draw page header with brand name and timestamp."""
+        """Draw page header with brand logo, name, and timestamp."""
         canvas.saveState()
 
         # Get current time
@@ -96,10 +102,28 @@ class PDFBase:
         # Header position from top of page
         header_y = page_height - 25
 
-        # Draw brand name top-left
+        # Draw logo if file exists
+        logo_offset = 0
+        if self.LOGO_PATH.exists():
+            logo_height = self.LOGO_HEIGHT
+            logo_width = logo_height  # Square logo
+            # Align logo bottom with text baseline, nudge down for visual centering
+            logo_y = header_y - 2
+            canvas.drawImage(
+                str(self.LOGO_PATH),
+                40,
+                logo_y,
+                width=logo_width,
+                height=logo_height,
+                preserveAspectRatio=True,
+                mask="auto",
+            )
+            logo_offset = logo_width + 4  # 4px gap between logo and text
+
+        # Draw brand name (shifted right if logo present)
         canvas.setFont("Helvetica-Bold", 12)
         canvas.setFillColor(self.BRAND_COLOR)
-        canvas.drawString(40, header_y, self.BRAND_NAME)
+        canvas.drawString(40 + logo_offset, header_y, self.BRAND_NAME)
 
         # Draw timestamp top-right
         canvas.setFont("Helvetica", 8)
