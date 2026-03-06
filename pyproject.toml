@@ -81,3 +81,10 @@ filterwarnings = [
     "ignore:.*The HMAC key.*",
     "ignore::sqlalchemy.exc.SAWarning"
 ]
+
+[tool.pyright]
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+include = ["src"]
+typeCheckingMode = "basic"
