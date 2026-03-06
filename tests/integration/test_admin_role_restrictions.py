@@ -1,0 +1,542 @@
+"""
+Integration tests for role-based restrictions on admin user management endpoints.
+"""
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import get_password_hash
+from src.db.models.user import User, UserRole
+
+
+class TestAdminListUsersRoleFilter:
+    """Test GET /api/v1/admin/users role-based filtering"""
+
+    @pytest.mark.asyncio
+    async def test_list_users_as_admin_excludes_super_admins(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        super_admin_user: User,
+    ):
+        """Admin should not see super_admin users in the list"""
+        response = await client.get(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        returned_roles = [u["role"] for u in data]
+        assert "super_admin" not in returned_roles
+
+    @pytest.mark.asyncio
+    async def test_list_users_as_super_admin_includes_all_roles(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+        admin_user: User,
+    ):
+        """super_admin should see all users including other super_admins"""
+        response = await client.get(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        returned_roles = [u["role"] for u in data]
+        # Both admin and super_admin should appear
+        assert "super_admin" in returned_roles
+        assert "admin" in returned_roles
+
+    @pytest.mark.asyncio
+    async def test_list_users_as_admin_includes_manager_users(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin should still see non-admin users"""
+        manager = User(
+            email="manager_list@example.com",
+            first_name="Manager",
+            last_name="User",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.manager,
+            is_active=True,
+        )
+        await manager.save(db)
+
+        response = await client.get(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        emails = [u["email"] for u in data]
+        assert "manager_list@example.com" in emails
+
+
+class TestAdminCreateUserRoleRestrictions:
+    """Test POST /api/v1/admin/users role-based restrictions"""
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_create_super_admin_user(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin cannot create a user with super_admin role"""
+        response = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "email": "newsuperadmin@example.com",
+                "first_name": "New",
+                "last_name": "SuperAdmin",
+                "role": "super_admin",
+                "password": "SecurePassword123!",
+            },
+        )
+
+        assert response.status_code == 403
+        assert "super_admin" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_create_admin_user(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin cannot create a user with admin role"""
+        response = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "email": "newadmin@example.com",
+                "first_name": "New",
+                "last_name": "Admin",
+                "role": "admin",
+                "password": "SecurePassword123!",
+            },
+        )
+
+        assert response.status_code == 403
+        assert "super_admin" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_admin_can_create_manager_user(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin can create users with non-admin roles"""
+        response = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "email": "newmanager@example.com",
+                "first_name": "New",
+                "last_name": "Manager",
+                "role": "manager",
+                "password": "SecurePassword123!",
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["email"] == "newmanager@example.com"
+        assert data["role"] == "manager"
+
+    @pytest.mark.asyncio
+    async def test_super_admin_can_create_admin_user(
+        self,
+        client: AsyncClient,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """super_admin can create users with admin role"""
+        response = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "email": "newadmin2@example.com",
+                "first_name": "New",
+                "last_name": "Admin2",
+                "role": "admin",
+                "password": "SecurePassword123!",
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["role"] == "admin"
+
+
+class TestAdminUpdateUserRoleRestrictions:
+    """Test PATCH /api/v1/admin/users/{user_id} role-based restrictions"""
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_update_another_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin cannot update another admin user"""
+        other_admin = User(
+            email="otheradmin@example.com",
+            first_name="Other",
+            last_name="Admin",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.admin,
+            is_active=True,
+        )
+        await other_admin.save(db)
+
+        response = await client.patch(
+            f"/api/v1/admin/users/{other_admin.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Hacked"},
+        )
+
+        assert response.status_code == 403
+        assert "admin-level" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_update_super_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        super_admin_user: User,
+    ):
+        """Admin cannot update a super_admin user"""
+        response = await client.patch(
+            f"/api/v1/admin/users/{super_admin_user.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Hacked"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_admin_can_update_manager(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin can update a manager/recruiter user"""
+        manager = User(
+            email="manager_update@example.com",
+            first_name="Manager",
+            last_name="Original",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.manager,
+            is_active=True,
+        )
+        await manager.save(db)
+
+        response = await client.patch(
+            f"/api/v1/admin/users/{manager.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Updated"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["first_name"] == "Updated"
+
+    @pytest.mark.asyncio
+    async def test_admin_can_update_recruiter(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin can update a recruiter user"""
+        recruiter = User(
+            email="recruiter_update@example.com",
+            first_name="Recruiter",
+            last_name="Original",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.recruiter,
+            is_active=True,
+        )
+        await recruiter.save(db)
+
+        response = await client.patch(
+            f"/api/v1/admin/users/{recruiter.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"last_name": "Updated"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["last_name"] == "Updated"
+
+    @pytest.mark.asyncio
+    async def test_super_admin_can_update_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+        admin_user: User,
+    ):
+        """super_admin can update an admin user"""
+        response = await client.patch(
+            f"/api/v1/admin/users/{admin_user.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"first_name": "UpdatedBySuper"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["first_name"] == "UpdatedBySuper"
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_promote_user_to_admin_role(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin cannot promote a user to admin role"""
+        manager = User(
+            email="promote_test@example.com",
+            first_name="Promote",
+            last_name="Test",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.manager,
+            is_active=True,
+        )
+        await manager.save(db)
+
+        response = await client.patch(
+            f"/api/v1/admin/users/{manager.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"role": "admin"},
+        )
+
+        assert response.status_code == 403
+        assert "admin role" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_promote_user_to_super_admin_role(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin cannot promote a user to super_admin role"""
+        manager = User(
+            email="promote_super_test@example.com",
+            first_name="Promote",
+            last_name="Super",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.manager,
+            is_active=True,
+        )
+        await manager.save(db)
+
+        response = await client.patch(
+            f"/api/v1/admin/users/{manager.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"role": "super_admin"},
+        )
+
+        assert response.status_code == 403
+        assert "super_admin role" in response.json()["detail"]
+
+
+class TestAdminResetPasswordRoleRestrictions:
+    """Test POST /api/v1/admin/users/{user_id}/reset-password role-based restrictions"""
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_reset_another_admin_password(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin cannot reset another admin's password"""
+        other_admin = User(
+            email="otheradmin_pw@example.com",
+            first_name="Other",
+            last_name="Admin",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.admin,
+            is_active=True,
+        )
+        await other_admin.save(db)
+
+        response = await client.post(
+            f"/api/v1/admin/users/{other_admin.id}/reset-password",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"new_password": "NewPassword123!"},
+        )
+
+        assert response.status_code == 403
+        assert "admin-level" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_reset_super_admin_password(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+        super_admin_user: User,
+    ):
+        """Admin cannot reset a super_admin's password"""
+        response = await client.post(
+            f"/api/v1/admin/users/{super_admin_user.id}/reset-password",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"new_password": "NewPassword123!"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_admin_can_reset_manager_password(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin can reset a non-admin user's password"""
+        manager = User(
+            email="manager_pw@example.com",
+            first_name="Manager",
+            last_name="PW",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.manager,
+            is_active=True,
+        )
+        await manager.save(db)
+
+        response = await client.post(
+            f"/api/v1/admin/users/{manager.id}/reset-password",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"new_password": "NewPassword123!"},
+        )
+
+        assert response.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_super_admin_can_reset_admin_password(
+        self,
+        client: AsyncClient,
+        super_admin_user: User,
+        super_admin_token: str,
+        admin_user: User,
+    ):
+        """super_admin can reset an admin's password"""
+        response = await client.post(
+            f"/api/v1/admin/users/{admin_user.id}/reset-password",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"new_password": "NewPassword123!"},
+        )
+
+        assert response.status_code == 204
+
+
+class TestAdminDeleteUserRoleRestrictions:
+    """Test DELETE /api/v1/admin/users/{user_id} role-based restrictions"""
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_deactivate_another_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin cannot deactivate another admin user"""
+        other_admin = User(
+            email="otheradmin_del@example.com",
+            first_name="Other",
+            last_name="Admin",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.admin,
+            is_active=True,
+        )
+        await other_admin.save(db)
+
+        response = await client.delete(
+            f"/api/v1/admin/users/{other_admin.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 403
+        assert "admin-level" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_admin_can_deactivate_manager(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin can deactivate a manager user"""
+        manager = User(
+            email="manager_del@example.com",
+            first_name="Manager",
+            last_name="Del",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.manager,
+            is_active=True,
+        )
+        await manager.save(db)
+
+        response = await client.delete(
+            f"/api/v1/admin/users/{manager.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["message"] == "User deactivated"
+
+    @pytest.mark.asyncio
+    async def test_super_admin_can_deactivate_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """super_admin can deactivate an admin user"""
+        admin_to_deactivate = User(
+            email="admin_todeactivate@example.com",
+            first_name="Admin",
+            last_name="Deactivate",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.admin,
+            is_active=True,
+        )
+        await admin_to_deactivate.save(db)
+
+        response = await client.delete(
+            f"/api/v1/admin/users/{admin_to_deactivate.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["message"] == "User deactivated"

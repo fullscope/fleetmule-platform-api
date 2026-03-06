@@ -193,6 +193,46 @@ class TestClientsCreateEndpoint:
         assert any(m.user_id == admin_user.id for m in memberships)
 
     @pytest.mark.asyncio
+    async def test_create_client_as_manager_forbidden(
+        self, client: AsyncClient, test_token: str
+    ):
+        """Test that a manager (non-admin) cannot create a client"""
+        response = await client.post(
+            "/api/v1/clients/",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "name": "Manager Attempt Company",
+                "usdot_number": "4444444",
+                "driver_count": 5,
+                "vehicle_count": 3,
+            },
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_create_client_as_admin_success(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Test that an admin can create a client"""
+        response = await client.post(
+            "/api/v1/clients/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Admin Created Company",
+                "usdot_number": "5555550",
+                "driver_count": 10,
+                "vehicle_count": 7,
+            },
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["name"] == "Admin Created Company"
+        assert data["usdot_number"] == "5555550"
+        assert data["id"] is not None
+
+    @pytest.mark.asyncio
     async def test_create_client_unauthorized(self, client: AsyncClient):
         """Test creating client without authentication"""
         response = await client.post(
