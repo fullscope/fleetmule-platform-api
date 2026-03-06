@@ -4,6 +4,7 @@ from src.api.v1.endpoints import (
     admin,
     auth,
     candidates,
+    client_users,
     clients,
     compliance,
     credentials,
@@ -82,6 +83,11 @@ api_router.include_router(
     credentials.router,
     prefix="/clients/{client_id}/credentials",
     tags=["credentials"],
+)
+api_router.include_router(
+    client_users.router,
+    prefix="/clients/{client_id}/users",
+    tags=["client-users"],
 )
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)

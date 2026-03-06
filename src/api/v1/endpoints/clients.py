@@ -86,7 +86,7 @@ async def list_clients(
     "/",
     response_model=ClientRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_CREATE))],
+    dependencies=[Depends(get_admin_user)],
 )
 async def create_client(
     db: AsyncSessionDep,
