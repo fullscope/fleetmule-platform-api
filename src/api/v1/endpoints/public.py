@@ -16,6 +16,7 @@ from fastapi import (
     UploadFile,
 )
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 from starlette.responses import StreamingResponse
@@ -1584,7 +1585,14 @@ async def link_telegram_account(
     app = await driver.get_application(db)
 
     app.telegram_chat_id = body.telegram_chat_id
-    await app.save(db)
+    try:
+        await app.save(db)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This Telegram account is already linked to another application",
+        ) from None
 
     return {
         "driver_name": f"{driver.first_name} {driver.last_name}",
