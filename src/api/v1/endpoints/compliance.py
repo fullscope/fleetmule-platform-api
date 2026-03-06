@@ -190,6 +190,8 @@ async def get_basic_scores(
             "crashes_tow": carrier.crashes_tow,
             "safety_rating": carrier.safety_rating,
             "safety_rating_date": carrier.safety_rating_date,
+            "total_drivers": carrier.total_drivers,
+            "total_power_units": carrier.total_power_units,
         }
     except Exception as e:
         logger.error("Failed to fetch BASIC scores", error=str(e))
