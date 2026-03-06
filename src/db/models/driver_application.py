@@ -298,11 +298,18 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
     drug_alcohol_consent: bool | None = Field(default=None)
     electronic_signature_consent: bool | None = Field(default=None)
     clearinghouse_consent: bool | None = Field(default=None)
+    mvr_release_consent: bool | None = Field(default=None)
+    license_compliance_consent: bool | None = Field(default=None)
+    other_compensated_work_consent: bool | None = Field(default=None)
+    investigation_release_consent: bool | None = Field(default=None)
+    drug_alcohol_policy_receipt: bool | None = Field(default=None)
 
     # Submission
     signature_name: str | None = Field(default=None, max_length=255)
     signature_data: str | None = Field(default=None)  # drawn signature as base64 PNG
-    submitted_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    submitted_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
     submission_ip: str | None = Field(default=None, max_length=45)
 
     # Chat & Application Session Tracking

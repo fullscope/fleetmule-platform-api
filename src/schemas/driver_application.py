@@ -229,6 +229,25 @@ class ConsentsUpdate(BaseModel):
     clearinghouse_consent: bool | None = Field(
         default=None, description="Consent for FMCSA Clearinghouse queries"
     )
+    mvr_release_consent: bool | None = Field(
+        default=None, description="Consent for release of Motor Vehicle Records"
+    )
+    license_compliance_consent: bool | None = Field(
+        default=None,
+        description="Certification of compliance with driver license requirements",
+    )
+    other_compensated_work_consent: bool | None = Field(
+        default=None,
+        description="Certification regarding other compensated work",
+    )
+    investigation_release_consent: bool | None = Field(
+        default=None,
+        description="Application certification and investigation release",
+    )
+    drug_alcohol_policy_receipt: bool | None = Field(
+        default=None,
+        description="Drug and alcohol policy certificate of receipt",
+    )
 
 
 class ConsentSubmission(BaseModel):
@@ -237,6 +256,11 @@ class ConsentSubmission(BaseModel):
     drug_alcohol_consent: bool | None = None
     clearinghouse_consent: bool | None = None
     electronic_signature_consent: bool | None = None
+    mvr_release_consent: bool | None = None
+    license_compliance_consent: bool | None = None
+    other_compensated_work_consent: bool | None = None
+    investigation_release_consent: bool | None = None
+    drug_alcohol_policy_receipt: bool | None = None
     signature_name: str | None = Field(default=None, max_length=255)
     signature_data: str | None = None
     send_copy_email: str | None = None
@@ -713,6 +737,11 @@ class DriverApplicationRead(BaseModel):
     drug_alcohol_consent: bool | None = None
     electronic_signature_consent: bool | None = None
     clearinghouse_consent: bool | None = None
+    mvr_release_consent: bool | None = None
+    license_compliance_consent: bool | None = None
+    other_compensated_work_consent: bool | None = None
+    investigation_release_consent: bool | None = None
+    drug_alcohol_policy_receipt: bool | None = None
 
     # Submission
     signature_name: str | None = None
@@ -858,3 +887,8 @@ class DriverApplicationUpdate(BaseModel):
     drug_alcohol_consent: bool | None = None
     electronic_signature_consent: bool | None = None
     clearinghouse_consent: bool | None = None
+    mvr_release_consent: bool | None = None
+    license_compliance_consent: bool | None = None
+    other_compensated_work_consent: bool | None = None
+    investigation_release_consent: bool | None = None
+    drug_alcohol_policy_receipt: bool | None = None

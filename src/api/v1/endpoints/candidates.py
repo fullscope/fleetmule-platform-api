@@ -69,6 +69,11 @@ class ConsentType(str, Enum):
     psp = "psp"
     clearinghouse = "clearinghouse"
     drug_alcohol = "drug_alcohol"
+    mvr_release = "mvr_release"
+    license_compliance = "license_compliance"
+    other_compensated_work = "other_compensated_work"
+    investigation_release = "investigation_release"
+    drug_alcohol_policy_receipt = "drug_alcohol_policy_receipt"
     all = "all"
 
 
@@ -438,7 +443,7 @@ async def send_consents(
     except Exception:
         raise HTTPException(
             status_code=502, detail="Failed to send consent email. Try again."
-        )
+        ) from None
 
     return SendConsentsResponse(candidate=candidate, warnings=[])
 
@@ -531,6 +536,11 @@ async def export_candidate_consent_pdf(
         ConsentType.psp: "psp_consent",
         ConsentType.clearinghouse: "clearinghouse_consent",
         ConsentType.drug_alcohol: "drug_alcohol_consent",
+        ConsentType.mvr_release: "mvr_release_consent",
+        ConsentType.license_compliance: "license_compliance_consent",
+        ConsentType.other_compensated_work: "other_compensated_work_consent",
+        ConsentType.investigation_release: "investigation_release_consent",
+        ConsentType.drug_alcohol_policy_receipt: "drug_alcohol_policy_receipt",
     }
 
     if consent_type != ConsentType.all:
@@ -560,6 +570,7 @@ async def export_candidate_consent_pdf(
     ssn = app.ssn_decrypted
     license_number = candidate.license_number
     license_state = candidate.license_state
+    license_expiration = str(app.license_expiration) if app.license_expiration else None
     company_name = client.name
 
     if consent_type == ConsentType.fcra:
@@ -599,6 +610,52 @@ async def export_candidate_consent_pdf(
             ssn=ssn,
         )
         label = "drug_alcohol_consent"
+    elif consent_type == ConsentType.mvr_release:
+        pdf_bytes = pdf_service.generate_mvr_release_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            company_name=company_name,
+            license_number=license_number,
+            license_state=license_state,
+        )
+        label = "mvr_release_consent"
+    elif consent_type == ConsentType.license_compliance:
+        pdf_bytes = pdf_service.generate_license_compliance_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            license_number=license_number,
+            license_state=license_state,
+            license_expiration=license_expiration,
+        )
+        label = "license_compliance_consent"
+    elif consent_type == ConsentType.other_compensated_work:
+        pdf_bytes = pdf_service.generate_other_compensated_work_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "other_compensated_work_consent"
+    elif consent_type == ConsentType.investigation_release:
+        pdf_bytes = pdf_service.generate_investigation_release_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "investigation_release_consent"
+    elif consent_type == ConsentType.drug_alcohol_policy_receipt:
+        pdf_bytes = pdf_service.generate_drug_alcohol_policy_receipt_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "drug_alcohol_policy_receipt"
     else:  # all
         pdf_bytes = pdf_service.generate_all_consents_pdf(
             driver_name=driver_name,
@@ -609,6 +666,7 @@ async def export_candidate_consent_pdf(
             license_number=license_number,
             license_state=license_state,
             company_name=company_name,
+            license_expiration=license_expiration,
         )
         label = "all_consents"
 

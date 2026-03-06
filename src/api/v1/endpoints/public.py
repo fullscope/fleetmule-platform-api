@@ -58,6 +58,11 @@ class ConsentType(str, Enum):
     psp = "psp"
     clearinghouse = "clearinghouse"
     drug_alcohol = "drug_alcohol"
+    mvr_release = "mvr_release"
+    license_compliance = "license_compliance"
+    other_compensated_work = "other_compensated_work"
+    investigation_release = "investigation_release"
+    drug_alcohol_policy_receipt = "drug_alcohol_policy_receipt"
     all = "all"
 
 
@@ -234,6 +239,11 @@ async def get_consent_values(
             "drug_alcohol_consent": None,
             "clearinghouse_consent": None,
             "electronic_signature_consent": None,
+            "mvr_release_consent": None,
+            "license_compliance_consent": None,
+            "other_compensated_work_consent": None,
+            "investigation_release_consent": None,
+            "drug_alcohol_policy_receipt": None,
             "signature_name": None,
             "email": None,
         }
@@ -244,6 +254,11 @@ async def get_consent_values(
         "drug_alcohol_consent": app.drug_alcohol_consent,
         "clearinghouse_consent": app.clearinghouse_consent,
         "electronic_signature_consent": app.electronic_signature_consent,
+        "mvr_release_consent": app.mvr_release_consent,
+        "license_compliance_consent": app.license_compliance_consent,
+        "other_compensated_work_consent": app.other_compensated_work_consent,
+        "investigation_release_consent": app.investigation_release_consent,
+        "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
         "signature_name": app.signature_name,
         "email": app.email,
     }
@@ -281,6 +296,11 @@ async def patch_consents(
         "drug_alcohol_consent",
         "clearinghouse_consent",
         "electronic_signature_consent",
+        "mvr_release_consent",
+        "license_compliance_consent",
+        "other_compensated_work_consent",
+        "investigation_release_consent",
+        "drug_alcohol_policy_receipt",
     }
 
     data = body.model_dump(exclude_unset=True, exclude={"send_copy_email"})
@@ -321,6 +341,11 @@ async def patch_consents(
                 license_number=driver.license_number,
                 license_state=driver.license_state,
                 company_name=client_name,
+                license_expiration=(
+                    app.license_expiration.strftime("%Y-%m-%d")
+                    if app.license_expiration
+                    else None
+                ),
             )
             get_email_service().send_consents_confirmation(
                 driver, client_name, pdf_bytes, to_email=app_email
@@ -336,6 +361,11 @@ async def patch_consents(
         "drug_alcohol_consent": app.drug_alcohol_consent,
         "clearinghouse_consent": app.clearinghouse_consent,
         "electronic_signature_consent": app.electronic_signature_consent,
+        "mvr_release_consent": app.mvr_release_consent,
+        "license_compliance_consent": app.license_compliance_consent,
+        "other_compensated_work_consent": app.other_compensated_work_consent,
+        "investigation_release_consent": app.investigation_release_consent,
+        "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
         "signature_name": app.signature_name,
     }
 
@@ -356,6 +386,11 @@ async def patch_application(
         "drug_alcohol_consent",
         "electronic_signature_consent",
         "clearinghouse_consent",
+        "mvr_release_consent",
+        "license_compliance_consent",
+        "other_compensated_work_consent",
+        "investigation_release_consent",
+        "drug_alcohol_policy_receipt",
     }
 
     data = body.model_dump(exclude_none=True)
@@ -1612,6 +1647,11 @@ async def export_public_consent_pdf(
         ConsentType.psp: "psp_consent",
         ConsentType.clearinghouse: "clearinghouse_consent",
         ConsentType.drug_alcohol: "drug_alcohol_consent",
+        ConsentType.mvr_release: "mvr_release_consent",
+        ConsentType.license_compliance: "license_compliance_consent",
+        ConsentType.other_compensated_work: "other_compensated_work_consent",
+        ConsentType.investigation_release: "investigation_release_consent",
+        ConsentType.drug_alcohol_policy_receipt: "drug_alcohol_policy_receipt",
     }
 
     if consent_type != ConsentType.all:
@@ -1641,6 +1681,9 @@ async def export_public_consent_pdf(
     license_number = driver.license_number
     license_state = driver.license_state
     company_name = driver.client.name if driver.client else None
+    license_expiration = (
+        app.license_expiration.strftime("%Y-%m-%d") if app.license_expiration else None
+    )
 
     if consent_type == ConsentType.fcra:
         pdf_bytes = pdf_service.generate_fcra_consent_pdf(
@@ -1679,6 +1722,52 @@ async def export_public_consent_pdf(
             ssn=ssn,
         )
         label = "drug_alcohol_consent"
+    elif consent_type == ConsentType.mvr_release:
+        pdf_bytes = pdf_service.generate_mvr_release_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            company_name=company_name,
+            license_number=license_number,
+            license_state=license_state,
+        )
+        label = "mvr_release_consent"
+    elif consent_type == ConsentType.license_compliance:
+        pdf_bytes = pdf_service.generate_license_compliance_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+            license_number=license_number,
+            license_state=license_state,
+            license_expiration=license_expiration,
+        )
+        label = "license_compliance_consent"
+    elif consent_type == ConsentType.other_compensated_work:
+        pdf_bytes = pdf_service.generate_other_compensated_work_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "other_compensated_work_consent"
+    elif consent_type == ConsentType.investigation_release:
+        pdf_bytes = pdf_service.generate_investigation_release_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "investigation_release_consent"
+    elif consent_type == ConsentType.drug_alcohol_policy_receipt:
+        pdf_bytes = pdf_service.generate_drug_alcohol_policy_receipt_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "drug_alcohol_policy_receipt"
     else:  # all
         pdf_bytes = pdf_service.generate_all_consents_pdf(
             driver_name=driver_name,
@@ -1689,6 +1778,7 @@ async def export_public_consent_pdf(
             license_number=license_number,
             license_state=license_state,
             company_name=company_name,
+            license_expiration=license_expiration,
         )
         label = "all_consents"
 
