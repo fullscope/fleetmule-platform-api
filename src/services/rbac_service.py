@@ -358,6 +358,11 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.COMPLIANCE_VIEW,
             PERMISSIONS.FLEET_VIEW,
             PERMISSIONS.TASKS_VIEW,
+            # Recently added
+            PERMISSIONS.USERS_VIEW,
+            PERMISSIONS.USERS_INVITE,
+            PERMISSIONS.CREDENTIALS_MANAGE,
+            PERMISSIONS.DOCUMENTS_UPLOAD,
         ],
     },
     {
@@ -372,10 +377,13 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.HIRING_APPROVE,
             PERMISSIONS.DOCUMENTS_VIEW,
             PERMISSIONS.DOCUMENTS_UPLOAD,
-            PERMISSIONS.DOCUMENTS_BULK_INTAKE,
+            # PERMISSIONS.DOCUMENTS_BULK_INTAKE,
             PERMISSIONS.TASKS_VIEW,
             PERMISSIONS.TASKS_CREATE,
             PERMISSIONS.TASKS_EDIT,
+            # Recently added
+            PERMISSIONS.ASSETS_VIEW,
+            PERMISSIONS.FLEET_VIEW,
         ],
     },
     {
