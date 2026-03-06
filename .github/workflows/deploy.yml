@@ -1,10 +1,7 @@
-# Required GitHub Environment Variables:
+# Required GitHub Environment Variables (set per-environment in repo Settings → Environments):
 # AWS_ROLE_ARN - IAM role ARN for OIDC authentication
 #                Set per-environment (staging / production) in repo Settings →
 #                Environments → <env> → Environment variables.
-#
-# No other variables needed — EC2 instances are targeted by tag
-# (Environment=staging or Environment=production) via SSM Run Command.
 
 name: Deploy API
 
@@ -75,7 +72,7 @@ jobs:
           cache-from: type=gha,scope=fleetmule-platform-api
           cache-to: type=gha,mode=max,scope=fleetmule-platform-api
 
-  deploy:
+  migrate:
     needs: build-and-push
     runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
@@ -87,55 +84,134 @@ jobs:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Deploy via SSM Run Command
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Get current task definition
         run: |
           DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
+          aws ecs describe-task-definition \
+            --task-definition fleetmule-platform-${DEPLOY_ENV}-api \
+            --query taskDefinition > task-def.json
 
-          # Target EC2 by tags — no hardcoded instance IDs needed.
-          # Survives instance replacement (terraform destroy/apply).
-          COMMAND_ID=$(aws ssm send-command \
-            --document-name "AWS-RunShellScript" \
-            --targets "Key=tag:Environment,Values=${DEPLOY_ENV}" "Key=tag:Project,Values=fleetmule-platform" \
-            --comment "Deploy fleetmule-platform-api:${{ github.sha }} to ${DEPLOY_ENV}" \
-            --parameters 'commands=["cd /opt/fleetmule-platform && ./deploy.sh --env '"${DEPLOY_ENV}"' --tag ${{ github.sha }} --service fleetmule-platform-api"]' \
-            --timeout-seconds 300 \
-            --query "Command.CommandId" \
+      - name: Register migration task definition and run migrations
+        run: |
+          DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
+          CLUSTER="fleetmule-platform-${DEPLOY_ENV}"
+          REGISTRY=${{ steps.ecr-login.outputs.registry }}
+          IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
+
+          # Update the image tag and override the command to run alembic
+          jq --arg IMAGE "$IMAGE" \
+            '.containerDefinitions[0].image = $IMAGE |
+             .containerDefinitions[0].command = ["alembic", "upgrade", "head"] |
+             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+            task-def.json > migration-task-def.json
+
+          # Register the migration task definition
+          MIGRATION_TASK_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://migration-task-def.json \
+            --query 'taskDefinition.taskDefinitionArn' \
             --output text)
 
-          echo "SSM Command ID: ${COMMAND_ID}"
+          echo "Migration task definition: ${MIGRATION_TASK_ARN}"
 
-          # Resolve the instance ID from the command for status polling
-          sleep 2
-          INSTANCE_ID=$(aws ssm list-command-invocations \
-            --command-id "${COMMAND_ID}" \
-            --query "CommandInvocations[0].InstanceId" \
+          # Get network config from the running service
+          SUBNETS=$(aws ecs describe-services \
+            --cluster $CLUSTER \
+            --services fleetmule-platform-${DEPLOY_ENV}-api \
+            --query 'services[0].networkConfiguration.awsvpcConfiguration.subnets' \
+            --output json)
+          SECURITY_GROUPS=$(aws ecs describe-services \
+            --cluster $CLUSTER \
+            --services fleetmule-platform-${DEPLOY_ENV}-api \
+            --query 'services[0].networkConfiguration.awsvpcConfiguration.securityGroups' \
+            --output json)
+
+          # Run migration as a one-off ECS task
+          TASK_ARN=$(aws ecs run-task \
+            --cluster $CLUSTER \
+            --task-definition "$MIGRATION_TASK_ARN" \
+            --launch-type FARGATE \
+            --platform-version LATEST \
+            --network-configuration "{\"awsvpcConfiguration\":{\"subnets\":${SUBNETS},\"securityGroups\":${SECURITY_GROUPS},\"assignPublicIp\":\"ENABLED\"}}" \
+            --query 'tasks[0].taskArn' \
             --output text)
 
-          echo "Target instance: ${INSTANCE_ID}"
+          echo "Migration task: ${TASK_ARN}"
 
-          # Poll for completion
-          while true; do
-            STATUS=$(aws ssm get-command-invocation \
-              --command-id "${COMMAND_ID}" \
-              --instance-id "${INSTANCE_ID}" \
-              --query "Status" --output text 2>/dev/null || echo "Pending")
+          # Wait for the task to stop
+          aws ecs wait tasks-stopped --cluster $CLUSTER --tasks "$TASK_ARN"
 
-            case "${STATUS}" in
-              Success)
-                echo "Deployment successful"
-                break
-                ;;
-              Failed|TimedOut|Cancelled)
-                echo "Deployment ${STATUS}"
-                aws ssm get-command-invocation \
-                  --command-id "${COMMAND_ID}" \
-                  --instance-id "${INSTANCE_ID}" \
-                  --query "StandardErrorContent" --output text
-                exit 1
-                ;;
-              *)
-                echo "Status: ${STATUS}..."
-                sleep 5
-                ;;
-            esac
-          done
+          # Check exit code
+          EXIT_CODE=$(aws ecs describe-tasks \
+            --cluster $CLUSTER \
+            --tasks "$TASK_ARN" \
+            --query 'tasks[0].containers[0].exitCode' \
+            --output text)
+
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "Migration failed with exit code ${EXIT_CODE}"
+            echo "Check CloudWatch logs for details"
+            exit 1
+          fi
+
+          echo "Migration completed successfully"
+
+  deploy:
+    needs: migrate
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Update task definition and deploy service
+        run: |
+          DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
+          CLUSTER="fleetmule-platform-${DEPLOY_ENV}"
+          SERVICE="fleetmule-platform-${DEPLOY_ENV}-api"
+          REGISTRY=${{ steps.ecr-login.outputs.registry }}
+          IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
+
+          # Get current task definition
+          aws ecs describe-task-definition \
+            --task-definition fleetmule-platform-${DEPLOY_ENV}-api \
+            --query taskDefinition > task-def.json
+
+          # Update image and remove any command override left by the migration task def
+          jq --arg IMAGE "$IMAGE" \
+            '.containerDefinitions[0].image = $IMAGE |
+             del(.containerDefinitions[0].command) |
+             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+            task-def.json > new-task-def.json
+
+          # Register the new task definition
+          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://new-task-def.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "New task definition: ${NEW_TASK_DEF_ARN}"
+
+          # Update the service to use the new task definition
+          aws ecs update-service \
+            --cluster $CLUSTER \
+            --service $SERVICE \
+            --task-definition "$NEW_TASK_DEF_ARN" \
+            --force-new-deployment
+
+          echo "Waiting for service to stabilize..."
+          aws ecs wait services-stable --cluster $CLUSTER --services $SERVICE
+
+          echo "Deployment complete!"
