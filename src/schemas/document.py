@@ -19,6 +19,7 @@ class EntityDocumentCreate(SQLModel):
 class EntityDocumentUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
+    document_type: str | None = None
     status: DocumentStatus | None = None
     requirement_id: int | None = None
     reviewed_by_id: str | None = None

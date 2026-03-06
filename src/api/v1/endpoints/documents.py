@@ -29,6 +29,7 @@ from src.schemas.document import (
     EntityDocumentFileRead,
     EntityDocumentFileUpdate,
     EntityDocumentRead,
+    EntityDocumentUpdate,
     PresignedUrlRequest,
     PresignedUrlResponse,
     TelegramShareResponse,
@@ -183,11 +184,11 @@ async def upload_document(
 
     try:
         et = ET(entity_type)
-    except ValueError:
+    except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid entity_type: {entity_type}. Must be one of: {[e.value for e in ET]}",
-        )
+        ) from e
 
     # Read file content
     file_content = await file.read()
@@ -263,6 +264,32 @@ async def get_document(
 ) -> Any:
     """Get document details."""
     return document
+
+
+@router.patch(
+    "/{document_id}",
+    response_model=EntityDocumentRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def update_document(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    document: DocumentDep,
+    document_in: EntityDocumentUpdate,
+) -> Any:
+    """Update document metadata (type, status, dates, notes)."""
+    update_data = document_in.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(document, field, value)
+    await document.save(db)
+
+    # Reload with files relationship
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
 
 
 @router.post(
