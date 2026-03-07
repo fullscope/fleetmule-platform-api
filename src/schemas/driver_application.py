@@ -108,6 +108,28 @@ class LicenseUpdate(BaseModel):
     is_current_license: bool | None = Field(
         default=None, description="Is this the driver's current license?"
     )
+    has_previously_held_license: bool | None = Field(
+        default=None,
+        description="Has the driver ever held any license other than the one listed?",
+    )
+    prev_license_state: str | None = Field(
+        default=None, description="State of previously held license"
+    )
+    prev_license_number: str | None = Field(
+        default=None, description="Previously held license number"
+    )
+    prev_license_class: str | None = Field(
+        default=None, description="Previously held license class"
+    )
+    prev_license_endorsements: str | None = Field(
+        default=None, description="Previously held license endorsements"
+    )
+    prev_license_date_from: FlexibleDate = Field(
+        default=None, description="Start date of previously held license"
+    )
+    prev_license_date_to: FlexibleDate = Field(
+        default=None, description="End date of previously held license"
+    )
 
 
 class MedicalUpdate(BaseModel):
@@ -681,6 +703,13 @@ class DriverApplicationRead(BaseModel):
     license_country: str | None = None
     has_twic_card: bool | None = None
     is_current_license: bool | None = None
+    has_previously_held_license: bool | None = None
+    prev_license_state: str | None = None
+    prev_license_number: str | None = None
+    prev_license_class: str | None = None
+    prev_license_endorsements: str | None = None
+    prev_license_date_from: date | None = None
+    prev_license_date_to: date | None = None
 
     # Medical
     dot_medical_expiration: date | None = None
@@ -833,6 +862,13 @@ class DriverApplicationUpdate(BaseModel):
     license_country: str | None = None
     has_twic_card: bool | None = None
     is_current_license: bool | None = None
+    has_previously_held_license: bool | None = None
+    prev_license_state: str | None = None
+    prev_license_number: str | None = None
+    prev_license_class: str | None = None
+    prev_license_endorsements: str | None = None
+    prev_license_date_from: date | None = None
+    prev_license_date_to: date | None = None
 
     # Medical
     dot_medical_expiration: date | None = None

@@ -618,6 +618,67 @@ class ApplicationPDFMixin(PDFBase):
         table = Table(rows, colWidths=col_w, hAlign="LEFT")
         table.setStyle(self._grid_style(header_rows=1, total_rows=len(rows)))
         elements.append(table)
+        elements.append(Spacer(1, 0.1 * inch))
+
+        # Previously held license question
+        has_prev = app_data.get("has_previously_held_license")
+        if has_prev is True:
+            answer = "YES"
+        elif has_prev is False:
+            answer = "NO"
+        else:
+            answer = "—"
+
+        q_text = (
+            "Have you ever held any driver's license other than the one "
+            f"listed above?&nbsp;&nbsp;<b>{answer}</b>"
+        )
+        elements.append(Paragraph(q_text, val_style))
+
+        if has_prev is True:
+            elements.append(Spacer(1, 0.05 * inch))
+            prev_col_w = [
+                content_width * 0.10,
+                content_width * 0.20,
+                content_width * 0.15,
+                content_width * 0.25,
+                content_width * 0.30,
+            ]
+            prev_header = [
+                _cell("State", small_val, bold=True),
+                _cell("License #", small_val, bold=True),
+                _cell("Type / Class", small_val, bold=True),
+                _cell("Endorsements", small_val, bold=True),
+                _cell("Dates Held", small_val, bold=True),
+            ]
+
+            prev_state = format_value(app_data.get("prev_license_state"))
+            prev_num = format_value(app_data.get("prev_license_number"))
+            prev_class = format_value(app_data.get("prev_license_class"))
+            prev_end = format_value(app_data.get("prev_license_endorsements"))
+            date_from = format_value(app_data.get("prev_license_date_from"))
+            date_to = format_value(app_data.get("prev_license_date_to"))
+            dates_held = (
+                f"{date_from} — {date_to}"
+                if date_from != "—" or date_to != "—"
+                else "—"
+            )
+
+            prev_row = [
+                _cell(prev_state, small_val),
+                _cell(prev_num, small_val),
+                _cell(prev_class, small_val),
+                _cell(prev_end, small_val),
+                _cell(dates_held, small_val),
+            ]
+
+            prev_rows = [prev_header, prev_row]
+            prev_table = Table(prev_rows, colWidths=prev_col_w, hAlign="LEFT")
+            prev_table.setStyle(
+                self._grid_style(header_rows=1, total_rows=len(prev_rows))
+            )
+            elements.append(prev_table)
+
         elements.append(Spacer(1, 0.15 * inch))
 
         return elements

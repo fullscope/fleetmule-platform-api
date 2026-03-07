@@ -21,7 +21,7 @@ class PDFBase:
 
     # Brand Constants
     BRAND_NAME = "Fleetmule"
-    BRAND_COLOR = HexColor("#4F46E5")
+    BRAND_COLOR = HexColor("#6c79ff")
     SECONDARY_COLOR = HexColor("#6366f1")
     ACCENT_COLOR = HexColor("#6c79ff")
     TEXT_DARK = HexColor("#1f2937")
