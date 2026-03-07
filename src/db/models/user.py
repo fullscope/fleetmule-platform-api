@@ -24,7 +24,7 @@ class UserBase(SQLModel):
     is_active: bool = Field(default=True, index=True)
     role: UserRole = Field(default=UserRole.manager)
 
-    telegram_chat_id: str | None = Field(default=None, max_length=50)
+    telegram_chat_id: str | None = Field(default=None, max_length=50, index=True)
 
 
 class User(UserBase, TimestampMixin, CRUDMixin, SQLModel, table=True):

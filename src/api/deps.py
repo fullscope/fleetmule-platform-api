@@ -3,7 +3,7 @@ from typing import Annotated
 
 import jwt
 import structlog
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -25,46 +25,87 @@ from src.settings import Settings, get_settings
 AsyncSessionDep = Annotated[AsyncSession, Depends(get_db)]
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
-TokenDep = Annotated[str, Depends(oauth2_scheme)]
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
+TokenDep = Annotated[str | None, Depends(oauth2_scheme)]
+
+logger = structlog.get_logger(__name__)
 
 
 async def get_current_user(
     db: AsyncSessionDep,
     token: TokenDep,
     settings: SettingsDep,
+    x_telegram_user_id: str | None = Header(default=None, alias="X-Telegram-User-Id"),
+    x_bot_api_key: str | None = Header(default=None, alias="X-Bot-Api-Key"),
 ) -> User:
     """
     Validates the JWT token and returns the current user from the DB.
+    Falls back to Telegram bot auth (X-Telegram-User-Id + X-Bot-Api-Key headers).
     """
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+    # Path 1: JWT auth flow
+    if token:
+        credentials_exception = HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
-    try:
-        # Get secret (handling Pydantic SecretStr if necessary)
-        secret = settings.SECRET_KEY
-        if hasattr(secret, "get_secret_value"):
-            secret = secret.get_secret_value()
+        try:
+            # Get secret (handling Pydantic SecretStr if necessary)
+            secret = settings.SECRET_KEY
+            if hasattr(secret, "get_secret_value"):
+                secret = secret.get_secret_value()
 
-        payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
+            payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
 
-        user_id: str = payload.get("sub")
-        if user_id is None:
+            user_id: str = payload.get("sub")
+            if user_id is None:
+                raise credentials_exception
+
+        except Exception:
+            raise credentials_exception from None
+
+        user = await User.find(db, id=int(user_id))
+
+        if user is None:
             raise credentials_exception
 
-    except Exception:
-        raise credentials_exception from None
+        structlog.contextvars.bind_contextvars(user_id=user.id, user_email=user.email)
+        return user
 
-    user = await User.find(db, id=int(user_id))
+    # Path 2: bot MCP auth — Telegram user ID + shared secret
+    if x_telegram_user_id and x_bot_api_key:
+        if x_bot_api_key != settings.BOT_API_KEY:
+            logger.warning("bot_auth_invalid_key")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid bot API key",
+            )
+        result = await db.exec(
+            select(User).where(User.telegram_chat_id == x_telegram_user_id)
+        )
+        user = result.first()
+        if not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="No FleetMule account linked to this Telegram user",
+            )
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User account is inactive",
+            )
+        structlog.contextvars.bind_contextvars(
+            user_id=user.id,
+            telegram_user_id=x_telegram_user_id,
+        )
+        return user
 
-    if user is None:
-        raise credentials_exception
-
-    structlog.contextvars.bind_contextvars(user_id=user.id, user_email=user.email)
-    return user
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Not authenticated",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 async def get_current_active_user(

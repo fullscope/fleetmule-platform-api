@@ -12,7 +12,9 @@ class SecuritySettings(BaseSettings):
 
     ENCRYPTION_KEY: str = Field("", validation_alias="APP_ENCRYPTION_KEY")
 
-    BOT_API_KEY: str = ""  # TODO: remove — temporary bot integration
+    BOT_API_KEY: str = ""
+
+    MCP_PATH: str = "/mcp-9f7b2c4e1a3d"
 
     # @field_validator("SECRET_KEY")
     # @classmethod

@@ -11,6 +11,7 @@ dependencies = [
     "boto3>=1.42.53",
     "cryptography>=46.0.5",
     "fastapi[standard]>=0.129.0",
+    "fastmcp>=2.0",
     "httpx>=0.28.1",
     "humanize>=4.15.0",
     "itsdangerous>=2.2.0",

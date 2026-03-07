@@ -18,6 +18,7 @@ from src.api.v1.endpoints import (
     public,
     research,
     tasks,
+    telegram_auth,
     users,
     vehicles,
     webhooks,
@@ -26,9 +27,12 @@ from src.api.v1.endpoints import (
 api_router = APIRouter()
 
 # Auth & Users
-api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
+api_router.include_router(auth.router, prefix="/auth", tags=["auth", "mcp_exclude"])
+api_router.include_router(
+    telegram_auth.router, prefix="/auth", tags=["auth", "mcp_exclude"]
+)
 api_router.include_router(users.router, prefix="/users", tags=["users"])
-api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
+api_router.include_router(admin.router, prefix="/admin", tags=["admin", "mcp_exclude"])
 
 # Core Entities
 api_router.include_router(clients.router, prefix="/clients", tags=["clients"])
@@ -124,6 +128,10 @@ api_router.include_router(
 )
 
 # Public & Webhooks
-api_router.include_router(public.router, prefix="/public", tags=["public"])
-api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
+api_router.include_router(
+    public.router, prefix="/public", tags=["public", "mcp_exclude"]
+)
+api_router.include_router(
+    webhooks.router, prefix="/webhooks", tags=["webhooks", "mcp_exclude"]
+)
 api_router.include_router(research.router, prefix="/research", tags=["research"])

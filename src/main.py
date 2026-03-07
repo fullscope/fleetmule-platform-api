@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from typing import Any
 
 import structlog
 from fastapi import FastAPI
@@ -24,51 +25,61 @@ setup_observability()
 logger = structlog.get_logger()
 logger.info("settings_loaded", env=settings.ENV)
 
+# Populated at module load time after `app` is created (see bottom of file).
+# The lifespan function references this global — by the time it is *called*
+# (at server startup), the variable is already set to the FastMCP ASGI app.
+_mcp_http_app: Any = None
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("application_startup")
-    await init_db()
+    # Compose FastMCP's lifespan with ours so that StreamableHTTPSessionManager
+    # is initialised before the API begins serving requests.
+    # _mcp_http_app is resolved from module globals at call time (not at
+    # definition time), which is why the sentinel pattern works here.
+    async with _mcp_http_app.lifespan(app):
+        logger.info("application_startup")
+        await init_db()
 
-    # Seed RBAC permissions and roles (idempotent)
-    async with AsyncSessionPool() as db:
-        await seed_rbac(db)
+        # Seed RBAC permissions and roles (idempotent)
+        async with AsyncSessionPool() as db:
+            await seed_rbac(db)
 
-        # Ensure initial admin user exists (idempotent, all environments)
-        if settings.INITIAL_ADMIN_EMAIL:
-            from src.services.data_seeder import ensure_initial_admin
+            # Ensure initial admin user exists (idempotent, all environments)
+            if settings.INITIAL_ADMIN_EMAIL:
+                from src.services.data_seeder import ensure_initial_admin
 
-            await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
+                await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
 
-        if settings.ENV == "dev" or settings.DEBUG_SEED_DEV_DUMMY_DATA:
-            from sqlalchemy.exc import IntegrityError
+            if settings.ENV == "dev" or settings.DEBUG_SEED_DEV_DUMMY_DATA:
+                from sqlalchemy.exc import IntegrityError
 
-            from src.services.data_seeder import seed_dev_data
+                from src.services.data_seeder import seed_dev_data
 
+                try:
+                    await seed_dev_data(db)
+                except IntegrityError:
+                    await db.rollback()
+                    logger.info(
+                        "seed_dev_data_conflict",
+                        message="Dummy data seed conflicted with another worker",
+                    )
+
+        # Run compliance scan for all clients in background (non-blocking)
+        async def _run_compliance_scan() -> None:
             try:
-                await seed_dev_data(db)
-            except IntegrityError:
-                await db.rollback()
-                logger.info(
-                    "seed_dev_data_conflict",
-                    message="Dummy data seed conflicted with another worker",
-                )
+                from src.services.compliance_service import generate_all_client_alerts
 
-    # Run compliance scan for all clients in background (non-blocking)
-    async def _run_compliance_scan() -> None:
-        try:
-            from src.services.compliance_service import generate_all_client_alerts
+                async with AsyncSessionPool() as db:
+                    await generate_all_client_alerts(db)
+            except Exception:
+                logger.error("compliance_startup_scan_error", exc_info=True)
 
-            async with AsyncSessionPool() as db:
-                await generate_all_client_alerts(db)
-        except Exception:
-            logger.error("compliance_startup_scan_error", exc_info=True)
+        asyncio.create_task(_run_compliance_scan())
 
-    asyncio.create_task(_run_compliance_scan())
+        yield
 
-    yield
-
-    logger.info("application_shutdown")
+        logger.info("application_shutdown")
 
 
 app = FastAPI(lifespan=lifespan)
@@ -102,6 +113,19 @@ app.include_router(api_router, prefix="/api/v1")
 app.include_router(
     bot_router, prefix="/api/v1/bot", tags=["bot"]
 )  # TODO: remove — temporary bot integration
+
+from fastmcp import FastMCP  # noqa: E402
+
+# Build the MCP ASGI app and store in the module global that lifespan references.
+# Must be done AFTER all routes are registered (from_fastapi discovers routes at
+# call time) and BEFORE the server starts (lifespan reads this global on startup).
+_mcp_server = FastMCP.from_fastapi(app, name="FleetMule MCP")
+_mcp_server.disable(tags={"mcp_exclude"})
+# path="/" places the Streamable HTTP endpoint at the root of the mounted sub-app.
+# Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that
+# MCPServerStreamableHTTP clients can connect to just settings.MCP_SERVER_URL.
+_mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lifespan
+app.mount(settings.MCP_PATH, _mcp_http_app)
 
 
 @app.get("/")
