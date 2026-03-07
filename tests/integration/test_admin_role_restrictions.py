@@ -540,3 +540,167 @@ class TestAdminDeleteUserRoleRestrictions:
 
         assert response.status_code == 200
         assert response.json()["message"] == "User deactivated"
+
+
+class TestHardDeleteUserEndpoint:
+    """Test POST /api/v1/admin/users/{user_id}/hard-delete"""
+
+    @pytest.mark.asyncio
+    async def test_super_admin_can_hard_delete_manager(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """super_admin can permanently delete a manager user"""
+        target = User(
+            email="harddelete_manager@example.com",
+            first_name="Hard",
+            last_name="Delete",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.manager,
+            is_active=True,
+        )
+        await target.save(db)
+        target_id = target.id
+
+        response = await client.post(
+            f"/api/v1/admin/users/{target_id}/hard-delete",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["message"] == "User permanently deleted"
+
+        # Verify user no longer exists in the DB
+        deleted_user = await db.get(User, target_id)
+        assert deleted_user is None
+
+    @pytest.mark.asyncio
+    async def test_super_admin_can_hard_delete_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """super_admin can permanently delete an admin user"""
+        target = User(
+            email="harddelete_admin@example.com",
+            first_name="Hard",
+            last_name="DeleteAdmin",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.admin,
+            is_active=True,
+        )
+        await target.save(db)
+        target_id = target.id
+
+        response = await client.post(
+            f"/api/v1/admin/users/{target_id}/hard-delete",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["message"] == "User permanently deleted"
+
+    @pytest.mark.asyncio
+    async def test_admin_cannot_hard_delete_user(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """admin cannot use the hard-delete endpoint"""
+        target = User(
+            email="harddelete_noadmin@example.com",
+            first_name="No",
+            last_name="HardDelete",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.manager,
+            is_active=True,
+        )
+        await target.save(db)
+
+        response = await client.post(
+            f"/api/v1/admin/users/{target.id}/hard-delete",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 403
+        assert "super admins" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_unauthenticated_cannot_hard_delete(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+    ):
+        """Unauthenticated request is rejected"""
+        response = await client.post(
+            f"/api/v1/admin/users/{test_user.id}/hard-delete",
+        )
+
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_super_admin_cannot_hard_delete_themselves(
+        self,
+        client: AsyncClient,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """super_admin cannot delete their own account"""
+        response = await client.post(
+            f"/api/v1/admin/users/{super_admin_user.id}/hard-delete",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 403
+        assert "yourself" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_super_admin_cannot_hard_delete_another_super_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """super_admin cannot permanently delete another super_admin"""
+        other_super = User(
+            email="harddelete_super2@example.com",
+            first_name="Other",
+            last_name="Super",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.super_admin,
+            is_active=True,
+        )
+        await other_super.save(db)
+
+        response = await client.post(
+            f"/api/v1/admin/users/{other_super.id}/hard-delete",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 403
+        assert "super_admin" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_hard_delete_nonexistent_user_returns_404(
+        self,
+        client: AsyncClient,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Returns 404 when user does not exist"""
+        response = await client.post(
+            "/api/v1/admin/users/999999/hard-delete",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 404
+        assert "User not found" in response.json()["detail"]

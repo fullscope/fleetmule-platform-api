@@ -2,7 +2,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, status
-from sqlmodel import select
+from sqlmodel import delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.core.security import generate_password, get_password_hash
@@ -200,6 +200,34 @@ async def delete_user(
     db.add(user)
     await db.commit()
     return {"message": "User deactivated"}
+
+
+@router.post("/users/{user_id}/hard-delete")
+async def hard_delete_user(
+    *, db: AsyncSessionDep, current_user: AdminUser, user_id: int
+) -> Any:
+    # Only super_admin can permanently delete
+    if current_user.role != UserRole.super_admin:
+        raise HTTPException(
+            status_code=403, detail="Only super admins can permanently delete users"
+        )
+
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user_id == current_user.id:
+        raise HTTPException(status_code=403, detail="Cannot delete yourself")
+    if user.role == UserRole.super_admin:
+        raise HTTPException(status_code=403, detail="Cannot delete super_admin users")
+
+    # Delete client memberships manually (FK has no ondelete clause)
+    await db.execute(
+        delete(UserClientMembership).where(UserClientMembership.user_id == user_id)
+    )
+    # Hard delete — cascades to notifications, RBAC assignments; SET NULL on tasks, etc.
+    await db.delete(user)
+    await db.commit()
+    return {"message": "User permanently deleted"}
 
 
 @router.post("/users/{user_id}/reset-password", status_code=status.HTTP_204_NO_CONTENT)
