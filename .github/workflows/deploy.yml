@@ -217,10 +217,13 @@ jobs:
           echo "Deployment complete!"
 
       - name: Restart agent-tgbot (MCP session flush)
+        # Production only — staging bot has no real users and restarting it
+        # adds unnecessary delay to staging deploys.
         # The agent-tgbot holds per-user MCP sessions in memory. When the API
         # restarts, those sessions are invalidated (server returns 404 on stale
         # Mcp-Session-Id). Force-restart the bot so it re-establishes sessions
         # on the next user message.
+        if: github.ref_name == 'production'
         run: |
           DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
           CLUSTER="fleetmule-platform-${DEPLOY_ENV}"
