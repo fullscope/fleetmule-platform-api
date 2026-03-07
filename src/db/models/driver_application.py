@@ -200,6 +200,15 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
     has_twic_card: bool | None = Field(default=None)
     is_current_license: bool | None = Field(default=None)
 
+    # Previously Held License
+    has_previously_held_license: bool | None = Field(default=None)
+    prev_license_state: str | None = Field(default=None, max_length=50)
+    prev_license_number: str | None = Field(default=None, max_length=50)
+    prev_license_class: str | None = Field(default=None, max_length=10)
+    prev_license_endorsements: str | None = Field(default=None)
+    prev_license_date_from: date | None = Field(default=None)
+    prev_license_date_to: date | None = Field(default=None)
+
     # Medical Certification
     dot_medical_expiration: date | None = Field(default=None)
     medical_examiner_name: str | None = Field(default=None, max_length=255)
