@@ -215,3 +215,24 @@ jobs:
           aws ecs wait services-stable --cluster $CLUSTER --services $SERVICE
 
           echo "Deployment complete!"
+
+      - name: Restart agent-tgbot (MCP session flush)
+        # The agent-tgbot holds per-user MCP sessions in memory. When the API
+        # restarts, those sessions are invalidated (server returns 404 on stale
+        # Mcp-Session-Id). Force-restart the bot so it re-establishes sessions
+        # on the next user message.
+        run: |
+          DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
+          CLUSTER="fleetmule-platform-${DEPLOY_ENV}"
+          BOT_SERVICE="fleetmule-agent-tgbot"
+
+          echo "Restarting ${BOT_SERVICE} to flush stale MCP sessions..."
+          aws ecs update-service \
+            --cluster $CLUSTER \
+            --service $BOT_SERVICE \
+            --force-new-deployment \
+            --output text \
+            --query 'service.serviceName'
+
+          aws ecs wait services-stable --cluster $CLUSTER --services $BOT_SERVICE
+          echo "Agent-tgbot restarted successfully."
