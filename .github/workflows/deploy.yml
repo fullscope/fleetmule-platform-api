@@ -217,6 +217,7 @@ jobs:
           echo "Deployment complete!"
 
       - name: Restart agent-tgbot (MCP session flush)
+        if: github.ref_name == 'production'
         # The agent-tgbot holds per-user MCP sessions in memory. When the API
         # restarts, those sessions are invalidated (server returns 404 on stale
         # Mcp-Session-Id). Force-restart the bot so it re-establishes sessions
