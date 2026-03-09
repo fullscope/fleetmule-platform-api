@@ -1,8 +1,10 @@
+import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import selectinload
-from sqlmodel import select
+from sqlmodel import SQLModel, select
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -10,8 +12,10 @@ from src.api.deps import (
     CurrentUser,
     require_permission,
 )
+from src.db.models import Driver
 from src.db.models.esign import (
     EsignAgreement,
+    EsignAgreementEntityType,
     EsignAgreementStatus,
     EsignArtifactType,
     EsignSigner,
@@ -23,13 +27,210 @@ from src.schemas.common import DownloadUrlResponse
 from src.schemas.esign import (
     EsignAgreementCreate,
     EsignAgreementRead,
+    EsignAgreementUpdate,
+    EsignPreviewPdfRequest,
     EsignSignerRead,
     EsignTemplateCreate,
     EsignTemplateRead,
     EsignTemplateUpdate,
 )
+from src.services.pdf_service.utils import format_field_label
+
+logger = structlog.get_logger()
+
+global_router = APIRouter()
+
+
+class EsignTemplatePreviewRequest(SQLModel):
+    """Optional override values for template preview."""
+
+    custom_values: dict[str, str] | None = None
+
+
+class EsignTemplatePreviewResponse(SQLModel):
+    """Compiled HTML preview with field metadata."""
+
+    html: str
+    fields: list[dict]
+
+
+def _build_sample_values(fields_definition: dict | None) -> dict[str, str]:
+    """Build sample placeholder values from fields_definition."""
+    if not fields_definition:
+        return {}
+
+    samples = {}
+    sections = fields_definition.get("sections", [])
+    for section in sections:
+        for field in section.get("fields", []):
+            field_id = field.get("id", "")
+            field_type = field.get("type", "text")
+            label = field.get("label", field_id)
+            if field_type == "date":
+                samples[field_id] = "03/07/2026"
+            elif field_type == "signature":
+                samples[field_id] = f"<br/><hr/><i>{label}</i>"
+            elif field_type == "checkbox":
+                samples[field_id] = "Yes"
+            else:
+                samples[field_id] = label
+    return samples
+
+
+def _compile_esign_html(content_html: str, values: dict[str, str]) -> str:
+    """Replace {{field_id}} placeholders with values."""
+
+    def replacer(match: re.Match) -> str:
+        key = match.group(1)
+        return values.get(key, match.group(0))
+
+    return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
+
 
 router = APIRouter()
+
+
+@global_router.post(
+    "/global-templates",
+    response_model=EsignTemplateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+)
+async def create_global_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_in: EsignTemplateCreate,
+) -> Any:
+    """Create a new global eSign template."""
+    if not template_in.s3_key and not template_in.content_html:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either s3_key (PDF upload) or content_html (form-based template) is required",
+        )
+    template = EsignTemplate(
+        client_id=None,
+        is_global=True,
+        **template_in.model_dump(exclude={"is_global"}),
+    )
+    await template.save(db)
+    return template
+
+
+@global_router.patch(
+    "/global-templates/{template_id}",
+    response_model=EsignTemplateRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+)
+async def update_global_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+    template_in: EsignTemplateUpdate,
+) -> Any:
+    """Update a global eSign template."""
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or not template.is_global:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
+        )
+    for key, value in template_in.model_dump(exclude_unset=True).items():
+        setattr(template, key, value)
+    await template.save(db)
+    return template
+
+
+@global_router.delete(
+    "/global-templates/{template_id}",
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+)
+async def delete_global_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+) -> Any:
+    """Soft-delete (archive) a global eSign template."""
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or not template.is_global:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
+        )
+    template.status = EsignStatus.archived
+    await template.save(db)
+    return {"detail": "Template archived"}
+
+
+@global_router.get("/global-templates", response_model=list[EsignTemplateRead])
+async def list_global_templates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    importable: bool | None = Query(default=None),
+) -> Any:
+    """List all global eSign templates. When importable=True, only importable templates are returned."""
+    filters = [
+        EsignTemplate.is_global == True,  # noqa: E712
+        EsignTemplate.status == EsignStatus.active,
+    ]
+    if importable is True:
+        filters.append(EsignTemplate.is_importable == True)  # noqa: E712
+    result = await db.execute(
+        select(EsignTemplate).where(*filters).order_by(EsignTemplate.name)
+    )
+    return result.scalars().all()
+
+
+@global_router.post(
+    "/preview-pdf",
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+)
+async def preview_pdf(
+    request: EsignPreviewPdfRequest,
+    current_user: CurrentUser,
+) -> Response:
+    """Generate a preview PDF for the template editor.
+
+    Compiles the provided HTML with sample field values built from
+    ``fields_definition``, replaces any remaining ``{{...}}`` placeholders
+    with readable labels, and delegates to ``pdf_service.generate_preview_pdf``
+    which builds mock signers internally.
+    """
+    import asyncio
+    import re as _re
+
+    from src.services.pdf_service import pdf_service
+
+    # Build sample values and compile HTML
+    sample_values = _build_sample_values(request.fields_definition)
+    compiled_html = _compile_esign_html(request.content_html, sample_values)
+
+    # Replace any remaining unfilled placeholders with readable labels
+    def _label_replacer(m: _re.Match) -> str:
+        key = m.group(1) if m.lastindex else m.group(0).strip("{}")
+        return format_field_label(key)
+
+    compiled_html = _re.sub(r"\{\{([^}]+)\}\}", _label_replacer, compiled_html)
+
+    # Extract signer roles from fields_definition
+    signer_roles: list[dict] = []
+    if request.fields_definition:
+        fd = (
+            request.fields_definition
+            if isinstance(request.fields_definition, dict)
+            else (
+                request.fields_definition.model_dump()
+                if hasattr(request.fields_definition, "model_dump")
+                else {}
+            )
+        )
+        signer_roles = fd.get("signer_roles", [])
+
+    pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        None,
+        pdf_service.generate_preview_pdf,
+        compiled_html,
+        request.template_name or "Preview",
+        signer_roles,
+    )
+    return Response(content=pdf_bytes, media_type="application/pdf")
 
 
 @router.get("/templates", response_model=list[EsignTemplateRead])
@@ -60,6 +261,11 @@ async def create_template(
     client: ClientDep,
 ) -> Any:
     """Create a new eSign template."""
+    if not template_in.s3_key and not template_in.content_html:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either s3_key (PDF upload) or content_html (form-based template) is required",
+        )
     template = EsignTemplate(client_id=client.id, **template_in.model_dump())
     await template.save(db)
     return template
@@ -125,7 +331,53 @@ async def download_template(
             detail="Could not generate download URL for template",
         )
 
-    return dict(url=url)
+    return {"url": url}
+
+
+@router.post(
+    "/templates/{template_id}/preview",
+    response_model=EsignTemplatePreviewResponse,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def preview_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+    client: ClientDep,
+    preview_in: EsignTemplatePreviewRequest | None = None,
+) -> Any:
+    """Preview a template's compiled HTML with sample data.
+
+    Replaces ``{{field_id}}`` placeholders with generated sample values based
+    on each field's type.  An optional ``custom_values`` dict in the request
+    body can override individual sample values.
+    """
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or template.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+        )
+
+    if not template.content_html:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Template has no HTML content for preview",
+        )
+
+    # Collect all field defs for the response
+    fields_definition = template.fields_definition or {}
+    all_fields: list[dict] = []
+    for section in fields_definition.get("sections", []):
+        all_fields.extend(section.get("fields", []))
+
+    # Build sample values, then apply any caller-supplied overrides
+    sample_values = _build_sample_values(fields_definition)
+    if preview_in and preview_in.custom_values:
+        sample_values.update(preview_in.custom_values)
+
+    compiled_html = _compile_esign_html(template.content_html, sample_values)
+
+    return EsignTemplatePreviewResponse(html=compiled_html, fields=all_fields)
 
 
 @router.delete(
@@ -148,6 +400,47 @@ async def delete_template(
     template.status = EsignStatus.archived
     await template.save(db)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/templates/import/{global_template_id}",
+    response_model=EsignTemplateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def import_global_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    global_template_id: int,
+    client: ClientDep,
+) -> Any:
+    """Import a global template into this client's scope."""
+    template = await EsignTemplate.find(db, global_template_id)
+    if not template or not template.is_global:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Global template not found",
+        )
+    if not template.is_importable:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Global template not found",
+        )
+
+    new_template = EsignTemplate(
+        client_id=client.id,
+        name=template.name,
+        description=template.description,
+        category=template.category,
+        s3_key=template.s3_key,
+        content_html=template.content_html,
+        fields_definition=template.fields_definition,
+        status=EsignStatus.active,
+        is_global=False,
+        is_importable=False,
+    )
+    await new_template.save(db)
+    return new_template
 
 
 @router.get("/agreements", response_model=list[EsignAgreementRead])
@@ -193,27 +486,109 @@ async def create_agreement(
     client: ClientDep,
 ) -> Any:
     """Create and send an agreement for signing."""
-    # 1. Create Agreement
-    agreement_data = agreement_in.model_dump(exclude={"signers"})
-    agreement = EsignAgreement(client_id=client.id, **agreement_data)
-    await agreement.save(db)
-
-    # 2. Add Signers
     from src.services.email_service import get_email_service
     from src.settings.settings import get_settings
 
+    # 1. Resolve entity data (driver) for name enrichment and auto-fill
+    driver: Driver | None = None
+    if (
+        agreement_in.entity_type == EsignAgreementEntityType.driver
+        and agreement_in.entity_id > 0
+    ):
+        result = await db.execute(
+            select(Driver).where(
+                Driver.id == agreement_in.entity_id,
+                Driver.client_id == client.id,
+            )
+        )
+        driver = result.scalar_one_or_none()
+        if driver is None:
+            logger.warning(
+                "esign_create_agreement_driver_not_found",
+                entity_id=agreement_in.entity_id,
+                client_id=client.id,
+            )
+
+    # 2. Build auto-fill context from entity data when available
+    auto_fill_context: dict = {}
+    if driver is not None or client is not None:
+        from src.services.template_service import template_service
+
+        auto_fill_context = template_service.build_context(
+            client=client,
+            driver=driver,
+        )
+
+    # 3. Resolve auto-fill field values from the template's fields_definition
+    pre_filled_values: dict = {}
+    template_for_autofill = await EsignTemplate.find(db, agreement_in.template_id)
+    if template_for_autofill and auto_fill_context:
+        fields_def = template_for_autofill.fields_definition or {}
+        for section in fields_def.get("sections", []):
+            for field in section.get("fields", []):
+                af_key = field.get("auto_fill")
+                if not af_key:
+                    continue
+                category, _, field_name = af_key.partition(".")
+                if not field_name:
+                    continue
+                category_ctx = auto_fill_context.get(category)
+                if not isinstance(category_ctx, dict):
+                    continue
+                value = category_ctx.get(field_name)
+                if value:
+                    pre_filled_values[field["id"]] = value
+
+    if pre_filled_values:
+        logger.info(
+            "esign_create_agreement_auto_fill",
+            template_id=agreement_in.template_id,
+            filled_count=len(pre_filled_values),
+        )
+
+    # 4. Create Agreement with pre-filled values
+    agreement_data = agreement_in.model_dump(exclude={"signers"})
+    # Default name to template name when not explicitly provided
+    if not agreement_data.get("name") and template_for_autofill:
+        agreement_data["name"] = template_for_autofill.name
+    agreement = EsignAgreement(
+        client_id=client.id,
+        field_values=pre_filled_values if pre_filled_values else {},
+        **agreement_data,
+    )
+    await agreement.save(db)
+
+    # 5. Add Signers — resolve name from driver when email matches
     settings = get_settings()
     email_service = get_email_service()
 
     first_signer = None
 
     for signer_data in sorted(agreement_in.signers, key=lambda x: x.get("order", 1)):
-        signer = EsignSigner(agreement_id=agreement.id, **signer_data)
+        resolved_signer_data = dict(signer_data)
+
+        # Resolve signer name from driver entity when email matches
+        if driver is not None:
+            signer_email = resolved_signer_data.get("email", "")
+            if signer_email and signer_email == driver.email:
+                driver_full_name = (
+                    f"{driver.first_name or ''} {driver.last_name or ''}".strip()
+                )
+                if driver_full_name:
+                    resolved_signer_data["name"] = driver_full_name
+                    logger.info(
+                        "esign_create_agreement_signer_name_resolved",
+                        email=signer_email,
+                        resolved_name=driver_full_name,
+                    )
+
+        # Fallback: if name is not provided or is just the email prefix, keep as-is
+        signer = EsignSigner(agreement_id=agreement.id, **resolved_signer_data)
         await signer.save(db)
         if first_signer is None:
             first_signer = signer
 
-    # 3. Trigger email to first signer (TODO: Async task)
+    # 6. Trigger email to first signer (TODO: Async task)
     if first_signer:
         template = await EsignTemplate.find(db, agreement.template_id)
         agreement_title = template.name if template else "Document"
@@ -371,4 +746,74 @@ async def download_agreement(
             detail="Could not generate download URL for document",
         )
 
-    return dict(url=url)
+    return {"url": url}
+
+
+@router.delete(
+    "/agreements/{agreement_id}",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def delete_agreement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    agreement_id: int,
+    client: ClientDep,
+) -> Any:
+    """Delete an agreement (only allowed when status is voided or pending)."""
+    agreement = await EsignAgreement.find(db, agreement_id)
+    if agreement is None or agreement.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+        )
+
+    if agreement.status not in (
+        EsignAgreementStatus.voided,
+        EsignAgreementStatus.pending,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot delete an agreement with status '{agreement.status.value}'. Only voided or pending agreements can be deleted.",
+        )
+
+    await agreement.delete(db)
+    return {"detail": "Agreement deleted"}
+
+
+@router.patch(
+    "/agreements/{agreement_id}",
+    response_model=EsignAgreementRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def update_agreement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    agreement_id: int,
+    agreement_in: EsignAgreementUpdate,
+    client: ClientDep,
+) -> Any:
+    """Update an agreement's mutable fields (e.g. name)."""
+    stmt = (
+        select(EsignAgreement)
+        .where(EsignAgreement.id == agreement_id)
+        .options(
+            selectinload(EsignAgreement.signers),
+            selectinload(EsignAgreement.template),
+        )
+    )
+    result = await db.execute(stmt)
+    agreement = result.scalar_one_or_none()
+    if agreement is None or agreement.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+        )
+
+    for key, value in agreement_in.model_dump(exclude_unset=True).items():
+        setattr(agreement, key, value)
+    await agreement.save(db)
+
+    data = agreement.model_dump()
+    data["template_name"] = agreement.template.name if agreement.template else None
+    data["signers"] = [
+        EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
+    ]
+    return data

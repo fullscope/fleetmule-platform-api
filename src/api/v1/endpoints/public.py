@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
@@ -13,6 +14,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
 )
 from pydantic import BaseModel
@@ -48,7 +50,7 @@ from src.schemas.driver_application import (
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
-from src.schemas.esign import EsignSignatureCreate
+from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -1146,6 +1148,147 @@ async def sign_application(
     return {"status": "success"}
 
 
+def _get_signer_role(signer: "EsignSigner", fields_definition: dict | None) -> str:
+    """Determine the signer's role from the template's signer_roles definition."""
+    if not fields_definition:
+        return "signer"
+    signer_roles = fields_definition.get("signer_roles", [])
+    for role_def in signer_roles:
+        if role_def.get("order") == signer.order:
+            return role_def.get("role", "signer")
+    return "signer"
+
+
+def _filter_sections_for_signer(
+    fields_definition: dict | None, signer_role: str, existing_values: dict
+) -> list[dict]:
+    """Filter template sections to only include fields for this signer's role."""
+    if not fields_definition:
+        return []
+    sections = fields_definition.get("sections", [])
+    filtered = []
+    for section in sections:
+        section_fields = []
+        for field in section.get("fields", []):
+            field_role = field.get("signer_role")
+            # Include if: field is assigned to this signer's role,
+            # OR field has no role and hasn't been filled yet
+            if field_role == signer_role or (
+                not field_role and field.get("id") not in existing_values
+            ):
+                section_fields.append(field)
+        if section_fields:
+            filtered.append(
+                {
+                    **section,
+                    "fields": section_fields,
+                }
+            )
+    return filtered
+
+
+def _compile_esign_html_public(
+    content_html: str,
+    values: dict,
+    fields_definition: dict | None = None,
+) -> str:
+    """Replace {{field_id}} placeholders with values (leave unfilled ones as-is)."""
+    from src.services.pdf_service.utils import format_field_label
+
+    # Build field_id -> label lookup from fields_definition
+    label_lookup: dict[str, str] = {}
+    if fields_definition:
+        for section in fields_definition.get("sections", []):
+            for field in section.get("fields", []):
+                fid = field.get("id", "")
+                if fid:
+                    label_lookup[fid] = field.get("label", "")
+
+    def replacer(match: re.Match) -> str:
+        key = match.group(1)
+        value = values.get(key)
+        if value is None:
+            label = label_lookup.get(key)
+            if label:
+                return label
+            return format_field_label(key)
+        return str(value)
+
+    return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
+
+
+async def _generate_signed_document_pdf(
+    template: "EsignTemplate",
+    agreement: "EsignAgreement",
+    signers: list["EsignSigner"],
+) -> bytes:
+    """Generate the actual signed document PDF from template HTML + field values + signatures."""
+    import asyncio
+
+    from src.services.pdf_service import pdf_service
+
+    # Replace field placeholders with actual values
+    field_values = agreement.field_values or {}
+    compiled_html = _compile_esign_html_public(
+        template.content_html or "", field_values, template.fields_definition
+    )
+
+    pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        None,
+        pdf_service.generate_signed_document_pdf,
+        compiled_html,
+        template.name,
+        signers,
+    )
+    return pdf_bytes
+
+
+async def _generate_pdf_type_signed_document(
+    template: "EsignTemplate",
+    signers: list["EsignSigner"],
+) -> bytes:
+    """Generate signed document for PDF-type templates by merging original PDF + signatures page."""
+    import asyncio
+    from io import BytesIO
+
+    from pypdf import PdfReader, PdfWriter
+
+    from src.services.pdf_service import pdf_service
+    from src.services.s3_service import get_s3_service
+
+    s3_service = get_s3_service()
+
+    # Download original PDF from S3 (sync call, safe in executor context via run_in_executor)
+    original_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        None,
+        s3_service.download_file,
+        template.s3_key,
+    )
+
+    # Generate signatures page
+    sig_page_bytes = await asyncio.get_event_loop().run_in_executor(
+        None,
+        pdf_service.generate_signatures_page_pdf,
+        template.name,
+        signers,
+    )
+
+    # Merge: original PDF pages + signatures page
+    writer = PdfWriter()
+
+    original_reader = PdfReader(BytesIO(original_pdf_bytes))
+    for page in original_reader.pages:
+        writer.add_page(page)
+
+    sig_reader = PdfReader(BytesIO(sig_page_bytes))
+    for page in sig_reader.pages:
+        writer.add_page(page)
+
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
 @router.get("/sign/{agreement_uuid}/{signer_token}")
 async def get_esign_document(
     db: AsyncSessionDep,
@@ -1202,20 +1345,161 @@ async def get_esign_document(
 
     s3_service = get_s3_service()
     download_url = None
+    preview_url = None
     if template.s3_key and s3_service.object_exists(template.s3_key):
         download_url = s3_service.get_presigned_download_url(
             object_name=template.s3_key,
             expiration=3600,
             filename=f"{template.name}.pdf",
         )
+        # Inline preview URL (no Content-Disposition: attachment)
+        preview_url = s3_service.get_presigned_download_url(
+            object_name=template.s3_key,
+            expiration=3600,
+        )
+
+    # Compute new form-based fields
+    existing_values = agreement.field_values or {}
+    signer_role = _get_signer_role(signer, template.fields_definition)
+    sections_for_signer = _filter_sections_for_signer(
+        template.fields_definition, signer_role, existing_values
+    )
+
+    compiled_html_preview: str | None = None
+    if template.content_html:
+        compiled_html_preview = _compile_esign_html_public(
+            template.content_html, existing_values, template.fields_definition
+        )
 
     return {
         "agreement_title": template.name,
         "download_url": download_url,
+        "preview_url": preview_url,
         "fields_definition": template.fields_definition,
         "signer_name": signer.name,
         "status": signer.status,
+        # New form-based fields
+        "is_form_based": bool(template.content_html),
+        "sections": sections_for_signer,
+        "existing_values": existing_values,
+        "content_html": compiled_html_preview,
+        "signer_role": signer_role,
     }
+
+
+@router.post("/sign/{agreement_uuid}/{signer_token}/preview-pdf")
+async def preview_esign_pdf(
+    db: AsyncSessionDep,
+    agreement_uuid: str,
+    signer_token: str,
+    request: PublicPreviewPdfRequest,
+) -> Response:
+    """Generate a PDF preview for a signer.
+
+    Merges the agreement's stored ``field_values`` with any values supplied in
+    the request body, compiles the template HTML, and delegates to
+    ``pdf_service.generate_preview_pdf`` which builds mock signers internally.
+    The signer's token is validated to ensure the request is authorised.
+    """
+    import asyncio
+
+    from src.services.pdf_service import pdf_service
+
+    # 1. Validate agreement UUID
+    try:
+        agreement_uuid_parsed = UUID(agreement_uuid)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Agreement not found") from None
+
+    result = await db.execute(
+        select(EsignAgreement).where(EsignAgreement.uuid == agreement_uuid_parsed)
+    )
+    agreement = result.scalar_one_or_none()
+    if not agreement:
+        raise HTTPException(status_code=404, detail="Agreement not found")
+
+    if agreement.status == EsignAgreementStatus.voided:
+        raise HTTPException(status_code=400, detail="Agreement is voided")
+
+    # 2. Validate signer token
+    try:
+        signer_token_parsed = UUID(signer_token)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Signer not found") from None
+
+    result = await db.execute(
+        select(EsignSigner).where(
+            EsignSigner.agreement_id == agreement.id,
+            EsignSigner.token == signer_token_parsed,
+        )
+    )
+    signer = result.scalar_one_or_none()
+    if not signer:
+        raise HTTPException(status_code=404, detail="Signer not found")
+
+    # 3. Fetch template
+    template = await EsignTemplate.find(db, agreement.template_id)
+    if not template or not template.content_html:
+        raise HTTPException(status_code=404, detail="Template not found")
+
+    # 4. Merge stored field values with any values from request
+    merged: dict[str, str] = {
+        **(agreement.field_values or {}),
+        **(request.field_values or {}),
+    }
+
+    # 5. Compile HTML and replace remaining placeholders
+    compiled_html = _compile_esign_html_public(
+        template.content_html, merged, template.fields_definition
+    )
+
+    # 6. Build signer_roles with real names/emails from DB signers so the
+    #    preview shows actual signer identities instead of generic labels.
+    all_signers_result = await db.execute(
+        select(EsignSigner)
+        .where(EsignSigner.agreement_id == agreement.id)
+        .order_by(EsignSigner.order)
+    )
+    all_signers = all_signers_result.scalars().all()
+
+    signer_roles: list[dict] = []
+    role_defs = (template.fields_definition or {}).get("signer_roles", [])
+    for role_def in role_defs:
+        matching_signer = next(
+            (s for s in all_signers if s.order == role_def.get("order")),
+            None,
+        )
+        signer_roles.append(
+            {
+                **role_def,
+                "name": matching_signer.name
+                if matching_signer
+                else f"{role_def.get('label', 'Signer')} Name",
+                "email": matching_signer.email
+                if matching_signer
+                else f"{role_def.get('role', 'signer')}@example.com",
+            }
+        )
+
+    # Fall back to the current signer when no roles are defined
+    if not signer_roles:
+        signer_roles.append(
+            {
+                "role": "signer",
+                "label": "Signer",
+                "name": signer.name,
+                "email": signer.email,
+            }
+        )
+
+    pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        None,
+        pdf_service.generate_preview_pdf,
+        compiled_html,
+        template.name,
+        signer_roles,
+    )
+    return Response(content=pdf_bytes, media_type="application/pdf")
 
 
 @router.post("/sign/{agreement_uuid}/{signer_token}")
@@ -1227,8 +1511,6 @@ async def sign_esign_document(
     signature_in: EsignSignatureCreate,
 ) -> Any:
     """Submit signature."""
-    # This endpoint will be implemented fully later. Wait for further instructions.
-
     # Imports inside function just to avoid circular dependencies for now
     from src.db.models.client import Client
     from src.services.email_service import get_email_service
@@ -1280,6 +1562,36 @@ async def sign_esign_document(
     if pending_lower_signers:
         raise HTTPException(status_code=400, detail="Not your turn to sign")
 
+    # 2b. Process field values (for form-based templates)
+    if signature_in.field_values:
+        form_template = await EsignTemplate.find(db, agreement.template_id)
+
+        # Validate required fields for this signer's role
+        if form_template and form_template.fields_definition:
+            signer_role = _get_signer_role(signer, form_template.fields_definition)
+            sections = form_template.fields_definition.get("sections", [])
+            for section in sections:
+                for field_def in section.get("fields", []):
+                    field_role = field_def.get("signer_role")
+                    if field_role and field_role != signer_role:
+                        continue  # Skip fields for other signers
+                    if field_def.get("required") and not signature_in.field_values.get(
+                        field_def["id"]
+                    ):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Required field '{field_def.get('label', field_def['id'])}' is missing",
+                        )
+
+        # Merge field values into agreement
+        current_values = agreement.field_values or {}
+        current_values.update(signature_in.field_values)
+        agreement.field_values = current_values
+        await agreement.save(db)
+
+        # Record which fields this signer filled
+        signer.filled_fields = signature_in.field_values
+
     # 3. Process Signature
     signer.status = EsignSignerStatus.signed
     signer.signed_at = datetime.now(UTC)
@@ -1309,7 +1621,7 @@ async def sign_esign_document(
     remaining_signers = result.scalars().all()
 
     if not remaining_signers:
-        # Everyone signed -> Generate PDF & Complete
+        # Everyone signed -> Complete agreement
         agreement.status = EsignAgreementStatus.completed
         agreement.completed_at = datetime.now(UTC)
         await agreement.save(db)
@@ -1328,27 +1640,95 @@ async def sign_esign_document(
         client = await Client.find(db, agreement.client_id)
         client_name = client.name if client else "Fleetmule"
 
-        pdf_bytes = pdf_service.generate_esign_pdf(
+        # Generate the actual signed document PDF (for form-based templates)
+        if template and template.content_html:
+            document_pdf_bytes = await _generate_signed_document_pdf(
+                template=template,
+                agreement=agreement,
+                signers=all_signers,
+            )
+
+            doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            s3_service.upload_file(
+                file_content=document_pdf_bytes,
+                object_name=doc_s3_key,
+                content_type="application/pdf",
+            )
+
+            doc_artifact = EsignArtifact(
+                agreement_id=agreement.id,
+                type=EsignArtifactType.final_pdf,
+                s3_key=doc_s3_key,
+                filename=f"{agreement_title.replace(' ', '_')}_signed.pdf",
+                size_bytes=len(document_pdf_bytes),
+            )
+            await doc_artifact.save(db)
+        elif template and template.s3_key:
+            # PDF-type template: merge original PDF + signatures page
+            document_pdf_bytes = await _generate_pdf_type_signed_document(
+                template=template,
+                signers=all_signers,
+            )
+
+            doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            s3_service.upload_file(
+                file_content=document_pdf_bytes,
+                object_name=doc_s3_key,
+                content_type="application/pdf",
+            )
+
+            doc_artifact = EsignArtifact(
+                agreement_id=agreement.id,
+                type=EsignArtifactType.final_pdf,
+                s3_key=doc_s3_key,
+                filename=f"{agreement_title.replace(' ', '_')}_signed.pdf",
+                size_bytes=len(document_pdf_bytes),
+            )
+            await doc_artifact.save(db)
+        else:
+            # True legacy flow (no template content at all): generate certificate as final_pdf
+            pdf_bytes = pdf_service.generate_esign_pdf(
+                agreement_title=agreement_title,
+                client_name=client_name,
+                signers=all_signers,
+            )
+
+            s3_key = f"esign/agreements/{agreement.uuid}/signed.pdf"
+            s3_service.upload_file(
+                file_content=pdf_bytes,
+                object_name=s3_key,
+                content_type="application/pdf",
+            )
+
+            artifact = EsignArtifact(
+                agreement_id=agreement.id,
+                type=EsignArtifactType.final_pdf,
+                s3_key=s3_key,
+                filename=f"{agreement_title.replace(' ', '_')}_signed.pdf",
+                size_bytes=len(pdf_bytes),
+            )
+            await artifact.save(db)
+
+        # Always generate audit certificate (for both flows)
+        audit_pdf_bytes = pdf_service.generate_esign_pdf(
             agreement_title=agreement_title,
             client_name=client_name,
             signers=all_signers,
         )
-
-        s3_key = f"esign/agreements/{agreement.uuid}/signed.pdf"
+        audit_s3_key = f"esign/agreements/{agreement.uuid}/audit_certificate.pdf"
         s3_service.upload_file(
-            file_content=pdf_bytes,
-            object_name=s3_key,
+            file_content=audit_pdf_bytes,
+            object_name=audit_s3_key,
             content_type="application/pdf",
         )
-
-        artifact = EsignArtifact(
+        audit_artifact = EsignArtifact(
             agreement_id=agreement.id,
-            type=EsignArtifactType.final_pdf,
-            s3_key=s3_key,
-            filename=f"{agreement_title.replace(' ', '_')}_signed.pdf",
-            size_bytes=len(pdf_bytes),
+            type=EsignArtifactType.audit_log,
+            s3_key=audit_s3_key,
+            filename=f"{agreement_title.replace(' ', '_')}_audit.pdf",
+            size_bytes=len(audit_pdf_bytes),
         )
-        await artifact.save(db)
+        await audit_artifact.save(db)
 
     else:
         # More signers left -> Email the next one

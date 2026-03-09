@@ -133,6 +133,11 @@ class S3Service:
             print(f"Error uploading file: {e}")
             return False
 
+    def download_file(self, object_name: str) -> bytes:
+        """Download a file from S3 and return its contents as bytes."""
+        response = self.s3_client.get_object(Bucket=self.bucket_name, Key=object_name)
+        return response["Body"].read()
+
     async def download_object(self, object_name: str) -> bytes | None:
         """Download an object from S3 and return its body bytes."""
         try:

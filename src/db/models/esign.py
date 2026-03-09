@@ -56,20 +56,28 @@ class EsignArtifactType(CIEnum):
 
 
 class EsignTemplateBase(SQLModel):
-    client_id: int = Field(
+    is_global: bool = Field(default=False)
+    is_importable: bool = Field(default=True)
+    client_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
-            sa.ForeignKey("clients.id", ondelete="CASCADE"),
-            nullable=False,
+            sa.ForeignKey("clients.id", ondelete="SET NULL"),
+            nullable=True,
             index=True,
         ),
     )
     name: str = Field(nullable=False, max_length=255)
     description: str | None = Field(default=None)
     category: EsignCategory = Field(default=EsignCategory.onboarding)
-    s3_key: str = Field(nullable=False, max_length=1024)
+    s3_key: str | None = Field(default=None, max_length=1024)
     status: EsignStatus = Field(default=EsignStatus.active)
+
+    # HTML document template with {{field_id}} placeholders (form-based flow)
+    content_html: str | None = Field(
+        default=None,
+        sa_column=Column("content_html", sa.Text, nullable=True),
+    )
 
     # JSON definition of placeholders: { id, type, x, y, page, required }
     fields_definition: dict | None = Field(
@@ -103,11 +111,20 @@ class EsignAgreementBase(SQLModel):
             index=True,
         ),
     )
+    name: str | None = Field(default=None, max_length=255)
     entity_type: EsignAgreementEntityType = Field(nullable=False)
     entity_id: int = Field(nullable=False, index=True)
     status: EsignAgreementStatus = Field(default=EsignAgreementStatus.pending)
 
-    completed_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+
+    # Merged field values from all signers (form-based flow)
+    field_values: dict | None = Field(
+        default={},
+        sa_column=Column("field_values", sa.JSON, nullable=True),
+    )
 
 
 class EsignAgreement(
@@ -148,6 +165,12 @@ class EsignSignerBase(SQLModel):
     signed_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     ip_address: str | None = Field(default=None, max_length=50)
     signature_data: str | None = Field(default=None)
+
+    # Fields filled by this signer (audit trail per signer, form-based flow)
+    filled_fields: dict | None = Field(
+        default={},
+        sa_column=Column("filled_fields", sa.JSON, nullable=True),
+    )
 
 
 class EsignSigner(EsignSignerBase, TimestampMixin, CRUDMixin, SQLModel, table=True):

@@ -2,14 +2,19 @@
 Integration tests for public signing workflows
 """
 
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
 
 from src.db.models.client import Client
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.esign import EsignAgreement, EsignEvent, EsignSigner, EsignTemplate
+from src.db.models.esign import (
+    EsignAgreement,
+    EsignSigner,
+    EsignStatus,
+    EsignTemplate,
+)
 
 
 class TestPublicSigningDocument:
@@ -204,7 +209,7 @@ class TestPublicSigningDocument:
 
     @pytest.mark.asyncio
     async def test_sign_document_success(self, client: AsyncClient, db):
-        """Test signing a document successfully"""
+        """Test signing a PDF-type document successfully (mocks S3 and pdf_service)."""
         test_client = Client(
             name="Sign Success Co",
             usdot_number="2222222",
@@ -246,10 +251,22 @@ class TestPublicSigningDocument:
             "user_agent": "Mozilla/5.0",
         }
 
-        response = await client.post(
-            f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
-            json=signature_data,
-        )
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "src.services.pdf_service.pdf_service", new=_mock_pdf()
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=signature_data,
+            )
 
         assert response.status_code == 200
 
@@ -365,3 +382,554 @@ class TestPublicSigningDocument:
         )
 
         assert response.status_code in [400, 200]
+
+
+# ---------------------------------------------------------------------------
+# Helpers shared by TestFormBasedSigning
+# ---------------------------------------------------------------------------
+
+_FORM_TEMPLATE_HTML = (
+    "<h1>Agreement</h1>"
+    "<p>Driver: {{driver_name}}</p>"
+    "<p>Date: {{sign_date}}</p>"
+)
+
+_FORM_FIELDS_SINGLE_SIGNER = {
+    "sections": [
+        {
+            "id": "driver_info",
+            "title": "Driver Information",
+            "order": 1,
+            "fields": [
+                {
+                    "id": "driver_name",
+                    "label": "Full Name",
+                    "type": "text",
+                    "required": True,
+                    "signer_role": "driver",
+                    "order": 1,
+                },
+                {
+                    "id": "sign_date",
+                    "label": "Date",
+                    "type": "date",
+                    "required": True,
+                    "signer_role": "driver",
+                    "order": 2,
+                },
+            ],
+        },
+    ],
+    "signer_roles": [
+        {"role": "driver", "label": "Driver", "order": 1},
+    ],
+}
+
+_FORM_FIELDS_TWO_SIGNERS = {
+    "sections": [
+        {
+            "id": "driver_section",
+            "title": "Driver Information",
+            "order": 1,
+            "fields": [
+                {
+                    "id": "driver_name",
+                    "label": "Driver Name",
+                    "type": "text",
+                    "required": True,
+                    "signer_role": "driver",
+                    "order": 1,
+                },
+            ],
+        },
+        {
+            "id": "rep_section",
+            "title": "Company Representative",
+            "order": 2,
+            "fields": [
+                {
+                    "id": "rep_name",
+                    "label": "Representative Name",
+                    "type": "text",
+                    "required": True,
+                    "signer_role": "company_rep",
+                    "order": 1,
+                },
+            ],
+        },
+    ],
+    "signer_roles": [
+        {"role": "driver", "label": "Driver", "order": 1},
+        {"role": "company_rep", "label": "Company Rep", "order": 2},
+    ],
+}
+
+_SIGNATURE_B64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA"
+
+
+# Minimal valid single-page PDF used by tests that exercise pypdf merging.
+_MINIMAL_PDF = (
+    b"%PDF-1.4\n"
+    b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+    b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+    b"3 0 obj<</Type/Page/MediaBox[0 0 612 792]/Parent 2 0 R>>endobj\n"
+    b"xref\n0 4\n"
+    b"0000000000 65535 f\r\n"
+    b"0000000009 00000 n\r\n"
+    b"0000000058 00000 n\r\n"
+    b"0000000115 00000 n\r\n"
+    b"trailer<</Size 4/Root 1 0 R>>\n"
+    b"startxref\n190\n%%EOF\n"
+)
+
+
+def _mock_s3():
+    """Return a MagicMock that satisfies all S3 calls made by the signing endpoint."""
+    s3 = MagicMock()
+    s3.object_exists.return_value = False
+    s3.upload_file.return_value = None
+    s3.get_presigned_download_url.return_value = "https://s3.example.com/signed"
+    s3.download_file.return_value = _MINIMAL_PDF
+    return s3
+
+
+def _mock_pdf():
+    """Return a MagicMock for pdf_service with generate_esign_pdf returning dummy bytes."""
+    pdf = MagicMock()
+    pdf.generate_esign_pdf.return_value = _MINIMAL_PDF
+    pdf.generate_signed_document_pdf.return_value = _MINIMAL_PDF
+    pdf.generate_signatures_page_pdf.return_value = _MINIMAL_PDF
+    return pdf
+
+
+def _mock_pdf_service_with_signed_doc():
+    """Return a MagicMock for pdf_service that covers both esign and signed-document methods."""
+    pdf = MagicMock()
+    pdf.generate_esign_pdf.return_value = _MINIMAL_PDF
+    pdf.generate_signed_document_pdf.return_value = _MINIMAL_PDF
+    pdf.generate_signatures_page_pdf.return_value = _MINIMAL_PDF
+    return pdf
+
+
+class TestFormBasedSigning:
+    """Tests for the form-based eSign flow (content_html templates)."""
+
+    @pytest.mark.asyncio
+    async def test_get_form_based_document(self, client: AsyncClient, db):
+        """GET returns is_form_based=True, filtered sections and signer_role for form templates."""
+        test_client = Client(
+            name="Form Based Co",
+            usdot_number="5511111",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Test Form Agreement",
+            content_html=_FORM_TEMPLATE_HTML,
+            fields_definition=_FORM_FIELDS_SINGLE_SIGNER,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Jane Driver",
+            email="jane@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        with patch(
+            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_form_based"] is True
+        assert data["signer_role"] == "driver"
+        assert isinstance(data["sections"], list)
+        assert len(data["sections"]) > 0
+        # All returned fields should belong to the driver role
+        for section in data["sections"]:
+            for field in section["fields"]:
+                assert field.get("signer_role") == "driver"
+        assert data["existing_values"] == {}
+        assert data["content_html"] is not None
+
+    @pytest.mark.asyncio
+    async def test_get_legacy_document(self, client: AsyncClient, db):
+        """GET returns is_form_based=False and empty sections for legacy (s3_key only) templates."""
+        test_client = Client(
+            name="Legacy Sign Co",
+            usdot_number="5522222",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Legacy Document",
+            s3_key="docs/legacy.pdf",
+            fields_definition={},
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Legacy Signer",
+            email="legacy@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        with patch(
+            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_form_based"] is False
+        assert data["sections"] == []
+        assert data["content_html"] is None
+
+    @pytest.mark.asyncio
+    async def test_submit_field_values(self, client: AsyncClient, db):
+        """POST with field_values stores values on agreement and signer."""
+        test_client = Client(
+            name="Submit Fields Co",
+            usdot_number="5533333",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Field Submit Agreement",
+            content_html=_FORM_TEMPLATE_HTML,
+            fields_definition=_FORM_FIELDS_SINGLE_SIGNER,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Submit Signer",
+            email="submit@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        payload = {
+            "signer_name": "Submit Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "driver_name": "John Doe",
+                "sign_date": "03/07/2026",
+            },
+        }
+
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "success"
+
+        # Reload agreement and signer to verify persistence
+        await db.refresh(agreement)
+        await db.refresh(signer)
+        assert agreement.field_values is not None
+        assert agreement.field_values.get("driver_name") == "John Doe"
+        assert agreement.field_values.get("sign_date") == "03/07/2026"
+        assert signer.filled_fields is not None
+        assert signer.filled_fields.get("driver_name") == "John Doe"
+
+    @pytest.mark.asyncio
+    async def test_required_field_validation(self, client: AsyncClient, db):
+        """POST without a required field returns 400 with descriptive error."""
+        test_client = Client(
+            name="Required Field Co",
+            usdot_number="5544444",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Required Field Agreement",
+            content_html=_FORM_TEMPLATE_HTML,
+            fields_definition=_FORM_FIELDS_SINGLE_SIGNER,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Required Signer",
+            email="required@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        # Submit with field_values but omit the required "driver_name" field
+        payload = {
+            "signer_name": "Required Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "sign_date": "03/07/2026",
+                # driver_name intentionally omitted
+            },
+        }
+
+        with patch(
+            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        # Error message should reference the missing field label or id
+        assert "Full Name" in detail or "driver_name" in detail
+
+    @pytest.mark.asyncio
+    async def test_multi_signer_field_values(self, client: AsyncClient, db):
+        """Second signer's GET includes first signer's values in existing_values and only shows own sections."""
+        test_client = Client(
+            name="Multi Signer Co",
+            usdot_number="5555555",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Multi Signer Agreement",
+            content_html=(
+                "<h1>Agreement</h1>"
+                "<p>Driver: {{driver_name}}</p>"
+                "<p>Rep: {{rep_name}}</p>"
+            ),
+            fields_definition=_FORM_FIELDS_TWO_SIGNERS,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer1 = EsignSigner(
+            agreement_id=agreement.id,
+            name="First Driver",
+            email="driver@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer1.save(db)
+
+        signer2 = EsignSigner(
+            agreement_id=agreement.id,
+            name="Company Rep",
+            email="rep@example.com",
+            status="pending",
+            order=2,
+        )
+        await signer2.save(db)
+
+        # First signer submits their fields
+        first_payload = {
+            "signer_name": "First Driver",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {"driver_name": "First Driver Full Name"},
+        }
+
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            sign_response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer1.token}",
+                json=first_payload,
+            )
+
+        assert sign_response.status_code == 200
+
+        # Now GET as second signer
+        with patch(
+            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+        ):
+            get_response = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}"
+            )
+
+        assert get_response.status_code == 200
+        data = get_response.json()
+
+        # existing_values should carry the first signer's submission
+        assert data["existing_values"].get("driver_name") == "First Driver Full Name"
+
+        # sections should only contain fields for the company_rep role
+        assert data["signer_role"] == "company_rep"
+        all_field_roles = [
+            field.get("signer_role")
+            for section in data["sections"]
+            for field in section["fields"]
+        ]
+        assert all(role == "company_rep" for role in all_field_roles)
+
+    @pytest.mark.asyncio
+    async def test_form_based_backward_compat(self, client: AsyncClient, db):
+        """Legacy template (s3_key only) still works with signature-only POST."""
+        test_client = Client(
+            name="Backward Compat Co",
+            usdot_number="5566666",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Legacy Compat Doc",
+            s3_key="docs/compat.pdf",
+            fields_definition={},
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Compat Signer",
+            email="compat@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        # Submit without field_values — pure legacy path
+        payload = {
+            "signer_name": "Compat Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "src.services.pdf_service.pdf_service", new=_mock_pdf()
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "success"
+
+        # Verify the agreement completed normally
+        await db.refresh(agreement)
+        assert agreement.status.value == "completed"

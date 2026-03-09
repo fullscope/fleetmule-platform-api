@@ -23,6 +23,7 @@ PERMISSION_CATEGORIES = {
     "TASKS": "tasks",
     "RESEARCH": "research",
     "TEMPLATES": "templates",
+    "ESIGN": "esign",
 }
 
 
@@ -97,6 +98,10 @@ class PERMISSIONS:
     TEMPLATES_CREATE = "templates.create"
     TEMPLATES_EDIT = "templates.edit"
     TEMPLATES_DELETE = "templates.delete"
+
+    # eSign permissions
+    ESIGN_MANAGE = "esign.manage"
+    ESIGN_GLOBAL_MANAGE = "esign.global_manage"
 
     @classmethod
     def all_keys(cls) -> list[str]:

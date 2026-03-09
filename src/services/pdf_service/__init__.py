@@ -4,10 +4,13 @@ from .application_pdf import ApplicationPDFMixin
 from .base import PDFBase
 from .consent_pdf import ConsentPDFMixin
 from .esign_pdf import EsignPDFMixin
+from .signed_document_pdf import SignedDocumentPDFMixin
 
 
-class PDFService(ApplicationPDFMixin, EsignPDFMixin, ConsentPDFMixin, PDFBase):
-    """Composed PDF service with application, esign, and consent capabilities."""
+class PDFService(
+    ApplicationPDFMixin, EsignPDFMixin, ConsentPDFMixin, SignedDocumentPDFMixin, PDFBase
+):
+    """Composed PDF service with application, esign, consent, and signed document capabilities."""
 
     pass
 

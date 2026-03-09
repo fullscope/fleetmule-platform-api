@@ -92,10 +92,10 @@ class EsignPDFMixin(PDFBase):
 
                     Story.append(Spacer(1, 0.1 * inch))
                     Story.append(img)
-                except Exception as e:
+                except Exception:
                     Story.append(
                         Paragraph(
-                            f"(Signature Image Failed to Load: {str(e)})",
+                            "<i>(no signature image)</i>",
                             styles["muted"],
                         )
                     )
