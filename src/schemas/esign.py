@@ -13,13 +13,68 @@ from src.db.models.esign import (
     EsignStatus,
 )
 
+# ---------------------------------------------------------------------------
+# Structured field-definition models (for the enriched fields_definition JSON)
+# ---------------------------------------------------------------------------
+
+
+class EsignFieldDef(SQLModel):
+    """Definition of a single form field within a template section."""
+
+    id: str
+    label: str
+    type: str = "text"  # text, date, select, checkbox, textarea, signature
+    required: bool = False
+    placeholder: str | None = None
+    signer_role: str | None = None  # which signer role fills this field
+    order: int = 0
+    options: list[str] | None = None  # for select fields
+    default_value: str | None = None
+    auto_fill: str | None = None  # e.g. "driver.fullName", "company.name", "date.today"
+
+
+class EsignSectionDef(SQLModel):
+    """Definition of a form section within a template."""
+
+    id: str
+    title: str
+    order: int = 0
+    description: str | None = None
+    fields: list[EsignFieldDef] = []
+
+
+class EsignSignerRoleDef(SQLModel):
+    """Definition of a signer role for a template."""
+
+    role: str
+    label: str
+    order: int = 1
+
+
+class EsignFieldsDefinition(SQLModel):
+    """Full fields definition structure for an eSign template."""
+
+    sections: list[EsignSectionDef] = []
+    signer_roles: list[EsignSignerRoleDef] = []
+    # Keep backward compatibility
+    signers: list[dict] | None = None
+    fields: list[dict] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Template schemas
+# ---------------------------------------------------------------------------
+
 
 class EsignTemplateCreate(SQLModel):
     name: str
     description: str | None = None
     category: EsignCategory = EsignCategory.onboarding
-    s3_key: str
+    s3_key: str | None = None
+    content_html: str | None = None
     fields_definition: dict | None = {}
+    is_global: bool = False
+    is_importable: bool = True
 
 
 class EsignTemplateUpdate(SQLModel):
@@ -29,27 +84,45 @@ class EsignTemplateUpdate(SQLModel):
     description: str | None = None
     category: EsignCategory | None = None
     status: EsignStatus | None = None
+    s3_key: str | None = None
+    content_html: str | None = None
     fields_definition: dict | None = None
+    is_importable: bool | None = None
 
 
 class EsignTemplateRead(SQLModel):
     id: int
-    client_id: int
+    client_id: int | None = None
+    is_global: bool = False
+    is_importable: bool
     name: str
     description: str | None = None
     category: EsignCategory
-    s3_key: str
+    s3_key: str | None = None
+    content_html: str | None = None
     status: EsignStatus
     fields_definition: dict | None = None
     created_at: datetime
     updated_at: datetime | None = None
 
 
+# ---------------------------------------------------------------------------
+# Agreement schemas
+# ---------------------------------------------------------------------------
+
+
 class EsignAgreementCreate(SQLModel):
     template_id: int
+    name: str | None = None
     entity_type: EsignAgreementEntityType
     entity_id: int = 0
     signers: list[dict]  # List of {name, email, role, order}
+
+
+class EsignAgreementUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
 
 
 class EsignSignerRead(SQLModel):
@@ -60,6 +133,7 @@ class EsignSignerRead(SQLModel):
     role: EsignSignerRole
     order: int
     status: EsignSignerStatus
+    token: UUID
     signed_at: datetime | None = None
     created_at: datetime
 
@@ -69,17 +143,44 @@ class EsignAgreementRead(SQLModel):
     uuid: UUID
     client_id: int
     template_id: int
+    name: str | None = None
     entity_type: EsignAgreementEntityType
     entity_id: int
     status: EsignAgreementStatus
     completed_at: datetime | None = None
+    field_values: dict | None = None
     created_at: datetime
     updated_at: datetime | None = None
     signers: list[EsignSignerRead] = []
     template_name: str | None = None
 
 
+# ---------------------------------------------------------------------------
+# Signature / signing schemas
+# ---------------------------------------------------------------------------
+
+
 class EsignSignatureCreate(SQLModel):
     signer_name: str
     signature_data: str
     user_agent: str
+    field_values: dict | None = None
+
+
+# ---------------------------------------------------------------------------
+# PDF preview schemas
+# ---------------------------------------------------------------------------
+
+
+class EsignPreviewPdfRequest(SQLModel):
+    """Request body for the authenticated template editor preview-PDF endpoint."""
+
+    content_html: str
+    template_name: str = "Preview"
+    fields_definition: dict | None = None
+
+
+class PublicPreviewPdfRequest(SQLModel):
+    """Request body for the public signer preview-PDF endpoint."""
+
+    field_values: dict[str, str] | None = None

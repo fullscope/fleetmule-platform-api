@@ -277,6 +277,19 @@ PERMISSION_DEFINITIONS: list[dict] = [
         "description": "Delete document templates",
         "category": PERMISSION_CATEGORIES["TEMPLATES"],
     },
+    # eSign permissions
+    {
+        "key": PERMISSIONS.ESIGN_MANAGE,
+        "name": "Manage eSign Templates",
+        "description": "Create, edit, and delete client-level eSign templates",
+        "category": PERMISSION_CATEGORIES["ESIGN"],
+    },
+    {
+        "key": PERMISSIONS.ESIGN_GLOBAL_MANAGE,
+        "name": "Manage Global eSign Templates",
+        "description": "Create, edit, and delete global eSign templates (admin only)",
+        "category": PERMISSION_CATEGORIES["ESIGN"],
+    },
 ]
 
 
@@ -341,6 +354,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.TEMPLATES_CREATE,
             PERMISSIONS.TEMPLATES_EDIT,
             PERMISSIONS.TEMPLATES_DELETE,
+            PERMISSIONS.ESIGN_MANAGE,
         ],
     },
     {
@@ -428,6 +442,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.TASKS_VIEW,
             PERMISSIONS.TASKS_CREATE,
             PERMISSIONS.TASKS_EDIT,
+            PERMISSIONS.ESIGN_MANAGE,
         ],
     },
 ]

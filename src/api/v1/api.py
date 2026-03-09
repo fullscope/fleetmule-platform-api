@@ -23,6 +23,7 @@ from src.api.v1.endpoints import (
     vehicles,
     webhooks,
 )
+from src.api.v1.endpoints.esign import global_router as esign_global_router
 
 api_router = APIRouter()
 
@@ -57,6 +58,11 @@ api_router.include_router(
     document_templates.generate_router,
     prefix="/clients/{client_id}/documents",
     tags=["documents"],
+)
+api_router.include_router(
+    esign_global_router,
+    prefix="/esign",
+    tags=["esign"],
 )
 api_router.include_router(
     esign.router,

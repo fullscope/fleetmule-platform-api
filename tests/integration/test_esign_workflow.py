@@ -321,3 +321,1138 @@ class TestEsignGetAgreement:
         )
 
         assert response.status_code == 404
+
+
+class TestCreateTemplateValidation:
+    """Test create_template endpoint validation."""
+
+    @pytest.mark.asyncio
+    async def test_create_template_with_s3_key_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test creating a template with s3_key passes validation."""
+        test_client = Client(
+            name="Template Validation Co",
+            usdot_number="2020202",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates",
+            json={"name": "PDF Template", "s3_key": "templates/contract.pdf"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["s3_key"] == "templates/contract.pdf"
+        assert data["content_html"] is None
+
+    @pytest.mark.asyncio
+    async def test_create_template_with_content_html_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test creating a template with content_html passes validation."""
+        test_client = Client(
+            name="HTML Template Co",
+            usdot_number="3030303",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates",
+            json={"name": "HTML Template", "content_html": "<p>Hello {{name}}</p>"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["content_html"] == "<p>Hello {{name}}</p>"
+        assert data["s3_key"] is None
+
+    @pytest.mark.asyncio
+    async def test_create_template_without_s3_or_html_fails(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test creating a template with neither s3_key nor content_html returns 400."""
+        test_client = Client(
+            name="Bad Template Co",
+            usdot_number="4040404",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates",
+            json={"name": "Bad Template"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert "s3_key" in response.json()["detail"].lower() or "content_html" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_create_template_with_both_s3_and_html_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test creating a template with both s3_key and content_html is allowed."""
+        test_client = Client(
+            name="Both Template Co",
+            usdot_number="5050505",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates",
+            json={
+                "name": "Both Template",
+                "s3_key": "templates/doc.pdf",
+                "content_html": "<p>Content</p>",
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+
+
+class TestTemplatePreviewEndpoint:
+    """Test POST /templates/{template_id}/preview endpoint."""
+
+    @pytest.mark.asyncio
+    async def test_preview_template_with_fields_returns_compiled_html(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test preview returns compiled HTML with sample values substituted."""
+        test_client = Client(
+            name="Preview Co",
+            usdot_number="6060606",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        fields_def = {
+            "sections": [
+                {
+                    "id": "section1",
+                    "title": "Driver Info",
+                    "fields": [
+                        {"id": "driver_name", "label": "Driver Name", "type": "text"},
+                        {"id": "sign_date", "label": "Date Signed", "type": "date"},
+                        {"id": "driver_sig", "label": "Signature", "type": "signature"},
+                        {"id": "agree", "label": "I Agree", "type": "checkbox"},
+                    ],
+                }
+            ],
+            "signer_roles": [],
+        }
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Preview Template",
+            category="contract",
+            content_html="<p>Name: {{driver_name}}</p><p>Date: {{sign_date}}</p><p>Sig: {{driver_sig}}</p><p>Agree: {{agree}}</p>",
+            fields_definition=fields_def,
+        )
+        await template.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "html" in data
+        assert "fields" in data
+        assert "Driver Name" in data["html"]
+        assert "03/07/2026" in data["html"]
+        assert "<i>Signature</i>" in data["html"]
+        assert "Yes" in data["html"]
+        assert len(data["fields"]) == 4
+
+    @pytest.mark.asyncio
+    async def test_preview_template_custom_values_override_samples(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test preview applies custom_values on top of generated sample values."""
+        test_client = Client(
+            name="Custom Preview Co",
+            usdot_number="7070707",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Custom Preview Template",
+            category="contract",
+            content_html="<p>Hello {{first_name}} {{last_name}}</p>",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "Names",
+                        "fields": [
+                            {"id": "first_name", "label": "First Name", "type": "text"},
+                            {"id": "last_name", "label": "Last Name", "type": "text"},
+                        ],
+                    }
+                ],
+                "signer_roles": [],
+            },
+        )
+        await template.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            json={"custom_values": {"first_name": "John", "last_name": "Doe"}},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "John" in data["html"]
+        assert "Doe" in data["html"]
+
+    @pytest.mark.asyncio
+    async def test_preview_template_no_content_html_returns_400(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test preview returns 400 when template has no content_html."""
+        test_client = Client(
+            name="PDF Only Co",
+            usdot_number="8080808",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="PDF Only Template",
+            category="contract",
+            s3_key="templates/only-pdf.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert "no html content" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_preview_template_not_found_returns_404(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test preview returns 404 for non-existent template."""
+        test_client = Client(
+            name="Not Found Co",
+            usdot_number="9090909",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/99999/preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_preview_template_wrong_client_returns_404(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test preview returns 404 when template belongs to a different client."""
+        client_a = Client(
+            name="Client A",
+            usdot_number="1010101",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await client_a.save(db)
+
+        client_b = Client(
+            name="Client B",
+            usdot_number="1111110",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await client_b.save(db)
+
+        template = EsignTemplate(
+            client_id=client_a.id,
+            name="Client A Template",
+            category="contract",
+            content_html="<p>Secret content</p>",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        # Try to preview client_a's template via client_b's route
+        response = await client.post(
+            f"/api/v1/clients/{client_b.id}/esign/templates/{template.id}/preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_preview_template_empty_fields_definition(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test preview with no fields_definition still compiles HTML."""
+        test_client = Client(
+            name="Simple Preview Co",
+            usdot_number="1212121",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Simple Template",
+            category="contract",
+            content_html="<p>Static content with {{unknown_field}}</p>",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        # Unknown placeholders should remain as-is
+        assert "{{unknown_field}}" in data["html"]
+        assert data["fields"] == []
+
+
+class TestListGlobalTemplatesEndpoint:
+    """Test GET /esign/global-templates endpoint."""
+
+    @pytest.mark.asyncio
+    async def test_list_global_templates_returns_only_global_active(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that only global active templates are returned."""
+        test_client = Client(
+            name="Global Templates Co",
+            usdot_number="2200220",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        global_template = EsignTemplate(
+            client_id=None,
+            is_global=True,
+            name="Global Onboarding",
+            category="onboarding",
+            content_html="<p>Welcome</p>",
+            fields_definition={},
+        )
+        await global_template.save(db)
+
+        archived_global = EsignTemplate(
+            client_id=None,
+            is_global=True,
+            name="Archived Global",
+            category="contract",
+            content_html="<p>Old</p>",
+            fields_definition={},
+            status="archived",
+        )
+        await archived_global.save(db)
+
+        client_template = EsignTemplate(
+            client_id=test_client.id,
+            is_global=False,
+            name="Client Only Template",
+            category="contract",
+            content_html="<p>Private</p>",
+            fields_definition={},
+        )
+        await client_template.save(db)
+
+        response = await client.get(
+            "/api/v1/esign/global-templates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        names = [t["name"] for t in data]
+        assert "Global Onboarding" in names
+        assert "Archived Global" not in names
+        assert "Client Only Template" not in names
+
+    @pytest.mark.asyncio
+    async def test_list_global_templates_requires_authentication(
+        self, client: AsyncClient
+    ):
+        """Test that unauthenticated requests return 401."""
+        response = await client.get("/api/v1/esign/global-templates")
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_list_global_templates_returns_is_global_flag(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that returned templates have is_global=True."""
+        global_template = EsignTemplate(
+            client_id=None,
+            is_global=True,
+            name="Another Global",
+            category="safety",
+            content_html="<p>Safety</p>",
+            fields_definition={},
+        )
+        await global_template.save(db)
+
+        response = await client.get(
+            "/api/v1/esign/global-templates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        global_templates = [t for t in data if t["name"] == "Another Global"]
+        assert len(global_templates) == 1
+        assert global_templates[0]["is_global"] is True
+        assert global_templates[0]["client_id"] is None
+
+
+class TestImportGlobalTemplateEndpoint:
+    """Test POST /clients/{client_id}/esign/templates/import/{global_template_id} endpoint."""
+
+    @pytest.mark.asyncio
+    async def test_import_global_template_creates_client_copy(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that importing a global template creates an independent client-scoped copy."""
+        test_client = Client(
+            name="Importer Co",
+            usdot_number="3300330",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        global_template = EsignTemplate(
+            client_id=None,
+            is_global=True,
+            name="Standard Contract",
+            category="contract",
+            content_html="<p>Standard {{driver_name}}</p>",
+            fields_definition={"sections": [], "signer_roles": []},
+        )
+        await global_template.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/import/{global_template.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["name"] == "Standard Contract"
+        assert data["client_id"] == test_client.id
+        assert data["is_global"] is False
+        assert data["content_html"] == "<p>Standard {{driver_name}}</p>"
+        assert data["id"] != global_template.id
+
+    @pytest.mark.asyncio
+    async def test_import_non_global_template_returns_404(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that importing a non-global template returns 404."""
+        test_client = Client(
+            name="Importer Co 2",
+            usdot_number="4400440",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        regular_template = EsignTemplate(
+            client_id=test_client.id,
+            is_global=False,
+            name="Private Template",
+            category="contract",
+            content_html="<p>Private</p>",
+            fields_definition={},
+        )
+        await regular_template.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/import/{regular_template.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+        assert "global template not found" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_import_nonexistent_template_returns_404(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that importing a non-existent template returns 404."""
+        test_client = Client(
+            name="Importer Co 3",
+            usdot_number="5500550",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/import/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_import_global_template_is_independent_copy(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that the imported template is independent — changes to global don't affect it."""
+        test_client = Client(
+            name="Independence Co",
+            usdot_number="6600660",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        global_template = EsignTemplate(
+            client_id=None,
+            is_global=True,
+            name="Global Safety",
+            category="safety",
+            content_html="<p>Original</p>",
+            fields_definition={"sections": []},
+        )
+        await global_template.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/import/{global_template.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        imported_id = response.json()["id"]
+
+        # Mutate the global template directly in DB
+        global_template.content_html = "<p>Updated globally</p>"
+        await global_template.save(db)
+
+        # Fetch the imported template and verify it wasn't affected
+        from src.db.models.esign import EsignTemplate as EsignTemplateModel
+
+        imported = await EsignTemplateModel.find(db, imported_id)
+        assert imported is not None
+        assert imported.content_html == "<p>Original</p>"
+
+
+class TestDeleteAgreementEndpoint:
+    """Test DELETE /agreements/{agreement_id} endpoint."""
+
+    @pytest.mark.asyncio
+    async def test_delete_pending_agreement_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test deleting a pending agreement returns detail message."""
+        test_client = Client(
+            name="Delete Pending Co",
+            usdot_number="7700770",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Delete Template",
+            category="contract",
+            s3_key="docs/delete.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        response = await client.delete(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["detail"] == "Agreement deleted"
+
+    @pytest.mark.asyncio
+    async def test_delete_voided_agreement_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test deleting a voided agreement returns detail message."""
+        test_client = Client(
+            name="Delete Voided Co",
+            usdot_number="7711771",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Delete Voided Template",
+            category="contract",
+            s3_key="docs/delete-voided.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="voided",
+        )
+        await agreement.save(db)
+
+        response = await client.delete(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["detail"] == "Agreement deleted"
+
+    @pytest.mark.asyncio
+    async def test_delete_completed_agreement_returns_400(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test deleting a completed agreement returns 400."""
+        test_client = Client(
+            name="Delete Completed Co",
+            usdot_number="7722772",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Delete Completed Template",
+            category="contract",
+            s3_key="docs/delete-completed.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="completed",
+        )
+        await agreement.save(db)
+
+        response = await client.delete(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert "completed" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_delete_partially_signed_agreement_returns_400(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test deleting a partially_signed agreement returns 400."""
+        test_client = Client(
+            name="Delete Partial Co",
+            usdot_number="7733773",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Delete Partial Template",
+            category="contract",
+            s3_key="docs/delete-partial.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="partially_signed",
+        )
+        await agreement.save(db)
+
+        response = await client.delete(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert "partially_signed" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_delete_agreement_not_found_returns_404(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test deleting a non-existent agreement returns 404."""
+        test_client = Client(
+            name="Delete Missing Co",
+            usdot_number="7744774",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.delete(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_delete_agreement_wrong_client_returns_404(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test deleting an agreement belonging to a different client returns 404."""
+        client_a = Client(
+            name="Delete Client A",
+            usdot_number="7755775",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await client_a.save(db)
+
+        client_b = Client(
+            name="Delete Client B",
+            usdot_number="7766776",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await client_b.save(db)
+
+        template = EsignTemplate(
+            client_id=client_a.id,
+            name="Client A Agreement Template",
+            category="contract",
+            s3_key="docs/client-a.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=client_a.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        # Try to delete client_a's agreement via client_b's route
+        response = await client.delete(
+            f"/api/v1/clients/{client_b.id}/esign/agreements/{agreement.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+class TestPatchAgreementEndpoint:
+    """Test PATCH /agreements/{agreement_id} endpoint."""
+
+    @pytest.mark.asyncio
+    async def test_patch_agreement_name_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test patching the agreement name returns updated agreement."""
+        test_client = Client(
+            name="Patch Name Co",
+            usdot_number="8800880",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Patch Template",
+            category="contract",
+            s3_key="docs/patch.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            name="Original Name",
+        )
+        await agreement.save(db)
+
+        response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            json={"name": "Updated Agreement Name"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["name"] == "Updated Agreement Name"
+        assert data["id"] == agreement.id
+
+    @pytest.mark.asyncio
+    async def test_patch_agreement_name_to_none_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test patching the agreement name to None clears it."""
+        test_client = Client(
+            name="Patch None Co",
+            usdot_number="8811881",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Patch None Template",
+            category="contract",
+            s3_key="docs/patch-none.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            name="Has A Name",
+        )
+        await agreement.save(db)
+
+        response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            json={"name": None},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["name"] is None
+
+    @pytest.mark.asyncio
+    async def test_patch_agreement_unknown_fields_ignored(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test patching with unknown fields ignores them silently."""
+        test_client = Client(
+            name="Patch Extra Co",
+            usdot_number="8822882",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Patch Extra Template",
+            category="contract",
+            s3_key="docs/patch-extra.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            json={"name": "New Name", "status": "voided", "unknown_field": "should_be_ignored"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        # Should succeed — extra fields silently dropped by ConfigDict(extra="ignore")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["name"] == "New Name"
+        # status should NOT have changed since it's not in EsignAgreementUpdate
+        assert data["status"] == "pending"
+
+    @pytest.mark.asyncio
+    async def test_patch_agreement_not_found_returns_404(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test patching a non-existent agreement returns 404."""
+        test_client = Client(
+            name="Patch Missing Co",
+            usdot_number="8833883",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/99999",
+            json={"name": "Irrelevant"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_patch_agreement_wrong_client_returns_404(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test patching an agreement belonging to a different client returns 404."""
+        client_a = Client(
+            name="Patch Client A",
+            usdot_number="8844884",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await client_a.save(db)
+
+        client_b = Client(
+            name="Patch Client B",
+            usdot_number="8855885",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await client_b.save(db)
+
+        template = EsignTemplate(
+            client_id=client_a.id,
+            name="Patch Cross Template",
+            category="contract",
+            s3_key="docs/patch-cross.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=client_a.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            name="Client A Agreement",
+        )
+        await agreement.save(db)
+
+        response = await client.patch(
+            f"/api/v1/clients/{client_b.id}/esign/agreements/{agreement.id}",
+            json={"name": "Trying to hijack"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+class TestAgreementNameField:
+    """Test name field on EsignAgreement (create and read)."""
+
+    @pytest.mark.asyncio
+    async def test_create_agreement_with_explicit_name(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that a custom name provided at creation is stored on the agreement."""
+        test_client = Client(
+            name="Named Agreement Co",
+            usdot_number="9900990",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="Named",
+            last_name="Driver",
+            email="named@example.com",
+            status="active",
+            driver_type="company",
+            has_password=True,
+            lifecycle_stage=LifecycleStage.onboarding,
+            contact_attempts=0,
+            application_progress=0,
+        )
+        await driver.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Template Default Name",
+            category="contract",
+            s3_key="docs/named.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement_data = {
+            "template_id": template.id,
+            "name": "Custom Agreement Name",
+            "entity_type": "driver",
+            "entity_id": driver.id,
+            "signers": [
+                {"name": "Named Driver", "email": "named@example.com", "order": 1},
+            ],
+        }
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            json=agreement_data,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["name"] == "Custom Agreement Name"
+
+    @pytest.mark.asyncio
+    async def test_create_agreement_without_name_defaults_to_template_name(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that when name is not provided, it defaults to the template's name."""
+        test_client = Client(
+            name="Default Name Co",
+            usdot_number="9911991",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="Default",
+            last_name="Driver",
+            email="default@example.com",
+            status="active",
+            driver_type="company",
+            has_password=True,
+            lifecycle_stage=LifecycleStage.onboarding,
+            contact_attempts=0,
+            application_progress=0,
+        )
+        await driver.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="My Template Name",
+            category="contract",
+            s3_key="docs/default-name.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement_data = {
+            "template_id": template.id,
+            "entity_type": "driver",
+            "entity_id": driver.id,
+            "signers": [
+                {"name": "Default Driver", "email": "default@example.com", "order": 1},
+            ],
+        }
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            json=agreement_data,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["name"] == "My Template Name"
+
+    @pytest.mark.asyncio
+    async def test_agreement_read_includes_name_field(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that GET agreement response includes the name field."""
+        test_client = Client(
+            name="Read Name Co",
+            usdot_number="9922992",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Read Template",
+            category="contract",
+            s3_key="docs/read-name.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            name="Agreement With A Name",
+        )
+        await agreement.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["name"] == "Agreement With A Name"

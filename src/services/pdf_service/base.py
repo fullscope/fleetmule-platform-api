@@ -86,6 +86,31 @@ class PDFBase:
                 textColor=self.TEXT_MUTED,
                 italic=True,
             ),
+            "body": ParagraphStyle(
+                "Body",
+                fontSize=10,
+                fontName="Helvetica",
+                textColor=self.TEXT_DARK,
+                leading=14,
+                spaceAfter=8,
+            ),
+            "subsection_header": ParagraphStyle(
+                "SubsectionHeader",
+                fontSize=11,
+                fontName="Helvetica-Bold",
+                textColor=self.TEXT_DARK,
+                spaceAfter=6,
+                spaceBefore=10,
+            ),
+            "list_item": ParagraphStyle(
+                "ListItem",
+                fontSize=10,
+                fontName="Helvetica",
+                textColor=self.TEXT_DARK,
+                leading=14,
+                leftIndent=20,
+                bulletIndent=10,
+            ),
         }
         return styles
 
