@@ -37,9 +37,6 @@ def upgrade() -> None:
 
     # --- esign_templates: content_html, s3_key nullable, is_global,
     #     client_id nullable + FK SET NULL, is_importable ---
-    #
-    # The FK was created without an explicit name in the initial migration,
-    # so PostgreSQL auto-named it 'esign_templates_client_id_fkey'.
     with op.batch_alter_table('esign_templates', schema=None) as batch_op:
         batch_op.add_column(sa.Column('content_html', sa.Text(), nullable=True))
         batch_op.alter_column('s3_key',
@@ -49,12 +46,22 @@ def upgrade() -> None:
         batch_op.alter_column('client_id',
                existing_type=sa.INTEGER(),
                nullable=True)
-        batch_op.drop_constraint('esign_templates_client_id_fkey', type_='foreignkey')
-        batch_op.create_foreign_key(
-            'fk_esign_templates_client_id_clients',
-            'clients', ['client_id'], ['id'], ondelete='SET NULL',
-        )
         batch_op.add_column(sa.Column('is_importable', sa.Boolean(), nullable=False, server_default=sa.true()))
+
+    # FK swap must happen outside batch_alter_table to control ordering:
+    # 1. Drop old FK (auto-named by PostgreSQL in initial migration)
+    # 2. NULL out orphaned client_id values that would violate the new FK
+    # 3. Create new FK with SET NULL
+    op.drop_constraint('esign_templates_client_id_fkey', 'esign_templates', type_='foreignkey')
+    op.execute(
+        "UPDATE esign_templates SET client_id = NULL "
+        "WHERE client_id IS NOT NULL "
+        "AND client_id NOT IN (SELECT id FROM clients)"
+    )
+    op.create_foreign_key(
+        'fk_esign_templates_client_id_clients',
+        'esign_templates', 'clients', ['client_id'], ['id'], ondelete='SET NULL',
+    )
 
 
 def downgrade() -> None:
