@@ -37,10 +37,10 @@ def upgrade() -> None:
 
     # --- esign_templates: content_html, s3_key nullable, is_global,
     #     client_id nullable + FK SET NULL, is_importable ---
-    naming_convention = {
-        "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
-    }
-    with op.batch_alter_table('esign_templates', schema=None, naming_convention=naming_convention) as batch_op:
+    #
+    # The FK was created without an explicit name in the initial migration,
+    # so PostgreSQL auto-named it 'esign_templates_client_id_fkey'.
+    with op.batch_alter_table('esign_templates', schema=None) as batch_op:
         batch_op.add_column(sa.Column('content_html', sa.Text(), nullable=True))
         batch_op.alter_column('s3_key',
                existing_type=sa.VARCHAR(length=1024),
@@ -49,7 +49,7 @@ def upgrade() -> None:
         batch_op.alter_column('client_id',
                existing_type=sa.INTEGER(),
                nullable=True)
-        batch_op.drop_constraint('fk_esign_templates_client_id_clients', type_='foreignkey')
+        batch_op.drop_constraint('esign_templates_client_id_fkey', type_='foreignkey')
         batch_op.create_foreign_key(
             'fk_esign_templates_client_id_clients',
             'clients', ['client_id'], ['id'], ondelete='SET NULL',
@@ -59,14 +59,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     # --- esign_templates ---
-    naming_convention = {
-        "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
-    }
-    with op.batch_alter_table('esign_templates', schema=None, naming_convention=naming_convention) as batch_op:
+    with op.batch_alter_table('esign_templates', schema=None) as batch_op:
         batch_op.drop_column('is_importable')
         batch_op.drop_constraint('fk_esign_templates_client_id_clients', type_='foreignkey')
         batch_op.create_foreign_key(
-            'fk_esign_templates_client_id_clients',
+            'esign_templates_client_id_fkey',
             'clients', ['client_id'], ['id'], ondelete='CASCADE',
         )
         batch_op.alter_column('client_id',
