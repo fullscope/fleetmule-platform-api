@@ -1589,13 +1589,17 @@ async def sign_esign_document(
                         )
 
         # Merge field values into agreement
-        current_values = agreement.field_values or {}
-        current_values.update(signature_in.field_values)
-        agreement.field_values = current_values
+        # IMPORTANT: Create a NEW dict to ensure SQLAlchemy detects the change.
+        # In-place mutation of the JSON column dict is invisible to SQLAlchemy's
+        # dirty tracking, causing field_values to be silently lost on refresh.
+        agreement.field_values = {
+            **(agreement.field_values or {}),
+            **signature_in.field_values,
+        }
         await agreement.save(db)
 
-        # Record which fields this signer filled
-        signer.filled_fields = signature_in.field_values
+        # Record which fields this signer filled (new dict for same reason)
+        signer.filled_fields = dict(signature_in.field_values)
 
     # 3. Process Signature
     signer.status = EsignSignerStatus.signed
