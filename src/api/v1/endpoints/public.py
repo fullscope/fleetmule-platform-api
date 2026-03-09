@@ -1195,14 +1195,16 @@ def _compile_esign_html_public(
     """Replace {{field_id}} placeholders with values (leave unfilled ones as-is)."""
     from src.services.pdf_service.utils import format_field_label
 
-    # Build field_id -> label lookup from fields_definition
+    # Build field_id -> label lookup and field_id -> type lookup from fields_definition
     label_lookup: dict[str, str] = {}
+    type_lookup: dict[str, str] = {}
     if fields_definition:
         for section in fields_definition.get("sections", []):
             for field in section.get("fields", []):
                 fid = field.get("id", "")
                 if fid:
                     label_lookup[fid] = field.get("label", "")
+                    type_lookup[fid] = field.get("type", "text")
 
     def replacer(match: re.Match) -> str:
         key = match.group(1)
@@ -1212,6 +1214,9 @@ def _compile_esign_html_public(
             if label:
                 return label
             return format_field_label(key)
+        # Render checkbox values as human-readable text
+        if type_lookup.get(key) == "checkbox":
+            return "Yes" if str(value).lower() in ("true", "1", "yes") else "No"
         return str(value)
 
     return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)

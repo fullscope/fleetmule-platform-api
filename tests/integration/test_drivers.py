@@ -1,6 +1,8 @@
 """
 Integration tests for Driver CRUD endpoints under clients.
 """
+from datetime import UTC, datetime
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -433,3 +435,219 @@ class TestDriversDeleteEndpoint:
         )
         # After soft delete, get should either return 404 or 200 with archived_at set
         assert verify_response.status_code in [200, 404]
+
+
+class TestDriversArchiveFilterEndpoint:
+    """Test archive-filtering query params on GET /api/v1/clients/{client_id}/drivers/"""
+
+    async def _setup_client_with_membership(
+        self, db: AsyncSession, user: User, usdot: str, name: str
+    ) -> Client:
+        test_client = Client(
+            name=name,
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        return test_client
+
+    async def _create_driver(
+        self,
+        db: AsyncSession,
+        client_id: int,
+        first_name: str,
+        email: str,
+        archived: bool = False,
+    ) -> Driver:
+        driver = Driver(
+            client_id=client_id,
+            first_name=first_name,
+            last_name="Test",
+            email=email,
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        if archived:
+            driver.archived_at = datetime.now(UTC)
+            driver.archived_reason = "test archive"
+        await driver.save(db)
+        return driver
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_default_excludes_archived(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """Default list (no params) must not include archived drivers."""
+        test_client = await self._setup_client_with_membership(
+            db, test_user, "AF111111", "Archive Filter Default"
+        )
+        await self._create_driver(db, test_client.id, "Active", "active_af@example.com")
+        await self._create_driver(
+            db, test_client.id, "Archived", "archived_af@example.com", archived=True
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/drivers/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        names = [d["first_name"] for d in data]
+        assert "Active" in names
+        assert "Archived" not in names
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_archived_only_returns_only_archived(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """archived_only=true must return only archived drivers."""
+        test_client = await self._setup_client_with_membership(
+            db, test_user, "AF222222", "Archive Filter Archived Only"
+        )
+        await self._create_driver(db, test_client.id, "Active2", "active2_af@example.com")
+        await self._create_driver(
+            db, test_client.id, "Archived2", "archived2_af@example.com", archived=True
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/drivers/",
+            params={"archived_only": "true"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        names = [d["first_name"] for d in data]
+        assert "Archived2" in names
+        assert "Active2" not in names
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_include_archived_returns_all(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """include_archived=true must return both archived and non-archived drivers."""
+        test_client = await self._setup_client_with_membership(
+            db, test_user, "AF333333", "Archive Filter Include All"
+        )
+        await self._create_driver(db, test_client.id, "Active3", "active3_af@example.com")
+        await self._create_driver(
+            db, test_client.id, "Archived3", "archived3_af@example.com", archived=True
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/drivers/",
+            params={"include_archived": "true"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        names = [d["first_name"] for d in data]
+        assert "Active3" in names
+        assert "Archived3" in names
+
+
+class TestDriversRestoreEndpoint:
+    """Test POST /api/v1/clients/{client_id}/drivers/{driver_id}/restore"""
+
+    async def _setup_client_with_membership(
+        self, db: AsyncSession, user: User, usdot: str, name: str
+    ) -> Client:
+        test_client = Client(
+            name=name,
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        return test_client
+
+    @pytest.mark.asyncio
+    async def test_restore_driver_success(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Restore an archived driver — archived_at and archived_reason become None."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "RS111111", "Restore Test"
+        )
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="Restore",
+            last_name="Me",
+            email="restore@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+            archived_at=datetime.now(UTC),
+            archived_reason="old reason",
+        )
+        await driver.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/drivers/{driver.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == driver.id
+        assert data["archived_at"] is None
+        assert data["archived_reason"] is None
+
+    @pytest.mark.asyncio
+    async def test_restore_driver_not_archived_returns_400(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Restoring a non-archived driver must return 400."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "RS222222", "Restore 400 Test"
+        )
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="NotArchived",
+            last_name="Driver",
+            email="notarchived@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/drivers/{driver.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert "not archived" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_restore_driver_not_found_returns_404(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Restoring a non-existent driver must return 404."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "RS333333", "Restore 404 Test"
+        )
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/drivers/99999/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
