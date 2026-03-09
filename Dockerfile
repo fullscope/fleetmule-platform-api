@@ -8,6 +8,15 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
+# Install build dependencies for pycairo (required by xhtml2pdf -> svglib -> rlpycairo -> pycairo)
+# and keep libcairo2 as runtime dependency
+RUN apt-get update && apt-get install -y --no-install-recommends \
+  gcc \
+  pkg-config \
+  libcairo2-dev \
+  libffi-dev \
+  && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /application
 
 RUN --mount=type=cache,target=/root/.cache/uv \
