@@ -43,13 +43,21 @@ async def list_drivers(
     client: ClientDep,
     search: str | None = None,
     lifecycle_stage: LifecycleStage | None = None,
+    include_archived: bool = False,
+    archived_only: bool = False,
 ) -> Any:
-    """List non-archived drivers for this client."""
-    stmt = (
-        select(Driver)
-        .where(Driver.client_id == client.id)
-        .where(Driver.archived_at.is_(None))
-    )
+    """List drivers for this client.
+
+    By default only non-archived drivers are returned.
+    Pass ``archived_only=true`` to return only archived drivers, or
+    ``include_archived=true`` to return all drivers regardless of archive status.
+    """
+    stmt = select(Driver).where(Driver.client_id == client.id)
+
+    if archived_only:
+        stmt = stmt.where(Driver.archived_at.is_not(None))
+    elif not include_archived:
+        stmt = stmt.where(Driver.archived_at.is_(None))
 
     if lifecycle_stage:
         stmt = stmt.where(Driver.lifecycle_stage == lifecycle_stage)
@@ -98,7 +106,9 @@ async def create_driver(
     try:
         await generate_client_alerts(client.id, db)
     except Exception:
-        logger.warning("compliance_auto_scan_failed", client_id=client.id, exc_info=True)
+        logger.warning(
+            "compliance_auto_scan_failed", client_id=client.id, exc_info=True
+        )
 
     return driver
 
@@ -129,8 +139,12 @@ async def update_driver(
 
     # Track if compliance-relevant fields changed
     compliance_fields = {
-        "license_expiry", "license_number", "license_state", "license_class",
-        "status", "drug_test_status",
+        "license_expiry",
+        "license_number",
+        "license_state",
+        "license_class",
+        "status",
+        "drug_test_status",
     }
     compliance_changed = bool(compliance_fields & update_data.keys())
 
@@ -185,6 +199,34 @@ async def archive_driver(
     """
     driver.archived_at = datetime.now(UTC)
     await driver.save(db)
+
+
+@router.post(
+    "/{driver_id}/restore",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_DELETE))],
+)
+async def restore_driver(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+) -> Any:
+    """Restore an archived driver by clearing ``archived_at`` and ``archived_reason``."""
+    driver = await Driver.find(db, driver_id)
+    if driver is None or driver.client_id != client.id:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    if driver.archived_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Driver is not archived",
+        )
+
+    driver.archived_at = None
+    driver.archived_reason = None
+    await driver.save(db)
+    return driver
 
 
 @router.post(
@@ -331,9 +373,14 @@ async def scan_cdl(
                     cdl_data.endorsements = sorted(all_e)
                 # Fill in any missing fields from back
                 supplement_fields = (
-                    "first_name", "middle_name", "last_name",
-                    "date_of_birth", "license_number", "state",
-                    "expiration_date", "cdl_class",
+                    "first_name",
+                    "middle_name",
+                    "last_name",
+                    "date_of_birth",
+                    "license_number",
+                    "state",
+                    "expiration_date",
+                    "cdl_class",
                 )
                 for field in supplement_fields:
                     if not getattr(cdl_data, field) and getattr(back_data, field):
@@ -346,11 +393,7 @@ async def scan_cdl(
         first_name=cdl_data.first_name,
         middle_name=cdl_data.middle_name,
         last_name=cdl_data.last_name,
-        date_of_birth=(
-            str(cdl_data.date_of_birth)
-            if cdl_data.date_of_birth
-            else None
-        ),
+        date_of_birth=(str(cdl_data.date_of_birth) if cdl_data.date_of_birth else None),
         license_number=cdl_data.license_number,
         license_state=cdl_data.state,
         license_class=cdl_data.cdl_class,
