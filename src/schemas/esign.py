@@ -90,6 +90,24 @@ class EsignTemplateUpdate(SQLModel):
     is_importable: bool | None = None
 
 
+class EsignTemplateListRead(SQLModel):
+    """Lightweight schema for template list endpoints (excludes content_html)."""
+
+    id: int
+    client_id: int | None = None
+    is_global: bool = False
+    is_importable: bool
+    name: str
+    description: str | None = None
+    category: EsignCategory
+    s3_key: str | None = None
+    is_form_based: bool = False
+    status: EsignStatus
+    fields_definition: dict | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+
+
 class EsignTemplateRead(SQLModel):
     id: int
     client_id: int | None = None
