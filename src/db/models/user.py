@@ -1,5 +1,7 @@
+from datetime import datetime
 from uuid import UUID, uuid4
 
+import sqlalchemy as sa
 from sqlmodel import Field, SQLModel
 
 from .base import CRUDMixin, TimestampMixin
@@ -38,6 +40,10 @@ class User(UserBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     hashed_password: str | None = Field(default=None)
     google_id: str | None = Field(default=None, unique=True, index=True)
     google_picture: str | None = Field(default=None)
+    last_active_at: datetime | None = Field(
+        default=None,
+        sa_type=sa.DateTime(timezone=True),
+    )
 
     @property
     def is_admin(self) -> bool:
