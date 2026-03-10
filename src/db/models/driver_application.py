@@ -171,6 +171,9 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
     best_contact_time: str | None = Field(default=None, max_length=50)
     date_available: date | None = Field(default=None)
     legal_right_to_work: bool | None = Field(default=None)
+    emergency_contact_info: str | None = Field(
+        default=None, description="Emergency contact name, phone, relationship, etc."
+    )
 
     # Current Address
     street_address: str | None = Field(default=None, max_length=255)
@@ -419,13 +422,11 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
             "city",
             "state_province",
             "zip_postal",
-            "country",
             "license_number",
             "license_state",
             "license_class",
             "license_expiration",
             "is_commercial_license",
-            "license_country",
             "is_current_license",
             "dot_medical_expiration",
             "has_cmv_disqualification",
@@ -457,7 +458,6 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
                     "military_branch",
                     "military_rank",
                     "military_mos",
-                    "military_country",
                     "military_start_date",
                     "military_end_date",
                     "can_obtain_dd214",

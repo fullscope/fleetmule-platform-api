@@ -106,13 +106,19 @@ async def list_candidates(
     stage: str | None = None,
     status_filter: str | None = None,
     search: str | None = None,
+    archived_only: bool = False,
 ) -> Any:
-    """List candidates for a client."""
-    stmt = (
-        select(Driver)
-        .where(Driver.client_id == client.id)
-        .where(Driver.archived_at.is_(None))
-        .where(
+    """List candidates for a client.
+
+    By default only non-archived candidates in hiring lifecycle stages are returned.
+    Pass ``archived_only=true`` to return only archived candidates (all stages).
+    """
+    stmt = select(Driver).where(Driver.client_id == client.id)
+
+    if archived_only:
+        stmt = stmt.where(Driver.archived_at.is_not(None))
+    else:
+        stmt = stmt.where(Driver.archived_at.is_(None)).where(
             Driver.lifecycle_stage.in_(
                 [
                     LifecycleStage.lead,
@@ -123,9 +129,8 @@ async def list_candidates(
                 ]
             )
         )
-    )
 
-    if stage:
+    if stage and not archived_only:
         stmt = stmt.where(Driver.lifecycle_stage == stage)
     if status_filter:
         stmt = stmt.where(Driver.status == status_filter.lower())
@@ -227,6 +232,34 @@ async def archive_candidate(
     """
     candidate.archived_at = datetime.now(UTC)
     await candidate.save(db)
+
+
+@router.post(
+    "/{candidate_id}/restore",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def restore_candidate(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate_id: int,
+) -> Any:
+    """Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."""
+    candidate = await Driver.find(db, candidate_id)
+    if candidate is None or candidate.client_id != client.id:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    if candidate.archived_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Candidate is not archived",
+        )
+
+    candidate.archived_at = None
+    candidate.archived_reason = None
+    await candidate.save(db)
+    return candidate
 
 
 @router.post(

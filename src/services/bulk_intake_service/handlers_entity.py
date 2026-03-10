@@ -94,7 +94,7 @@ async def _handle_cdl(
         client_id,
         "driver",
         entity_id,
-        "CDL",
+        "CDL Front",
         filename,  # type: ignore[arg-type]
     )
     doc_id = await _create_document_record(
@@ -102,7 +102,7 @@ async def _handle_cdl(
         client_id,
         EntityType.driver,
         entity_id,  # type: ignore[arg-type]
-        "CDL",
+        "CDL Front",
         DocumentStatus.pending_review,
         extracted,
         cdl_data.expiration_date,
@@ -118,7 +118,7 @@ async def _handle_cdl(
         filename=filename,
         index=index,
         action=action,
-        document_type="CDL",
+        document_type="CDL Front",
         confidence=cdl_data.confidence_score,
         entity_type="driver",
         entity_id=entity_id,
