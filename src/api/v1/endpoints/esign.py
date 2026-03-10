@@ -31,6 +31,7 @@ from src.schemas.esign import (
     EsignPreviewPdfRequest,
     EsignSignerRead,
     EsignTemplateCreate,
+    EsignTemplateListRead,
     EsignTemplateRead,
     EsignTemplateUpdate,
 )
@@ -88,6 +89,21 @@ def _compile_esign_html(content_html: str, values: dict[str, str]) -> str:
 
 
 router = APIRouter()
+
+
+@global_router.get("/global-templates/{template_id}", response_model=EsignTemplateRead)
+async def get_global_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+) -> Any:
+    """Get a single global eSign template with full content (including content_html)."""
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or not template.is_global:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
+        )
+    return template
 
 
 @global_router.post(
@@ -159,7 +175,7 @@ async def delete_global_template(
     return {"detail": "Template archived"}
 
 
-@global_router.get("/global-templates", response_model=list[EsignTemplateRead])
+@global_router.get("/global-templates", response_model=list[EsignTemplateListRead])
 async def list_global_templates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -175,7 +191,14 @@ async def list_global_templates(
     result = await db.execute(
         select(EsignTemplate).where(*filters).order_by(EsignTemplate.name)
     )
-    return result.scalars().all()
+    templates = result.scalars().all()
+    return [
+        EsignTemplateListRead(
+            **{k: v for k, v in t.model_dump().items() if k != "content_html"},
+            is_form_based=bool(t.content_html),
+        )
+        for t in templates
+    ]
 
 
 @global_router.post(
@@ -233,19 +256,42 @@ async def preview_pdf(
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
-@router.get("/templates", response_model=list[EsignTemplateRead])
+@router.get("/templates", response_model=list[EsignTemplateListRead])
 async def list_templates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """List eSign templates."""
+    """List eSign templates (excludes content_html for performance)."""
     stmt = select(EsignTemplate).where(
         EsignTemplate.client_id == client.id,
         EsignTemplate.status == EsignStatus.active,
     )
     result = await db.execute(stmt)
-    return result.scalars().all()
+    templates = result.scalars().all()
+    return [
+        EsignTemplateListRead(
+            **{k: v for k, v in t.model_dump().items() if k != "content_html"},
+            is_form_based=bool(t.content_html),
+        )
+        for t in templates
+    ]
+
+
+@router.get("/templates/{template_id}", response_model=EsignTemplateRead)
+async def get_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+    client: ClientDep,
+) -> Any:
+    """Get a single eSign template with full content (including content_html)."""
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or template.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+        )
+    return template
 
 
 @router.post(
