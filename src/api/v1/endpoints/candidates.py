@@ -14,6 +14,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from sqlalchemy import update as sa_update
 from sqlmodel import or_, select
 from starlette.responses import StreamingResponse
 
@@ -26,6 +27,7 @@ from src.api.deps import (
 )
 from src.db.models.candidate import CandidateActivity
 from src.db.models.client import Activity
+from src.db.models.document import EntityDocument, EntityType
 from src.db.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
@@ -265,6 +267,17 @@ async def advance_stage(
             actor_id=str(current_user.id),
         )
         await activity.save(db)
+
+    # Migrate documents from candidate entity_type to driver entity_type
+    if stage_in.stage == LifecycleStage.active:
+        await db.execute(
+            sa_update(EntityDocument)
+            .where(EntityDocument.entity_type == EntityType.candidate)
+            .where(EntityDocument.entity_id == candidate.id)
+            .where(EntityDocument.client_id == candidate.client_id)
+            .values(entity_type=EntityType.driver)
+        )
+        await db.commit()
 
     return candidate
 
