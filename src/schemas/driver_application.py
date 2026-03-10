@@ -56,6 +56,9 @@ class PersonalInfoUpdate(BaseModel):
         default=None,
         description="Does the driver have legal right to work in the US?",
     )
+    emergency_contact_info: str | None = Field(
+        default=None, description="Emergency contact info"
+    )
     ssn: str | None = Field(
         default=None, description="The driver's Social Security Number (SSN) or SIN"
     )
@@ -684,6 +687,7 @@ class DriverApplicationRead(BaseModel):
     best_contact_time: str | None = None
     date_available: date | None = None
     legal_right_to_work: bool | None = None
+    emergency_contact_info: str | None = None
 
     # Address
     street_address: str | None = None
@@ -843,6 +847,7 @@ class DriverApplicationUpdate(BaseModel):
     best_contact_time: str | None = None
     date_available: date | None = None
     legal_right_to_work: bool | None = None
+    emergency_contact_info: str | None = None
 
     # Address
     street_address: str | None = None
