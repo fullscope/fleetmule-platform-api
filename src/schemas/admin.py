@@ -43,6 +43,7 @@ class UserAdminRead(SQLModel):
     is_active: bool
     created_at: datetime
     has_google_login: bool
+    last_active_at: datetime | None = None
 
 
 class UserAdminCreate(SQLModel):

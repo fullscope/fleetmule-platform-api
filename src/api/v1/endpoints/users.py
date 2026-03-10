@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
@@ -16,6 +17,9 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     """
     Get current logged-in user with their permissions.
     """
+    current_user.last_active_at = datetime.now(UTC)
+    await current_user.save(db)
+
     if current_user.role.value in ADMIN_ROLES:
         permissions = PERMISSIONS.all_keys()
     else:
