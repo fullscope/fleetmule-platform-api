@@ -475,7 +475,7 @@ class TestTemplatePreviewEndpoint:
         assert "Driver Name" in data["html"]
         assert "03/07/2026" in data["html"]
         assert "<i>Signature</i>" in data["html"]
-        assert "Yes" in data["html"]
+        assert "[X]" in data["html"]
         assert len(data["fields"]) == 4
 
     @pytest.mark.asyncio

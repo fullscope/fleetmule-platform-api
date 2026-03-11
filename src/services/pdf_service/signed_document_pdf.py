@@ -3,7 +3,6 @@
 import base64
 from io import BytesIO
 from pathlib import Path
-from types import SimpleNamespace
 
 from reportlab.lib.units import inch
 from reportlab.platypus import HRFlowable, Image, Paragraph, Spacer, Table, TableStyle
@@ -37,17 +36,21 @@ class SignedDocumentPDFMixin(PDFBase):
         compiled_html: str,
         template_name: str,
         signers: list[EsignSigner],
+        include_signatures: bool = True,
     ) -> bytes:
         """Generate the final signed document PDF from compiled template HTML.
 
         Converts the compiled HTML (with field placeholders already replaced)
-        into ReportLab flowables, then appends a signatures section with each
-        signer's name, email, signed date, and signature image.
+        into ReportLab flowables, then optionally appends a signatures section
+        with each signer's name, email, signed date, and signature image.
 
         Args:
             compiled_html: Template HTML with all {{field}} placeholders replaced.
             template_name: Name of the eSign template (used as document title).
             signers: List of EsignSigner objects (all signers for this agreement).
+            include_signatures: When ``True`` (default), appends the signatures
+                section at the end.  Set to ``False`` for preview mode where
+                only the document content is needed.
 
         Returns:
             PDF as bytes.
@@ -69,39 +72,40 @@ class SignedDocumentPDFMixin(PDFBase):
         )
         Story.extend(body_flowables)
 
-        # Signature section separator
-        Story.append(Spacer(1, 0.4 * inch))
-        Story.append(
-            HRFlowable(
-                width="100%",
-                thickness=1,
-                color=self.BORDER_COLOR,
-                spaceAfter=12,
-                spaceBefore=4,
+        if include_signatures:
+            # Signature section separator
+            Story.append(Spacer(1, 0.4 * inch))
+            Story.append(
+                HRFlowable(
+                    width="100%",
+                    thickness=1,
+                    color=self.BORDER_COLOR,
+                    spaceAfter=12,
+                    spaceBefore=4,
+                )
             )
-        )
-        Story.append(Paragraph("Signatures", styles["section_header"]))
-        Story.append(Spacer(1, 0.1 * inch))
+            Story.append(Paragraph("Signatures", styles["section_header"]))
+            Story.append(Spacer(1, 0.1 * inch))
 
-        # Render each signer
-        for signer in signers:
-            sig_img = self._decode_signature_image(signer)
+            # Render each signer
+            for signer in signers:
+                sig_img = self._decode_signature_image(signer)
 
-            if self.SIGNATURE_LAYOUT == "side":
-                self._render_signer_side(Story, signer, sig_img, styles, doc.width)
-            else:
-                self._render_signer_stacked(Story, signer, sig_img, styles)
+                if self.SIGNATURE_LAYOUT == "side":
+                    self._render_signer_side(Story, signer, sig_img, styles, doc.width)
+                else:
+                    self._render_signer_stacked(Story, signer, sig_img, styles)
 
-            Story.append(Spacer(1, 0.25 * inch))
+                Story.append(Spacer(1, 0.25 * inch))
 
-        # Footer notice
-        Story.append(Spacer(1, 0.2 * inch))
-        Story.append(
-            Paragraph(
-                "This document was electronically signed via Fleetmule Platform",
-                styles["footer"],
+            # Footer notice
+            Story.append(Spacer(1, 0.2 * inch))
+            Story.append(
+                Paragraph(
+                    "This document was electronically signed via Fleetmule Platform",
+                    styles["footer"],
+                )
             )
-        )
 
         # Build PDF with header and footer on all pages
         def page_hook(canvas, doc):
@@ -177,54 +181,21 @@ class SignedDocumentPDFMixin(PDFBase):
         template_name: str,
         signer_roles: list[dict] | None = None,
     ) -> bytes:
-        """Generate a preview PDF by delegating to generate_signed_document_pdf.
+        """Generate a preview PDF with document content only (no signatures).
 
-        Builds mock signers from ``signer_roles`` (with example signature
-        image) and delegates to the production PDF method so preview and
-        production output are always identical in layout.
+        Renders the compiled HTML into a PDF without the signatures section,
+        so the admin can review the document layout and field positioning.
 
         Args:
             compiled_html: Template HTML with ``{{field}}`` placeholders replaced.
             template_name: Name of the eSign template (used as document title).
-            signer_roles: Optional list of signer role dicts from fields_definition.
-                Each dict may contain ``name``, ``email``, ``label``, ``role``,
-                and ``order`` keys. When provided, mock signers are built from
-                these roles; otherwise a single default mock signer is used.
+            signer_roles: Unused, kept for API compatibility.
 
         Returns:
             PDF as bytes.
         """
-        from datetime import UTC, datetime
-
-        mock_signers = []
-        if signer_roles:
-            for role in signer_roles:
-                mock_signers.append(
-                    SimpleNamespace(
-                        name=role.get("name", f"{role.get('label', 'Signer')}"),
-                        email=role.get(
-                            "email", f"{role.get('role', 'signer')}@example.com"
-                        ),
-                        signed_at=datetime.now(UTC),
-                        ip_address="192.168.1.1",
-                        signature_data=EXAMPLE_SIGNATURE_B64,
-                    )
-                )
-
-        # Fall back to a single default mock signer when no roles are defined
-        if not mock_signers:
-            mock_signers.append(
-                SimpleNamespace(
-                    name="Signer Name",
-                    email="signer@example.com",
-                    signed_at=datetime.now(UTC),
-                    ip_address="192.168.1.1",
-                    signature_data=EXAMPLE_SIGNATURE_B64,
-                )
-            )
-
         return self.generate_signed_document_pdf(
-            compiled_html, template_name, mock_signers
+            compiled_html, template_name, signers=[], include_signatures=False
         )
 
     # ------------------------------------------------------------------
