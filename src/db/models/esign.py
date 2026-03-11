@@ -55,6 +55,12 @@ class EsignArtifactType(CIEnum):
     audit_log = "audit_log"
 
 
+class RendererType(CIEnum):
+    html = "html"
+    pdf_overlay = "pdf_overlay"
+    weasyprint = "weasyprint"
+
+
 class EsignTemplateBase(SQLModel):
     is_global: bool = Field(default=False)
     is_importable: bool = Field(default=True)
@@ -83,6 +89,15 @@ class EsignTemplateBase(SQLModel):
     fields_definition: dict | None = Field(
         default={},
         sa_column=Column("fields", sa.JSON, nullable=True),
+    )
+
+    # Rendering path selector
+    renderer_type: RendererType = Field(default=RendererType.html)
+
+    # Field coordinate mappings for pdf_overlay renderer
+    overlay_config: dict | None = Field(
+        default=None,
+        sa_column=Column("overlay_config", sa.JSON, nullable=True),
     )
 
 

@@ -38,6 +38,7 @@ from src.db.models.esign import (
     EsignSigner,
     EsignSignerStatus,
     EsignTemplate,
+    RendererType,
 )
 from src.schemas.application import ApplicationSignatureCreate
 from src.schemas.driver_application import (
@@ -1222,6 +1223,165 @@ def _compile_esign_html_public(
     return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
 
 
+def _inject_signature_field_values(
+    field_values: dict,
+    signers: list["EsignSigner"],
+    fields_definition: dict | None,
+) -> None:
+    """Inject signer signature images as inline <img> HTML into field_values.
+
+    For WeasyPrint templates, signature fields need to be rendered as <img> tags
+    within the HTML rather than as a separate signatures section.  This mutates
+    *field_values* in-place, adding entries like ``field_values["signature"] =
+    '<img src="data:image/png;base64,..." />'``.
+    """
+    if not signers or not fields_definition:
+        return
+
+    # Build role -> signature_data map
+    sig_by_role: dict[str, str] = {}
+    first_sig: str | None = None
+    for s in signers:
+        if s.signature_data:
+            if first_sig is None:
+                first_sig = s.signature_data
+            role = str(getattr(s, "role", "signer"))
+            sig_by_role[role] = s.signature_data
+
+    if not first_sig:
+        return
+
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if field.get("type") != "signature":
+                continue
+            fid = field.get("id", "")
+            if not fid or fid in field_values:
+                continue  # already has a value
+
+            role = field.get("signer_role")
+            sig_data = sig_by_role.get(role) if role else first_sig
+            if not sig_data:
+                sig_data = first_sig
+
+            if sig_data:
+                field_values[fid] = (
+                    f'<img src="{sig_data}" '
+                    f'style="max-height: 50px; max-width: 200px;" />'
+                )
+
+
+# W-9 tax classification select → checkbox mapping
+_W9_TAX_CLASS_MAP: dict[str, str] = {
+    "Individual/sole proprietor or single-member LLC": "tax_class_individual",
+    "C Corporation": "tax_class_c_corp",
+    "S Corporation": "tax_class_s_corp",
+    "Partnership": "tax_class_partnership",
+    "Trust/estate": "tax_class_trust",
+    "LLC - C corporation": "tax_class_llc",
+    "LLC - S corporation": "tax_class_llc",
+    "LLC - Partnership": "tax_class_llc",
+    "Other": "tax_class_other",
+}
+
+_W9_LLC_CODE_MAP: dict[str, str] = {
+    "LLC - C corporation": "C",
+    "LLC - S corporation": "S",
+    "LLC - Partnership": "P",
+}
+
+
+def _preprocess_overlay_field_values(field_values: dict, overlay_config: dict) -> dict:
+    """Preprocess field values for overlay rendering.
+
+    Maps select dropdown values to checkbox field IDs for pdf_overlay templates.
+    For example, translates a tax_classification select value to the appropriate
+    checkbox field that the overlay renderer can stamp onto the base PDF.
+    """
+    result = dict(field_values)
+    tax_class = result.get("tax_classification", "")
+    checkbox_id = _W9_TAX_CLASS_MAP.get(tax_class)
+    if checkbox_id:
+        result[checkbox_id] = "true"
+    llc_code = _W9_LLC_CODE_MAP.get(tax_class)
+    if llc_code:
+        result["llc_tax_code"] = llc_code
+
+    # Split SSN "123-45-6789" into parts for PDF form fields
+    ssn = result.get("ssn", "")
+    if ssn:
+        ssn_digits = ssn.replace("-", "").replace(" ", "")
+        if len(ssn_digits) >= 9:
+            result["ssn_1"] = ssn_digits[:3]
+            result["ssn_2"] = ssn_digits[3:5]
+            result["ssn_3"] = ssn_digits[5:9]
+
+    # Split EIN "12-3456789" into parts for PDF form fields
+    ein = result.get("ein", "")
+    if ein:
+        ein_digits = ein.replace("-", "").replace(" ", "")
+        if len(ein_digits) >= 9:
+            result["ein_1"] = ein_digits[:2]
+            result["ein_2"] = ein_digits[2:9]
+
+    return result
+
+
+def _inject_overlay_signature_values(
+    field_values: dict,
+    signers: list["EsignSigner"],
+    overlay_config: dict,
+    fields_definition: dict | None = None,
+) -> None:
+    """Inject signer signature base64 data into field_values for overlay rendering.
+
+    The overlay renderer's signatures section maps field IDs to position configs
+    on the base PDF.  For multi-signer documents each signature config may carry a
+    ``signer_role`` key that identifies which signer's image should be stamped on
+    that field.  The role is resolved via ``fields_definition["signer_roles"]``,
+    which maps role names to signing order numbers.
+
+    When ``signer_role`` is absent the first available signer's signature is used
+    for backward compatibility with single-signer templates.
+    """
+    sig_fields = overlay_config.get("signatures", {})
+    if not sig_fields:
+        return
+
+    # Build role → order map from fields_definition (if present)
+    role_to_order: dict[str, int] = {}
+    if fields_definition:
+        for role_def in fields_definition.get("signer_roles", []):
+            role_name = role_def.get("role")
+            order = role_def.get("order")
+            if role_name is not None and order is not None:
+                role_to_order[role_name] = order
+
+    # Build order → signature_data map from the signers list
+    order_to_sig: dict[int, str] = {
+        s.order: s.signature_data for s in signers if s.signature_data
+    }
+
+    # Fallback: first available signature for fields without signer_role
+    first_sig = next((s.signature_data for s in signers if s.signature_data), None)
+
+    for field_id, sig_config in sig_fields.items():
+        if field_values.get(field_id):
+            continue
+
+        signer_role = (
+            sig_config.get("signer_role") if isinstance(sig_config, dict) else None
+        )
+        if signer_role and signer_role in role_to_order:
+            order = role_to_order[signer_role]
+            sig_data = order_to_sig.get(order)
+        else:
+            sig_data = first_sig
+
+        if sig_data:
+            field_values[field_id] = sig_data
+
+
 async def _generate_signed_document_pdf(
     template: "EsignTemplate",
     agreement: "EsignAgreement",
@@ -1229,22 +1389,109 @@ async def _generate_signed_document_pdf(
 ) -> bytes:
     """Generate the actual signed document PDF from template HTML + field values + signatures."""
     import asyncio
+    from io import BytesIO
+
+    from pypdf import PdfReader, PdfWriter
 
     from src.services.pdf_service import pdf_service
 
-    # Replace field placeholders with actual values
-    field_values = agreement.field_values or {}
-    compiled_html = _compile_esign_html_public(
-        template.content_html or "", field_values, template.fields_definition
-    )
+    field_values = dict(agreement.field_values or {})
 
-    pdf_bytes = await asyncio.get_event_loop().run_in_executor(
-        None,
-        pdf_service.generate_signed_document_pdf,
-        compiled_html,
-        template.name,
-        signers,
-    )
+    if template.renderer_type == RendererType.pdf_overlay:
+        if not template.overlay_config:
+            raise ValueError("Template missing overlay_config for pdf_overlay renderer")
+
+        # Inject signer's signature image into field_values
+        _inject_overlay_signature_values(
+            field_values,
+            signers,
+            template.overlay_config,
+            fields_definition=template.fields_definition,
+        )
+
+        # Auto-fill sign_date with today's date if not already set
+        if not field_values.get("sign_date"):
+            field_values["sign_date"] = datetime.now(UTC).strftime("%m/%d/%Y")
+
+        preprocessed = _preprocess_overlay_field_values(
+            field_values, template.overlay_config
+        )
+
+        # Download base PDF from S3 if template has s3_key
+        base_pdf_bytes = None
+        if template.s3_key:
+            from src.services.s3_service import get_s3_service
+
+            s3_svc = get_s3_service()
+            base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+                None,
+                s3_svc.download_file,
+                template.s3_key,
+            )
+
+        # Generate overlaid PDF (fields + signature stamped on base PDF)
+        try:
+            overlay_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+                None,
+                pdf_service.generate_overlay_pdf,
+                template.overlay_config,
+                preprocessed,
+                base_pdf_bytes,
+            )
+        except (ValueError, FileNotFoundError):
+            raise HTTPException(
+                status_code=400,
+                detail="Unable to generate document. Please contact support.",
+            ) from None
+
+        # Generate FleetMule signatures/audit page
+        sig_page_bytes = await asyncio.get_event_loop().run_in_executor(
+            None,
+            pdf_service.generate_signatures_page_pdf,
+            template.name,
+            signers,
+        )
+
+        # Merge: overlay PDF pages + signatures page
+        writer = PdfWriter()
+        overlay_reader = PdfReader(BytesIO(overlay_pdf_bytes))
+        for page in overlay_reader.pages:
+            writer.add_page(page)
+        sig_reader = PdfReader(BytesIO(sig_page_bytes))
+        for page in sig_reader.pages:
+            writer.add_page(page)
+
+        output = BytesIO()
+        writer.write(output)
+        return output.getvalue()
+
+    elif template.renderer_type == RendererType.weasyprint:
+        # Inject signature images as <img> tags into field_values so they
+        # get compiled into the HTML inline (WeasyPrint handles the layout).
+        _inject_signature_field_values(
+            field_values, signers, template.fields_definition
+        )
+        compiled_html = _compile_esign_html_public(
+            template.content_html or "", field_values, template.fields_definition
+        )
+        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            None,
+            pdf_service.generate_weasyprint_pdf,
+            compiled_html,
+        )
+    else:
+        # Default: ReportLab html_to_flowables + appended signatures section
+        compiled_html = _compile_esign_html_public(
+            template.content_html or "", field_values, template.fields_definition
+        )
+        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            None,
+            pdf_service.generate_signed_document_pdf,
+            compiled_html,
+            template.name,
+            signers,
+        )
+
     return pdf_bytes
 
 
@@ -1269,6 +1516,11 @@ async def _generate_pdf_type_signed_document(
         s3_service.download_file,
         template.s3_key,
     )
+    if not original_pdf_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to generate document. The template PDF could not be retrieved.",
+        )
 
     # Generate signatures page
     sig_page_bytes = await asyncio.get_event_loop().run_in_executor(
@@ -1384,7 +1636,9 @@ async def get_esign_document(
         "signer_name": signer.name,
         "status": signer.status,
         # New form-based fields
-        "is_form_based": bool(template.content_html),
+        "is_form_based": bool(template.content_html)
+        or template.renderer_type == RendererType.pdf_overlay,
+        "renderer_type": template.renderer_type.value,
         "sections": sections_for_signer,
         "existing_values": existing_values,
         "content_html": compiled_html_preview,
@@ -1444,7 +1698,9 @@ async def preview_esign_pdf(
 
     # 3. Fetch template
     template = await EsignTemplate.find(db, agreement.template_id)
-    if not template or not template.content_html:
+    if not template:
+        raise HTTPException(status_code=404, detail="Template not found")
+    if not template.content_html and template.renderer_type != RendererType.pdf_overlay:
         raise HTTPException(status_code=404, detail="Template not found")
 
     # 4. Merge stored field values with any values from request
@@ -1452,11 +1708,6 @@ async def preview_esign_pdf(
         **(agreement.field_values or {}),
         **(request.field_values or {}),
     }
-
-    # 5. Compile HTML and replace remaining placeholders
-    compiled_html = _compile_esign_html_public(
-        template.content_html, merged, template.fields_definition
-    )
 
     # 6. Build signer_roles with real names/emails from DB signers so the
     #    preview shows actual signer identities instead of generic labels.
@@ -1497,13 +1748,67 @@ async def preview_esign_pdf(
             }
         )
 
-    pdf_bytes = await asyncio.get_event_loop().run_in_executor(
-        None,
-        pdf_service.generate_preview_pdf,
-        compiled_html,
-        template.name,
-        signer_roles,
-    )
+    if template.renderer_type == RendererType.pdf_overlay:
+        if not template.overlay_config:
+            raise HTTPException(
+                status_code=400,
+                detail="Template missing overlay configuration",
+            )
+        # Auto-fill sign_date for overlay templates
+        if not merged.get("sign_date"):
+            merged["sign_date"] = datetime.now(UTC).strftime("%m/%d/%Y")
+
+        preprocessed = _preprocess_overlay_field_values(merged, template.overlay_config)
+
+        # Download base PDF from S3 if template has s3_key
+        base_pdf_bytes = None
+        if template.s3_key:
+            from src.services.s3_service import get_s3_service
+
+            s3_svc = get_s3_service()
+            base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+                None,
+                s3_svc.download_file,
+                template.s3_key,
+            )
+
+        try:
+            pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+                None,
+                pdf_service.generate_overlay_pdf,
+                template.overlay_config,
+                preprocessed,
+                base_pdf_bytes,
+            )
+        except (ValueError, FileNotFoundError):
+            raise HTTPException(
+                status_code=400,
+                detail="Unable to generate document preview. Please contact support.",
+            ) from None
+    elif template.renderer_type == RendererType.weasyprint:
+        # 5. Compile HTML and replace remaining placeholders
+        compiled_html = _compile_esign_html_public(
+            template.content_html, merged, template.fields_definition
+        )
+        # WeasyPrint: render full HTML+CSS document directly
+        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            None,
+            pdf_service.generate_weasyprint_pdf,
+            compiled_html,
+        )
+    else:
+        # 5. Compile HTML and replace remaining placeholders
+        compiled_html = _compile_esign_html_public(
+            template.content_html, merged, template.fields_definition
+        )
+        # Default: ReportLab pipeline with appended mock signatures
+        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            None,
+            pdf_service.generate_preview_pdf,
+            compiled_html,
+            template.name,
+            signer_roles,
+        )
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
@@ -1604,7 +1909,7 @@ async def sign_esign_document(
     # 3. Process Signature
     signer.status = EsignSignerStatus.signed
     signer.signed_at = datetime.now(UTC)
-    signer.ip_address = request.client.host
+    signer.ip_address = request.client.host if request.client else None
     signer.signature_data = signature_in.signature_data
     await signer.save(db)
 
@@ -1613,7 +1918,7 @@ async def sign_esign_document(
         agreement_id=agreement.id,
         type=EsignEventType.signed,
         description=f"Document signed by {signer.name}",
-        ip_address=request.client.host,
+        ip_address=request.client.host if request.client else None,
         user_agent=signature_in.user_agent,
     )
     await event.save(db)
@@ -1650,7 +1955,29 @@ async def sign_esign_document(
         client_name = client.name if client else "Fleetmule"
 
         # Generate the actual signed document PDF (for form-based templates)
-        if template and template.content_html:
+        if template and template.renderer_type == RendererType.pdf_overlay:
+            document_pdf_bytes = await _generate_signed_document_pdf(
+                template=template,
+                agreement=agreement,
+                signers=all_signers,
+            )
+
+            doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            s3_service.upload_file(
+                file_content=document_pdf_bytes,
+                object_name=doc_s3_key,
+                content_type="application/pdf",
+            )
+
+            doc_artifact = EsignArtifact(
+                agreement_id=agreement.id,
+                type=EsignArtifactType.final_pdf,
+                s3_key=doc_s3_key,
+                filename=f"{agreement_title.replace(' ', '_')}_signed.pdf",
+                size_bytes=len(document_pdf_bytes),
+            )
+            await doc_artifact.save(db)
+        elif template and template.content_html:
             document_pdf_bytes = await _generate_signed_document_pdf(
                 template=template,
                 agreement=agreement,

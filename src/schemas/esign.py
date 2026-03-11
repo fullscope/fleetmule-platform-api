@@ -11,6 +11,7 @@ from src.db.models.esign import (
     EsignSignerRole,
     EsignSignerStatus,
     EsignStatus,
+    RendererType,
 )
 
 # ---------------------------------------------------------------------------
@@ -31,6 +32,7 @@ class EsignFieldDef(SQLModel):
     options: list[str] | None = None  # for select fields
     default_value: str | None = None
     auto_fill: str | None = None  # e.g. "driver.fullName", "company.name", "date.today"
+    sample_value: str | None = None  # example value shown in overlay PDF preview
 
 
 class EsignSectionDef(SQLModel):
@@ -75,6 +77,8 @@ class EsignTemplateCreate(SQLModel):
     fields_definition: dict | None = {}
     is_global: bool = False
     is_importable: bool = True
+    renderer_type: RendererType = RendererType.html
+    overlay_config: dict | None = None
 
 
 class EsignTemplateUpdate(SQLModel):
@@ -88,6 +92,8 @@ class EsignTemplateUpdate(SQLModel):
     content_html: str | None = None
     fields_definition: dict | None = None
     is_importable: bool | None = None
+    renderer_type: RendererType | None = None
+    overlay_config: dict | None = None
 
 
 class EsignTemplateListRead(SQLModel):
@@ -104,6 +110,7 @@ class EsignTemplateListRead(SQLModel):
     is_form_based: bool = False
     status: EsignStatus
     fields_definition: dict | None = None
+    renderer_type: RendererType = RendererType.html
     created_at: datetime
     updated_at: datetime | None = None
 
@@ -120,6 +127,8 @@ class EsignTemplateRead(SQLModel):
     content_html: str | None = None
     status: EsignStatus
     fields_definition: dict | None = None
+    renderer_type: RendererType = RendererType.html
+    overlay_config: dict | None = None
     created_at: datetime
     updated_at: datetime | None = None
 
@@ -193,9 +202,12 @@ class EsignSignatureCreate(SQLModel):
 class EsignPreviewPdfRequest(SQLModel):
     """Request body for the authenticated template editor preview-PDF endpoint."""
 
-    content_html: str
+    content_html: str = ""
     template_name: str = "Preview"
     fields_definition: dict | None = None
+    renderer_type: RendererType = RendererType.html
+    overlay_config: dict | None = None
+    s3_key: str | None = None
 
 
 class PublicPreviewPdfRequest(SQLModel):
