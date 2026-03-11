@@ -9,12 +9,17 @@ ENV PYTHONUNBUFFERED=1 \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Install build dependencies for pycairo (required by xhtml2pdf -> svglib -> rlpycairo -> pycairo)
-# and keep libcairo2 as runtime dependency
+# and runtime dependencies for WeasyPrint (Pango/GObject for HTML+CSS→PDF rendering)
 RUN apt-get update && apt-get install -y --no-install-recommends \
   gcc \
   pkg-config \
   libcairo2-dev \
   libffi-dev \
+  libpango-1.0-0 \
+  libpangocairo-1.0-0 \
+  libpangoft2-1.0-0 \
+  libgdk-pixbuf-2.0-0 \
+  libglib2.0-0 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /application
