@@ -27,6 +27,7 @@ async def _build_client_read(db: "AsyncSessionDep", client: Client) -> ClientRea
         .where(
             Driver.client_id == client.id,
             Driver.lifecycle_stage == LifecycleStage.active,
+            Driver.archived_at.is_(None),
         )
     )
     vehicle_count_stmt = (
@@ -35,6 +36,7 @@ async def _build_client_read(db: "AsyncSessionDep", client: Client) -> ClientRea
         .where(
             Vehicle.client_id == client.id,
             Vehicle.status == VehicleStatus.active,
+            Vehicle.archived_at.is_(None),
         )
     )
 
