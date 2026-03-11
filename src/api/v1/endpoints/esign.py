@@ -2,7 +2,16 @@ import re
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from sqlalchemy.orm import selectinload
 from sqlmodel import SQLModel, select
 
@@ -21,6 +30,7 @@ from src.db.models.esign import (
     EsignSigner,
     EsignStatus,
     EsignTemplate,
+    RendererType,
 )
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.common import DownloadUrlResponse
@@ -42,6 +52,22 @@ logger = structlog.get_logger()
 global_router = APIRouter()
 
 
+def _normalize_checkbox_value(value: str | bool | None) -> str:
+    """Convert a checkbox field value to a visual text representation.
+
+    Truthy values (True, "true", "yes", "1", "on", "x", "[X]", "[x]") → "[X]"
+    Falsy values (False, "false", "no", "0", "off", "", "[ ]", None) → "[ ]"
+    """
+    if isinstance(value, bool):
+        return "[X]" if value else "[ ]"
+    if value is None:
+        return "[ ]"
+    v = str(value).strip().lower()
+    if v in ("true", "yes", "1", "on", "x", "[x]"):
+        return "[X]"
+    return "[ ]"
+
+
 class EsignTemplatePreviewRequest(SQLModel):
     """Optional override values for template preview."""
 
@@ -56,7 +82,11 @@ class EsignTemplatePreviewResponse(SQLModel):
 
 
 def _build_sample_values(fields_definition: dict | None) -> dict[str, str]:
-    """Build sample placeholder values from fields_definition."""
+    """Build sample placeholder values from fields_definition.
+
+    If a field has a ``sample_value`` key, that value is used directly.
+    Otherwise a sensible default is generated from the field type and label.
+    """
     if not fields_definition:
         return {}
 
@@ -67,12 +97,17 @@ def _build_sample_values(fields_definition: dict | None) -> dict[str, str]:
             field_id = field.get("id", "")
             field_type = field.get("type", "text")
             label = field.get("label", field_id)
-            if field_type == "date":
+
+            # Prefer explicit sample_value when provided
+            sample_value = field.get("sample_value")
+            if sample_value:
+                samples[field_id] = sample_value
+            elif field_type == "date":
                 samples[field_id] = "03/07/2026"
             elif field_type == "signature":
                 samples[field_id] = f"<br/><hr/><i>{label}</i>"
             elif field_type == "checkbox":
-                samples[field_id] = "Yes"
+                samples[field_id] = "[X]"
             else:
                 samples[field_id] = label
     return samples
@@ -89,6 +124,43 @@ def _compile_esign_html(content_html: str, values: dict[str, str]) -> str:
 
 
 router = APIRouter()
+
+
+@global_router.post(
+    "/global-templates/upload",
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+)
+async def upload_global_template_pdf(
+    current_user: CurrentUser,
+    file: UploadFile = File(...),
+) -> Any:
+    """Upload a PDF file for use as a global eSign template base document."""
+    from uuid import uuid4
+
+    from src.services.s3_service import get_s3_service
+
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only PDF files are allowed",
+        )
+
+    s3_service = get_s3_service()
+    file_bytes = await file.read()
+    s3_key = f"esign/templates/global/{uuid4()}/{file.filename}"
+
+    success = s3_service.upload_file(
+        file_content=file_bytes,
+        object_name=s3_key,
+        content_type="application/pdf",
+    )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to upload file",
+        )
+
+    return {"s3_key": s3_key, "filename": file.filename, "size_bytes": len(file_bytes)}
 
 
 @global_router.get("/global-templates/{template_id}", response_model=EsignTemplateRead)
@@ -118,10 +190,14 @@ async def create_global_template(
     template_in: EsignTemplateCreate,
 ) -> Any:
     """Create a new global eSign template."""
-    if not template_in.s3_key and not template_in.content_html:
+    if (
+        not template_in.s3_key
+        and not template_in.content_html
+        and not template_in.overlay_config
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Either s3_key (PDF upload) or content_html (form-based template) is required",
+            detail="Either s3_key (PDF upload), content_html (form-based), or overlay_config (PDF overlay) is required",
         )
     template = EsignTemplate(
         client_id=None,
@@ -232,27 +308,154 @@ async def preview_pdf(
 
     compiled_html = _re.sub(r"\{\{([^}]+)\}\}", _label_replacer, compiled_html)
 
-    # Extract signer roles from fields_definition
-    signer_roles: list[dict] = []
-    if request.fields_definition:
-        fd = (
-            request.fields_definition
-            if isinstance(request.fields_definition, dict)
-            else (
-                request.fields_definition.model_dump()
-                if hasattr(request.fields_definition, "model_dump")
-                else {}
+    if request.renderer_type == RendererType.weasyprint:
+        # WeasyPrint: render full HTML+CSS document directly
+        try:
+            pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+                None,
+                pdf_service.generate_weasyprint_pdf,
+                compiled_html,
             )
-        )
-        signer_roles = fd.get("signer_roles", [])
+        except RuntimeError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Failed to render document. Check the HTML/CSS syntax.",
+            ) from None
+    elif request.renderer_type == RendererType.pdf_overlay:
+        # PDF overlay: stamp values onto base PDF
+        if not request.overlay_config:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="overlay_config is required for pdf_overlay renderer",
+            )
+        from src.api.v1.endpoints.public import _preprocess_overlay_field_values
+        from src.services.pdf_service.signed_document_pdf import EXAMPLE_SIGNATURE_B64
 
-    pdf_bytes = await asyncio.get_event_loop().run_in_executor(
-        None,
-        pdf_service.generate_preview_pdf,
-        compiled_html,
-        request.template_name or "Preview",
-        signer_roles,
-    )
+        # Inject sample signature into overlay signature fields for preview
+        sig_fields = request.overlay_config.get("signatures", {})
+        if sig_fields and EXAMPLE_SIGNATURE_B64:
+            for field_id in sig_fields:
+                if field_id not in sample_values:
+                    sample_values[field_id] = EXAMPLE_SIGNATURE_B64
+
+        preprocessed_values = _preprocess_overlay_field_values(
+            sample_values, request.overlay_config
+        )
+
+        base_pdf_bytes = None
+        if request.s3_key:
+            if not request.s3_key.startswith("esign/templates/"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid PDF reference.",
+                )
+            from src.services.s3_service import get_s3_service
+
+            s3_svc = get_s3_service()
+            base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+                None,
+                s3_svc.download_file,
+                request.s3_key,
+            )
+
+        try:
+            overlay_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+                None,
+                pdf_service.generate_overlay_pdf,
+                request.overlay_config,
+                preprocessed_values,
+                base_pdf_bytes,
+            )
+        except (ValueError, FileNotFoundError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A base PDF is required. Upload a PDF or set base_pdf_asset in the overlay config.",
+            ) from None
+
+        # Build mock signers from signer_roles for the signatures page
+        from datetime import UTC, datetime
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        from pypdf import PdfReader, PdfWriter
+
+        mock_signer_roles: list[dict] = []
+        if request.fields_definition:
+            fd = (
+                request.fields_definition
+                if isinstance(request.fields_definition, dict)
+                else (
+                    request.fields_definition.model_dump()
+                    if hasattr(request.fields_definition, "model_dump")
+                    else {}
+                )
+            )
+            mock_signer_roles = fd.get("signer_roles", [])
+
+        mock_signers = []
+        for role in mock_signer_roles:
+            mock_signers.append(
+                SimpleNamespace(
+                    name=role.get("label", "Signer"),
+                    email=f"{role.get('role', 'signer')}@example.com",
+                    signed_at=datetime.now(UTC),
+                    ip_address="192.168.1.1",
+                    signature_data=EXAMPLE_SIGNATURE_B64,
+                )
+            )
+        if not mock_signers:
+            mock_signers.append(
+                SimpleNamespace(
+                    name="Signer Name",
+                    email="signer@example.com",
+                    signed_at=datetime.now(UTC),
+                    ip_address="192.168.1.1",
+                    signature_data=EXAMPLE_SIGNATURE_B64,
+                )
+            )
+
+        # Generate signatures page and merge with overlay PDF
+        sig_page_bytes = await asyncio.get_event_loop().run_in_executor(
+            None,
+            pdf_service.generate_signatures_page_pdf,
+            request.template_name or "Preview",
+            mock_signers,
+        )
+
+        writer = PdfWriter()
+        overlay_reader = PdfReader(BytesIO(overlay_pdf_bytes))
+        for page in overlay_reader.pages:
+            writer.add_page(page)
+        sig_reader = PdfReader(BytesIO(sig_page_bytes))
+        for page in sig_reader.pages:
+            writer.add_page(page)
+
+        output = BytesIO()
+        writer.write(output)
+        pdf_bytes = output.getvalue()
+        output.close()
+    else:
+        # Default HTML: ReportLab html_to_flowables pipeline
+        signer_roles: list[dict] = []
+        if request.fields_definition:
+            fd = (
+                request.fields_definition
+                if isinstance(request.fields_definition, dict)
+                else (
+                    request.fields_definition.model_dump()
+                    if hasattr(request.fields_definition, "model_dump")
+                    else {}
+                )
+            )
+            signer_roles = fd.get("signer_roles", [])
+
+        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            None,
+            pdf_service.generate_preview_pdf,
+            compiled_html,
+            request.template_name or "Preview",
+            signer_roles,
+        )
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
@@ -307,10 +510,14 @@ async def create_template(
     client: ClientDep,
 ) -> Any:
     """Create a new eSign template."""
-    if not template_in.s3_key and not template_in.content_html:
+    if (
+        not template_in.s3_key
+        and not template_in.content_html
+        and not template_in.overlay_config
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Either s3_key (PDF upload) or content_html (form-based template) is required",
+            detail="Either s3_key (PDF upload), content_html (form-based), or overlay_config (PDF overlay) is required",
         )
     template = EsignTemplate(client_id=client.id, **template_in.model_dump())
     await template.save(db)
@@ -481,6 +688,8 @@ async def import_global_template(
         s3_key=template.s3_key,
         content_html=template.content_html,
         fields_definition=template.fields_definition,
+        renderer_type=template.renderer_type,
+        overlay_config=template.overlay_config,
         status=EsignStatus.active,
         is_global=False,
         is_importable=False,
