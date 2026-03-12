@@ -217,8 +217,8 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
     """Ensure a super_admin user exists for the given email. Idempotent."""
     from src.core.security import generate_password
 
-    result = await db.execute(select(User).where(User.email == email))
-    existing = result.scalar_one_or_none()
+    result = await db.exec(select(User).where(User.email == email))
+    existing = result.one_or_none()
     if existing:
         logger.info("initial_admin_exists", email=email)
         return
@@ -323,10 +323,10 @@ async def seed_dev_data(db: AsyncSession) -> None:
     created_users = {}
 
     # First, fetch existing users to avoid re-creation
-    existing_users_res = await db.execute(
+    existing_users_res = await db.exec(
         select(User).where(User.email.in_([u["email"] for u in users_data]))
     )
-    existing_users = {u.email: u for u in existing_users_res.scalars().all()}
+    existing_users = {u.email: u for u in existing_users_res.all()}
 
     for user_data in users_data:
         email = user_data["email"]
@@ -395,10 +395,10 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
     created_clients = {}
 
-    existing_clients_res = await db.execute(
+    existing_clients_res = await db.exec(
         select(Client).where(Client.name.in_([c["name"] for c in clients_data]))
     )
-    existing_clients = {c.name: c for c in existing_clients_res.scalars().all()}
+    existing_clients = {c.name: c for c in existing_clients_res.all()}
 
     for client_data in clients_data:
         name = client_data["name"]
@@ -433,13 +433,13 @@ async def seed_dev_data(db: AsyncSession) -> None:
             continue
 
         # Check existence
-        exists_res = await db.execute(
+        exists_res = await db.exec(
             select(UserClientMembership).where(
                 UserClientMembership.user_id == user.id,
                 UserClientMembership.client_id == client.id,
             )
         )
-        if exists_res.scalar_one_or_none():
+        if exists_res.one_or_none():
             continue
 
         membership = UserClientMembership(
@@ -478,10 +478,10 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
     # Check existing drivers to avoid re-creation
     if check_emails:
-        existing_drivers_res = await db.execute(
+        existing_drivers_res = await db.exec(
             select(Driver).where(Driver.email.in_(check_emails))
         )
-        existing_drivers = {d.email: d for d in existing_drivers_res.scalars().all()}
+        existing_drivers = {d.email: d for d in existing_drivers_res.all()}
     else:
         existing_drivers = {}
 
@@ -543,10 +543,10 @@ async def seed_dev_data(db: AsyncSession) -> None:
             email = f"candidate.{i}.{client_abbr.lower()}@example.com"
 
             # Check if already exists
-            existing_candidate_res = await db.execute(
+            existing_candidate_res = await db.exec(
                 select(Driver).where(Driver.email == email)
             )
-            if existing_candidate_res.scalar_one_or_none():
+            if existing_candidate_res.one_or_none():
                 continue
 
             candidate = Driver(
@@ -628,10 +628,10 @@ async def seed_dev_data(db: AsyncSession) -> None:
             unit_number = f"T-{client_abbr}-{1000 + i}"
 
             # Check if exists
-            existing_vehicle_res = await db.execute(
+            existing_vehicle_res = await db.exec(
                 select(Vehicle).where(Vehicle.unit_number == unit_number)
             )
-            if existing_vehicle_res.scalar_one_or_none():
+            if existing_vehicle_res.one_or_none():
                 continue
 
             make, model = VEHICLE_MAKES[i % len(VEHICLE_MAKES)]
@@ -658,10 +658,10 @@ async def seed_dev_data(db: AsyncSession) -> None:
             unit_number = f"TR-{client_abbr}-{500 + i}"
 
             # Check if exists
-            existing_trailer_res = await db.execute(
+            existing_trailer_res = await db.exec(
                 select(Vehicle).where(Vehicle.unit_number == unit_number)
             )
-            if existing_trailer_res.scalar_one_or_none():
+            if existing_trailer_res.one_or_none():
                 continue
 
             make, model = TRAILER_MAKES[i % len(TRAILER_MAKES)]
@@ -691,13 +691,13 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
         # Get vehicles for this client
         client_id = driver.client_id
-        vehicle_res = await db.execute(
+        vehicle_res = await db.exec(
             select(Vehicle).where(
                 Vehicle.client_id == client_id,
                 Vehicle.type == VehicleType.tractor,
             )
         )
-        vehicles = vehicle_res.scalars().all()
+        vehicles = vehicle_res.all()
         if not vehicles:
             continue
 
@@ -705,13 +705,13 @@ async def seed_dev_data(db: AsyncSession) -> None:
         vehicle = vehicles[driver.id % len(vehicles)]
 
         # Check if assignment already exists
-        existing_assignment_res = await db.execute(
+        existing_assignment_res = await db.exec(
             select(VehicleAssignment).where(
                 VehicleAssignment.vehicle_id == vehicle.id,
                 VehicleAssignment.status == AssignmentStatus.active,
             )
         )
-        if existing_assignment_res.scalar_one_or_none():
+        if existing_assignment_res.one_or_none():
             continue
 
         assignment = VehicleAssignment(
@@ -805,10 +805,10 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
     for driver in all_seeded_drivers:
         # Check if application already exists
-        existing_app_res = await db.execute(
+        existing_app_res = await db.exec(
             select(DriverApplication).where(DriverApplication.driver_id == driver.id)
         )
-        if existing_app_res.scalar_one_or_none():
+        if existing_app_res.one_or_none():
             continue
 
         is_active = driver.status == DriverStatus.active
@@ -962,18 +962,18 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
     # 10. Create Application Signatures (for submitted applications)
     count_signatures = 0
-    submitted_apps_res = await db.execute(
+    submitted_apps_res = await db.exec(
         select(DriverApplication).where(DriverApplication.submitted_at.isnot(None))
     )
-    submitted_apps = submitted_apps_res.scalars().all()
+    submitted_apps = submitted_apps_res.all()
 
     for app in submitted_apps:
-        existing_sig_res = await db.execute(
+        existing_sig_res = await db.exec(
             select(ApplicationSignature).where(
                 ApplicationSignature.driver_id == app.driver_id
             )
         )
-        if existing_sig_res.scalar_one_or_none():
+        if existing_sig_res.one_or_none():
             continue
 
         sig = ApplicationSignature(
@@ -993,14 +993,14 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
     for driver in all_seeded_drivers[:40]:  # Documents for first 40 drivers
         for doc_type, entity_type_str in DOCUMENT_TYPES[:4]:  # Driver docs only
-            existing_doc_res = await db.execute(
+            existing_doc_res = await db.exec(
                 select(EntityDocument).where(
                     EntityDocument.entity_id == driver.id,
                     EntityDocument.entity_type == EntityType.driver,
                     EntityDocument.document_type == doc_type,
                 )
             )
-            if existing_doc_res.scalar_one_or_none():
+            if existing_doc_res.one_or_none():
                 continue
 
             is_valid = driver.id % 5 != 0
@@ -1035,21 +1035,21 @@ async def seed_dev_data(db: AsyncSession) -> None:
             count_documents += 1
 
     # Vehicle documents
-    vehicle_list_res = await db.execute(
+    vehicle_list_res = await db.exec(
         select(Vehicle).where(Vehicle.type == VehicleType.tractor).limit(20)
     )
-    vehicle_list = vehicle_list_res.scalars().all()
+    vehicle_list = vehicle_list_res.all()
 
     for vehicle in vehicle_list:
         for doc_type, entity_type_str in DOCUMENT_TYPES[4:]:  # Vehicle docs only
-            existing_vdoc_res = await db.execute(
+            existing_vdoc_res = await db.exec(
                 select(EntityDocument).where(
                     EntityDocument.entity_id == vehicle.id,
                     EntityDocument.entity_type == EntityType.vehicle,
                     EntityDocument.document_type == doc_type,
                 )
             )
-            if existing_vdoc_res.scalar_one_or_none():
+            if existing_vdoc_res.one_or_none():
                 continue
 
             doc = EntityDocument(
@@ -1091,13 +1091,13 @@ async def seed_dev_data(db: AsyncSession) -> None:
         for tpl_name, tpl_category, tpl_desc in ESIGN_TEMPLATES_DATA:
             full_name = f"{tpl_name} - {client_name}"
 
-            existing_tpl_res = await db.execute(
+            existing_tpl_res = await db.exec(
                 select(EsignTemplate).where(
                     EsignTemplate.client_id == client.id,
                     EsignTemplate.name == full_name,
                 )
             )
-            if existing_tpl_res.scalar_one_or_none():
+            if existing_tpl_res.one_or_none():
                 continue
 
             template = EsignTemplate(
@@ -1148,7 +1148,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             continue
 
         # Get drivers for this client
-        client_drivers_res = await db.execute(
+        client_drivers_res = await db.exec(
             select(Driver)
             .where(
                 Driver.client_id == client.id,
@@ -1156,7 +1156,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             )
             .limit(10)
         )
-        client_drivers = client_drivers_res.scalars().all()
+        client_drivers = client_drivers_res.all()
 
         for i, driver in enumerate(client_drivers):
             # Use the onboarding template for this client
@@ -1165,13 +1165,13 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 continue
 
             # Check if agreement already exists
-            existing_agr_res = await db.execute(
+            existing_agr_res = await db.exec(
                 select(EsignAgreement).where(
                     EsignAgreement.entity_id == driver.id,
                     EsignAgreement.template_id == template.id,
                 )
             )
-            if existing_agr_res.scalar_one_or_none():
+            if existing_agr_res.one_or_none():
                 continue
 
             # Mix of statuses: first 5 completed, next 3 partially signed, rest pending
