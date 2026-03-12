@@ -1,10 +1,10 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.core.security import get_password_hash
+from src.core.security import generate_password, get_password_hash
 from src.db.models.application import ApplicationSignature
 from src.db.models.candidate import (
     CandidateActivity,
@@ -238,11 +238,11 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
     await sync_user_role(db, user.id, user.role.value)
     await db.commit()
 
-    logger.info(
-        "initial_admin_created",
-        email=email,
-        password=raw_password,
-    )
+    logger.info("initial_admin_created", email=email)
+    # Print to stdout only — structured log aggregators (CloudWatch, Datadog) must
+    # NOT receive plaintext credentials. ECS log drivers forward stderr/stdout
+    # separately from structured JSON, giving ops one-time visibility at deploy time.
+    print(f"[INITIAL ADMIN] Created super_admin for {email} — password: {raw_password}")  # noqa: T201
 
 
 async def seed_dev_data(db: AsyncSession) -> None:
@@ -250,61 +250,73 @@ async def seed_dev_data(db: AsyncSession) -> None:
     Seeds the database with initial development data (Users, Clients, Drivers).
     Idempotent: checks if entities exist before creating.
     """
+    from src.settings import get_settings
+
+    if get_settings().ENV == "prod":
+        logger.warning(
+            "seed_dev_data_blocked",
+            reason="Refusing to seed dummy data in ENV=prod",
+        )
+        return
+
     logger.info("seed_data_start")
 
     # Ensure RBAC roles/permissions exist first
     await seed_rbac(db)
 
     # 1. Create Users
+    # Passwords are generated fresh on first seed; printed to stdout so developers
+    # can log in. They are intentionally NOT written to the structured log to avoid
+    # credentials leaking into log aggregators (CloudWatch, Datadog, etc.).
     users_data = [
         {
             "email": "admin@localhost.com",
             "first_name": "SuperAdmin",
             "last_name": "Localhost",
             "role": UserRole.super_admin,
-            "password": "admin123admin",
+            "password": generate_password(),
         },
         {
             "email": "super@fleetmule.com",
             "first_name": "Super",
             "last_name": "Admin",
             "role": UserRole.super_admin,
-            "password": "super123",
+            "password": generate_password(),
         },
         {
             "email": "admin@fleetmule.com",
             "first_name": "System",
             "last_name": "Admin",
             "role": UserRole.admin,
-            "password": "admin123",
+            "password": generate_password(),
         },
         {
             "email": "manager@example.com",
             "first_name": "Mike",
             "last_name": "Manager",
             "role": UserRole.manager,
-            "password": "manager123",
+            "password": generate_password(),
         },
         {
             "email": "recruiter@example.com",
             "first_name": "Rachel",
             "last_name": "Recruiter",
             "role": UserRole.recruiter,
-            "password": "recruiter123",
+            "password": generate_password(),
         },
         {
             "email": "client@example.com",
             "first_name": "Chris",
             "last_name": "Client",
             "role": UserRole.client,
-            "password": "client123",
+            "password": generate_password(),
         },
         {
             "email": "dev@fleetmule.com",
             "first_name": "Dev",
             "last_name": "User",
             "role": UserRole.super_admin,
-            "password": "dev123",
+            "password": generate_password(),
         },
     ]
 
@@ -339,6 +351,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
         created_users[email] = user
         logger.info("seed_user_created", email=user.email, role=user.role)
+        print(f"[DEV SEED] Created user {user.email} ({user.role.value}) — password: {password}")  # noqa: T201
 
     # 2. Create Clients (4 total)
     clients_data = [
@@ -422,7 +435,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
         # Check existence
         exists_res = await db.execute(
             select(UserClientMembership).where(
-                UserClientMembership.user_id == str(user.id),
+                UserClientMembership.user_id == user.id,
                 UserClientMembership.client_id == client.id,
             )
         )
@@ -482,7 +495,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
         if not client:
             continue
 
-        hire_date = datetime.now(timezone.utc) - timedelta(
+        hire_date = datetime.now(UTC) - timedelta(
             days=(30 + count_drivers % 365)
         )
         driver = Driver(
@@ -499,7 +512,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             license_number=f"DL{1000000 + count_drivers}",
             license_state="CA",
             license_class="A",
-            license_expiry=datetime.now(timezone.utc) + timedelta(days=730),
+            license_expiry=datetime.now(UTC) + timedelta(days=730),
             lifecycle_stage=LifecycleStage.active,
         )
         db.add(driver)
@@ -564,7 +577,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
                         stage=stage.value,
                         item_key=item,
                         status=CandidateChecklistStatus.completed,
-                        completed_at=datetime.now(timezone.utc) - timedelta(days=7 - j),
+                        completed_at=datetime.now(UTC) - timedelta(days=7 - j),
                     )
                     db.add(checklist)
                 else:
@@ -603,7 +616,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
     count_vehicles = 0
     created_vehicles = {}
 
-    for client_name in [c["name"] for c in clients_data]:
+    for client_idx, client_name in enumerate([c["name"] for c in clients_data]):
         client = created_clients.get(client_name)
         if not client:
             continue
@@ -631,7 +644,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 type=VehicleType.tractor,
                 status=VehicleStatus.active,
                 color="White",
-                vin=f"1HGBH41JXMN{100000 + i}",
+                vin=f"1HGBH41JXMN{100000 + client_idx * 100 + i}",
                 license_plate=f"{client_abbr}T{100 + i}",
                 license_plate_state="CA",
             )
@@ -707,7 +720,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             client_id=client_id,
             role=AssignmentRole.primary,
             status=AssignmentStatus.active,
-            start_date=driver.date_of_hire or datetime.now(timezone.utc),
+            start_date=driver.date_of_hire or datetime.now(UTC),
         )
         db.add(assignment)
         count_assignments += 1
@@ -852,7 +865,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             signature_name=f"{driver.first_name} {driver.last_name}"
             if app_submitted
             else None,
-            submitted_at=datetime.now(timezone.utc) - timedelta(days=60)
+            submitted_at=datetime.now(UTC) - timedelta(days=60)
             if app_submitted
             else None,
             submission_ip="192.168.1.100" if app_submitted else None,
@@ -999,8 +1012,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 status=DocumentStatus.valid
                 if is_valid
                 else DocumentStatus.pending_review,
-                issue_date=datetime.now(timezone.utc) - timedelta(days=180),
-                expiry_date=datetime.now(timezone.utc) + timedelta(days=545)
+                issue_date=datetime.now(UTC) - timedelta(days=180),
+                expiry_date=datetime.now(UTC) + timedelta(days=545)
                 if doc_type != "Drug Test Result"
                 else None,
                 notes=f"Seed data: {doc_type} for driver {driver.first_name} {driver.last_name}",
@@ -1045,8 +1058,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 entity_id=vehicle.id,
                 document_type=doc_type,
                 status=DocumentStatus.valid,
-                issue_date=datetime.now(timezone.utc) - timedelta(days=90),
-                expiry_date=datetime.now(timezone.utc) + timedelta(days=275),
+                issue_date=datetime.now(UTC) - timedelta(days=90),
+                expiry_date=datetime.now(UTC) + timedelta(days=275),
                 notes=f"Seed data: {doc_type} for vehicle {vehicle.unit_number}",
             )
             db.add(doc)
@@ -1175,7 +1188,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 entity_type=EsignAgreementEntityType.driver,
                 entity_id=driver.id,
                 status=agr_status,
-                completed_at=datetime.now(timezone.utc) - timedelta(days=30)
+                completed_at=datetime.now(UTC) - timedelta(days=30)
                 if agr_status == EsignAgreementStatus.completed
                 else None,
             )
@@ -1196,7 +1209,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 role=EsignSignerRole.signer,
                 order=1,
                 status=signer_status,
-                signed_at=datetime.now(timezone.utc) - timedelta(days=30)
+                signed_at=datetime.now(UTC) - timedelta(days=30)
                 if signer_status == EsignSignerStatus.signed
                 else None,
                 ip_address="192.168.1.100"
