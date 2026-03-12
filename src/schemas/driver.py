@@ -134,14 +134,24 @@ class DriverRead(SQLModel):
     hired_date: Optional[datetime] = None
     source: Optional[HiringSource] = None
 
-    # Checkr screening
+    # Checkr screening (background check)
     checkr_candidate_id: Optional[str] = None
     checkr_report_id: Optional[str] = None
-    checkr_mvr_status: Optional[str] = None
-    checkr_mvr_result: Optional[str] = None
+    checkr_mvr_status: Optional[str] = None    # legacy field — use mvr_status instead
+    checkr_mvr_result: Optional[str] = None    # legacy field — use mvr_result instead
     checkr_background_status: Optional[str] = None
     checkr_background_result: Optional[str] = None
     checkr_ordered_at: Optional[datetime] = None
+
+    # Provider-agnostic MVR screening
+    mvr_provider: Optional[str] = None
+    mvr_order_id: Optional[str] = None
+    mvr_applicant_id: Optional[str] = None
+    mvr_status: Optional[str] = None
+    mvr_result: Optional[str] = None
+    mvr_ordered_at: Optional[datetime] = None
+    mvr_completed_at: Optional[datetime] = None
+    mvr_report_url: Optional[str] = None
 
     # FMCSA Clearinghouse
     clearinghouse_status: Optional[str] = None

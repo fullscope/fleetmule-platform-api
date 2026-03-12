@@ -196,16 +196,31 @@ class DriverBase(SQLModel):
     )
     source: HiringSource | None = None
 
-    # Checkr screening
+    # Checkr screening (background check — still via Checkr)
     checkr_candidate_id: str | None = None
     checkr_report_id: str | None = None
-    checkr_mvr_status: str | None = None
-    checkr_mvr_result: str | None = None
+    checkr_mvr_status: str | None = None    # legacy — no longer written to
+    checkr_mvr_result: str | None = None    # legacy — no longer written to
     checkr_background_status: str | None = None
     checkr_background_result: str | None = None
     checkr_ordered_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )
+
+    # Provider-agnostic MVR screening
+    # Switch providers without adding new columns — just update mvr_provider.
+    mvr_provider: str | None = None          # "tazworks" | "checkr" | "sambasafety" …
+    mvr_order_id: str | None = None          # provider's order/report ID (webhook key)
+    mvr_applicant_id: str | None = None      # provider's applicant ID (if applicable)
+    mvr_status: str | None = None            # normalized: "pending"|"clear"|"consider"|"error"
+    mvr_result: str | None = None            # normalized result: "pass"|"fail"|"review"
+    mvr_ordered_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    mvr_completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    mvr_report_url: str | None = None        # link to provider's report viewer
 
     # FMCSA Clearinghouse
     clearinghouse_status: str | None = None

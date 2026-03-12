@@ -46,6 +46,28 @@ class AgentMailConfig(BaseModel):
 
 
 # ------------------------------------------------------------------
+# MVR provider config (nested models)
+# ------------------------------------------------------------------
+class TazWorksConfig(BaseModel):
+    """TazWorks MVR API credentials.
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_TAZWORKS__API_TOKEN           — JWT bearer token
+        APP_TAZWORKS__API_BASE_URL        — base URL (sandbox default)
+        APP_TAZWORKS__CLIENT_GUID         — CRA client GUID (required in URL paths)
+        APP_TAZWORKS__CLIENT_PRODUCT_GUID — MVR product GUID from portal
+
+    All three GUIDs are obtained from https://developer.tazworks.com/
+    Register your server's egress IP in the portal (IP allowlist required).
+    """
+
+    api_token: str = ""
+    api_base_url: str = "https://api-sandbox.instascreen.net"
+    client_guid: str = ""           # CRA client identifier — required in URL paths
+    client_product_guid: str = ""   # MVR product GUID — sent in order body
+
+
+# ------------------------------------------------------------------
 # Third-party settings
 # ------------------------------------------------------------------
 class ThirdPartySettings(BaseSettings):
@@ -82,8 +104,12 @@ class ThirdPartySettings(BaseSettings):
     )
     SOCRATA_APP_TOKEN: str = ""  # Optional - higher rate limits with token
 
-    # Background checks — Checkr
+    # Background checks — Checkr (used for background screening)
     CHECKR_API_KEY: str = Field("", validation_alias="CHECKR_API_KEY")
+
+    # MVR screening — provider selection + per-provider config
+    mvr_default_provider: Literal["tazworks"] = "tazworks"
+    tazworks: TazWorksConfig = Field(default_factory=TazWorksConfig)
 
     # SMS — Twilio
     TWILIO_ACCOUNT_SID: str = Field("", validation_alias="TWILIO_ACCOUNT_SID")
