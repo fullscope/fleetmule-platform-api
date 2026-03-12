@@ -56,8 +56,8 @@ async def _upsert_alert(
     if entity_id is not None:
         stmt = stmt.where(Alert.entity_id == entity_id)
 
-    result = await db.execute(stmt)
-    existing = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    existing = result.one_or_none()
 
     if existing:
         existing.severity = severity
@@ -188,8 +188,8 @@ async def _check_medical_cert(
         .order_by(EntityDocument.expiry_date.desc())
         .limit(1)
     )
-    result = await db.execute(stmt)
-    med_doc = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    med_doc = result.one_or_none()
 
     if med_doc is None or med_doc.expiry_date is None:
         # Missing medical cert on active driver → warning
@@ -266,8 +266,8 @@ async def _check_drug_test(
         .order_by(EntityDocument.issue_date.desc())
         .limit(1)
     )
-    result = await db.execute(stmt)
-    drug_doc = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    drug_doc = result.one_or_none()
 
     now = datetime.now(UTC)
 
@@ -342,8 +342,8 @@ async def _check_client_insurance(
         .order_by(EntityDocument.expiry_date.asc())
         .limit(1)
     )
-    result = await db.execute(stmt)
-    ins_doc = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    ins_doc = result.one_or_none()
 
     if ins_doc is None or ins_doc.expiry_date is None:
         return new, updated
@@ -393,8 +393,8 @@ async def _check_mcs150(
         .order_by(EntityDocument.expiry_date.desc())
         .limit(1)
     )
-    result = await db.execute(stmt)
-    mcs_doc = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    mcs_doc = result.one_or_none()
 
     if mcs_doc is None or mcs_doc.expiry_date is None:
         return new, updated
@@ -443,8 +443,8 @@ async def _check_ucr(
         .order_by(EntityDocument.expiry_date.desc())
         .limit(1)
     )
-    result = await db.execute(stmt)
-    ucr_doc = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    ucr_doc = result.one_or_none()
 
     if ucr_doc is None or ucr_doc.expiry_date is None:
         return new, updated
@@ -493,8 +493,8 @@ async def _check_boc3(
         .order_by(EntityDocument.expiry_date.desc())
         .limit(1)
     )
-    result = await db.execute(stmt)
-    boc_doc = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    boc_doc = result.one_or_none()
 
     if boc_doc is None or boc_doc.expiry_date is None:
         return new, updated
@@ -582,8 +582,8 @@ async def generate_client_alerts(
         .where(Driver.client_id == client_id)
         .where(Driver.archived_at.is_(None))
     )
-    result = await db.execute(stmt)
-    drivers = result.scalars().all()
+    result = await db.exec(stmt)
+    drivers = result.all()
 
     for driver in drivers:
         # CDL expiry / missing CDL
@@ -625,12 +625,12 @@ async def generate_client_alerts(
     await db.commit()
 
     # Count active alerts
-    count_result = await db.execute(
+    count_result = await db.exec(
         select(func.count())
         .select_from(Alert)
         .where(Alert.client_id == client_id, Alert.status == AlertStatus.active)
     )
-    total_active = count_result.scalar_one()
+    total_active = count_result.one()
 
     logger.info(
         "compliance_scan_complete",
@@ -652,8 +652,8 @@ async def generate_all_client_alerts(db: AsyncSession) -> None:
     Scans all clients and generates compliance alerts.
     Called on application startup as a background task.
     """
-    result = await db.execute(select(Client.id))
-    client_ids = [row[0] for row in result.all()]
+    result = await db.exec(select(Client.id))
+    client_ids = list(result.all())
 
     logger.info("compliance_startup_scan_begin", client_count=len(client_ids))
 
