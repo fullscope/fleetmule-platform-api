@@ -19,6 +19,14 @@ settings = get_settings()
 class BaseEmailService(ABC):
     """Provider-agnostic email service with shared domain helpers."""
 
+    _AUTO_EMAIL_FOOTER = (
+        '<div style="margin-top:32px;padding-top:16px;border-top:1px solid #e2e8f0;'
+        'font-size:11px;color:#a0aec0;text-align:center;">'
+        "This is an automated message from Fleetmule. "
+        "Please do not reply to this email."
+        "</div>"
+    )
+
     def __init__(self, provider_inboxes: EmailInboxes) -> None:
         self._provider_inboxes = provider_inboxes
         self._ensure_inboxes()
@@ -73,6 +81,17 @@ class BaseEmailService(ABC):
         """Override in providers that support inbox auto-creation."""
 
     # ------------------------------------------------------------------
+    # Footer injection
+    # ------------------------------------------------------------------
+    def _append_footer(self, html: str) -> str:
+        """Append the automatic do-not-reply footer to outgoing email HTML."""
+        lower = html.lower()
+        if "</body>" in lower:
+            idx = lower.index("</body>")
+            return html[:idx] + self._AUTO_EMAIL_FOOTER + html[idx:]
+        return html + self._AUTO_EMAIL_FOOTER
+
+    # ------------------------------------------------------------------
     # Shared entry-point (mock-mode + logging live here)
     # ------------------------------------------------------------------
     def _send_email_raw(
@@ -83,6 +102,7 @@ class BaseEmailService(ABC):
         from_email: str,
         attachments: list[dict] | None = None,
     ) -> dict | bool:
+        html = self._append_footer(html)
         logger.debug(
             "email_sending_start",
             to=to,
