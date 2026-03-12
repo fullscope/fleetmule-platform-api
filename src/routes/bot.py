@@ -56,7 +56,7 @@ class BotDriverSummary(BaseModel):
     application_link_sent_count: int | None
     application_link_last_sent_via: str | None
     application_consent_status: str | None
-    checkr_mvr_status: str | None
+    mvr_status: str | None
     checkr_background_status: str | None
     clearinghouse_status: str | None
     drug_test_status: str | None
@@ -122,7 +122,7 @@ def _driver_to_summary(driver: Driver, client_name: str | None) -> BotDriverSumm
             if driver.application_consent_status is not None
             else None
         ),
-        checkr_mvr_status=driver.checkr_mvr_status,
+        mvr_status=driver.mvr_status,
         checkr_background_status=driver.checkr_background_status,
         clearinghouse_status=driver.clearinghouse_status,
         drug_test_status=(

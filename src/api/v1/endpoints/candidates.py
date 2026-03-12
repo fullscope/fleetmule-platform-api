@@ -754,8 +754,7 @@ async def run_mvr(
     candidate: DriverDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    """Initiate an MVR (Motor Vehicle Report) check via Checkr."""
-    from src.services.checkr_service import get_checkr_service
+    """Initiate an MVR (Motor Vehicle Report) check."""
     from src.services.sms_service import get_sms_service
 
     if not candidate.license_number or not candidate.license_state:
@@ -764,27 +763,46 @@ async def run_mvr(
             detail="Driver license number and state are required for MVR check",
         )
 
-    if candidate.application_status != ApplicationStatus.submitted:
+    # MVR requires FCRA + PSP consents (not full application submission)
+    app = await candidate.get_application(db)
+    if not app or not app.fcra_consent or not app.psp_consent:
         raise HTTPException(
             status_code=400,
-            detail="Application must be submitted before running MVR",
+            detail="FCRA and PSP consents are required before running MVR",
         )
 
-    checkr_service = get_checkr_service()
-    result = await checkr_service.initiate_mvr_check(candidate)
+    from src.services.mvr_service import get_mvr_service
+    from src.settings.settings import get_settings as _get_settings
 
-    candidate.checkr_candidate_id = result["candidate_id"]
-    candidate.checkr_report_id = result["report_id"]
-    candidate.checkr_mvr_status = "pending"
-    candidate.checkr_ordered_at = datetime.now(UTC)
+    mvr_service = get_mvr_service()
+    if not mvr_service.is_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="MVR screening is not configured on this server",
+        )
+
+    try:
+        order = await mvr_service.order_mvr(candidate, ssn=app.ssn_decrypted)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    mvr_provider = _get_settings().mvr_default_provider
+
+    candidate.mvr_provider = mvr_provider
+    candidate.mvr_applicant_id = order.applicant_id
+    candidate.mvr_order_id = order.order_id
+    candidate.mvr_status = "pending"
+    candidate.mvr_ordered_at = datetime.now(UTC)
+    candidate.mvr_completed_at = None
+    candidate.mvr_report_url = None
+    candidate.mvr_result = None
     await candidate.save(db)
 
     # Audit trail
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="mvr_check_initiated",
-        description=f"MVR check initiated via Checkr by {current_user.first_name} {current_user.last_name}",
-        metadata_={"report_id": result.get("report_id"), "status": "pending"},
+        description=f"MVR check initiated by {current_user.first_name} {current_user.last_name}",
+        metadata_={"order_id": order.order_id, "status": "pending"},
         actor_id=str(current_user.id),
     )
     await activity.save(db)
@@ -818,7 +836,7 @@ async def run_background_check(
     candidate: DriverDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    """Initiate a background check via Checkr."""
+    """Initiate a background check."""
     from src.services.checkr_service import get_checkr_service
     from src.services.sms_service import get_sms_service
 
@@ -847,7 +865,7 @@ async def run_background_check(
     activity = CandidateActivity(
         driver_id=candidate.id,
         type="background_check_initiated",
-        description=f"Background check initiated via Checkr by {current_user.first_name} {current_user.last_name}",
+        description=f"Background check initiated by {current_user.first_name} {current_user.last_name}",
         metadata_={"report_id": result.get("report_id"), "status": "pending"},
         actor_id=str(current_user.id),
     )
@@ -966,19 +984,92 @@ async def get_mvr_status(
     candidate: DriverDep,
 ) -> Any:
     """Get current MVR verification status."""
-    report_url = None
-    if candidate.checkr_report_id:
-        report_url = (
-            f"https://dashboard.checkr.com/reports/{candidate.checkr_report_id}"
-        )
-
     return VerificationResult(
         verification_type="mvr",
-        status=candidate.checkr_mvr_status,
-        result=candidate.checkr_mvr_result,
-        requested_at=candidate.checkr_ordered_at,
-        report_url=report_url,
+        status=candidate.mvr_status,
+        result=candidate.mvr_result,
+        requested_at=candidate.mvr_ordered_at,
+        completed_at=candidate.mvr_completed_at,
+        report_url=candidate.mvr_report_url,
     )
+
+
+@router.post(
+    "/{candidate_id}/refresh-mvr",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def refresh_mvr_status(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Any:
+    """Poll the MVR provider for the latest order status and update the DB."""
+    if not candidate.mvr_order_id:
+        raise HTTPException(status_code=400, detail="No MVR order to refresh")
+
+    if candidate.mvr_status not in (None, "pending"):
+        # Already terminal — nothing to poll
+        return candidate
+
+    from src.services.mvr_service import get_mvr_service
+
+    mvr_service = get_mvr_service()
+    try:
+        status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
+    except (ValueError, NotImplementedError):
+        raise HTTPException(
+            status_code=502, detail="Unable to fetch status from MVR provider"
+        ) from None
+
+    # The status polling endpoint returns nested: {"orderDetail": {"status": ..., "reportUrl": ...}}
+    # while the webhook postback sends flat: {"orderStatus": ..., "reportUrl": ...}
+    order_detail = status_data.get("orderDetail") or {}
+    raw_status: str = (
+        order_detail.get("status")
+        or status_data.get("orderStatus")
+        or ""
+    ).strip().lower()
+
+    STATUS_MAP: dict[str, str] = {
+        "new": "pending",
+        "pending": "pending",
+        "app-pending": "pending",
+        "app-ready": "pending",
+        "dispatched qc": "pending",
+        "draft": "pending",
+        "end-user": "pending",
+        "pre-pull": "pending",
+        "pending review": "pending",
+        "qa review": "pending",
+        "client message": "pending",
+        "archived": "pending",
+        "complete": "clear",
+        "internal-error": "error",
+        "canceled": "cancelled",
+    }
+    normalized = STATUS_MAP.get(raw_status, "pending")
+    is_complete = raw_status == "complete"
+    report_url: str | None = (
+        order_detail.get("reportUrl")
+        or status_data.get("reportUrl")
+        or None
+    )
+
+    candidate.mvr_status = normalized
+    if normalized == "clear":
+        candidate.mvr_result = "pass"
+    elif normalized in ("error", "cancelled"):
+        candidate.mvr_result = None
+    elif normalized != "pending":
+        candidate.mvr_result = "review"
+    if report_url:
+        candidate.mvr_report_url = report_url
+    if is_complete:
+        candidate.mvr_completed_at = datetime.now(UTC)
+    await candidate.save(db)
+
+    return candidate
 
 
 @router.get(
@@ -1220,8 +1311,9 @@ async def complete_step_manually(
             "psp_requested_at": datetime.now(UTC),
         },
         "mvr": {
-            "checkr_mvr_status": "clear",
-            "checkr_mvr_result": "clear",
+            "mvr_status": "clear",
+            "mvr_result": "pass",
+            "mvr_completed_at": datetime.now(UTC),
         },
         "background": {
             "checkr_background_status": "clear",
