@@ -2,6 +2,7 @@
 
 Auth:   JWT Bearer token — obtain from https://developer.tazworks.com/
 Flow:   POST /v1/clients/{client-guid}/applicants
+        → POST /v1/clients/{client-guid}/applicants/{applicant-guid}/licenses
         → POST /v1/clients/{client-guid}/orders
         → poll GET /v1/clients/{client-guid}/orders/{order-guid}/status
           or receive data postback (JSON) when order status changes.
@@ -17,6 +18,8 @@ Config (env vars, all with APP_ prefix + __ nested delimiter):
     APP_TAZWORKS__OPTIONAL_SEARCHES       — JSON list of search type strings to include
                                             (default: ["INSTANT_DRIVING"] for MVR).
                                             Required when product has no default searches.
+    APP_TAZWORKS__MOTOR_VEHICLE_HISTORY   — MVR history window (default: THREE_YEARS).
+                                            Valid: THREE_YEARS, FIVE_YEARS, SEVEN_YEARS, etc.
 
 All three GUIDs are in the TazWorks Developer Portal.
 """
@@ -41,11 +44,10 @@ class TazWorksMVRService(BaseMVRService):
         self._client_guid: str = settings.tazworks.client_guid
         self._client_product_guid: str = settings.tazworks.client_product_guid
         self._optional_searches: list[str] = settings.tazworks.optional_searches
+        self._motor_vehicle_history: str = settings.tazworks.motor_vehicle_history
 
     def is_configured(self) -> bool:
-        return bool(
-            self._api_token and self._client_guid and self._client_product_guid
-        )
+        return bool(self._api_token and self._client_guid and self._client_product_guid)
 
     # ------------------------------------------------------------------
     # Public interface
@@ -54,8 +56,9 @@ class TazWorksMVRService(BaseMVRService):
     async def order_mvr(
         self, driver: Driver, *, ssn: str | None = None
     ) -> MvrOrderResult:
-        """Create an applicant then submit the MVR order. Returns order tracking info."""
+        """Create an applicant, register their license, then submit the MVR order."""
         applicant_guid = await self._create_applicant(driver, ssn=ssn)
+        await self._add_driver_license(applicant_guid, driver)
         order_guid = await self._submit_order(applicant_guid)
         return MvrOrderResult(order_id=order_guid, applicant_id=applicant_guid)
 
@@ -132,9 +135,7 @@ class TazWorksMVRService(BaseMVRService):
             logger.info("tazworks_response", method=method, path=path, response=data)
             return data
 
-    async def _create_applicant(
-        self, driver: Driver, *, ssn: str | None = None
-    ) -> str:
+    async def _create_applicant(self, driver: Driver, *, ssn: str | None = None) -> str:
         """Create an applicant in TazWorks. Returns the applicantGuid.
 
         Endpoint: POST /v1/clients/{client-guid}/applicants
@@ -151,11 +152,16 @@ class TazWorksMVRService(BaseMVRService):
         if driver.email:
             data["email"] = driver.email
         if ssn:
-            # TazWorks requires NNN-NN-NNNN format
+            # TazWorks requires NNN-NN-NNNN format — only send valid 9-digit SSNs
             digits = ssn.replace("-", "").replace(" ", "")
             if len(digits) == 9 and digits.isdigit():
-                ssn = f"{digits[:3]}-{digits[3:5]}-{digits[5:]}"
-            data["ssn"] = ssn
+                data["ssn"] = f"{digits[:3]}-{digits[3:5]}-{digits[5:]}"
+            else:
+                logger.warning(
+                    "tazworks_skipping_invalid_ssn",
+                    ssn_length=len(digits),
+                    reason="SSN is not 9 digits — omitting from applicant payload",
+                )
         if driver.license_number:
             # TazWorks field name is "driverLicense" (not "licenseNumber")
             data["driverLicense"] = driver.license_number
@@ -171,6 +177,34 @@ class TazWorksMVRService(BaseMVRService):
         applicant_guid: str = response["applicantGuid"]
         logger.info("tazworks_created_applicant", applicant_guid=applicant_guid)
         return applicant_guid
+
+    async def _add_driver_license(self, applicant_guid: str, driver: Driver) -> None:
+        """Register a driver license on the applicant for INSTANT_DRIVER searches.
+
+        Endpoint: POST /v1/clients/{client-guid}/applicants/{applicant-guid}/licenses
+        The flat driverLicense/driverLicenseState fields on the applicant are
+        profile metadata only — TazWorks requires licenses to be added via this
+        endpoint for Instant Driving Record searches.
+        """
+        license_data: dict = {
+            "licenseType": "INSTANT_DRIVER",
+            "licenseNumber": driver.license_number,
+            "stateOfIssue": driver.license_state,
+        }
+        if self._motor_vehicle_history:
+            license_data["motorVehicleHistory"] = self._motor_vehicle_history
+
+        response = await self._request(
+            "POST",
+            f"/v1/clients/{self._client_guid}/applicants/{applicant_guid}/licenses",
+            license_data,
+        )
+        license_guid = response.get("licenseGuid", "unknown")
+        logger.info(
+            "tazworks_added_driver_license",
+            applicant_guid=applicant_guid,
+            license_guid=license_guid,
+        )
 
     async def _submit_order(self, applicant_guid: str) -> str:
         """Submit an MVR order for an applicant. Returns the orderGuid.
