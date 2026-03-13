@@ -63,8 +63,8 @@ class TazWorksConfig(BaseModel):
 
     api_token: str = ""
     api_base_url: str = "https://api-sandbox.instascreen.net"
-    client_guid: str = ""           # CRA client identifier — required in URL paths
-    client_product_guid: str = ""   # MVR product GUID — sent in order body
+    client_guid: str = ""  # CRA client identifier — required in URL paths
+    client_product_guid: str = ""  # MVR product GUID — sent in order body
     optional_searches: list[str] = Field(
         default_factory=lambda: ["INSTANT_DRIVING"],
         description=(
@@ -72,6 +72,14 @@ class TazWorksConfig(BaseModel):
             "These are searches marked optional on the product that should "
             "still be ordered. Default: ['INSTANT_DRIVING'] (MVR). "
             "Env: APP_TAZWORKS__OPTIONAL_SEARCHES (JSON list of strings)."
+        ),
+    )
+    motor_vehicle_history: str = Field(
+        default="THREE_YEARS",
+        description=(
+            "Motor vehicle history window for INSTANT_DRIVER license lookups. "
+            "Valid: THREE_YEARS, FIVE_YEARS, SEVEN_YEARS, TEN_YEARS, "
+            "FIVE_YEARS_CDL, SEVEN_YEARS_CDL, TEN_YEARS_CDL, EMPLOYMENT, UNLIMITED."
         ),
     )
 
