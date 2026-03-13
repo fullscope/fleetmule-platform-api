@@ -65,6 +65,31 @@ class TazWorksConfig(BaseModel):
     api_base_url: str = "https://api-sandbox.instascreen.net"
     client_guid: str = ""           # CRA client identifier — required in URL paths
     client_product_guid: str = ""   # MVR product GUID — sent in order body
+    optional_searches: list[dict] = Field(
+        default_factory=lambda: [{"type": "INSTANT_DRIVING"}],
+        description=(
+            "Search objects to include as optionalSearches in the order request. "
+            "Each entry must have a 'type' key; custom searches also need "
+            "'customSearchGuid' or 'panelGuid'. "
+            'Default: [{"type": "INSTANT_DRIVING"}] (MVR). '
+            "Env: APP_TAZWORKS__OPTIONAL_SEARCHES (JSON list)."
+        ),
+    )
+
+
+# ------------------------------------------------------------------
+# PSP provider config (nested models)
+# ------------------------------------------------------------------
+class FmcsaPspConfig(BaseModel):
+    """FMCSA PSP API credentials.
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_FMCSA_PSP__API_KEY      — PSP API key from psp.fmcsa.dot.gov
+        APP_FMCSA_PSP__API_BASE_URL — base URL (production default)
+    """
+
+    api_key: str = ""
+    api_base_url: str = "https://psp.fmcsa.dot.gov"
 
 
 # ------------------------------------------------------------------
@@ -110,6 +135,10 @@ class ThirdPartySettings(BaseSettings):
     # MVR screening — provider selection + per-provider config
     mvr_default_provider: Literal["tazworks"] = "tazworks"
     tazworks: TazWorksConfig = Field(default_factory=TazWorksConfig)
+
+    # PSP screening — FMCSA Pre-Employment Screening Program
+    psp_default_provider: Literal["fmcsa"] = "fmcsa"
+    fmcsa_psp: FmcsaPspConfig = Field(default_factory=FmcsaPspConfig)
 
     # SMS — Twilio
     TWILIO_ACCOUNT_SID: str = Field("", validation_alias="TWILIO_ACCOUNT_SID")

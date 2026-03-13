@@ -10,10 +10,13 @@ IP allowlist: TazWorks restricts API access by IP — register the server's
 egress IP in the TazWorks Developer Portal before using in production.
 
 Config (env vars, all with APP_ prefix + __ nested delimiter):
-    APP_TAZWORKS__API_TOKEN           — JWT bearer token
-    APP_TAZWORKS__API_BASE_URL        — base URL (default: sandbox)
-    APP_TAZWORKS__CLIENT_GUID         — CRA client GUID (in URL path for all endpoints)
-    APP_TAZWORKS__CLIENT_PRODUCT_GUID — MVR product GUID sent in order body
+    APP_TAZWORKS__API_TOKEN               — JWT bearer token
+    APP_TAZWORKS__API_BASE_URL            — base URL (default: sandbox)
+    APP_TAZWORKS__CLIENT_GUID             — CRA client GUID (in URL path for all endpoints)
+    APP_TAZWORKS__CLIENT_PRODUCT_GUID     — MVR product GUID sent in order body
+    APP_TAZWORKS__OPTIONAL_SEARCHES       — JSON list of search objects to include as
+                                            optionalSearches (default: MVR / INSTANT_DRIVING).
+                                            Required when product has no default searches.
 
 All three GUIDs are in the TazWorks Developer Portal.
 """
@@ -37,6 +40,7 @@ class TazWorksMVRService(BaseMVRService):
         self._base_url: str = settings.tazworks.api_base_url.rstrip("/")
         self._client_guid: str = settings.tazworks.client_guid
         self._client_product_guid: str = settings.tazworks.client_product_guid
+        self._optional_searches: list[dict] = settings.tazworks.optional_searches
 
     def is_configured(self) -> bool:
         return bool(
@@ -174,14 +178,17 @@ class TazWorksMVRService(BaseMVRService):
         Endpoint: POST /v1/clients/{client-guid}/orders
         Response:  { "orderGuid": "...", "orderStatus": "New", ... }
         """
+        order_body: dict = {
+            "applicantGuid": applicant_guid,
+            "clientProductGuid": self._client_product_guid,
+            "certifyPermissiblePurpose": True,
+        }
+        if self._optional_searches:
+            order_body["optionalSearches"] = self._optional_searches
         response = await self._request(
             "POST",
             f"/v1/clients/{self._client_guid}/orders",
-            {
-                "applicantGuid": applicant_guid,
-                "clientProductGuid": self._client_product_guid,
-                "certifyPermissiblePurpose": True,
-            },
+            order_body,
         )
         order_guid: str = response["orderGuid"]
         logger.info("tazworks_submitted_order", order_guid=order_guid)
