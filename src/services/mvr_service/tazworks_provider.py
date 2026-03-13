@@ -14,8 +14,8 @@ Config (env vars, all with APP_ prefix + __ nested delimiter):
     APP_TAZWORKS__API_BASE_URL            — base URL (default: sandbox)
     APP_TAZWORKS__CLIENT_GUID             — CRA client GUID (in URL path for all endpoints)
     APP_TAZWORKS__CLIENT_PRODUCT_GUID     — MVR product GUID sent in order body
-    APP_TAZWORKS__OPTIONAL_SEARCHES       — JSON list of search objects to include as
-                                            optionalSearches (default: MVR / INSTANT_DRIVING).
+    APP_TAZWORKS__OPTIONAL_SEARCHES       — JSON list of search type strings to include
+                                            (default: ["INSTANT_DRIVING"] for MVR).
                                             Required when product has no default searches.
 
 All three GUIDs are in the TazWorks Developer Portal.
@@ -40,7 +40,7 @@ class TazWorksMVRService(BaseMVRService):
         self._base_url: str = settings.tazworks.api_base_url.rstrip("/")
         self._client_guid: str = settings.tazworks.client_guid
         self._client_product_guid: str = settings.tazworks.client_product_guid
-        self._optional_searches: list[dict] = settings.tazworks.optional_searches
+        self._optional_searches: list[str] = settings.tazworks.optional_searches
 
     def is_configured(self) -> bool:
         return bool(
