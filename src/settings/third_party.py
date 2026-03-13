@@ -65,14 +65,13 @@ class TazWorksConfig(BaseModel):
     api_base_url: str = "https://api-sandbox.instascreen.net"
     client_guid: str = ""           # CRA client identifier — required in URL paths
     client_product_guid: str = ""   # MVR product GUID — sent in order body
-    optional_searches: list[dict] = Field(
-        default_factory=lambda: [{"type": "INSTANT_DRIVING"}],
+    optional_searches: list[str] = Field(
+        default_factory=lambda: ["INSTANT_DRIVING"],
         description=(
-            "Search objects to include as optionalSearches in the order request. "
-            "Each entry must have a 'type' key; custom searches also need "
-            "'customSearchGuid' or 'panelGuid'. "
-            'Default: [{"type": "INSTANT_DRIVING"}] (MVR). '
-            "Env: APP_TAZWORKS__OPTIONAL_SEARCHES (JSON list)."
+            "Search type strings to include as optionalSearches in the order. "
+            "These are searches marked optional on the product that should "
+            "still be ordered. Default: ['INSTANT_DRIVING'] (MVR). "
+            "Env: APP_TAZWORKS__OPTIONAL_SEARCHES (JSON list of strings)."
         ),
     )
 
