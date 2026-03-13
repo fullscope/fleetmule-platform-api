@@ -18,9 +18,6 @@ Config (env vars, all with APP_ prefix + __ nested delimiter):
     APP_TAZWORKS__OPTIONAL_SEARCHES       — JSON list of search type strings to include
                                             (default: ["INSTANT_DRIVING"] for MVR).
                                             Required when product has no default searches.
-    APP_TAZWORKS__MOTOR_VEHICLE_HISTORY   — MVR history window (default: THREE_YEARS).
-                                            Valid: THREE_YEARS, FIVE_YEARS, SEVEN_YEARS, etc.
-
 All three GUIDs are in the TazWorks Developer Portal.
 """
 
@@ -44,7 +41,6 @@ class TazWorksMVRService(BaseMVRService):
         self._client_guid: str = settings.tazworks.client_guid
         self._client_product_guid: str = settings.tazworks.client_product_guid
         self._optional_searches: list[str] = settings.tazworks.optional_searches
-        self._motor_vehicle_history: str = settings.tazworks.motor_vehicle_history
 
     def is_configured(self) -> bool:
         return bool(self._api_token and self._client_guid and self._client_product_guid)
@@ -191,8 +187,6 @@ class TazWorksMVRService(BaseMVRService):
             "licenseNumber": driver.license_number,
             "stateOfIssue": driver.license_state,
         }
-        if self._motor_vehicle_history:
-            license_data["motorVehicleHistory"] = self._motor_vehicle_history
 
         response = await self._request(
             "POST",
