@@ -74,14 +74,6 @@ class TazWorksConfig(BaseModel):
             "Env: APP_TAZWORKS__OPTIONAL_SEARCHES (JSON list of strings)."
         ),
     )
-    motor_vehicle_history: str = Field(
-        default="THREE_YEARS",
-        description=(
-            "Motor vehicle history window for INSTANT_DRIVER license lookups. "
-            "Valid: THREE_YEARS, FIVE_YEARS, SEVEN_YEARS, TEN_YEARS, "
-            "FIVE_YEARS_CDL, SEVEN_YEARS_CDL, TEN_YEARS_CDL, EMPLOYMENT, UNLIMITED."
-        ),
-    )
 
 
 # ------------------------------------------------------------------
