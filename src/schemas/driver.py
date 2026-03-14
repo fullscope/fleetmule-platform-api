@@ -161,9 +161,18 @@ class DriverRead(SQLModel):
     cdl_review_status: Optional[str] = None
     cdl_review_notes: Optional[str] = None
 
-    # PSP
+    # PSP (Pre-Employment Screening Program)
+    psp_provider: Optional[str] = None
+    psp_order_id: Optional[str] = None
     psp_status: Optional[str] = None
-    psp_requested_at: Optional[datetime] = None
+    psp_result: Optional[str] = None
+    psp_ordered_at: Optional[datetime] = None
+    psp_completed_at: Optional[datetime] = None
+    psp_report_url: Optional[str] = None
+    psp_inspection_count: Optional[int] = None
+    psp_violation_count: Optional[int] = None
+    psp_crash_count: Optional[int] = None
+    psp_oos_rate: Optional[float] = None
 
 
 class DriverTerminateRequest(SQLModel):
