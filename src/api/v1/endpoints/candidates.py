@@ -1272,19 +1272,181 @@ async def record_drug_test_result(
 
 
 @router.post(
-    "/{candidate_id}/request-psp",
+    "/{candidate_id}/run-psp",
     response_model=DriverRead,
     dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
 )
-async def request_psp(
+async def run_psp(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Initiate a PSP (Pre-Employment Screening Program) check.
+
+    PSP queries are synchronous — the result is returned immediately in this
+    request (no webhook or polling required).
+    """
+    from src.services.notification_service import notify_screening_complete
+    from src.services.psp_service import get_psp_service
+    from src.settings.settings import get_settings as _get_settings
+
+    if not candidate.license_number or not candidate.license_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Driver license number and state are required for PSP check",
+        )
+
+    # PSP requires FCRA + PSP consents
+    app = await candidate.get_application(db)
+    if not app or not app.fcra_consent or not app.psp_consent:
+        raise HTTPException(
+            status_code=400,
+            detail="FCRA and PSP consents are required before running PSP check",
+        )
+
+    psp_service = get_psp_service()
+    if not psp_service.is_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="PSP screening is not configured on this server",
+        )
+
+    try:
+        order = await psp_service.order_psp(candidate)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    psp_provider = _get_settings().psp_default_provider
+    now = datetime.now(UTC)
+
+    candidate.psp_provider = psp_provider
+    candidate.psp_order_id = order.order_id
+    candidate.psp_status = order.status
+    candidate.psp_result = "pass" if order.status == "clear" else (
+        "review" if order.status == "review" else None
+    )
+    candidate.psp_ordered_at = now
+    # PSP is synchronous — completed immediately
+    candidate.psp_completed_at = now if order.status not in ("pending", "error") else None
+    candidate.psp_report_url = order.report_url
+    candidate.psp_inspection_count = order.inspection_count
+    candidate.psp_violation_count = order.violation_count
+    candidate.psp_crash_count = order.crash_count
+    candidate.psp_oos_rate = order.oos_rate
+    await candidate.save(db)
+
+    # Audit trail
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="psp_check_initiated",
+        description=f"PSP check initiated by {current_user.first_name} {current_user.last_name}",
+        metadata_={
+            "order_id": order.order_id,
+            "status": order.status,
+            "provider": psp_provider,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    # In-app notification for terminal statuses
+    if order.status in ("clear", "review", "not-found", "error"):
+        passed = order.status == "clear"
+        await notify_screening_complete(
+            client_id=candidate.client_id,
+            candidate_id=candidate.id,
+            candidate_name=f"{candidate.first_name} {candidate.last_name}",
+            screening_type="PSP",
+            passed=passed,
+            db=db,
+        )
+
+    return candidate
+
+
+@router.get(
+    "/{candidate_id}/psp",
+    response_model=VerificationResult,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def get_psp_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate: DriverDep,
 ) -> Any:
-    """Request a PSP (Pre-Employment Screening Program) report."""
-    candidate.psp_status = "requested"
-    candidate.psp_requested_at = datetime.now(UTC)
+    """Get current PSP verification status and aggregate stats."""
+    return VerificationResult(
+        verification_type="psp",
+        status=candidate.psp_status,
+        result=candidate.psp_result,
+        requested_at=candidate.psp_ordered_at,
+        completed_at=candidate.psp_completed_at,
+        report_url=candidate.psp_report_url,
+        inspection_count=candidate.psp_inspection_count,
+        violation_count=candidate.psp_violation_count,
+        crash_count=candidate.psp_crash_count,
+        oos_rate=candidate.psp_oos_rate,
+    )
+
+
+@router.post(
+    "/{candidate_id}/refresh-psp",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def refresh_psp(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Any:
+    """Re-query the PSP provider for updated data.
+
+    Because PSP is synchronous, this performs a fresh query rather than
+    polling for an async result.
+    """
+    from src.services.psp_service import get_psp_service
+
+    if not candidate.psp_order_id:
+        raise HTTPException(status_code=400, detail="No PSP order to refresh")
+
+    psp_service = get_psp_service()
+    if not psp_service.is_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="PSP screening is not configured on this server",
+        )
+
+    try:
+        order = await psp_service.order_psp(candidate)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    now = datetime.now(UTC)
+
+    candidate.psp_order_id = order.order_id
+    candidate.psp_status = order.status
+    candidate.psp_result = "pass" if order.status == "clear" else (
+        "review" if order.status == "review" else None
+    )
+    candidate.psp_completed_at = now if order.status not in ("pending", "error") else None
+    candidate.psp_report_url = order.report_url
+    candidate.psp_inspection_count = order.inspection_count
+    candidate.psp_violation_count = order.violation_count
+    candidate.psp_crash_count = order.crash_count
+    candidate.psp_oos_rate = order.oos_rate
     await candidate.save(db)
+
+    # Audit trail
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="psp_check_refreshed",
+        description=f"PSP check refreshed by {current_user.first_name} {current_user.last_name}",
+        metadata_={"order_id": order.order_id, "status": order.status},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
     return candidate
 
 
@@ -1308,7 +1470,8 @@ async def complete_step_manually(
         },
         "psp": {
             "psp_status": "clear",
-            "psp_requested_at": datetime.now(UTC),
+            "psp_result": "pass",
+            "psp_completed_at": datetime.now(UTC),
         },
         "mvr": {
             "mvr_status": "clear",

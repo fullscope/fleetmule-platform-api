@@ -233,10 +233,22 @@ class DriverBase(SQLModel):
     cdl_review_notes: str | None = None
 
     # PSP (Pre-Employment Screening Program)
-    psp_status: str | None = None
-    psp_requested_at: datetime | None = Field(
+    # Switch providers without adding new columns — just update psp_provider.
+    psp_provider: str | None = None              # "fmcsa" | future providers
+    psp_order_id: str | None = None              # provider's request ID
+    psp_status: str | None = None                # "pending"|"clear"|"review"|"error"|"not-found"
+    psp_result: str | None = None                # "pass"|"fail"|"review"
+    psp_ordered_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )
+    psp_completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    psp_report_url: str | None = None
+    psp_inspection_count: int | None = None      # 3 years of inspections
+    psp_violation_count: int | None = None
+    psp_crash_count: int | None = None           # 5 years of crashes
+    psp_oos_rate: float | None = None            # out-of-service rate percentage
 
 
 class Driver(DriverBase, TimestampMixin, CRUDMixin, SQLModel, table=True):

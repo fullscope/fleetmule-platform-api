@@ -104,7 +104,7 @@ class CandidateActivityRead(SQLModel):
 
 
 class VerificationResult(SQLModel):
-    """Unified response schema for MVR, Background Check, and Clearinghouse status."""
+    """Unified response schema for MVR, Background Check, Clearinghouse, and PSP status."""
 
     verification_type: str
     status: Optional[str] = None
@@ -112,6 +112,11 @@ class VerificationResult(SQLModel):
     requested_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     report_url: Optional[str] = None
+    # PSP aggregate stats (populated for PSP checks only)
+    inspection_count: Optional[int] = None
+    violation_count: Optional[int] = None
+    crash_count: Optional[int] = None
+    oos_rate: Optional[float] = None
 
 
 class ClearinghouseQueryRequest(SQLModel):
