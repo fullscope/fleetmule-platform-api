@@ -284,3 +284,23 @@ async def check_group_allowed(
     if group:
         return {"allowed": True, "client_id": group.client_id}
     return {"allowed": False, "client_id": None}
+
+
+@router.get("/dm/check")
+async def check_dm_allowed(
+    db: AsyncSessionDep,
+    telegram_user_id: str,
+) -> dict:
+    """Check if a Telegram user is whitelisted for DMs for any client."""
+    from src.db.models.bot_allowed_dm import BotAllowedDM
+
+    stmt = select(BotAllowedDM).where(
+        BotAllowedDM.telegram_user_id == telegram_user_id,
+        BotAllowedDM.is_active == True,  # noqa: E712
+    )
+    result = await db.execute(stmt)
+    dm = result.scalar_one_or_none()
+
+    if dm:
+        return {"allowed": True, "client_id": dm.client_id}
+    return {"allowed": False, "client_id": None}

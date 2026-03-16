@@ -116,7 +116,7 @@ app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
 app.include_router(api_router, prefix="/api/v1")
 app.include_router(
-    bot_router, prefix="/api/v1/bot", tags=["bot"]
+    bot_router, prefix="/api/v1/bot", tags=["bot", "mcp_exclude"]
 )  # TODO: remove — temporary bot integration
 
 from fastmcp import FastMCP  # noqa: E402

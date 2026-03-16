@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from src.api.v1.endpoints import (
     admin,
     auth,
+    bot_dms,
     bot_groups,
     candidates,
     client_users,
@@ -103,7 +104,12 @@ api_router.include_router(
 api_router.include_router(
     bot_groups.router,
     prefix="/clients/{client_id}/bot-groups",
-    tags=["bot-groups"],
+    tags=["bot-groups", "mcp_exclude"],
+)
+api_router.include_router(
+    bot_dms.router,
+    prefix="/clients/{client_id}/bot-dms",
+    tags=["bot-dms", "mcp_exclude"],
 )
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)

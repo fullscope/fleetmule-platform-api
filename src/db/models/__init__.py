@@ -1,6 +1,7 @@
 from .application import (
     ApplicationSignature,
 )
+from .bot_allowed_dm import BotAllowedDM
 from .bot_allowed_group import BotAllowedGroup
 from .candidate import (
     CandidateActivity,
@@ -204,6 +205,7 @@ __all__ = [
     "InsuranceContact",
     "CoverageType",
     # Bot
+    "BotAllowedDM",
     "BotAllowedGroup",
     # FMCSA
     "FmcsaInspection",
