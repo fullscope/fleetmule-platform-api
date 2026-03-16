@@ -390,6 +390,7 @@ async def delete_document(
     "/{document_id}/link",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    tags=["mcp_exclude"]
 )
 async def link_document(
     db: AsyncSessionDep,
@@ -489,6 +490,7 @@ def _validate_telegram_config(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    tags=["mcp_exclude"]
 )
 async def send_documents_to_telegram(
     db: AsyncSessionDep,
@@ -532,6 +534,7 @@ async def send_documents_to_telegram(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    tags=["mcp_exclude"]
 )
 async def send_driver_documents_to_telegram(
     db: AsyncSessionDep,
@@ -591,6 +594,7 @@ async def send_driver_documents_to_telegram(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    tags=["mcp_exclude"]
 )
 async def send_vehicle_documents_to_telegram(
     db: AsyncSessionDep,
@@ -648,6 +652,7 @@ async def send_vehicle_documents_to_telegram(
     response_model=BulkIntakeResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_BULK_INTAKE))],
+    tags=["mcp_exclude"]
 )
 async def bulk_document_intake(
     db: AsyncSessionDep,
