@@ -8,6 +8,7 @@ from src.db.models.esign import (
     EsignAgreementEntityType,
     EsignAgreementStatus,
     EsignCategory,
+    EsignPackageStatus,
     EsignSignerRole,
     EsignSignerStatus,
     EsignStatus,
@@ -180,6 +181,7 @@ class EsignAgreementRead(SQLModel):
     updated_at: datetime | None = None
     signers: list[EsignSignerRead] = []
     template_name: str | None = None
+    package_id: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -214,3 +216,61 @@ class PublicPreviewPdfRequest(SQLModel):
     """Request body for the public signer preview-PDF endpoint."""
 
     field_values: dict[str, str] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Package schemas
+# ---------------------------------------------------------------------------
+
+
+class EsignPackageCreate(SQLModel):
+    name: str | None = None
+    template_ids: list[int]
+    entity_type: EsignAgreementEntityType
+    entity_id: int = 0
+    signers: list[dict]
+
+
+class EsignPackageDocumentInfo(SQLModel):
+    agreement_uuid: str
+    signer_token: str
+    template_name: str
+    order: int
+    status: str
+
+
+class EsignPackageAgreementRead(SQLModel):
+    id: int
+    uuid: UUID
+    template_id: int
+    template_name: str | None = None
+    name: str | None = None
+    status: EsignAgreementStatus
+    package_order: int
+    completed_at: datetime | None = None
+
+
+class EsignPackageRead(SQLModel):
+    id: int
+    uuid: UUID
+    client_id: int
+    name: str
+    entity_type: EsignAgreementEntityType
+    entity_id: int
+    signer_name: str
+    signer_email: str
+    status: EsignPackageStatus
+    completed_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+    agreements: list[EsignPackageAgreementRead] = []
+
+
+class EsignPackagePublicRead(SQLModel):
+    package_name: str
+    signer_name: str
+    status: str
+    documents: list[EsignPackageDocumentInfo]
+    current_document_index: int
+    total_documents: int
+    completed_documents: int

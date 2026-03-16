@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import time
 from abc import ABC, abstractmethod
 from datetime import date
@@ -231,6 +232,35 @@ class BaseEmailService(ABC):
             to=signer_email,
             subject=f"Signature Requested: {agreement_title}",
             html=html,
+            from_email=self.get_inbox("default"),
+        )
+
+    def send_esign_package_request(
+        self,
+        signer_name: str,
+        signer_email: str,
+        package_name: str,
+        document_count: int,
+        document_names: list[str],
+        signing_url: str,
+    ):
+        doc_list_html = "".join(
+            f"<li>{html.escape(name)}</li>" for name in document_names
+        )
+        safe_name = html.escape(signer_name)
+        safe_pkg = html.escape(package_name)
+        body_html = (
+            f"<p>Hello {safe_name},</p>"
+            f"<p>You have <b>{document_count} documents</b> to review and sign "
+            f"for <b>{safe_pkg}</b>:</p>"
+            f"<ul>{doc_list_html}</ul>"
+            f"<p>Click <a href='{signing_url}'>here</a> to securely view "
+            f"and sign all documents.</p>"
+        )
+        return self._send_email_raw(
+            to=signer_email,
+            subject=f"Signature Requested: {package_name} ({document_count} documents)",
+            html=body_html,
             from_email=self.get_inbox("default"),
         )
 
