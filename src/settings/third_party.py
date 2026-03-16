@@ -88,7 +88,7 @@ class FmcsaPspConfig(BaseModel):
     """
 
     api_key: str = ""
-    api_base_url: str = "https://psp.fmcsa.dot.gov"
+    api_base_url: str = "https://www.psp.fmcsa.dot.gov/PspRestService"
 
 
 # ------------------------------------------------------------------
@@ -144,9 +144,6 @@ class ThirdPartySettings(BaseSettings):
     TWILIO_AUTH_TOKEN: str = Field("", validation_alias="TWILIO_AUTH_TOKEN")
     TWILIO_PHONE_NUMBER: str = Field("", validation_alias="TWILIO_PHONE_NUMBER")
 
-    # Notifications — Telegram
+    # Telegram
     TELEGRAM_BOT_TOKEN: str = Field("", validation_alias="TELEGRAM_BOT_TOKEN")
     TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")
-
-    # Docs sharing — Telegram
-    TELEGRAM_DOCS_BOT_TOKEN: str = ""
