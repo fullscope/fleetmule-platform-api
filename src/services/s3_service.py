@@ -88,14 +88,26 @@ class S3Service:
         object_name: str,
         expiration: int = 3600,
         filename: str | None = None,
+        content_type: str | None = None,
+        disposition: str = "attachment",
     ) -> str | None:
         """Generate a presigned URL to download an S3 object."""
         try:
             params: dict = {"Bucket": self.bucket_name, "Key": object_name}
-            if filename:
-                params["ResponseContentDisposition"] = (
-                    f'attachment; filename="{filename}"'
-                )
+            if disposition == "inline":
+                if filename:
+                    params["ResponseContentDisposition"] = (
+                        f'inline; filename="{filename}"'
+                    )
+                else:
+                    params["ResponseContentDisposition"] = "inline"
+                if content_type:
+                    params["ResponseContentType"] = content_type
+            else:
+                if filename:
+                    params["ResponseContentDisposition"] = (
+                        f'attachment; filename="{filename}"'
+                    )
             response = self.s3_client.generate_presigned_url(
                 "get_object",
                 Params=params,
@@ -103,7 +115,7 @@ class S3Service:
             )
             return response
         except Exception as e:
-            print(f"Error generating presigned download URL: {e}")
+            logger.error("s3_presigned_download_url_failed", error=str(e))
             return None
 
     def object_exists(self, object_name: str) -> bool:
