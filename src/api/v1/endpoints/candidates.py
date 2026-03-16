@@ -14,6 +14,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from sqlalchemy import func
 from sqlalchemy import update as sa_update
 from sqlmodel import or_, select
 from starlette.responses import StreamingResponse
@@ -136,10 +137,12 @@ async def list_candidates(
         stmt = stmt.where(Driver.status == status_filter.lower())
     if search:
         pattern = f"%{search}%"
+        full_name = func.concat(Driver.first_name, " ", Driver.last_name)
         stmt = stmt.where(
             or_(
                 Driver.first_name.ilike(pattern),
                 Driver.last_name.ilike(pattern),
+                full_name.ilike(pattern),
                 Driver.email.ilike(pattern),
             )
         )
@@ -1026,10 +1029,10 @@ async def refresh_mvr_status(
     # while the webhook postback sends flat: {"orderStatus": ..., "reportUrl": ...}
     order_detail = status_data.get("orderDetail") or {}
     raw_status: str = (
-        order_detail.get("status")
-        or status_data.get("orderStatus")
-        or ""
-    ).strip().lower()
+        (order_detail.get("status") or status_data.get("orderStatus") or "")
+        .strip()
+        .lower()
+    )
 
     STATUS_MAP: dict[str, str] = {
         "new": "pending",
@@ -1051,9 +1054,7 @@ async def refresh_mvr_status(
     normalized = STATUS_MAP.get(raw_status, "pending")
     is_complete = raw_status == "complete"
     report_url: str | None = (
-        order_detail.get("reportUrl")
-        or status_data.get("reportUrl")
-        or None
+        order_detail.get("reportUrl") or status_data.get("reportUrl") or None
     )
 
     candidate.mvr_status = normalized
@@ -1297,6 +1298,12 @@ async def run_psp(
             detail="Driver license number and state are required for PSP check",
         )
 
+    if not candidate.date_of_birth:
+        raise HTTPException(
+            status_code=400,
+            detail="Driver date of birth is required for PSP check",
+        )
+
     # PSP requires FCRA + PSP consents
     app = await candidate.get_application(db)
     if not app or not app.fcra_consent or not app.psp_consent:
@@ -1313,7 +1320,7 @@ async def run_psp(
         )
 
     try:
-        order = await psp_service.order_psp(candidate)
+        order = await psp_service.order_psp(candidate, dot_number=client.usdot_number)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -1323,12 +1330,16 @@ async def run_psp(
     candidate.psp_provider = psp_provider
     candidate.psp_order_id = order.order_id
     candidate.psp_status = order.status
-    candidate.psp_result = "pass" if order.status == "clear" else (
-        "review" if order.status == "review" else None
+    candidate.psp_result = (
+        "pass"
+        if order.status == "clear"
+        else ("review" if order.status == "review" else None)
     )
     candidate.psp_ordered_at = now
     # PSP is synchronous — completed immediately
-    candidate.psp_completed_at = now if order.status not in ("pending", "error") else None
+    candidate.psp_completed_at = (
+        now if order.status not in ("pending", "error") else None
+    )
     candidate.psp_report_url = order.report_url
     candidate.psp_inspection_count = order.inspection_count
     candidate.psp_violation_count = order.violation_count
@@ -1398,6 +1409,7 @@ async def get_psp_status(
 async def refresh_psp(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
     """Re-query the PSP provider for updated data.
@@ -1410,6 +1422,18 @@ async def refresh_psp(
     if not candidate.psp_order_id:
         raise HTTPException(status_code=400, detail="No PSP order to refresh")
 
+    if not candidate.license_number or not candidate.license_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Driver license number and state are required for PSP check",
+        )
+
+    if not candidate.date_of_birth:
+        raise HTTPException(
+            status_code=400,
+            detail="Driver date of birth is required for PSP check",
+        )
+
     psp_service = get_psp_service()
     if not psp_service.is_configured():
         raise HTTPException(
@@ -1418,7 +1442,7 @@ async def refresh_psp(
         )
 
     try:
-        order = await psp_service.order_psp(candidate)
+        order = await psp_service.order_psp(candidate, dot_number=client.usdot_number)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -1426,10 +1450,14 @@ async def refresh_psp(
 
     candidate.psp_order_id = order.order_id
     candidate.psp_status = order.status
-    candidate.psp_result = "pass" if order.status == "clear" else (
-        "review" if order.status == "review" else None
+    candidate.psp_result = (
+        "pass"
+        if order.status == "clear"
+        else ("review" if order.status == "review" else None)
     )
-    candidate.psp_completed_at = now if order.status not in ("pending", "error") else None
+    candidate.psp_completed_at = (
+        now if order.status not in ("pending", "error") else None
+    )
     candidate.psp_report_url = order.report_url
     candidate.psp_inspection_count = order.inspection_count
     candidate.psp_violation_count = order.violation_count

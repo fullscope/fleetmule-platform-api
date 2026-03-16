@@ -19,10 +19,10 @@ class PspOrderResult:
     order_id: str
     status: str
     report_url: str | None = None
-    inspection_count: int | None = None    # 3 years of roadside inspections
+    inspection_count: int | None = None  # 3 years of roadside inspections
     violation_count: int | None = None
-    crash_count: int | None = None         # 5 years of crashes
-    oos_rate: float | None = None          # out-of-service rate percentage
+    crash_count: int | None = None  # 5 years of crashes
+    oos_rate: float | None = None  # out-of-service rate percentage
     raw: dict = field(default_factory=dict)
 
 
@@ -44,8 +44,11 @@ class BasePSPService(ABC):
         return True
 
     @abstractmethod
-    async def order_psp(self, driver: Driver) -> PspOrderResult:
+    async def order_psp(self, driver: Driver, *, dot_number: str) -> PspOrderResult:
         """Submit a PSP check for a driver.
+
+        ``dot_number`` is the carrier's USDOT number, required by the FMCSA
+        PSP API to associate the query with the requesting motor carrier.
 
         Implementations must call the provider API and return a normalized
         ``PspOrderResult``. Because FMCSA PSP is synchronous, results
