@@ -1,0 +1,119 @@
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlmodel import select
+
+from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser, require_permission
+from src.db.models.bot_allowed_group import BotAllowedGroup
+from src.db.models.rbac import PERMISSIONS
+from src.schemas.bot_allowed_group import (
+    BotAllowedGroupCreate,
+    BotAllowedGroupRead,
+    BotAllowedGroupUpdate,
+)
+
+router = APIRouter()
+
+
+@router.get(
+    "/",
+    response_model=list[BotAllowedGroupRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_VIEW))],
+)
+async def list_bot_groups(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """List allowed Telegram groups for this client."""
+    stmt = (
+        select(BotAllowedGroup)
+        .where(BotAllowedGroup.client_id == client.id)
+        .order_by(BotAllowedGroup.created_at.desc())
+    )
+    result = await db.execute(stmt)
+    return result.scalars().all()
+
+
+@router.post(
+    "/",
+    response_model=BotAllowedGroupRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
+)
+async def add_bot_group(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    group_in: BotAllowedGroupCreate,
+) -> Any:
+    """Add a Telegram group to the whitelist for this client."""
+    # Check for duplicates
+    stmt = select(BotAllowedGroup).where(
+        BotAllowedGroup.client_id == client.id,
+        BotAllowedGroup.telegram_group_id == group_in.telegram_group_id,
+    )
+    result = await db.execute(stmt)
+    existing = result.scalar_one_or_none()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This Telegram group is already whitelisted for this client.",
+        )
+
+    group = BotAllowedGroup(
+        client_id=client.id,
+        added_by_user_id=current_user.id,
+        **group_in.model_dump(),
+    )
+    await group.save(db)
+    return group
+
+
+@router.patch(
+    "/{group_id}",
+    response_model=BotAllowedGroupRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
+)
+async def update_bot_group(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    group_id: int,
+    group_in: BotAllowedGroupUpdate,
+) -> Any:
+    """Update a whitelisted Telegram group."""
+    group = await BotAllowedGroup.find(db, group_id)
+    if group is None or group.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bot group not found",
+        )
+
+    update_data = group_in.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(group, field, value)
+
+    await group.save(db)
+    return group
+
+
+@router.delete(
+    "/{group_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
+)
+async def delete_bot_group(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    group_id: int,
+) -> None:
+    """Remove a Telegram group from the whitelist."""
+    group = await BotAllowedGroup.find(db, group_id)
+    if group is None or group.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bot group not found",
+        )
+    await group.delete(db)

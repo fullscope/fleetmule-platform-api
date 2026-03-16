@@ -263,3 +263,24 @@ async def bot_driver_pipeline(
         drivers=summaries,
         total=len(summaries),
     )
+
+
+@router.get("/groups/check")
+async def check_group_allowed(
+    db: AsyncSessionDep,
+    telegram_group_id: str,
+) -> dict:
+    """Check if a Telegram group is whitelisted for any client.
+    Used by the bot to verify group authorization on join."""
+    from src.db.models.bot_allowed_group import BotAllowedGroup
+
+    stmt = select(BotAllowedGroup).where(
+        BotAllowedGroup.telegram_group_id == telegram_group_id,
+        BotAllowedGroup.is_active == True,  # noqa: E712
+    )
+    result = await db.execute(stmt)
+    group = result.scalar_one_or_none()
+
+    if group:
+        return {"allowed": True, "client_id": group.client_id}
+    return {"allowed": False, "client_id": None}

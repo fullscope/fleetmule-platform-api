@@ -1,6 +1,7 @@
 from .application import (
     ApplicationSignature,
 )
+from .bot_allowed_group import BotAllowedGroup
 from .candidate import (
     CandidateActivity,
     CandidateChecklist,
@@ -49,6 +50,8 @@ from .esign import (
     EsignAgreement,
     EsignArtifact,
     EsignEvent,
+    EsignPackage,
+    EsignPackageStatus,
     EsignSigner,
     EsignTemplate,
 )
@@ -173,6 +176,8 @@ __all__ = [
     "DVIRDefectStatus",
     # eSign
     "EsignTemplate",
+    "EsignPackage",
+    "EsignPackageStatus",
     "EsignAgreement",
     "EsignSigner",
     "EsignEvent",
@@ -198,6 +203,8 @@ __all__ = [
     # Insurance Contacts
     "InsuranceContact",
     "CoverageType",
+    # Bot
+    "BotAllowedGroup",
     # FMCSA
     "FmcsaInspection",
     "FmcsaViolation",

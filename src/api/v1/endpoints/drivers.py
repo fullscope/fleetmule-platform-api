@@ -3,6 +3,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from sqlalchemy import func
 from sqlmodel import or_, select
 
 from src.api.deps import (
@@ -75,10 +76,12 @@ async def list_drivers(
 
     if search:
         pattern = f"%{search}%"
+        full_name = func.concat(Driver.first_name, " ", Driver.last_name)
         stmt = stmt.where(
             or_(
                 Driver.first_name.ilike(pattern),
                 Driver.last_name.ilike(pattern),
+                full_name.ilike(pattern),
             )
         )
 

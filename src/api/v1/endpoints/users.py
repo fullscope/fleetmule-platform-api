@@ -2,9 +2,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
+from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.core.security import ADMIN_ROLES, get_password_hash, verify_password
+from src.db.models.client import Client, UserClientMembership
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.user import UserPublic, UserUpdate
 from src.services.rbac_service import get_user_permissions
@@ -27,6 +29,20 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
 
     user_data = UserPublic.model_validate(current_user).model_dump()
     user_data["permissions"] = permissions
+    membership_stmt = (
+        select(UserClientMembership, Client.name)
+        .join(Client, Client.id == UserClientMembership.client_id)
+        .where(UserClientMembership.user_id == current_user.id)
+    )
+    membership_result = await db.execute(membership_stmt)
+    user_data["client_memberships"] = [
+        {
+            "client_id": row[0].client_id,
+            "client_name": row[1],
+            "access_scope": row[0].access_scope,
+        }
+        for row in membership_result.all()
+    ]
     return user_data
 
 
@@ -67,4 +83,18 @@ async def update_user_me(
 
     user_data = UserPublic.model_validate(current_user).model_dump()
     user_data["permissions"] = permissions
+    membership_stmt = (
+        select(UserClientMembership, Client.name)
+        .join(Client, Client.id == UserClientMembership.client_id)
+        .where(UserClientMembership.user_id == current_user.id)
+    )
+    membership_result = await db.execute(membership_stmt)
+    user_data["client_memberships"] = [
+        {
+            "client_id": row[0].client_id,
+            "client_name": row[1],
+            "access_scope": row[0].access_scope,
+        }
+        for row in membership_result.all()
+    ]
     return user_data

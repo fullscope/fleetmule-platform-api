@@ -6,6 +6,12 @@ from sqlmodel import SQLModel
 from src.db.models.user import UserBase, UserRole
 
 
+class UserClientMembershipRead(SQLModel):
+    client_id: int
+    client_name: str
+    access_scope: str
+
+
 class UserPublic(UserBase):
     id: int
     uuid: UUID
@@ -13,6 +19,7 @@ class UserPublic(UserBase):
     role: UserRole
     permissions: list[str] = []
     telegram_chat_id: str | None = None
+    client_memberships: list[UserClientMembershipRead] = []
 
 
 class UserUpdate(SQLModel):
