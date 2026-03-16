@@ -82,7 +82,12 @@ async def lifespan(app: FastAPI):
         logger.info("application_shutdown")
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    lifespan=lifespan,
+)
 
 
 app.add_middleware(
