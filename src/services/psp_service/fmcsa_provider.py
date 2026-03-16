@@ -157,7 +157,7 @@ class FmcsaPSPService(BasePSPService):
             "Accept": "application/json",
         }
 
-        logger.info(
+        logger.warning(
             "fmcsa_psp_request",
             driver_id=driver.id,
             license_state=license_state,
@@ -179,7 +179,7 @@ class FmcsaPSPService(BasePSPService):
                 )
 
             raw_list = response.json()
-            logger.info(
+            logger.warning(
                 "fmcsa_psp_response_received",
                 record_count=len(raw_list) if isinstance(raw_list, list) else None,
             )
@@ -244,7 +244,7 @@ class FmcsaPSPService(BasePSPService):
         # Status 1 — driver not found in FMCSA system
         # ----------------------------------------------------------------
         if api_status == _STATUS_FAILURE:
-            logger.info("fmcsa_psp_not_found", trans_key=driver_info.get("transKey"))
+            logger.warning("fmcsa_psp_not_found", trans_key=driver_info.get("transKey"))
             return PspOrderResult(
                 order_id=driver_info.get("transKey") or "not-found",
                 status="not-found",
@@ -289,7 +289,7 @@ class FmcsaPSPService(BasePSPService):
         high_oos = oos_rate is not None and oos_rate > OOS_RATE_REVIEW_THRESHOLD
         result_status = "review" if (has_crashes or high_oos) else "clear"
 
-        logger.info(
+        logger.warning(
             "fmcsa_psp_normalized",
             order_id=order_id,
             api_status=api_status,
