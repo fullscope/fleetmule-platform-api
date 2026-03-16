@@ -509,7 +509,11 @@ async def send_documents_to_telegram(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """Send all client documents to the current user's Telegram chat.
+    """Send all carrier-level documents to the current user's Telegram chat.
+
+    Only sends documents with entity_type='carrier' (the company-level
+    documents shown on the Documents page). Driver and vehicle documents
+    have their own dedicated send-telegram endpoints.
 
     Requires the user to have a telegram_chat_id set on their profile and
     APP_TELEGRAM_BOT_TOKEN to be configured.
@@ -517,11 +521,14 @@ async def send_documents_to_telegram(
     settings = get_settings()
     chat_id, bot_token = _validate_telegram_config(current_user, settings)
 
-    # Fetch all EntityDocumentFile records for this client
+    # Fetch carrier-level EntityDocumentFile records only
     stmt = (
         select(EntityDocumentFile)
         .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
-        .where(EntityDocument.client_id == client.id)
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type == EntityType.carrier,
+        )
     )
     result = await db.execute(stmt)
     doc_files = list(result.scalars().all())
