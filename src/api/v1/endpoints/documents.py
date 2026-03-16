@@ -327,8 +327,15 @@ async def download_document_file(
     current_user: CurrentUser,
     document: DocumentDep,
     file_id: int,
+    disposition: str = "attachment",
 ) -> Any:
     """Get a presigned S3 download URL for the file."""
+    if disposition not in ("attachment", "inline"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="disposition must be 'attachment' or 'inline'",
+        )
+
     file_record = await EntityDocumentFile.find(db, file_id)
     if file_record is None or file_record.document_id != document.id:
         raise HTTPException(
@@ -336,7 +343,12 @@ async def download_document_file(
         )
 
     s3_service = get_s3_service()
-    download_url = s3_service.get_presigned_download_url(file_record.s3_key)
+    download_url = s3_service.get_presigned_download_url(
+        file_record.s3_key,
+        filename=file_record.filename,
+        content_type=file_record.mime_type,
+        disposition=disposition,
+    )
 
     if not download_url:
         raise HTTPException(
@@ -390,7 +402,7 @@ async def delete_document(
     "/{document_id}/link",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
-    tags=["mcp_exclude"]
+    tags=["mcp_exclude"],
 )
 async def link_document(
     db: AsyncSessionDep,
@@ -490,7 +502,7 @@ def _validate_telegram_config(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
-    tags=["mcp_exclude"]
+    tags=["mcp_exclude"],
 )
 async def send_documents_to_telegram(
     db: AsyncSessionDep,
@@ -534,7 +546,7 @@ async def send_documents_to_telegram(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
-    tags=["mcp_exclude"]
+    tags=["mcp_exclude"],
 )
 async def send_driver_documents_to_telegram(
     db: AsyncSessionDep,
@@ -594,7 +606,7 @@ async def send_driver_documents_to_telegram(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
-    tags=["mcp_exclude"]
+    tags=["mcp_exclude"],
 )
 async def send_vehicle_documents_to_telegram(
     db: AsyncSessionDep,
@@ -652,7 +664,7 @@ async def send_vehicle_documents_to_telegram(
     response_model=BulkIntakeResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_BULK_INTAKE))],
-    tags=["mcp_exclude"]
+    tags=["mcp_exclude"],
 )
 async def bulk_document_intake(
     db: AsyncSessionDep,
