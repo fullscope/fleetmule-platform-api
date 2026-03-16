@@ -279,7 +279,7 @@ async def check_group_allowed(
         BotAllowedGroup.is_active == True,  # noqa: E712
     )
     result = await db.execute(stmt)
-    group = result.scalar_one_or_none()
+    group = result.scalars().first()
 
     if group:
         return {"allowed": True, "client_id": group.client_id}
@@ -291,16 +291,35 @@ async def check_dm_allowed(
     db: AsyncSessionDep,
     telegram_user_id: str,
 ) -> dict:
-    """Check if a Telegram user is whitelisted for DMs for any client."""
+    """Check if a Telegram user is allowed to DM the bot.
+
+    Passes if:
+    1. The telegram_user_id matches an active admin/super_admin user (bypass — no whitelist needed), or
+    2. The telegram_user_id is explicitly whitelisted in bot_allowed_dms for any client.
+    """
     from src.db.models.bot_allowed_dm import BotAllowedDM
+    from src.db.models.user import User, UserRole
 
-    stmt = select(BotAllowedDM).where(
-        BotAllowedDM.telegram_user_id == telegram_user_id,
-        BotAllowedDM.is_active == True,  # noqa: E712
+    # 1. Admin / super_admin bypass
+    admin_result = await db.execute(
+        select(User).where(
+            User.telegram_chat_id == telegram_user_id,
+            or_(User.role == UserRole.admin, User.role == UserRole.super_admin),
+            User.is_active == True,  # noqa: E712
+        )
     )
-    result = await db.execute(stmt)
-    dm = result.scalar_one_or_none()
+    if admin_result.scalars().first():
+        return {"allowed": True, "client_id": None}
 
+    # 2. Explicit whitelist
+    dm_result = await db.execute(
+        select(BotAllowedDM).where(
+            BotAllowedDM.telegram_user_id == telegram_user_id,
+            BotAllowedDM.is_active == True,  # noqa: E712
+        )
+    )
+    dm = dm_result.scalars().first()
     if dm:
         return {"allowed": True, "client_id": dm.client_id}
+
     return {"allowed": False, "client_id": None}
