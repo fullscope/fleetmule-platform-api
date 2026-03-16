@@ -199,8 +199,8 @@ class TestSendTelegramEndpoint:
         await admin_user.save(db)
 
         c = await _make_client_with_membership(db, admin_user, usdot="9100004")
-        await _make_doc_with_file(db, c.id, s3_key="clients/1/driver/1/CDL/cdl.pdf", filename="cdl.pdf")
-        await _make_doc_with_file(db, c.id, s3_key="clients/1/driver/1/MedCard/med.pdf", filename="med.pdf")
+        await _make_doc_with_file(db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key="clients/1/carrier/auth.pdf", filename="auth.pdf")
+        await _make_doc_with_file(db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key="clients/1/carrier/ucr.pdf", filename="ucr.pdf")
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
@@ -243,7 +243,7 @@ class TestSendTelegramEndpoint:
         await admin_user.save(db)
 
         c = await _make_client_with_membership(db, admin_user, usdot="9100005")
-        await _make_doc_with_file(db, c.id, s3_key="clients/1/driver/1/CDL/cdl.pdf", filename="cdl.pdf")
+        await _make_doc_with_file(db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key="clients/1/carrier/auth.pdf", filename="auth.pdf")
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
@@ -282,7 +282,7 @@ class TestSendTelegramEndpoint:
         await admin_user.save(db)
 
         c = await _make_client_with_membership(db, admin_user, usdot="9100006")
-        await _make_doc_with_file(db, c.id, s3_key="clients/1/driver/1/CDL/cdl.pdf", filename="cdl.pdf")
+        await _make_doc_with_file(db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key="clients/1/carrier/auth.pdf", filename="auth.pdf")
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
