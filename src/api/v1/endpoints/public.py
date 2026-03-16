@@ -1812,6 +1812,110 @@ async def preview_esign_pdf(
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
+@router.get("/sign/package/{package_uuid}/{signer_token}")
+async def get_esign_package(
+    db: AsyncSessionDep,
+    package_uuid: str,
+    signer_token: str,
+) -> Any:
+    """Get eSign package overview for a signer.
+
+    Returns the package status and per-document signing info so the frontend
+    can render the sequential signing UX.
+    """
+    from src.db.models.esign import EsignPackage, EsignPackageStatus
+    from src.schemas.esign import EsignPackageDocumentInfo, EsignPackagePublicRead
+
+    # 1. Parse UUIDs
+    try:
+        package_uuid_parsed = UUID(package_uuid)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Package not found") from None
+
+    try:
+        signer_token_parsed = UUID(signer_token)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Package not found") from None
+
+    # 2. Look up package
+    result = await db.exec(
+        select(EsignPackage).where(EsignPackage.uuid == package_uuid_parsed)
+    )
+    package = result.one_or_none()
+    if not package:
+        raise HTTPException(status_code=404, detail="Package not found")
+
+    # 3. Validate signer_token (use generic message to avoid leaking UUID existence)
+    if package.signer_token != signer_token_parsed:
+        raise HTTPException(status_code=404, detail="Package not found")
+
+    # 4. Check package is not voided
+    if package.status == EsignPackageStatus.voided:
+        raise HTTPException(status_code=400, detail="Package has been voided")
+
+    # 5. Load agreements ordered by package_order
+    agreements_sorted = sorted(
+        package.agreements or [], key=lambda a: (a.package_order or 0)
+    )
+
+    # 6. Build document info list; determine current document index
+    documents: list[EsignPackageDocumentInfo] = []
+    current_document_index = len(agreements_sorted)  # default: all done
+    completed_documents = 0
+
+    for idx, agreement in enumerate(agreements_sorted):
+        # Find the signer matching the package's signer_email
+        matching_signer = next(
+            (s for s in (agreement.signers or []) if s.email == package.signer_email),
+            None,
+        )
+        if not matching_signer:
+            logger.warning(
+                "esign_package_signer_not_found",
+                package_id=package.id,
+                agreement_id=agreement.id,
+                signer_email=package.signer_email,
+            )
+            continue
+
+        signer_status = matching_signer.status.value
+        signer_token_str = str(matching_signer.token)
+
+        # Use already-loaded template (lazy="selectin" on EsignAgreement.template)
+        template_name = agreement.template.name if agreement.template else "Document"
+
+        doc_info = EsignPackageDocumentInfo(
+            agreement_uuid=str(agreement.uuid),
+            signer_token=signer_token_str,
+            template_name=template_name,
+            order=agreement.package_order or (idx + 1),
+            status=signer_status,
+        )
+        documents.append(doc_info)
+
+        # Count by agreement status for accuracy with multi-signer agreements
+        if agreement.status == EsignAgreementStatus.completed:
+            completed_documents += 1
+        elif current_document_index == len(agreements_sorted):
+            # First non-completed document
+            current_document_index = idx
+
+    # 7. Update package status to in_progress on first view (when pending)
+    if package.status == EsignPackageStatus.pending and agreements_sorted:
+        package.status = EsignPackageStatus.in_progress
+        await package.save(db)
+
+    return EsignPackagePublicRead(
+        package_name=package.name,
+        signer_name=package.signer_name,
+        status=package.status.value,
+        documents=documents,
+        current_document_index=current_document_index,
+        total_documents=len(agreements_sorted),
+        completed_documents=completed_documents,
+    )
+
+
 @router.post("/sign/{agreement_uuid}/{signer_token}")
 async def sign_esign_document(
     request: Request,
@@ -2065,6 +2169,30 @@ async def sign_esign_document(
             size_bytes=len(audit_pdf_bytes),
         )
         await audit_artifact.save(db)
+
+        # Update parent package status if this agreement belongs to one
+        if agreement.package_id:
+            from src.db.models.esign import EsignPackage, EsignPackageStatus
+
+            pkg_result = await db.execute(
+                select(EsignPackage).where(EsignPackage.id == agreement.package_id)
+            )
+            pkg = pkg_result.scalar_one_or_none()
+            if pkg:
+                pkg_agreements_result = await db.execute(
+                    select(EsignAgreement).where(EsignAgreement.package_id == pkg.id)
+                )
+                all_pkg_agreements = pkg_agreements_result.scalars().all()
+                if all(
+                    a.status == EsignAgreementStatus.completed
+                    for a in all_pkg_agreements
+                ):
+                    pkg.status = EsignPackageStatus.completed
+                    pkg.completed_at = datetime.now(UTC)
+                    await pkg.save(db)
+                elif pkg.status == EsignPackageStatus.pending:
+                    pkg.status = EsignPackageStatus.in_progress
+                    await pkg.save(db)
 
     else:
         # More signers left -> Email the next one

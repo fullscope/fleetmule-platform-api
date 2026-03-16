@@ -9,6 +9,8 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DocumentDep,
+    DriverDep,
+    VehicleDep,
     require_permission,
 )
 from src.db.models.client import Client
@@ -458,6 +460,30 @@ async def link_document(
     return result.scalar_one()
 
 
+def _validate_telegram_config(
+    current_user: CurrentUser, settings: Any
+) -> tuple[str, str]:
+    """Return (chat_id, bot_token) or raise HTTPException(400).
+
+    Validates that the current user has a Telegram chat ID configured on
+    their profile and that the server has a bot token set. Raises HTTP 400
+    with a descriptive message on the first missing value.
+    """
+    if not current_user.telegram_chat_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No Telegram chat ID configured on your profile. "
+            "Set telegram_chat_id in your account settings first.",
+        )
+    bot_token = settings.TELEGRAM_BOT_TOKEN
+    if not bot_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Telegram document sharing is not configured on this server.",
+        )
+    return current_user.telegram_chat_id, bot_token
+
+
 @router.post(
     "/send-telegram",
     response_model=TelegramShareResponse,
@@ -472,23 +498,10 @@ async def send_documents_to_telegram(
     """Send all client documents to the current user's Telegram chat.
 
     Requires the user to have a telegram_chat_id set on their profile and
-    APP_TELEGRAM_DOCS_BOT_TOKEN to be configured.
+    APP_TELEGRAM_BOT_TOKEN to be configured.
     """
     settings = get_settings()
-
-    if not current_user.telegram_chat_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No Telegram chat ID configured on your profile. "
-            "Set telegram_chat_id in your account settings first.",
-        )
-
-    bot_token = settings.TELEGRAM_DOCS_BOT_TOKEN
-    if not bot_token:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Telegram document sharing is not configured on this server.",
-        )
+    chat_id, bot_token = _validate_telegram_config(current_user, settings)
 
     # Fetch all EntityDocumentFile records for this client
     stmt = (
@@ -502,7 +515,123 @@ async def send_documents_to_telegram(
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
     share_result = await tg_service.send_all_client_documents(
-        chat_id=current_user.telegram_chat_id,
+        chat_id=chat_id,
+        documents=doc_files,
+        s3_service=s3_service,
+    )
+
+    return TelegramShareResponse(
+        sent_count=share_result.sent_count,
+        failed_count=share_result.failed_count,
+        errors=share_result.errors,
+    )
+
+
+@router.post(
+    "/drivers/{driver_id}/send-telegram",
+    response_model=TelegramShareResponse,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+)
+async def send_driver_documents_to_telegram(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver: DriverDep,
+) -> Any:
+    """Send all documents for a specific driver to the current user's Telegram chat.
+
+    Fetches every EntityDocumentFile whose parent EntityDocument has
+    entity_type 'driver' or 'candidate' and entity_id matching the given
+    driver, scoped to the current client. Both entity types are included
+    because candidates share the drivers table and may have documents filed
+    under either type. Each file is downloaded from S3 and forwarded to the
+    Telegram chat associated with the authenticated user's account.
+
+    Requires:
+    - The user must have a telegram_chat_id set on their profile.
+    - APP_TELEGRAM_BOT_TOKEN must be configured on the server.
+    - The driver must belong to the client identified by client_id.
+
+    Returns a summary with the number of documents sent, failed, and any
+    per-file error messages.
+    """
+    settings = get_settings()
+    chat_id, bot_token = _validate_telegram_config(current_user, settings)
+
+    stmt = (
+        select(EntityDocumentFile)
+        .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type.in_([EntityType.driver, EntityType.candidate]),
+            EntityDocument.entity_id == driver.id,
+        )
+    )
+    result = await db.execute(stmt)
+    doc_files = list(result.scalars().all())
+
+    s3_service = get_s3_service()
+    tg_service = TelegramShareService(bot_token=bot_token)
+    share_result = await tg_service.send_all_client_documents(
+        chat_id=chat_id,
+        documents=doc_files,
+        s3_service=s3_service,
+    )
+
+    return TelegramShareResponse(
+        sent_count=share_result.sent_count,
+        failed_count=share_result.failed_count,
+        errors=share_result.errors,
+    )
+
+
+@router.post(
+    "/vehicles/{vehicle_id}/send-telegram",
+    response_model=TelegramShareResponse,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+)
+async def send_vehicle_documents_to_telegram(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    vehicle: VehicleDep,
+) -> Any:
+    """Send all documents for a specific vehicle to the current user's Telegram chat.
+
+    Fetches every EntityDocumentFile whose parent EntityDocument has
+    entity_type='vehicle' and entity_id matching the given vehicle, scoped to
+    the current client. Each file is downloaded from S3 and forwarded to the
+    Telegram chat associated with the authenticated user's account.
+
+    Requires:
+    - The user must have a telegram_chat_id set on their profile.
+    - APP_TELEGRAM_BOT_TOKEN must be configured on the server.
+    - The vehicle must belong to the client identified by client_id.
+
+    Returns a summary with the number of documents sent, failed, and any
+    per-file error messages.
+    """
+    settings = get_settings()
+    chat_id, bot_token = _validate_telegram_config(current_user, settings)
+
+    stmt = (
+        select(EntityDocumentFile)
+        .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type == EntityType.vehicle,
+            EntityDocument.entity_id == vehicle.id,
+        )
+    )
+    result = await db.execute(stmt)
+    doc_files = list(result.scalars().all())
+
+    s3_service = get_s3_service()
+    tg_service = TelegramShareService(bot_token=bot_token)
+    share_result = await tg_service.send_all_client_documents(
+        chat_id=chat_id,
         documents=doc_files,
         s3_service=s3_service,
     )

@@ -27,6 +27,8 @@ from src.db.models.esign import (
     EsignAgreementEntityType,
     EsignAgreementStatus,
     EsignArtifactType,
+    EsignPackage,
+    EsignPackageStatus,
     EsignSigner,
     EsignStatus,
     EsignTemplate,
@@ -38,6 +40,9 @@ from src.schemas.esign import (
     EsignAgreementCreate,
     EsignAgreementRead,
     EsignAgreementUpdate,
+    EsignPackageAgreementRead,
+    EsignPackageCreate,
+    EsignPackageRead,
     EsignPreviewPdfRequest,
     EsignSignerRead,
     EsignTemplateCreate,
@@ -1072,3 +1077,335 @@ async def update_agreement(
         EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
     ]
     return data
+
+
+# ---------------------------------------------------------------------------
+# Package endpoints
+# ---------------------------------------------------------------------------
+
+
+def _build_package_read(package: EsignPackage) -> dict:
+    """Build the EsignPackageRead response dict from a loaded EsignPackage."""
+    agreements_data = []
+    for agreement in sorted(
+        package.agreements or [], key=lambda a: (a.package_order or 0)
+    ):
+        agreements_data.append(
+            EsignPackageAgreementRead(
+                id=agreement.id,
+                uuid=agreement.uuid,
+                template_id=agreement.template_id,
+                template_name=agreement.template.name if agreement.template else None,
+                name=agreement.name,
+                status=agreement.status,
+                package_order=agreement.package_order or 0,
+                completed_at=agreement.completed_at,
+            ).model_dump()
+        )
+    data = package.model_dump()
+    data["agreements"] = agreements_data
+    return data
+
+
+@router.post(
+    "/packages",
+    response_model=EsignPackageRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def create_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_in: EsignPackageCreate,
+    client: ClientDep,
+) -> Any:
+    """Create and send an eSign package (multiple documents in one signing session)."""
+    from src.services.email_service import get_email_service
+    from src.settings.settings import get_settings
+
+    if not package_in.template_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one template_id is required",
+        )
+
+    if not package_in.signers:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one signer is required",
+        )
+
+    settings = get_settings()
+    email_service = get_email_service()
+
+    # 1. Validate ALL templates upfront (fail fast before creating any records)
+    validated_templates: list[EsignTemplate] = []
+    for template_id in package_in.template_ids:
+        template_for_autofill = await EsignTemplate.find(db, template_id)
+        if template_for_autofill is None or (
+            template_for_autofill.client_id != client.id
+            and not template_for_autofill.is_global
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Template {template_id} not found",
+            )
+        validated_templates.append(template_for_autofill)
+
+    # 2. Resolve driver entity for name enrichment and auto-fill
+    driver = None
+    if (
+        package_in.entity_type == EsignAgreementEntityType.driver
+        and package_in.entity_id > 0
+    ):
+        result = await db.execute(
+            select(Driver).where(
+                Driver.id == package_in.entity_id,
+                Driver.client_id == client.id,
+            )
+        )
+        driver = result.scalar_one_or_none()
+        if driver is None:
+            logger.warning(
+                "esign_create_package_driver_not_found",
+                entity_id=package_in.entity_id,
+                client_id=client.id,
+            )
+
+    # 3. Build auto-fill context once
+    auto_fill_context: dict = {}
+    if driver is not None or client is not None:
+        from src.services.template_service import template_service
+
+        auto_fill_context = template_service.build_context(
+            client=client,
+            driver=driver,
+        )
+
+    # 4. Determine signer info (primary signer — first signer entry)
+    sorted_signers = sorted(package_in.signers, key=lambda x: x.get("order", 1))
+    first_signer_data = sorted_signers[0] if sorted_signers else {}
+    signer_name = first_signer_data.get("name", "")
+    signer_email = first_signer_data.get("email", "")
+
+    # Resolve name from driver when email matches
+    if driver is not None and signer_email and signer_email == driver.email:
+        driver_full_name = f"{driver.first_name or ''} {driver.last_name or ''}".strip()
+        if driver_full_name:
+            signer_name = driver_full_name
+
+    # 5. Create EsignPackage
+    package_name = package_in.name
+    if not package_name:
+        package_name = (
+            f"Signing Package for {signer_name}" if signer_name else "Signing Package"
+        )
+
+    package = EsignPackage(
+        client_id=client.id,
+        name=package_name,
+        entity_type=package_in.entity_type,
+        entity_id=package_in.entity_id,
+        signer_name=signer_name,
+        signer_email=signer_email,
+    )
+    await package.save(db)
+
+    # 6. Create one EsignAgreement per template_id (in order)
+    template_names: list[str] = []
+    for order_idx, template_for_autofill in enumerate(validated_templates, start=1):
+        template_id = template_for_autofill.id
+
+        # Resolve auto-fill field values for this template
+        pre_filled_values: dict = {}
+        if auto_fill_context and template_for_autofill.fields_definition:
+            fields_def = template_for_autofill.fields_definition or {}
+            for section in fields_def.get("sections", []):
+                for field in section.get("fields", []):
+                    af_key = field.get("auto_fill")
+                    if not af_key:
+                        continue
+                    category, _, field_name = af_key.partition(".")
+                    if not field_name:
+                        continue
+                    category_ctx = auto_fill_context.get(category)
+                    if not isinstance(category_ctx, dict):
+                        continue
+                    value = category_ctx.get(field_name)
+                    if value:
+                        pre_filled_values[field["id"]] = value
+
+        agreement = EsignAgreement(
+            client_id=client.id,
+            template_id=template_id,
+            name=template_for_autofill.name,
+            entity_type=package_in.entity_type,
+            entity_id=package_in.entity_id,
+            field_values=pre_filled_values if pre_filled_values else {},
+            package_id=package.id,
+            package_order=order_idx,
+        )
+        await agreement.save(db)
+
+        # Create signers for this agreement
+        for signer_data in sorted_signers:
+            resolved_signer_data = dict(signer_data)
+            # Resolve name from driver when email matches
+            if driver is not None:
+                s_email = resolved_signer_data.get("email", "")
+                if s_email and s_email == driver.email:
+                    driver_full_name = (
+                        f"{driver.first_name or ''} {driver.last_name or ''}".strip()
+                    )
+                    if driver_full_name:
+                        resolved_signer_data["name"] = driver_full_name
+            signer = EsignSigner(agreement_id=agreement.id, **resolved_signer_data)
+            await signer.save(db)
+
+        template_names.append(template_for_autofill.name)
+
+    # 7. Send ONE package email to first signer
+    signing_url = (
+        f"{settings.FRONTEND_BASE_URL}/sign/package"
+        f"/{package.uuid}/{package.signer_token}"
+    )
+    if signer_email:
+        email_service.send_esign_package_request(
+            signer_name=signer_name,
+            signer_email=signer_email,
+            package_name=package_name,
+            document_count=len(package_in.template_ids),
+            document_names=template_names,
+            signing_url=signing_url,
+        )
+
+    # 8. Reload package with agreements (templates loaded via selectin on agreements)
+    await db.refresh(package, attribute_names=["agreements"])
+
+    return _build_package_read(package)
+
+
+@router.get(
+    "/packages",
+    response_model=list[EsignPackageRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def list_packages(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """List eSign packages for the client."""
+    stmt = (
+        select(EsignPackage)
+        .where(EsignPackage.client_id == client.id)
+        .options(
+            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+        )
+        .order_by(EsignPackage.created_at.desc())
+    )
+    result = await db.execute(stmt)
+    packages = result.scalars().all()
+
+    return [_build_package_read(package) for package in packages]
+
+
+@router.get(
+    "/packages/{package_id}",
+    response_model=EsignPackageRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def get_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+) -> Any:
+    """Get a single eSign package with its agreements."""
+    result = await db.execute(
+        select(EsignPackage)
+        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+        .options(
+            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+        )
+    )
+    package = result.scalar_one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+    return _build_package_read(package)
+
+
+@router.post(
+    "/packages/{package_id}/void",
+    response_model=EsignPackageRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def void_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+) -> Any:
+    """Void a package and all its non-completed child agreements."""
+    result = await db.execute(
+        select(EsignPackage)
+        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+        .options(
+            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+        )
+    )
+    package = result.scalar_one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+
+    if package.status in (EsignPackageStatus.completed, EsignPackageStatus.voided):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot void a package that is already {package.status.value}",
+        )
+
+    package.status = EsignPackageStatus.voided
+    await package.save(db)
+
+    for agreement in package.agreements or []:
+        if agreement.status != EsignAgreementStatus.completed:
+            agreement.status = EsignAgreementStatus.voided
+            await agreement.save(db)
+
+    return _build_package_read(package)
+
+
+@router.delete(
+    "/packages/{package_id}",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def delete_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+) -> Any:
+    """Delete a package (only allowed when status is voided or pending)."""
+    result = await db.execute(
+        select(EsignPackage).where(
+            EsignPackage.id == package_id, EsignPackage.client_id == client.id
+        )
+    )
+    package = result.scalar_one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+
+    if package.status not in (EsignPackageStatus.voided, EsignPackageStatus.pending):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot delete a package with status '{package.status.value}'. Only voided or pending packages can be deleted.",
+        )
+
+    await package.delete(db)
+    return {"detail": "Package deleted"}

@@ -31,6 +31,13 @@ class EsignAgreementStatus(CIEnum):
     voided = "voided"
 
 
+class EsignPackageStatus(CIEnum):
+    pending = "pending"
+    in_progress = "in_progress"
+    completed = "completed"
+    voided = "voided"
+
+
 class EsignSignerRole(CIEnum):
     signer = "signer"
     viewer = "viewer"
@@ -59,6 +66,44 @@ class RendererType(CIEnum):
     html = "html"
     pdf_overlay = "pdf_overlay"
     weasyprint = "weasyprint"
+
+
+class EsignPackageBase(SQLModel):
+    client_id: int = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("clients.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        ),
+    )
+    name: str = Field(nullable=False, max_length=255)
+    entity_type: EsignAgreementEntityType = Field(nullable=False)
+    entity_id: int = Field(nullable=False, index=True)
+    signer_name: str = Field(nullable=False, max_length=100)
+    signer_email: str = Field(nullable=False, max_length=255)
+    status: EsignPackageStatus = Field(default=EsignPackageStatus.pending)
+    completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+
+
+class EsignPackage(EsignPackageBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
+    __tablename__ = "esign_packages"
+
+    id: int | None = Field(default=None, primary_key=True)
+    uuid: UUID = Field(
+        default_factory=uuid4, sa_column_kwargs={"unique": True, "index": True}
+    )
+    signer_token: UUID = Field(
+        default_factory=uuid4, sa_column_kwargs={"unique": True, "index": True}
+    )
+
+    agreements: list["EsignAgreement"] = Relationship(
+        back_populates="package",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan", "lazy": "selectin"},
+    )
 
 
 class EsignTemplateBase(SQLModel):
@@ -135,6 +180,18 @@ class EsignAgreementBase(SQLModel):
         default=None, sa_type=sa.DateTime(timezone=True)
     )
 
+    # Package reference (nullable — individual agreements have no package)
+    package_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("esign_packages.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    package_order: int | None = Field(default=None)
+
     # Merged field values from all signers (form-based flow)
     field_values: dict | None = Field(
         default={},
@@ -159,6 +216,7 @@ class EsignAgreement(
     template: Optional["EsignTemplate"] = Relationship(
         sa_relationship_kwargs={"lazy": "selectin"},
     )
+    package: Optional["EsignPackage"] = Relationship(back_populates="agreements")
 
 
 class EsignSignerBase(SQLModel):
