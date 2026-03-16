@@ -59,12 +59,12 @@ api_router.include_router(
 api_router.include_router(
     document_templates.generate_router,
     prefix="/clients/{client_id}/documents",
-    tags=["documents"],
+    tags=["documents", "mcp_exclude"],
 )
 api_router.include_router(
     esign_global_router,
     prefix="/esign",
-    tags=["esign"],
+    tags=["esign", "mcp_exclude"],
 )
 api_router.include_router(
     esign.router,
@@ -99,7 +99,7 @@ api_router.include_router(
 api_router.include_router(
     client_users.router,
     prefix="/clients/{client_id}/users",
-    tags=["client-users"],
+    tags=["client-users", "mcp_exclude"],
 )
 api_router.include_router(
     bot_groups.router,
@@ -116,26 +116,26 @@ api_router.include_router(
 api_router.include_router(
     fleet_maintenance.vehicle_router,
     prefix="/clients/{client_id}/vehicles",
-    tags=["fleet-maintenance"],
+    tags=["fleet-maintenance", "mcp_exclude"],
 )
 # Fleet Maintenance — client-scoped routes (all work orders, all dvir, update/delete)
 api_router.include_router(
     fleet_maintenance.client_router,
     prefix="/clients/{client_id}",
-    tags=["fleet-maintenance"],
+    tags=["fleet-maintenance", "mcp_exclude"],
 )
 # VIN Decode — top-level, any authenticated user
 api_router.include_router(
     fleet_maintenance.vin_router,
     prefix="/vehicles",
-    tags=["fleet-maintenance"],
+    tags=["fleet-maintenance", "mcp_exclude"],
 )
 
 # Document Templates (top-level, admin)
 api_router.include_router(
     document_templates.template_router,
     prefix="/document-templates",
-    tags=["document-templates"],
+    tags=["document-templates", "mcp_exclude"],
 )
 
 # Notifications (user-scoped, not nested under client)
@@ -152,4 +152,6 @@ api_router.include_router(
 api_router.include_router(
     webhooks.router, prefix="/webhooks", tags=["webhooks", "mcp_exclude"]
 )
-api_router.include_router(research.router, prefix="/research", tags=["research"])
+api_router.include_router(
+    research.router, prefix="/research", tags=["research", "mcp_exclude"]
+)
