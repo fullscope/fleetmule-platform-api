@@ -302,6 +302,17 @@ async def preview_pdf(
 
     from src.services.pdf_service import pdf_service
 
+    logger.info(
+        "esign_preview_pdf_request",
+        renderer_type=str(request.renderer_type),
+        has_overlay_config=request.overlay_config is not None,
+        overlay_config_keys=list(request.overlay_config.keys())
+        if isinstance(request.overlay_config, dict)
+        else None,
+        s3_key=request.s3_key,
+        has_content_html=bool(request.content_html),
+    )
+
     # Build sample values and compile HTML
     sample_values = _build_sample_values(request.fields_definition)
     compiled_html = _compile_esign_html(request.content_html, sample_values)
@@ -328,7 +339,8 @@ async def preview_pdf(
             ) from None
     elif request.renderer_type == RendererType.pdf_overlay:
         # PDF overlay: stamp values onto base PDF
-        if not request.overlay_config:
+        if request.overlay_config is None:
+            logger.warning("esign_preview_pdf_missing_overlay_config")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="overlay_config is required for pdf_overlay renderer",
@@ -350,6 +362,10 @@ async def preview_pdf(
         base_pdf_bytes = None
         if request.s3_key:
             if not request.s3_key.startswith("esign/templates/"):
+                logger.warning(
+                    "esign_preview_pdf_invalid_s3_key",
+                    s3_key=request.s3_key,
+                )
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Invalid PDF reference.",
@@ -363,6 +379,34 @@ async def preview_pdf(
                 request.s3_key,
             )
 
+        # Fallback: generate blank placeholder PDF for preview when no base PDF is available
+        if base_pdf_bytes is None and not request.overlay_config.get("base_pdf_asset"):
+            from io import BytesIO as _BytesIO
+
+            from reportlab.lib.pagesizes import letter as _letter
+            from reportlab.pdfgen import canvas as _rl_canvas
+
+            page_count = max(1, int(request.overlay_config.get("page_count", 1)))
+            buf = _BytesIO()
+            c = _rl_canvas.Canvas(buf, pagesize=_letter)
+            for _ in range(page_count):
+                # Draw a light border and "Upload PDF" watermark so user knows it's a placeholder
+                w, h = _letter
+                c.setStrokeColorRGB(0.85, 0.85, 0.85)
+                c.setLineWidth(1)
+                c.rect(36, 36, w - 72, h - 72)
+                c.setFillColorRGB(0.8, 0.8, 0.8)
+                c.setFont("Helvetica", 24)
+                c.drawCentredString(w / 2, h / 2, "Base PDF Preview")
+                c.setFont("Helvetica", 14)
+                c.drawCentredString(
+                    w / 2, h / 2 - 30, "Upload a PDF to see the final result"
+                )
+                c.showPage()
+            c.save()
+            base_pdf_bytes = buf.getvalue()
+            buf.close()
+
         try:
             overlay_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
                 None,
@@ -371,10 +415,17 @@ async def preview_pdf(
                 preprocessed_values,
                 base_pdf_bytes,
             )
-        except (ValueError, FileNotFoundError):
+        except (ValueError, FileNotFoundError) as exc:
+            logger.warning(
+                "esign_preview_pdf_overlay_generation_failed",
+                error=str(exc),
+                has_s3_key=bool(request.s3_key),
+                has_base_pdf_bytes=base_pdf_bytes is not None,
+                has_base_pdf_asset=bool(request.overlay_config.get("base_pdf_asset")),
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="A base PDF is required. Upload a PDF or set base_pdf_asset in the overlay config.",
+                detail=f"A base PDF is required. Upload a PDF or set base_pdf_asset in the overlay config. ({exc})",
             ) from None
 
         # Build mock signers from signer_roles for the signatures page
