@@ -176,6 +176,7 @@ class EsignAgreementRead(SQLModel):
     entity_id: int
     status: EsignAgreementStatus
     completed_at: datetime | None = None
+    archived_at: datetime | None = None
     field_values: dict | None = None
     created_at: datetime
     updated_at: datetime | None = None
@@ -261,6 +262,7 @@ class EsignPackageRead(SQLModel):
     signer_email: str
     status: EsignPackageStatus
     completed_at: datetime | None = None
+    archived_at: datetime | None = None
     created_at: datetime
     updated_at: datetime | None = None
     agreements: list[EsignPackageAgreementRead] = []

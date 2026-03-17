@@ -763,6 +763,7 @@ async def list_agreements(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    archived: bool = False,
 ) -> Any:
     """List eSign agreements for the client."""
     stmt = (
@@ -774,6 +775,10 @@ async def list_agreements(
         )
         .order_by(EsignAgreement.created_at.desc())
     )
+    if archived:
+        stmt = stmt.where(EsignAgreement.archived_at.is_not(None))
+    else:
+        stmt = stmt.where(EsignAgreement.archived_at.is_(None))
     result = await db.execute(stmt)
     agreements = result.scalars().all()
 
@@ -1074,24 +1079,69 @@ async def delete_agreement(
     agreement_id: int,
     client: ClientDep,
 ) -> Any:
-    """Delete an agreement (only allowed when status is voided or pending)."""
+    """Delete an agreement permanently."""
     agreement = await EsignAgreement.find(db, agreement_id)
     if agreement is None or agreement.client_id != client.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
         )
 
-    if agreement.status not in (
-        EsignAgreementStatus.voided,
-        EsignAgreementStatus.pending,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot delete an agreement with status '{agreement.status.value}'. Only voided or pending agreements can be deleted.",
-        )
-
     await agreement.delete(db)
     return {"detail": "Agreement deleted"}
+
+
+@router.post(
+    "/agreements/{agreement_id}/archive",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def archive_agreement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    agreement_id: int,
+    client: ClientDep,
+) -> Any:
+    """Archive an agreement."""
+    from datetime import UTC, datetime
+
+    agreement = await EsignAgreement.find(db, agreement_id)
+    if agreement is None or agreement.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+        )
+    if agreement.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Agreement is already archived",
+        )
+    agreement.archived_at = datetime.now(UTC)
+    await agreement.save(db)
+    return {"detail": "Agreement archived"}
+
+
+@router.post(
+    "/agreements/{agreement_id}/restore",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def restore_agreement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    agreement_id: int,
+    client: ClientDep,
+) -> Any:
+    """Restore an archived agreement."""
+    agreement = await EsignAgreement.find(db, agreement_id)
+    if agreement is None or agreement.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+        )
+    if agreement.archived_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Agreement is not archived",
+        )
+    agreement.archived_at = None
+    await agreement.save(db)
+    return {"detail": "Agreement restored"}
 
 
 @router.patch(
@@ -1349,6 +1399,7 @@ async def list_packages(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    archived: bool = False,
 ) -> Any:
     """List eSign packages for the client."""
     stmt = (
@@ -1359,6 +1410,10 @@ async def list_packages(
         )
         .order_by(EsignPackage.created_at.desc())
     )
+    if archived:
+        stmt = stmt.where(EsignPackage.archived_at.is_not(None))
+    else:
+        stmt = stmt.where(EsignPackage.archived_at.is_(None))
     result = await db.execute(stmt)
     packages = result.scalars().all()
 
@@ -1444,7 +1499,7 @@ async def delete_package(
     package_id: int,
     client: ClientDep,
 ) -> Any:
-    """Delete a package (only allowed when status is voided or pending)."""
+    """Delete a package permanently."""
     result = await db.execute(
         select(EsignPackage).where(
             EsignPackage.id == package_id, EsignPackage.client_id == client.id
@@ -1456,11 +1511,84 @@ async def delete_package(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
         )
 
-    if package.status not in (EsignPackageStatus.voided, EsignPackageStatus.pending):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot delete a package with status '{package.status.value}'. Only voided or pending packages can be deleted.",
-        )
-
     await package.delete(db)
     return {"detail": "Package deleted"}
+
+
+@router.post(
+    "/packages/{package_id}/archive",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def archive_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+) -> Any:
+    """Archive a package and all its child agreements."""
+    from datetime import UTC, datetime
+
+    result = await db.execute(
+        select(EsignPackage).where(
+            EsignPackage.id == package_id, EsignPackage.client_id == client.id
+        )
+    )
+    package = result.scalar_one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+    if package.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Package is already archived",
+        )
+    now = datetime.now(UTC)
+    package.archived_at = now
+    await package.save(db)
+    # Cascade archived_at to child agreements via direct query
+    child_result = await db.execute(
+        select(EsignAgreement).where(EsignAgreement.package_id == package_id)
+    )
+    for agreement in child_result.scalars().all():
+        agreement.archived_at = now
+        await agreement.save(db)
+    return {"detail": "Package archived"}
+
+
+@router.post(
+    "/packages/{package_id}/restore",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def restore_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+) -> Any:
+    """Restore an archived package and all its child agreements."""
+    result = await db.execute(
+        select(EsignPackage).where(
+            EsignPackage.id == package_id, EsignPackage.client_id == client.id
+        )
+    )
+    package = result.scalar_one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+    if package.archived_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Package is not archived",
+        )
+    package.archived_at = None
+    await package.save(db)
+    # Cascade archived_at clear to child agreements via direct query
+    child_result = await db.execute(
+        select(EsignAgreement).where(EsignAgreement.package_id == package_id)
+    )
+    for agreement in child_result.scalars().all():
+        agreement.archived_at = None
+        await agreement.save(db)
+    return {"detail": "Package restored"}
