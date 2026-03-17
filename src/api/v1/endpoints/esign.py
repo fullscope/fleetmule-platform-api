@@ -361,7 +361,11 @@ async def preview_pdf(
 
         base_pdf_bytes = None
         if request.s3_key:
-            if not request.s3_key.startswith("esign/templates/"):
+            # Allow S3 keys from esign uploads and general document uploads
+            _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
+            if ".." in request.s3_key or not request.s3_key.startswith(
+                _ALLOWED_S3_PREFIXES
+            ):
                 logger.warning(
                     "esign_preview_pdf_invalid_s3_key",
                     s3_key=request.s3_key,
