@@ -87,6 +87,9 @@ class EsignPackageBase(SQLModel):
     completed_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )
+    archived_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
 
 
 class EsignPackage(EsignPackageBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
@@ -177,6 +180,9 @@ class EsignAgreementBase(SQLModel):
     status: EsignAgreementStatus = Field(default=EsignAgreementStatus.pending)
 
     completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    archived_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )
 
