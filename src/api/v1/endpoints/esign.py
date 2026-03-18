@@ -1030,6 +1030,10 @@ async def create_agreement(
         )
 
     # 4. Create Agreement with pre-filled values
+    # Strip empty/blank values so they don't lock fields for the signer
+    pre_filled_values = {
+        k: v for k, v in pre_filled_values.items() if v and str(v).strip()
+    }
     agreement_data = agreement_in.model_dump(exclude={"signers", "field_values"})
     # Default name to template name when not explicitly provided
     if not agreement_data.get("name") and template_for_autofill:
@@ -1511,6 +1515,10 @@ async def create_package(
                 },
             )
 
+        # Strip empty/blank values so they don't lock fields for the signer
+        pre_filled_values = {
+            k: v for k, v in pre_filled_values.items() if v and str(v).strip()
+        }
         agreement = EsignAgreement(
             client_id=client.id,
             template_id=template_id,
