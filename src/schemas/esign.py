@@ -34,6 +34,9 @@ class EsignFieldDef(SQLModel):
     default_value: str | None = None
     auto_fill: str | None = None  # e.g. "driver.fullName", "company.name", "date.today"
     sample_value: str | None = None  # example value shown in overlay PDF preview
+    filled_by: str | None = (
+        None  # "sender" | "signer" | None (None = legacy, treated as "signer")
+    )
 
 
 class EsignSectionDef(SQLModel):
@@ -145,6 +148,7 @@ class EsignAgreementCreate(SQLModel):
     entity_type: EsignAgreementEntityType
     entity_id: int = 0
     signers: list[dict]  # List of {name, email, role, order}
+    field_values: dict[str, str] | None = None  # Sender-provided field values
 
 
 class EsignAgreementUpdate(SQLModel):
@@ -220,6 +224,43 @@ class PublicPreviewPdfRequest(SQLModel):
 
 
 # ---------------------------------------------------------------------------
+# Send-preview schemas
+# ---------------------------------------------------------------------------
+
+
+class EsignSendPreviewField(SQLModel):
+    """A field in the send preview, enriched with auto-fill values."""
+
+    id: str
+    label: str
+    type: str = "text"
+    required: bool = False
+    filled_by: str = "signer"
+    sender_required: bool = False  # True when filled_by=="sender" AND required==True
+    placeholder: str | None = None
+    options: list[str] | None = None
+    default_value: str | None = None
+    auto_fill_value: str | None = None
+    auto_fill_source: str | None = None
+    signer_role: str | None = None
+
+
+class EsignSendPreviewSection(SQLModel):
+    id: str
+    title: str
+    description: str | None = None
+    fields: list[EsignSendPreviewField] = []
+
+
+class EsignSendPreview(SQLModel):
+    template_id: int
+    template_name: str
+    sections: list[EsignSendPreviewSection] = []
+    total_fields_count: int = 0
+    sender_required_fields_count: int = 0
+
+
+# ---------------------------------------------------------------------------
 # Package schemas
 # ---------------------------------------------------------------------------
 
@@ -230,6 +271,9 @@ class EsignPackageCreate(SQLModel):
     entity_type: EsignAgreementEntityType
     entity_id: int = 0
     signers: list[dict]
+    field_values: dict[str, dict[str, str]] | None = (
+        None  # {template_id_str: {field_id: value}}
+    )
 
 
 class EsignPackageDocumentInfo(SQLModel):

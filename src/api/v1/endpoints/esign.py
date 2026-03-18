@@ -44,6 +44,9 @@ from src.schemas.esign import (
     EsignPackageCreate,
     EsignPackageRead,
     EsignPreviewPdfRequest,
+    EsignSendPreview,
+    EsignSendPreviewField,
+    EsignSendPreviewSection,
     EsignSignerRead,
     EsignTemplateCreate,
     EsignTemplateListRead,
@@ -126,6 +129,53 @@ def _compile_esign_html(content_html: str, values: dict[str, str]) -> str:
         return values.get(key, match.group(0))
 
     return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
+
+
+def _resolve_auto_fill_values(
+    fields_definition: dict | None,
+    auto_fill_context: dict,
+) -> dict[str, str]:
+    """Walk template fields and resolve auto_fill values from context."""
+    pre_filled: dict[str, str] = {}
+    if not fields_definition or not auto_fill_context:
+        return pre_filled
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            af_key = field.get("auto_fill")
+            if not af_key:
+                continue
+            category, _, field_name = af_key.partition(".")
+            if not field_name:
+                continue
+            category_ctx = auto_fill_context.get(category)
+            if not isinstance(category_ctx, dict):
+                continue
+            value = category_ctx.get(field_name)
+            if value:
+                pre_filled[field["id"]] = value
+    return pre_filled
+
+
+def _validate_sender_required_fields(
+    fields_definition: dict | None,
+    field_values: dict[str, str],
+) -> list[dict]:
+    """Return list of missing required sender fields. Empty = valid."""
+    missing: list[dict] = []
+    if not fields_definition:
+        return missing
+    for section in fields_definition.get("sections", []):
+        for field in section.get("fields", []):
+            if field.get("filled_by") == "sender" and field.get("required"):
+                if not field_values.get(field["id"]):
+                    missing.append(
+                        {
+                            "field_id": field["id"],
+                            "label": field.get("label", field["id"]),
+                            "type": field.get("type", "text"),
+                        }
+                    )
+    return missing
 
 
 router = APIRouter()
@@ -715,6 +765,114 @@ async def delete_template(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@router.get(
+    "/templates/{template_id}/send-preview",
+    response_model=EsignSendPreview,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def send_preview(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    template_id: int,
+    entity_type: EsignAgreementEntityType = Query(
+        default=EsignAgreementEntityType.driver
+    ),
+    entity_id: int = Query(default=0),
+) -> EsignSendPreview:
+    """Return a send-preview for a template, enriched with auto-fill values.
+
+    Walks all fields in the template and resolves auto-fill values from the
+    entity context (driver + client).  Also marks which fields are required
+    to be filled by the sender before sending.
+    """
+    # 1. Load template — accept both client-owned and global templates
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or (template.client_id != client.id and not template.is_global):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+        )
+
+    # 2. Build auto-fill context from entity (driver) + client
+    driver: Driver | None = None
+    if entity_type == EsignAgreementEntityType.driver and entity_id > 0:
+        result = await db.execute(
+            select(Driver).where(
+                Driver.id == entity_id,
+                Driver.client_id == client.id,
+            )
+        )
+        driver = result.scalar_one_or_none()
+
+    auto_fill_context: dict = {}
+    from src.services.template_service import template_service
+
+    auto_fill_context = template_service.build_context(
+        client=client,
+        driver=driver,
+    )
+
+    # 3. Resolve auto-fill values
+    auto_fill_values = _resolve_auto_fill_values(
+        template.fields_definition,
+        auto_fill_context,
+    )
+
+    # 4. Walk all fields and build preview sections
+    fields_definition = template.fields_definition or {}
+    preview_sections: list[EsignSendPreviewSection] = []
+    total_fields = 0
+    sender_required_count = 0
+
+    for section in fields_definition.get("sections", []):
+        preview_fields: list[EsignSendPreviewField] = []
+        for field in section.get("fields", []):
+            field_id = field.get("id", "")
+            filled_by = field.get("filled_by") or "signer"
+            required = field.get("required", False)
+            is_sender_required = filled_by == "sender" and required
+            af_key = field.get("auto_fill")
+            auto_fill_value = auto_fill_values.get(field_id)
+            auto_fill_source = af_key if af_key and auto_fill_value else None
+
+            preview_fields.append(
+                EsignSendPreviewField(
+                    id=field_id,
+                    label=field.get("label", field_id),
+                    type=field.get("type", "text"),
+                    required=required,
+                    filled_by=filled_by,
+                    sender_required=is_sender_required,
+                    placeholder=field.get("placeholder"),
+                    options=field.get("options"),
+                    default_value=field.get("default_value"),
+                    auto_fill_value=auto_fill_value,
+                    auto_fill_source=auto_fill_source,
+                    signer_role=field.get("signer_role"),
+                )
+            )
+            total_fields += 1
+            if is_sender_required:
+                sender_required_count += 1
+
+        preview_sections.append(
+            EsignSendPreviewSection(
+                id=section.get("id", ""),
+                title=section.get("title", ""),
+                description=section.get("description"),
+                fields=preview_fields,
+            )
+        )
+
+    return EsignSendPreview(
+        template_id=template.id,
+        template_name=template.name,
+        sections=preview_sections,
+        total_fields_count=total_fields,
+        sender_required_fields_count=sender_required_count,
+    )
+
+
 @router.post(
     "/templates/import/{global_template_id}",
     response_model=EsignTemplateRead,
@@ -840,24 +998,29 @@ async def create_agreement(
         )
 
     # 3. Resolve auto-fill field values from the template's fields_definition
-    pre_filled_values: dict = {}
     template_for_autofill = await EsignTemplate.find(db, agreement_in.template_id)
-    if template_for_autofill and auto_fill_context:
-        fields_def = template_for_autofill.fields_definition or {}
-        for section in fields_def.get("sections", []):
-            for field in section.get("fields", []):
-                af_key = field.get("auto_fill")
-                if not af_key:
-                    continue
-                category, _, field_name = af_key.partition(".")
-                if not field_name:
-                    continue
-                category_ctx = auto_fill_context.get(category)
-                if not isinstance(category_ctx, dict):
-                    continue
-                value = category_ctx.get(field_name)
-                if value:
-                    pre_filled_values[field["id"]] = value
+    pre_filled_values: dict[str, str] = _resolve_auto_fill_values(
+        template_for_autofill.fields_definition if template_for_autofill else None,
+        auto_fill_context,
+    )
+
+    # Merge sender-provided field values (override auto-fill where present)
+    if agreement_in.field_values:
+        pre_filled_values.update(agreement_in.field_values)
+
+    # Validate that all required sender fields have been supplied
+    missing = _validate_sender_required_fields(
+        template_for_autofill.fields_definition if template_for_autofill else None,
+        pre_filled_values,
+    )
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "message": "Required sender fields are missing",
+                "missing_fields": missing,
+            },
+        )
 
     if pre_filled_values:
         logger.info(
@@ -867,7 +1030,7 @@ async def create_agreement(
         )
 
     # 4. Create Agreement with pre-filled values
-    agreement_data = agreement_in.model_dump(exclude={"signers"})
+    agreement_data = agreement_in.model_dump(exclude={"signers", "field_values"})
     # Default name to template name when not explicitly provided
     if not agreement_data.get("name") and template_for_autofill:
         agreement_data["name"] = template_for_autofill.name
@@ -1322,23 +1485,31 @@ async def create_package(
         template_id = template_for_autofill.id
 
         # Resolve auto-fill field values for this template
-        pre_filled_values: dict = {}
-        if auto_fill_context and template_for_autofill.fields_definition:
-            fields_def = template_for_autofill.fields_definition or {}
-            for section in fields_def.get("sections", []):
-                for field in section.get("fields", []):
-                    af_key = field.get("auto_fill")
-                    if not af_key:
-                        continue
-                    category, _, field_name = af_key.partition(".")
-                    if not field_name:
-                        continue
-                    category_ctx = auto_fill_context.get(category)
-                    if not isinstance(category_ctx, dict):
-                        continue
-                    value = category_ctx.get(field_name)
-                    if value:
-                        pre_filled_values[field["id"]] = value
+        pre_filled_values: dict[str, str] = _resolve_auto_fill_values(
+            template_for_autofill.fields_definition,
+            auto_fill_context,
+        )
+
+        # Merge per-template sender-provided field values
+        if package_in.field_values:
+            template_field_vals = package_in.field_values.get(str(template_id), {})
+            if template_field_vals:
+                pre_filled_values.update(template_field_vals)
+
+        # Validate that all required sender fields have been supplied
+        missing = _validate_sender_required_fields(
+            template_for_autofill.fields_definition,
+            pre_filled_values,
+        )
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "message": "Required sender fields are missing",
+                    "missing_fields": missing,
+                    "template_id": template_id,
+                },
+            )
 
         agreement = EsignAgreement(
             client_id=client.id,
