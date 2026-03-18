@@ -1989,6 +1989,8 @@ async def sign_esign_document(
                     field_role = field_def.get("signer_role")
                     if field_role and field_role != signer_role:
                         continue  # Skip fields for other signers
+                    if field_def.get("filled_by") == "sender":
+                        continue  # Sender fields validated at creation time
                     if field_def.get("required") and not signature_in.field_values.get(
                         field_def["id"]
                     ):
