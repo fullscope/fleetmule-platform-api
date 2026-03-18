@@ -394,7 +394,10 @@ class TestCreateTemplateValidation:
         )
 
         assert response.status_code == 400
-        assert "s3_key" in response.json()["detail"].lower() or "content_html" in response.json()["detail"].lower()
+        assert (
+            "s3_key" in response.json()["detail"].lower()
+            or "content_html" in response.json()["detail"].lower()
+        )
 
     @pytest.mark.asyncio
     async def test_create_template_with_both_s3_and_html_succeeds(
@@ -955,10 +958,10 @@ class TestDeleteAgreementEndpoint:
         assert response.json()["detail"] == "Agreement deleted"
 
     @pytest.mark.asyncio
-    async def test_delete_completed_agreement_returns_400(
+    async def test_delete_completed_agreement_succeeds(
         self, client: AsyncClient, db, admin_token: str
     ):
-        """Test deleting a completed agreement returns 400."""
+        """Test deleting a completed agreement succeeds."""
         test_client = Client(
             name="Delete Completed Co",
             usdot_number="7722772",
@@ -990,14 +993,14 @@ class TestDeleteAgreementEndpoint:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
-        assert response.status_code == 400
-        assert "completed" in response.json()["detail"].lower()
+        assert response.status_code == 200
+        assert response.json()["detail"] == "Agreement deleted"
 
     @pytest.mark.asyncio
-    async def test_delete_partially_signed_agreement_returns_400(
+    async def test_delete_partially_signed_agreement_succeeds(
         self, client: AsyncClient, db, admin_token: str
     ):
-        """Test deleting a partially_signed agreement returns 400."""
+        """Test deleting a partially_signed agreement succeeds."""
         test_client = Client(
             name="Delete Partial Co",
             usdot_number="7733773",
@@ -1029,8 +1032,8 @@ class TestDeleteAgreementEndpoint:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
-        assert response.status_code == 400
-        assert "partially_signed" in response.json()["detail"].lower()
+        assert response.status_code == 200
+        assert response.json()["detail"] == "Agreement deleted"
 
     @pytest.mark.asyncio
     async def test_delete_agreement_not_found_returns_404(
@@ -1221,7 +1224,11 @@ class TestPatchAgreementEndpoint:
 
         response = await client.patch(
             f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
-            json={"name": "New Name", "status": "voided", "unknown_field": "should_be_ignored"},
+            json={
+                "name": "New Name",
+                "status": "voided",
+                "unknown_field": "should_be_ignored",
+            },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1456,3 +1463,932 @@ class TestAgreementNameField:
         assert response.status_code == 200
         data = response.json()
         assert data["name"] == "Agreement With A Name"
+
+
+class TestArchiveRestoreAgreementEndpoints:
+    """Test POST /agreements/{id}/archive and /agreements/{id}/restore endpoints."""
+
+    @pytest.mark.asyncio
+    async def test_archive_agreement_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test archiving a pending agreement sets archived_at and returns detail."""
+        test_client = Client(
+            name="Archive Agr Co",
+            usdot_number="9900001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Archive Template",
+            category="contract",
+            s3_key="docs/archive.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/archive",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["detail"] == "Agreement archived"
+
+    @pytest.mark.asyncio
+    async def test_restore_agreement_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test restoring an archived agreement clears archived_at and returns detail."""
+        from datetime import UTC, datetime
+
+        test_client = Client(
+            name="Restore Agr Co",
+            usdot_number="9900002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Restore Template",
+            category="contract",
+            s3_key="docs/restore.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            archived_at=datetime.now(UTC),
+        )
+        await agreement.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["detail"] == "Agreement restored"
+
+    @pytest.mark.asyncio
+    async def test_archive_already_archived_returns_400(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test archiving an already archived agreement returns 400."""
+        from datetime import UTC, datetime
+
+        test_client = Client(
+            name="Archive Again Co",
+            usdot_number="9900003",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Already Archived Template",
+            category="contract",
+            s3_key="docs/already-archived.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            archived_at=datetime.now(UTC),
+        )
+        await agreement.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/archive",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert "already archived" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_restore_non_archived_returns_400(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test restoring a non-archived agreement returns 400."""
+        test_client = Client(
+            name="Restore Active Co",
+            usdot_number="9900004",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Not Archived Template",
+            category="contract",
+            s3_key="docs/not-archived.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert "not archived" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_list_agreements_excludes_archived(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that list_agreements by default excludes archived agreements."""
+        from datetime import UTC, datetime
+
+        test_client = Client(
+            name="List Exclude Archived Co",
+            usdot_number="9900005",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="List Template",
+            category="contract",
+            s3_key="docs/list.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        active_agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            name="Active Agreement",
+        )
+        await active_agreement.save(db)
+
+        archived_agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            name="Archived Agreement",
+            archived_at=datetime.now(UTC),
+        )
+        await archived_agreement.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        names = [a["name"] for a in data]
+        assert "Active Agreement" in names
+        assert "Archived Agreement" not in names
+
+    @pytest.mark.asyncio
+    async def test_list_archived_agreements(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that list_agreements?archived=true returns only archived agreements."""
+        from datetime import UTC, datetime
+
+        test_client = Client(
+            name="List Archived Only Co",
+            usdot_number="9900006",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="List Archived Template",
+            category="contract",
+            s3_key="docs/list-archived.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        active_agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            name="Active Only",
+        )
+        await active_agreement.save(db)
+
+        archived_agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            name="Archived Only",
+            archived_at=datetime.now(UTC),
+        )
+        await archived_agreement.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/agreements?archived=true",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        names = [a["name"] for a in data]
+        assert "Archived Only" in names
+        assert "Active Only" not in names
+
+    @pytest.mark.asyncio
+    async def test_archive_package_cascades_to_agreements(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that archiving a package also archives all its child agreements."""
+        from src.db.models.esign import EsignPackage
+
+        test_client = Client(
+            name="Archive Pkg Co",
+            usdot_number="9900007",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Pkg Archive Template",
+            category="contract",
+            s3_key="docs/pkg-archive.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        package = EsignPackage(
+            client_id=test_client.id,
+            name="Test Package",
+            entity_type="driver",
+            entity_id=1,
+            signer_name="John Doe",
+            signer_email="john@example.com",
+            status="pending",
+        )
+        await package.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            package_id=package.id,
+            package_order=1,
+        )
+        await agreement.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/packages/{package.id}/archive",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["detail"] == "Package archived"
+
+        # Verify child agreement is also archived by fetching via API
+        list_response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/agreements?archived=true",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert list_response.status_code == 200
+        archived_ids = [a["id"] for a in list_response.json()]
+        assert agreement.id in archived_ids
+
+    @pytest.mark.asyncio
+    async def test_restore_package_cascades_to_agreements(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Test that restoring a package also restores all its child agreements."""
+        from datetime import UTC, datetime
+
+        from src.db.models.esign import EsignPackage
+
+        test_client = Client(
+            name="Restore Pkg Co",
+            usdot_number="9900008",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Pkg Restore Template",
+            category="contract",
+            s3_key="docs/pkg-restore.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        now = datetime.now(UTC)
+        package = EsignPackage(
+            client_id=test_client.id,
+            name="Archived Package",
+            entity_type="driver",
+            entity_id=1,
+            signer_name="Jane Doe",
+            signer_email="jane@example.com",
+            status="pending",
+            archived_at=now,
+        )
+        await package.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+            package_id=package.id,
+            package_order=1,
+            archived_at=now,
+        )
+        await agreement.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/packages/{package.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["detail"] == "Package restored"
+
+        # Verify child agreement is also restored — check via API (not archived)
+        list_active_response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert list_active_response.status_code == 200
+        active_ids = [a["id"] for a in list_active_response.json()]
+        assert agreement.id in active_ids
+
+        list_archived_response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/agreements?archived=true",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert list_archived_response.status_code == 200
+        archived_ids = [a["id"] for a in list_archived_response.json()]
+        assert agreement.id not in archived_ids
+
+
+class TestSendPreviewEndpoint:
+    """Tests for GET /templates/{template_id}/send-preview."""
+
+    @pytest.mark.asyncio
+    async def test_send_preview_returns_empty_sections_for_template_with_no_fields(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Template with empty fields_definition returns a valid preview with zero counts."""
+        test_client = Client(
+            name="Preview Co Empty",
+            usdot_number="8800001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Empty Template",
+            category="contract",
+            s3_key="docs/empty.pdf",
+            fields_definition={"sections": [], "signer_roles": []},
+        )
+        await template.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/send-preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["template_id"] == template.id
+        assert data["template_name"] == "Empty Template"
+        assert data["total_fields_count"] == 0
+        assert data["sender_required_fields_count"] == 0
+        assert data["sections"] == []
+
+    @pytest.mark.asyncio
+    async def test_send_preview_marks_sender_required_fields(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Fields with filled_by=sender and required=True appear as sender_required."""
+        test_client = Client(
+            name="Preview Co Sender",
+            usdot_number="8800002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Sender Fields Template",
+            category="contract",
+            s3_key="docs/sender.pdf",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "sec1",
+                        "title": "Section 1",
+                        "fields": [
+                            {
+                                "id": "field_sender_required",
+                                "label": "Pay Rate",
+                                "type": "text",
+                                "required": True,
+                                "filled_by": "sender",
+                            },
+                            {
+                                "id": "field_sender_optional",
+                                "label": "Notes",
+                                "type": "text",
+                                "required": False,
+                                "filled_by": "sender",
+                            },
+                            {
+                                "id": "field_signer",
+                                "label": "Signature",
+                                "type": "signature",
+                                "required": True,
+                                "filled_by": "signer",
+                            },
+                        ],
+                    }
+                ]
+            },
+        )
+        await template.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/send-preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total_fields_count"] == 3
+        assert data["sender_required_fields_count"] == 1
+
+        fields = {f["id"]: f for f in data["sections"][0]["fields"]}
+
+        assert fields["field_sender_required"]["sender_required"] is True
+        assert fields["field_sender_required"]["filled_by"] == "sender"
+        assert fields["field_sender_optional"]["sender_required"] is False
+        assert fields["field_signer"]["sender_required"] is False
+        assert fields["field_signer"]["filled_by"] == "signer"
+
+    @pytest.mark.asyncio
+    async def test_send_preview_resolves_auto_fill_values(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Auto-fill values from driver context appear in auto_fill_value."""
+        test_client = Client(
+            name="Preview Co AutoFill",
+            usdot_number="8800003",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        test_client.name = "Acme Trucking"
+        await test_client.save(db)
+
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="Alice",
+            last_name="Wonder",
+            email="alice@example.com",
+            status="active",
+            driver_type="company",
+            has_password=True,
+            lifecycle_stage=LifecycleStage.onboarding,
+            contact_attempts=0,
+            application_progress=0,
+        )
+        await driver.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="AutoFill Template",
+            category="contract",
+            s3_key="docs/autofill.pdf",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "sec1",
+                        "title": "Personal Info",
+                        "fields": [
+                            {
+                                "id": "driver_email",
+                                "label": "Driver Email",
+                                "type": "text",
+                                "required": False,
+                                "auto_fill": "driver.email",
+                            },
+                            {
+                                "id": "no_autofill",
+                                "label": "Other Field",
+                                "type": "text",
+                                "required": False,
+                            },
+                        ],
+                    }
+                ]
+            },
+        )
+        await template.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/send-preview"
+            f"?entity_type=driver&entity_id={driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        fields = {f["id"]: f for f in data["sections"][0]["fields"]}
+
+        # Email should be auto-filled from driver context
+        assert fields["driver_email"]["auto_fill_value"] == "alice@example.com"
+        assert fields["driver_email"]["auto_fill_source"] == "driver.email"
+        # Field without auto_fill key has no value
+        assert fields["no_autofill"]["auto_fill_value"] is None
+
+    @pytest.mark.asyncio
+    async def test_send_preview_returns_404_for_unknown_template(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Unknown template ID returns 404."""
+        test_client = Client(
+            name="Preview 404 Co",
+            usdot_number="8800004",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/templates/99999/send-preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_send_preview_returns_404_for_other_client_template(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """A template belonging to a different client returns 404."""
+        owner_client = Client(
+            name="Owner Co",
+            usdot_number="8800005",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await owner_client.save(db)
+
+        requester_client = Client(
+            name="Requester Co",
+            usdot_number="8800006",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await requester_client.save(db)
+
+        template = EsignTemplate(
+            client_id=owner_client.id,
+            name="Owner Template",
+            category="contract",
+            s3_key="docs/owner.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{requester_client.id}/esign/templates/{template.id}/send-preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+class TestCreateAgreementWithFieldValues:
+    """Tests for sender-provided field_values on POST /agreements."""
+
+    @pytest.mark.asyncio
+    async def test_create_agreement_with_sender_field_values_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Sender can provide field_values that are merged into pre_filled_values."""
+        test_client = Client(
+            name="Sender Values Co",
+            usdot_number="8810001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Sender Fill Template",
+            category="contract",
+            s3_key="docs/sender-fill.pdf",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "S1",
+                        "fields": [
+                            {
+                                "id": "pay_rate",
+                                "label": "Pay Rate",
+                                "type": "text",
+                                "required": True,
+                                "filled_by": "sender",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        await template.save(db)
+
+        agreement_data = {
+            "template_id": template.id,
+            "entity_type": "driver",
+            "entity_id": 0,
+            "signers": [{"name": "Driver", "email": "driver@example.com", "order": 1}],
+            "field_values": {"pay_rate": "25.00"},
+        }
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            json=agreement_data,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["field_values"]["pay_rate"] == "25.00"
+
+    @pytest.mark.asyncio
+    async def test_create_agreement_missing_sender_required_fields_returns_422(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Missing required sender fields return 422 with field details."""
+        test_client = Client(
+            name="Missing Fields Co",
+            usdot_number="8810002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Required Sender Template",
+            category="contract",
+            s3_key="docs/required-sender.pdf",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "S1",
+                        "fields": [
+                            {
+                                "id": "pay_rate",
+                                "label": "Pay Rate",
+                                "type": "text",
+                                "required": True,
+                                "filled_by": "sender",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        await template.save(db)
+
+        agreement_data = {
+            "template_id": template.id,
+            "entity_type": "driver",
+            "entity_id": 0,
+            "signers": [{"name": "Driver", "email": "driver@example.com", "order": 1}],
+            # No field_values provided
+        }
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            json=agreement_data,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail["message"] == "Required sender fields are missing"
+        assert any(f["field_id"] == "pay_rate" for f in detail["missing_fields"])
+
+    @pytest.mark.asyncio
+    async def test_create_agreement_field_values_excluded_from_agreement_data(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """field_values from the create payload should not leak into the agreement model."""
+        test_client = Client(
+            name="No Leak Co",
+            usdot_number="8810003",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="No Leak Template",
+            category="contract",
+            s3_key="docs/no-leak.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement_data = {
+            "template_id": template.id,
+            "entity_type": "driver",
+            "entity_id": 0,
+            "signers": [{"name": "Driver", "email": "driver@example.com", "order": 1}],
+            "field_values": {"some_key": "some_value"},
+        }
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            json=agreement_data,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        # Should succeed (no sender-required fields defined)
+        assert response.status_code == 201
+
+
+class TestCreatePackageWithFieldValues:
+    """Tests for sender-provided field_values on POST /packages."""
+
+    @pytest.mark.asyncio
+    async def test_create_package_missing_sender_required_fields_returns_422(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Missing required sender fields in a package template return 422."""
+        test_client = Client(
+            name="Pkg Missing Fields Co",
+            usdot_number="8820001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Pkg Required Sender Tmpl",
+            category="contract",
+            s3_key="docs/pkg-required.pdf",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "S1",
+                        "fields": [
+                            {
+                                "id": "start_date",
+                                "label": "Start Date",
+                                "type": "date",
+                                "required": True,
+                                "filled_by": "sender",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        await template.save(db)
+
+        package_data = {
+            "template_ids": [template.id],
+            "entity_type": "driver",
+            "entity_id": 0,
+            "signers": [{"name": "Driver", "email": "driver@example.com", "order": 1}],
+            # No field_values provided
+        }
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/packages",
+            json=package_data,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail["message"] == "Required sender fields are missing"
+        assert any(f["field_id"] == "start_date" for f in detail["missing_fields"])
+
+    @pytest.mark.asyncio
+    async def test_create_package_with_per_template_field_values_succeeds(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Per-template field_values keyed by template_id str are merged correctly."""
+        test_client = Client(
+            name="Pkg Field Values Co",
+            usdot_number="8820002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Pkg Fill Template",
+            category="contract",
+            s3_key="docs/pkg-fill.pdf",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "S1",
+                        "fields": [
+                            {
+                                "id": "start_date",
+                                "label": "Start Date",
+                                "type": "date",
+                                "required": True,
+                                "filled_by": "sender",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+        await template.save(db)
+
+        package_data = {
+            "template_ids": [template.id],
+            "entity_type": "driver",
+            "entity_id": 0,
+            "signers": [{"name": "Driver", "email": "driver@example.com", "order": 1}],
+            "field_values": {str(template.id): {"start_date": "2026-04-01"}},
+        }
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/packages",
+            json=package_data,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
