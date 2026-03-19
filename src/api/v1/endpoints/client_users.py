@@ -29,17 +29,23 @@ async def list_client_users(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    include_admins: bool = False,
 ) -> Any:
-    """List users who are members of this client. Excludes admin/super_admin roles."""
+    """List users who are members of this client.
+
+    By default excludes admin/super_admin roles. Pass include_admins=true
+    to include them (e.g. for task assignee selectors).
+    """
     stmt = (
         select(User)
         .join(UserClientMembership, UserClientMembership.user_id == User.id)
         .where(
             UserClientMembership.client_id == client.id,
-            User.role.not_in([UserRole.super_admin, UserRole.admin]),
             User.is_active == True,  # noqa: E712
         )
     )
+    if not include_admins:
+        stmt = stmt.where(User.role.not_in([UserRole.super_admin, UserRole.admin]))
     result = await db.execute(stmt)
     return result.scalars().all()
 
