@@ -32,7 +32,9 @@ logger = structlog.get_logger(__name__)
 
 SOCRATA_BASE_URL = "https://data.transportation.gov/resource"
 INSPECTIONS_DATASET = "rbkj-cgst.json"  # SMS Input - has VIN, make, license (preferred)
-INSPECTIONS_VIF_DATASET = "fx4q-ay7w.json"  # Vehicle Inspection File (fallback, has inspection_id)
+INSPECTIONS_VIF_DATASET = (
+    "fx4q-ay7w.json"  # Vehicle Inspection File (fallback, has inspection_id)
+)
 VIOLATIONS_DATASET = "876r-jsdb.json"  # Individual violation codes per inspection
 CRASHES_DATASET = "aayw-vxb3.json"  # Crash records
 PAGE_SIZE = 1000
@@ -152,7 +154,7 @@ def _parse_date(value: str | None) -> date | None:
     # ISO / other formats — try common patterns
     for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
         try:
-            return datetime.strptime(value[:len(fmt) + 4], fmt).date()
+            return datetime.strptime(value[: len(fmt) + 4], fmt).date()
         except ValueError:
             continue
     # Last resort
@@ -453,8 +455,12 @@ class FMCSASocrataService:
             existing.oos_driver = _safe_int(record.get("driver_oos_total")) > 0
             existing.hazmat = record.get("hazmat_placard_req") == "Y"
             existing.total_violations_count = _safe_int(record.get("viol_total"))
-            existing.vehicle_violations_count = _safe_int(record.get("vehicle_viol_total"))
-            existing.driver_violations_count = _safe_int(record.get("driver_viol_total"))
+            existing.vehicle_violations_count = _safe_int(
+                record.get("vehicle_viol_total")
+            )
+            existing.driver_violations_count = _safe_int(
+                record.get("driver_viol_total")
+            )
             existing.oos_total = _safe_int(record.get("oos_total"))
             if record.get("inspection_id"):
                 existing.fmcsa_inspection_id = record["inspection_id"]
@@ -532,9 +538,7 @@ class FMCSASocrataService:
 
         # Delete existing violations for this inspection (fresh sync)
         existing_result = await db.execute(
-            select(FmcsaViolation).where(
-                FmcsaViolation.inspection_id == inspection.id
-            )
+            select(FmcsaViolation).where(FmcsaViolation.inspection_id == inspection.id)
         )
         existing_violations = existing_result.scalars().all()
         for v in existing_violations:
@@ -545,27 +549,41 @@ class FMCSASocrataService:
         inserted = 0
         for rec in records:
             try:
-                part_no = rec.get("part_no", "")
-                section = rec.get("part_no_section", "")
-                if part_no and section:
-                    code = f"{part_no}.{section}"
-                elif part_no:
-                    code = str(part_no)
+                # Prefer the full violation_code from the Socrata record if present
+                full_code = rec.get("violation_code")
+                if full_code:
+                    code = str(full_code)
                 else:
-                    logger.warning(
-                        "socrata_violation_no_code",
-                        inspection_id=inspection.id,
-                        record=rec,
-                    )
-                    continue
+                    part_no = rec.get("part_no", "")
+                    section = rec.get("part_no_section", "")
+                    if part_no and section:
+                        code = f"{part_no}.{section}"
+                    elif part_no:
+                        code = str(part_no)
+                    else:
+                        logger.warning(
+                            "socrata_violation_no_code",
+                            inspection_id=inspection.id,
+                            record=rec,
+                        )
+                        continue
 
                 # Truncate code to model max_length=20
                 code = code[:20]
-                description = VIOLATION_CODE_DESCRIPTIONS.get(code)
+
+                # Get description from Socrata fields first, fall back to hardcoded dict
+                description = (
+                    rec.get("violation_description_text")
+                    or rec.get("descr")
+                    or rec.get("description")
+                    or VIOLATION_CODE_DESCRIPTIONS.get(code)
+                )
+
                 vtype = _violation_type_from_code(code)
                 oos = rec.get("out_of_service_indicator") == "Y"
                 category_id = str(rec.get("insp_violation_category_id", ""))
                 basic_cat = BASIC_CATEGORY_MAP.get(category_id)
+                severity = _safe_int(rec.get("severity_weight")) or None
 
                 violation = FmcsaViolation(
                     inspection_id=inspection.id,
@@ -575,6 +593,7 @@ class FMCSASocrataService:
                     violation_type=vtype,
                     oos_status=oos,
                     basic_category=basic_cat,
+                    severity=severity,
                 )
                 db.add(violation)
                 inserted += 1
@@ -595,9 +614,7 @@ class FMCSASocrataService:
     # sync_crashes
     # ------------------------------------------------------------------
 
-    async def sync_crashes(
-        self, client_id: int, usdot: str, db: AsyncSession
-    ) -> dict:
+    async def sync_crashes(self, client_id: int, usdot: str, db: AsyncSession) -> dict:
         """Fetch crash records from Socrata and upsert into fmcsa_crashes.
 
         Returns {"records_found": N, "records_upserted": M}.
@@ -720,9 +737,7 @@ class FMCSASocrataService:
     # sync_all
     # ------------------------------------------------------------------
 
-    async def sync_all(
-        self, client_id: int, usdot: str, db: AsyncSession
-    ) -> dict:
+    async def sync_all(self, client_id: int, usdot: str, db: AsyncSession) -> dict:
         """Orchestrate sync_inspections -> sync_violations -> sync_crashes.
 
         Each step runs sequentially (violations depend on inspections having
@@ -815,7 +830,8 @@ class FMCSASocrataService:
         return [
             {
                 "data_type": log.data_type.value,
-                "last_synced_at": log.last_synced_at.isoformat() + ("Z" if log.last_synced_at.tzinfo is None else ""),
+                "last_synced_at": log.last_synced_at.isoformat()
+                + ("Z" if log.last_synced_at.tzinfo is None else ""),
                 "record_count": log.record_count,
                 "status": log.status.value,
                 "error_message": log.error_message,

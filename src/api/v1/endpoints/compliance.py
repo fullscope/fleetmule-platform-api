@@ -18,6 +18,8 @@ from src.schemas.compliance import (
     AlertGenerateResponse,
     AlertRead,
     AlertSummary,
+    CarrierSafetyOverview,
+    ComplianceBasicsResponse,
     CrashRead,
     InspectionRead,
     SyncResponse,
@@ -162,6 +164,7 @@ async def alerts_summary(
 
 @router.get(
     "/basics",
+    response_model=ComplianceBasicsResponse,
     dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
 )
 async def get_basic_scores(
@@ -176,23 +179,38 @@ async def get_basic_scores(
         )
 
     try:
-        carrier = await fmcsa_service_instance.get_carrier_by_dot(
-            client.usdot_number
+        carrier = await fmcsa_service_instance.get_carrier_by_dot(client.usdot_number)
+        basic_scores = fmcsa_service_instance.parse_basics_array(
+            carrier.basics,
+            is_passenger_carrier=carrier.is_passenger_carrier or False,
         )
-        return {
-            "basics": carrier.basics or {},
-            "inspections_total": carrier.inspections_total,
-            "inspections_vehicle_oos_rate": carrier.inspections_vehicle_oos_rate,
-            "inspections_driver_oos_rate": carrier.inspections_driver_oos_rate,
-            "crashes_total": carrier.crashes_total,
-            "crashes_fatal": carrier.crashes_fatal,
-            "crashes_injury": carrier.crashes_injury,
-            "crashes_tow": carrier.crashes_tow,
-            "safety_rating": carrier.safety_rating,
-            "safety_rating_date": carrier.safety_rating_date,
-            "total_drivers": carrier.total_drivers,
-            "total_power_units": carrier.total_power_units,
-        }
+        carrier_overview = CarrierSafetyOverview(
+            safety_rating=carrier.safety_rating,
+            safety_rating_date=carrier.safety_rating_date,
+            entity_status=carrier.entity_status,
+            authority_status=carrier.authority_status,
+            operation_classification=carrier.operation_classification,
+            total_drivers=carrier.total_drivers,
+            total_power_units=carrier.total_power_units,
+            iss_score=carrier.iss_score,
+            mcs150_date=carrier.mcs150_date,
+            mcs150_mileage=carrier.mcs150_mileage,
+            mcs150_outdated=carrier.mcs150_outdated,
+            out_of_service_date=carrier.out_of_service_date,
+            driver_oos_rate_national_average=carrier.driver_oos_rate_national_average,
+            vehicle_oos_rate_national_average=carrier.vehicle_oos_rate_national_average,
+        )
+        return ComplianceBasicsResponse(
+            basic_scores=basic_scores,
+            inspections_total=carrier.inspections_total,
+            inspections_vehicle_oos_rate=carrier.inspections_vehicle_oos_rate,
+            inspections_driver_oos_rate=carrier.inspections_driver_oos_rate,
+            crashes_total=carrier.crashes_total,
+            crashes_fatal=carrier.crashes_fatal,
+            crashes_injury=carrier.crashes_injury,
+            crashes_tow=carrier.crashes_tow,
+            carrier_overview=carrier_overview,
+        )
     except Exception as e:
         logger.error("Failed to fetch BASIC scores", error=str(e))
         raise HTTPException(
@@ -224,7 +242,27 @@ async def get_inspections(
         .order_by(FmcsaInspection.inspection_date.desc())
     )
     result = await db.execute(stmt)
-    return result.scalars().all()
+    inspections = result.scalars().all()
+
+    enriched: list[InspectionRead] = []
+    for insp in inspections:
+        data = InspectionRead.model_validate(insp, from_attributes=True)
+        if insp.raw_payload:
+            data.license_number = insp.raw_payload.get("license_number")
+            data.license_state = insp.raw_payload.get("license_state")
+            data.unit_type_desc = insp.raw_payload.get(
+                "unit_type_desc"
+            ) or insp.raw_payload.get("unit_type_description")
+            tw = insp.raw_payload.get("time_weight")
+            if tw is not None:
+                try:
+                    data.time_weight = float(tw)
+                except (ValueError, TypeError):
+                    pass
+            data.county_code_state = insp.raw_payload.get("county_code_state")
+        enriched.append(data)
+
+    return enriched
 
 
 @router.get(
@@ -251,9 +289,7 @@ async def get_inspection_violations(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
-    stmt = select(FmcsaViolation).where(
-        FmcsaViolation.inspection_id == inspection_id
-    )
+    stmt = select(FmcsaViolation).where(FmcsaViolation.inspection_id == inspection_id)
     result = await db.execute(stmt)
     return result.scalars().all()
 
@@ -281,7 +317,31 @@ async def get_crashes(
         .order_by(FmcsaCrash.crash_date.desc())
     )
     result = await db.execute(stmt)
-    return result.scalars().all()
+    crashes = result.scalars().all()
+
+    enriched: list[CrashRead] = []
+    for crash in crashes:
+        data = CrashRead.model_validate(crash, from_attributes=True)
+        if crash.raw_payload:
+            data.city = crash.raw_payload.get("city")
+            data.light_condition = crash.raw_payload.get(
+                "light_condition"
+            ) or crash.raw_payload.get("light_cond")
+            data.weather_condition = crash.raw_payload.get(
+                "weather_condition"
+            ) or crash.raw_payload.get("weather_cond")
+            data.road_surface_condition = crash.raw_payload.get(
+                "road_surface_condition"
+            ) or crash.raw_payload.get("road_surface_cond")
+            data.vehicle_license_number = crash.raw_payload.get(
+                "vehicle_license_number"
+            ) or crash.raw_payload.get("license_number")
+            data.vehicle_license_state = crash.raw_payload.get(
+                "vehicle_license_state"
+            ) or crash.raw_payload.get("license_state")
+        enriched.append(data)
+
+    return enriched
 
 
 @router.get(
@@ -296,10 +356,14 @@ async def get_violations(
     inspection_id: int | None = None,
 ) -> Any:
     """Get violation records for this client, optionally filtered by inspection."""
-    stmt = select(FmcsaViolation).join(
-        FmcsaInspection,
-        FmcsaViolation.inspection_id == FmcsaInspection.id,
-    ).where(FmcsaInspection.client_id == client.id)
+    stmt = (
+        select(FmcsaViolation)
+        .join(
+            FmcsaInspection,
+            FmcsaViolation.inspection_id == FmcsaInspection.id,
+        )
+        .where(FmcsaInspection.client_id == client.id)
+    )
 
     if inspection_id is not None:
         stmt = stmt.where(FmcsaViolation.inspection_id == inspection_id)
