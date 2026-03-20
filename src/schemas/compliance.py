@@ -1,5 +1,6 @@
 from datetime import date, datetime
 
+from pydantic import BaseModel
 from sqlmodel import SQLModel
 
 from src.db.models.client import AlertCategory, AlertSeverity, AlertStatus
@@ -37,6 +38,46 @@ class AlertGenerateResponse(SQLModel):
     total_active: int
 
 
+class BasicScoreItem(BaseModel):
+    category: str
+    category_key: str
+    measure: float | None = None
+    percentile: float | None = None
+    exceeds_threshold: bool = False
+    threshold: int = 65
+    road_side_inspections: int | None = None
+    road_side_violations: int | None = None
+
+
+class CarrierSafetyOverview(BaseModel):
+    safety_rating: str | None = None
+    safety_rating_date: str | None = None
+    entity_status: str | None = None
+    authority_status: str | None = None
+    operation_classification: str | None = None
+    total_drivers: int | None = None
+    total_power_units: int | None = None
+    iss_score: str | None = None
+    mcs150_date: str | None = None
+    mcs150_mileage: int | None = None
+    mcs150_outdated: str | None = None
+    out_of_service_date: str | None = None
+    driver_oos_rate_national_average: str | None = None
+    vehicle_oos_rate_national_average: str | None = None
+
+
+class ComplianceBasicsResponse(BaseModel):
+    basic_scores: list[BasicScoreItem] = []
+    inspections_total: int | None = None
+    inspections_vehicle_oos_rate: float | None = None
+    inspections_driver_oos_rate: float | None = None
+    crashes_total: int | None = None
+    crashes_fatal: int | None = None
+    crashes_injury: int | None = None
+    crashes_tow: int | None = None
+    carrier_overview: CarrierSafetyOverview | None = None
+
+
 class InspectionRead(SQLModel):
     id: int
     report_number: str
@@ -57,6 +98,12 @@ class InspectionRead(SQLModel):
     oos_total: int = 0
     fmcsa_inspection_id: str | None = None
     created_at: datetime | None = None
+    # Fields enriched from raw_payload
+    license_number: str | None = None
+    license_state: str | None = None
+    unit_type_desc: str | None = None
+    time_weight: float | None = None
+    county_code_state: str | None = None
 
 
 class ViolationRead(SQLModel):
@@ -82,6 +129,13 @@ class CrashRead(SQLModel):
     vehicle_vin: str | None = None
     vehicle_make: str | None = None
     created_at: datetime | None = None
+    # Fields enriched from raw_payload
+    city: str | None = None
+    light_condition: str | None = None
+    weather_condition: str | None = None
+    road_surface_condition: str | None = None
+    vehicle_license_number: str | None = None
+    vehicle_license_state: str | None = None
 
 
 class SyncStatusRead(SQLModel):
