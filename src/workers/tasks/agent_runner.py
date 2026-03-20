@@ -1,5 +1,6 @@
 """Tier 2 — AI cron agent runner."""
 
+import asyncio
 from datetime import UTC, datetime
 
 import structlog
@@ -9,6 +10,47 @@ from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
 logger = structlog.get_logger()
+
+# Gemini 429 retry configuration
+_GEMINI_MAX_RETRIES = 3
+_GEMINI_BACKOFF_BASE = 3.0  # seconds — doubles each attempt: 3s, 6s, 12s
+
+
+async def _run_agent_with_retry(agent, prompt: str, *, deps):
+    """Run a pydantic-ai agent with exponential backoff on Gemini 429 errors.
+
+    Retries up to _GEMINI_MAX_RETRIES times when Gemini responds with a
+    RESOURCE_EXHAUSTED (429) error.  Each retry waits longer than the last
+    (3 s, 6 s, 12 s) to spread load across Celery workers.  After all retries
+    are exhausted the final exception is re-raised so the caller can decide
+    how to record the failure.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(_GEMINI_MAX_RETRIES):
+        try:
+            return await agent.run(prompt, deps=deps)
+        except Exception as exc:
+            last_exc = exc
+            exc_str = str(exc)
+            is_rate_limit = "429" in exc_str and "RESOURCE_EXHAUSTED" in exc_str
+            is_last_attempt = attempt >= _GEMINI_MAX_RETRIES - 1
+
+            if is_rate_limit and not is_last_attempt:
+                delay = _GEMINI_BACKOFF_BASE * (2**attempt)
+                logger.warning(
+                    "gemini_rate_limited_retrying",
+                    attempt=attempt + 1,
+                    max_retries=_GEMINI_MAX_RETRIES,
+                    delay_seconds=delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            # Non-429 error or final attempt — propagate immediately
+            raise
+
+    # Should never reach here, but satisfy the type checker
+    raise last_exc  # type: ignore[misc]
 
 
 @app.task(
@@ -77,9 +119,11 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 ),
             )
 
-            # Run the agent with the user's prompt
-            result = await agent.run(
-                task.agent_prompt or "Generate a report.", deps=deps
+            # Run the agent with retry/backoff on Gemini 429 rate-limit errors
+            result = await _run_agent_with_retry(
+                agent,
+                task.agent_prompt or "Generate a report.",
+                deps=deps,
             )
 
             # Record success
