@@ -101,7 +101,7 @@ async def _execute_automation_async(task_id: int, run_id: int):
 # ---------------------------------------------------------------------------
 
 
-async def _handle_compliance_scan(db, task, run):
+async def _handle_compliance_scan(db, task, _run):
     """Wrap existing compliance service to run on schedule."""
     from sqlmodel import func, select
 
@@ -125,11 +125,11 @@ async def _handle_compliance_scan(db, task, run):
     }
 
 
-async def _handle_expiration_reminder(db, task, run):
+async def _handle_expiration_reminder(db, task, _run):
     """Scan all expiry date fields across drivers, vehicles, and documents."""
     from sqlmodel import select
 
-    from src.db.models.document import EntityDocument
+    from src.db.models.document import DocumentStatus, EntityDocument, EntityType
     from src.db.models.driver import Driver, Vehicle
 
     config = task.config or {}
@@ -140,16 +140,20 @@ async def _handle_expiration_reminder(db, task, run):
 
     expiring_items = []
 
-    # --- Drivers: license_expiry ---
+    # Fetch all non-archived drivers for this client (used for CDL expiry check
+    # and for building name lookup dict for document entity labels)
     stmt = select(Driver).where(
         Driver.client_id == task.client_id,
         Driver.archived_at.is_(None),
-        Driver.license_expiry.isnot(None),
-        Driver.license_expiry <= cutoff,
     )
     result = await db.exec(stmt)
-    for driver in result.all():
+    all_drivers = result.all()
+
+    # --- Drivers: license_expiry ---
+    for driver in all_drivers:
         expiry = driver.license_expiry
+        if expiry is None or expiry > cutoff:
+            continue
         if expiry < now:
             urgency = "expired"
         elif expiry < warning_cutoff:
@@ -173,7 +177,9 @@ async def _handle_expiration_reminder(db, task, run):
         Vehicle.archived_at.is_(None),
     )
     result = await db.exec(stmt)
-    for vehicle in result.all():
+    all_vehicles = result.all()
+
+    for vehicle in all_vehicles:
         label = vehicle.unit_number or vehicle.vin or f"ID {vehicle.id}"
         for field_name, field_label in [
             ("registration_expiry", "Registration"),
@@ -199,11 +205,22 @@ async def _handle_expiration_reminder(db, task, run):
                 }
             )
 
-    # --- Entity documents: expiry_date ---
+    # Build name lookup dicts for document entity labels
+    driver_names = {d.id: f"{d.first_name} {d.last_name}" for d in all_drivers}
+    vehicle_labels = {
+        v.id: v.unit_number or v.vin or f"ID {v.id}" for v in all_vehicles
+    }
+
+    # --- Entity documents: expiry_date (only valid/pending_review) ---
+    # Exclude rejected/expired docs — they are already known-bad and alerting
+    # on their expiry date is noise.
     stmt = select(EntityDocument).where(
         EntityDocument.client_id == task.client_id,
         EntityDocument.expiry_date.isnot(None),
         EntityDocument.expiry_date <= cutoff,
+        EntityDocument.status.in_(
+            [DocumentStatus.valid, DocumentStatus.pending_review]
+        ),
     )
     result = await db.exec(stmt)
     for doc in result.all():
@@ -214,9 +231,24 @@ async def _handle_expiration_reminder(db, task, run):
             urgency = "critical"
         else:
             urgency = "warning"
+
+        # Resolve entity name from pre-fetched lookup dicts
+        if doc.entity_type == EntityType.driver.value or doc.entity_type == "driver":
+            entity_label = (
+                f"Driver: {driver_names.get(doc.entity_id, f'ID {doc.entity_id}')}"
+            )
+        elif (
+            doc.entity_type == EntityType.vehicle.value or doc.entity_type == "vehicle"
+        ):
+            entity_label = (
+                f"Vehicle: {vehicle_labels.get(doc.entity_id, f'ID {doc.entity_id}')}"
+            )
+        else:
+            entity_label = f"{doc.entity_type}: ID {doc.entity_id}"
+
         expiring_items.append(
             {
-                "entity": f"Document: {doc.document_type} (entity_id: {doc.entity_id})",
+                "entity": f"{entity_label} — {doc.document_type}",
                 "field": str(doc.document_type),
                 "expiry": str(expiry.date())
                 if hasattr(expiry, "date")
@@ -269,7 +301,7 @@ async def _handle_expiration_reminder(db, task, run):
     }
 
 
-async def _handle_inactive_candidate_followup(db, task, run):
+async def _handle_inactive_candidate_followup(db, task, _run):
     """Find candidates with no recent activity and optionally auto-archive stale ones."""
     from sqlmodel import func, select
 
@@ -396,7 +428,7 @@ async def _handle_inactive_candidate_followup(db, task, run):
     }
 
 
-async def _handle_weekly_kpi_report(db, task, run):
+async def _handle_weekly_kpi_report(db, task, _run):
     """Aggregate fleet KPIs over the configured rolling period."""
     from sqlmodel import func, select
 
@@ -434,6 +466,8 @@ async def _handle_weekly_kpi_report(db, task, run):
     applications_submitted = result.one()
 
     # --- Drivers moved to active stage in period ---
+    # NOTE: Approximation — counts active drivers with updated_at in period.
+    # May include drivers who were already active but had a profile update.
     stmt = select(func.count()).where(
         Driver.client_id == task.client_id,
         Driver.lifecycle_stage == LifecycleStage.active,
@@ -496,11 +530,11 @@ async def _handle_weekly_kpi_report(db, task, run):
     }
 
 
-async def _handle_missing_documents_check(db, task, run):
+async def _handle_missing_documents_check(db, task, _run):
     """Find active drivers and vehicles missing required document types."""
     from sqlmodel import select
 
-    from src.db.models.document import EntityDocument, EntityType
+    from src.db.models.document import DocumentStatus, EntityDocument, EntityType
     from src.db.models.driver import Driver, LifecycleStage, Vehicle
 
     # Required document types per entity class
@@ -519,11 +553,14 @@ async def _handle_missing_documents_check(db, task, run):
     active_drivers = result.all()
 
     for driver in active_drivers:
-        # Fetch document_types already uploaded for this driver
+        # Fetch document_types already uploaded for this driver (valid or pending_review only)
         doc_stmt = select(EntityDocument.document_type).where(
             EntityDocument.client_id == task.client_id,
             EntityDocument.entity_type == EntityType.driver,
             EntityDocument.entity_id == driver.id,
+            EntityDocument.status.in_(
+                [DocumentStatus.valid, DocumentStatus.pending_review]
+            ),
         )
         doc_result = await db.exec(doc_stmt)
         uploaded_types = set(doc_result.all())
@@ -553,6 +590,9 @@ async def _handle_missing_documents_check(db, task, run):
             EntityDocument.client_id == task.client_id,
             EntityDocument.entity_type == EntityType.vehicle,
             EntityDocument.entity_id == vehicle.id,
+            EntityDocument.status.in_(
+                [DocumentStatus.valid, DocumentStatus.pending_review]
+            ),
         )
         doc_result = await db.exec(doc_stmt)
         uploaded_types = set(doc_result.all())
