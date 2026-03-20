@@ -106,6 +106,15 @@ from .rbac import (
     RolePermission,
     UserRoleAssignment,
 )
+from .scheduled_task import (
+    DeliveryChannel,
+    RunStatus,
+    ScheduledTask,
+    ScheduledTaskRun,
+    ScheduledTaskStatus,
+    ScheduledTaskType,
+    TriggeredBy,
+)
 from .task import Task, TaskPriority, TaskStatus
 from .user import User, UserRole
 
@@ -197,6 +206,14 @@ __all__ = [
     # Credentials
     "ClientCredential",
     "CredentialStatus",
+    # Scheduled Tasks
+    "ScheduledTask",
+    "ScheduledTaskRun",
+    "ScheduledTaskType",
+    "ScheduledTaskStatus",
+    "DeliveryChannel",
+    "RunStatus",
+    "TriggeredBy",
     # Tasks
     "Task",
     "TaskPriority",
