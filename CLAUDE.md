@@ -98,6 +98,7 @@ Deep-nested: `/clients/{client_id}/vehicles/{vehicle_id}/pm-schedules`
 
 ### Linting (Ruff)
 - Line length: 88, target: py312
+- Basic linting enough
 - Ignored rules: E501 (line length), B008 (function call default — needed for `Depends()`), C901 (complexity)
 
 ## Testing Conventions
