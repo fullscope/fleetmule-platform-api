@@ -36,6 +36,7 @@ class AlertGenerateResponse(SQLModel):
     generated: int
     updated: int
     total_active: int
+    auto_resolved: int = 0
 
 
 class BasicScoreItem(BaseModel):
