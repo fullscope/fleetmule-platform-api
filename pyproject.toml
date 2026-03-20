@@ -30,6 +30,8 @@ dependencies = [
     "sqlmodel>=0.0.34",
     "structlog>=25.5.0",
     "twilio>=9.10.2",
+    "celery[redis]>=5.4.0",
+    "redis>=5.0.0",
 ]
 
 [project.optional-dependencies]

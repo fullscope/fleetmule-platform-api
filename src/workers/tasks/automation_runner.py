@@ -1,0 +1,595 @@
+"""Tier 1 — Deterministic automation task runner."""
+
+from datetime import UTC, datetime, timedelta
+
+import structlog
+
+from src.db.models.scheduled_task import ScheduledTaskType
+from src.workers.async_bridge import get_async_db, run_async
+from src.workers.celery_app import app
+
+logger = structlog.get_logger()
+
+
+@app.task(
+    name="src.workers.tasks.automation_runner.execute_automation",
+    soft_time_limit=240,
+    time_limit=300,
+)
+def execute_automation(task_id: int, run_id: int):
+    """Execute a deterministic (Tier 1) automation."""
+    run_async(_execute_automation_async(task_id, run_id))
+
+
+async def _execute_automation_async(task_id: int, run_id: int):
+    from src.db.models.scheduled_task import (
+        RunStatus,
+        ScheduledTask,
+        ScheduledTaskRun,
+    )
+
+    async with get_async_db() as db:
+        task = await db.get(ScheduledTask, task_id)
+        run = await db.get(ScheduledTaskRun, run_id)
+
+        if not task or not run:
+            logger.error(
+                "automation_runner_missing_records",
+                task_id=task_id,
+                run_id=run_id,
+            )
+            return
+
+        run.status = RunStatus.running
+        run.started_at = datetime.now(UTC)
+        db.add(run)
+        await db.commit()
+
+        try:
+            handler = AUTOMATION_HANDLERS.get(task.task_type)
+            if not handler:
+                raise ValueError(f"No handler for task type: {task.task_type}")
+
+            result = await handler(db, task, run)
+
+            run.status = RunStatus.success
+            run.output_text = result.get("output_text", "")
+            run.output_data = result.get("output_data")
+
+        except Exception as exc:
+            logger.error(
+                "automation_runner_error",
+                task_id=task_id,
+                run_id=run_id,
+                exc_info=True,
+            )
+            run.status = RunStatus.failed
+            run.error_message = str(exc)
+
+        run.finished_at = datetime.now(UTC)
+        if run.started_at:
+            run.duration_ms = int(
+                (run.finished_at - run.started_at).total_seconds() * 1000
+            )
+
+        db.add(run)
+        await db.commit()
+
+        # Update task stats
+        task.last_run_at = run.started_at
+        task.run_count = (task.run_count or 0) + 1
+        db.add(task)
+        await db.commit()
+
+        # Deliver output if successful
+        if run.status == RunStatus.success:
+            try:
+                from src.services.scheduled_task_delivery import deliver_output
+
+                await deliver_output(db, task, run)
+            except Exception:
+                logger.error(
+                    "automation_delivery_error",
+                    task_id=task_id,
+                    run_id=run_id,
+                    exc_info=True,
+                )
+
+
+# ---------------------------------------------------------------------------
+# Automation Handlers
+# ---------------------------------------------------------------------------
+
+
+async def _handle_compliance_scan(db, task, run):
+    """Wrap existing compliance service to run on schedule."""
+    from sqlmodel import func, select
+
+    from src.db.models.client import Alert, AlertStatus
+    from src.services.compliance_service import generate_client_alerts
+
+    await generate_client_alerts(task.client_id, db)
+
+    stmt = select(func.count()).where(
+        Alert.client_id == task.client_id,
+        Alert.status == AlertStatus.active,
+    )
+    result = await db.exec(stmt)
+    alert_count = result.one()
+
+    return {
+        "output_text": (
+            f"Compliance scan completed. {alert_count} active alert(s) for this carrier."
+        ),
+        "output_data": {"active_alerts": alert_count},
+    }
+
+
+async def _handle_expiration_reminder(db, task, run):
+    """Scan all expiry date fields across drivers, vehicles, and documents."""
+    from sqlmodel import select
+
+    from src.db.models.document import EntityDocument
+    from src.db.models.driver import Driver, Vehicle
+
+    config = task.config or {}
+    days_ahead = config.get("days_ahead", 30)
+    now = datetime.now(UTC)
+    cutoff = now + timedelta(days=days_ahead)
+    warning_cutoff = now + timedelta(days=7)
+
+    expiring_items = []
+
+    # --- Drivers: license_expiry ---
+    stmt = select(Driver).where(
+        Driver.client_id == task.client_id,
+        Driver.archived_at.is_(None),
+        Driver.license_expiry.isnot(None),
+        Driver.license_expiry <= cutoff,
+    )
+    result = await db.exec(stmt)
+    for driver in result.all():
+        expiry = driver.license_expiry
+        if expiry < now:
+            urgency = "expired"
+        elif expiry < warning_cutoff:
+            urgency = "critical"
+        else:
+            urgency = "warning"
+        expiring_items.append(
+            {
+                "entity": f"Driver: {driver.first_name} {driver.last_name}",
+                "field": "CDL License",
+                "expiry": str(expiry.date())
+                if hasattr(expiry, "date")
+                else str(expiry),
+                "urgency": urgency,
+            }
+        )
+
+    # --- Vehicles: registration_expiry and inspection_expiry ---
+    stmt = select(Vehicle).where(
+        Vehicle.client_id == task.client_id,
+        Vehicle.archived_at.is_(None),
+    )
+    result = await db.exec(stmt)
+    for vehicle in result.all():
+        label = vehicle.unit_number or vehicle.vin or f"ID {vehicle.id}"
+        for field_name, field_label in [
+            ("registration_expiry", "Registration"),
+            ("inspection_expiry", "Annual Inspection"),
+        ]:
+            expiry = getattr(vehicle, field_name)
+            if expiry is None or expiry > cutoff:
+                continue
+            if expiry < now:
+                urgency = "expired"
+            elif expiry < warning_cutoff:
+                urgency = "critical"
+            else:
+                urgency = "warning"
+            expiring_items.append(
+                {
+                    "entity": f"Vehicle: {label}",
+                    "field": field_label,
+                    "expiry": str(expiry.date())
+                    if hasattr(expiry, "date")
+                    else str(expiry),
+                    "urgency": urgency,
+                }
+            )
+
+    # --- Entity documents: expiry_date ---
+    stmt = select(EntityDocument).where(
+        EntityDocument.client_id == task.client_id,
+        EntityDocument.expiry_date.isnot(None),
+        EntityDocument.expiry_date <= cutoff,
+    )
+    result = await db.exec(stmt)
+    for doc in result.all():
+        expiry = doc.expiry_date
+        if expiry < now:
+            urgency = "expired"
+        elif expiry < warning_cutoff:
+            urgency = "critical"
+        else:
+            urgency = "warning"
+        expiring_items.append(
+            {
+                "entity": f"Document: {doc.document_type} (entity_id: {doc.entity_id})",
+                "field": str(doc.document_type),
+                "expiry": str(expiry.date())
+                if hasattr(expiry, "date")
+                else str(expiry),
+                "urgency": urgency,
+            }
+        )
+
+    # Sort: expired first, then critical, then warning
+    urgency_order = {"expired": 0, "critical": 1, "warning": 2}
+    expiring_items.sort(key=lambda x: urgency_order.get(x["urgency"], 3))
+
+    expired_count = sum(1 for i in expiring_items if i["urgency"] == "expired")
+    critical_count = sum(1 for i in expiring_items if i["urgency"] == "critical")
+    warning_count = sum(1 for i in expiring_items if i["urgency"] == "warning")
+
+    lines = [f"Expiration Report ({len(expiring_items)} items found):\n"]
+    if expired_count:
+        lines.append(f"EXPIRED ({expired_count}):")
+        for item in expiring_items:
+            if item["urgency"] == "expired":
+                lines.append(
+                    f"  - {item['entity']} — {item['field']} expired {item['expiry']}"
+                )
+    if critical_count:
+        lines.append(f"\nEXPIRING WITHIN 7 DAYS ({critical_count}):")
+        for item in expiring_items:
+            if item["urgency"] == "critical":
+                lines.append(
+                    f"  - {item['entity']} — {item['field']} expires {item['expiry']}"
+                )
+    if warning_count:
+        lines.append(f"\nEXPIRING WITHIN {days_ahead} DAYS ({warning_count}):")
+        for item in expiring_items:
+            if item["urgency"] == "warning":
+                lines.append(
+                    f"  - {item['entity']} — {item['field']} expires {item['expiry']}"
+                )
+    if not expiring_items:
+        lines.append("No expiring items found.")
+
+    return {
+        "output_text": "\n".join(lines),
+        "output_data": {
+            "expired": expired_count,
+            "critical": critical_count,
+            "warning": warning_count,
+            "items": expiring_items,
+        },
+    }
+
+
+async def _handle_inactive_candidate_followup(db, task, run):
+    """Find candidates with no recent activity and optionally auto-archive stale ones."""
+    from sqlmodel import func, select
+
+    from src.db.models.client import Activity
+    from src.db.models.driver import Driver, LifecycleStage
+
+    config = task.config or {}
+    inactive_hours = config.get("inactive_hours", 24)
+    archive_after_hours = config.get("archive_after_hours", 72)
+
+    now = datetime.now(UTC)
+    inactive_cutoff = now - timedelta(hours=inactive_hours)
+    archive_cutoff = now - timedelta(hours=archive_after_hours)
+
+    # Pipeline stages considered "early" (candidates still being worked)
+    early_stages = [
+        LifecycleStage.lead,
+        LifecycleStage.screening,
+        LifecycleStage.background_check,
+    ]
+
+    stmt = select(Driver).where(
+        Driver.client_id == task.client_id,
+        Driver.archived_at.is_(None),
+        Driver.lifecycle_stage.in_(early_stages),
+    )
+    result = await db.exec(stmt)
+    candidates = result.all()
+
+    if not candidates:
+        return {
+            "output_text": "No early-pipeline candidates found.",
+            "output_data": {"inactive": [], "archived": []},
+        }
+
+    candidate_ids = [c.id for c in candidates]
+
+    # Fetch latest Activity.created_at per driver entity_id for entity_type="driver"
+    latest_activity_stmt = (
+        select(Activity.entity_id, func.max(Activity.created_at).label("last_activity"))
+        .where(
+            Activity.client_id == task.client_id,
+            Activity.entity_type == "driver",
+            Activity.entity_id.in_(candidate_ids),
+        )
+        .group_by(Activity.entity_id)
+    )
+    activity_result = await db.exec(latest_activity_stmt)
+    activity_map: dict[int, datetime] = {
+        row.entity_id: row.last_activity for row in activity_result.all()
+    }
+
+    inactive_list = []
+    archived_list = []
+
+    for driver in candidates:
+        last_activity = activity_map.get(driver.id)
+
+        # Determine "last seen" — use Activity timestamp if present, else driver created_at
+        last_seen = last_activity if last_activity is not None else driver.created_at
+
+        # Ensure both datetimes are timezone-aware for comparison
+        if last_seen is not None and last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=UTC)
+
+        if last_seen is None or last_seen > inactive_cutoff:
+            # Still active — skip
+            continue
+
+        hours_inactive = int((now - last_seen).total_seconds() / 3600)
+
+        if last_seen <= archive_cutoff:
+            # Auto-archive
+            driver.archived_at = now
+            driver.archived_reason = f"Auto-archived: no activity for {hours_inactive}h"
+            db.add(driver)
+            archived_list.append(
+                {
+                    "driver_id": driver.id,
+                    "name": f"{driver.first_name} {driver.last_name}",
+                    "stage": driver.lifecycle_stage.value
+                    if hasattr(driver.lifecycle_stage, "value")
+                    else str(driver.lifecycle_stage),
+                    "hours_inactive": hours_inactive,
+                }
+            )
+        else:
+            inactive_list.append(
+                {
+                    "driver_id": driver.id,
+                    "name": f"{driver.first_name} {driver.last_name}",
+                    "stage": driver.lifecycle_stage.value
+                    if hasattr(driver.lifecycle_stage, "value")
+                    else str(driver.lifecycle_stage),
+                    "hours_inactive": hours_inactive,
+                }
+            )
+
+    if archived_list:
+        await db.commit()
+
+    lines = [
+        "Inactive Candidate Follow-up Report:\n",
+        f"Inactive threshold: {inactive_hours}h | Auto-archive threshold: {archive_after_hours}h\n",
+    ]
+    if inactive_list:
+        lines.append(f"INACTIVE — needs follow-up ({len(inactive_list)}):")
+        for c in inactive_list:
+            lines.append(
+                f"  - {c['name']} (stage: {c['stage']}, inactive {c['hours_inactive']}h)"
+            )
+    if archived_list:
+        lines.append(f"\nAUTO-ARCHIVED ({len(archived_list)}):")
+        for c in archived_list:
+            lines.append(
+                f"  - {c['name']} (stage: {c['stage']}, inactive {c['hours_inactive']}h)"
+            )
+    if not inactive_list and not archived_list:
+        lines.append("All early-pipeline candidates have recent activity.")
+
+    return {
+        "output_text": "\n".join(lines),
+        "output_data": {"inactive": inactive_list, "archived": archived_list},
+    }
+
+
+async def _handle_weekly_kpi_report(db, task, run):
+    """Aggregate fleet KPIs over the configured rolling period."""
+    from sqlmodel import func, select
+
+    from src.db.models.document import EntityDocument
+    from src.db.models.driver import Driver, LifecycleStage
+    from src.db.models.driver_application import DriverApplication
+
+    config = task.config or {}
+    days = config.get("days", 7)
+
+    now = datetime.now(UTC)
+    period_start = now - timedelta(days=days)
+
+    # --- Drivers created in period ---
+    stmt = select(func.count()).where(
+        Driver.client_id == task.client_id,
+        Driver.created_at >= period_start,
+    )
+    result = await db.exec(stmt)
+    drivers_created = result.one()
+
+    # --- Applications submitted in period ---
+    # Join DriverApplication → Driver to scope by client_id
+    stmt = (
+        select(func.count())
+        .select_from(DriverApplication)
+        .join(Driver, Driver.id == DriverApplication.driver_id)
+        .where(
+            Driver.client_id == task.client_id,
+            DriverApplication.submitted_at.isnot(None),
+            DriverApplication.submitted_at >= period_start,
+        )
+    )
+    result = await db.exec(stmt)
+    applications_submitted = result.one()
+
+    # --- Drivers moved to active stage in period ---
+    stmt = select(func.count()).where(
+        Driver.client_id == task.client_id,
+        Driver.lifecycle_stage == LifecycleStage.active,
+        Driver.updated_at.isnot(None),
+        Driver.updated_at >= period_start,
+    )
+    result = await db.exec(stmt)
+    drivers_activated = result.one()
+
+    # --- Documents uploaded in period ---
+    stmt = select(func.count()).where(
+        EntityDocument.client_id == task.client_id,
+        EntityDocument.created_at >= period_start,
+    )
+    result = await db.exec(stmt)
+    documents_uploaded = result.one()
+
+    # --- MVR results in period ---
+    stmt = select(func.count()).where(
+        Driver.client_id == task.client_id,
+        Driver.mvr_result == "pass",
+        Driver.mvr_completed_at.isnot(None),
+        Driver.mvr_completed_at >= period_start,
+    )
+    result = await db.exec(stmt)
+    mvr_pass = result.one()
+
+    stmt = select(func.count()).where(
+        Driver.client_id == task.client_id,
+        Driver.mvr_result == "fail",
+        Driver.mvr_completed_at.isnot(None),
+        Driver.mvr_completed_at >= period_start,
+    )
+    result = await db.exec(stmt)
+    mvr_fail = result.one()
+
+    output_data = {
+        "period_days": days,
+        "drivers_created": drivers_created,
+        "applications_submitted": applications_submitted,
+        "drivers_activated": drivers_activated,
+        "documents_uploaded": documents_uploaded,
+        "mvr_pass": mvr_pass,
+        "mvr_fail": mvr_fail,
+    }
+
+    lines = [
+        f"Weekly KPI Report — Last {days} Days\n",
+        f"  New drivers added:         {drivers_created}",
+        f"  Applications submitted:    {applications_submitted}",
+        f"  Drivers moved to active:   {drivers_activated}",
+        f"  Documents uploaded:        {documents_uploaded}",
+        f"  MVR results — Pass:        {mvr_pass}",
+        f"  MVR results — Fail:        {mvr_fail}",
+    ]
+
+    return {
+        "output_text": "\n".join(lines),
+        "output_data": output_data,
+    }
+
+
+async def _handle_missing_documents_check(db, task, run):
+    """Find active drivers and vehicles missing required document types."""
+    from sqlmodel import select
+
+    from src.db.models.document import EntityDocument, EntityType
+    from src.db.models.driver import Driver, LifecycleStage, Vehicle
+
+    # Required document types per entity class
+    REQUIRED_DRIVER_DOCS = ["CDL", "Medical Card"]
+    REQUIRED_VEHICLE_DOCS = ["Vehicle Registration", "Insurance Certificate"]
+
+    missing_report = []
+
+    # --- Active drivers ---
+    stmt = select(Driver).where(
+        Driver.client_id == task.client_id,
+        Driver.archived_at.is_(None),
+        Driver.lifecycle_stage == LifecycleStage.active,
+    )
+    result = await db.exec(stmt)
+    active_drivers = result.all()
+
+    for driver in active_drivers:
+        # Fetch document_types already uploaded for this driver
+        doc_stmt = select(EntityDocument.document_type).where(
+            EntityDocument.client_id == task.client_id,
+            EntityDocument.entity_type == EntityType.driver,
+            EntityDocument.entity_id == driver.id,
+        )
+        doc_result = await db.exec(doc_stmt)
+        uploaded_types = set(doc_result.all())
+
+        missing_types = [dt for dt in REQUIRED_DRIVER_DOCS if dt not in uploaded_types]
+        if missing_types:
+            missing_report.append(
+                {
+                    "entity": f"Driver: {driver.first_name} {driver.last_name}",
+                    "entity_type": "driver",
+                    "entity_id": driver.id,
+                    "missing_documents": missing_types,
+                }
+            )
+
+    # --- Active vehicles ---
+    stmt = select(Vehicle).where(
+        Vehicle.client_id == task.client_id,
+        Vehicle.archived_at.is_(None),
+    )
+    result = await db.exec(stmt)
+    active_vehicles = result.all()
+
+    for vehicle in active_vehicles:
+        label = vehicle.unit_number or vehicle.vin or f"ID {vehicle.id}"
+        doc_stmt = select(EntityDocument.document_type).where(
+            EntityDocument.client_id == task.client_id,
+            EntityDocument.entity_type == EntityType.vehicle,
+            EntityDocument.entity_id == vehicle.id,
+        )
+        doc_result = await db.exec(doc_stmt)
+        uploaded_types = set(doc_result.all())
+
+        missing_types = [dt for dt in REQUIRED_VEHICLE_DOCS if dt not in uploaded_types]
+        if missing_types:
+            missing_report.append(
+                {
+                    "entity": f"Vehicle: {label}",
+                    "entity_type": "vehicle",
+                    "entity_id": vehicle.id,
+                    "missing_documents": missing_types,
+                }
+            )
+
+    lines = [f"Missing Documents Report ({len(missing_report)} entities with gaps):\n"]
+    if missing_report:
+        for entry in missing_report:
+            docs_str = ", ".join(entry["missing_documents"])
+            lines.append(f"  - {entry['entity']}: missing {docs_str}")
+    else:
+        lines.append("All active drivers and vehicles have required documents on file.")
+
+    return {
+        "output_text": "\n".join(lines),
+        "output_data": {
+            "missing": missing_report,
+            "total_with_gaps": len(missing_report),
+        },
+    }
+
+
+# Handler registry — maps ScheduledTaskType to async handler functions
+AUTOMATION_HANDLERS = {
+    ScheduledTaskType.compliance_scan: _handle_compliance_scan,
+    ScheduledTaskType.expiration_reminder: _handle_expiration_reminder,
+    ScheduledTaskType.inactive_candidate_followup: _handle_inactive_candidate_followup,
+    ScheduledTaskType.weekly_kpi_report: _handle_weekly_kpi_report,
+    ScheduledTaskType.missing_documents_check: _handle_missing_documents_check,
+}
