@@ -1,11 +1,12 @@
 import secrets
 from datetime import UTC, datetime
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Any
 
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Body,
     Depends,
     File,
     HTTPException,
@@ -14,6 +15,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy import update as sa_update
 from sqlmodel import or_, select
@@ -34,6 +36,14 @@ from src.db.models.driver import (
     ApplicationStatus,
     Driver,
     LifecycleStage,
+)
+from src.db.models.driver_application import (
+    Accident,
+    AddressHistory,
+    DrivingExperience,
+    EmploymentHistory,
+    UnemploymentPeriod,
+    Violation,
 )
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.candidate import (
@@ -62,7 +72,16 @@ from src.schemas.driver import (
     DriverRead,
     DriverUpdate,
 )
-from src.schemas.driver_application import DriverApplicationRead
+from src.schemas.driver_application import (
+    AccidentCreate,
+    AddressHistoryCreate,
+    DriverApplicationRead,
+    DriverApplicationUpdate,
+    DrivingExperienceCreate,
+    EmploymentHistoryCreate,
+    UnemploymentPeriodCreate,
+    ViolationCreate,
+)
 from src.services.email_service import get_email_service
 from src.settings.settings import get_settings
 
@@ -83,6 +102,41 @@ class ConsentType(str, Enum):
     investigation_release = "investigation_release"
     drug_alcohol_policy_receipt = "drug_alcohol_policy_receipt"
     all = "all"
+
+
+class CollectionName(StrEnum):
+    employment = "employment"
+    address_history = "address-history"
+    violations = "violations"
+    accidents = "accidents"
+    unemployment = "unemployment"
+    driving_experience = "driving-experience"
+
+
+COLLECTION_MAP = {
+    CollectionName.employment: (
+        EmploymentHistory,
+        EmploymentHistoryCreate,
+        "employment_history",
+    ),
+    CollectionName.address_history: (
+        AddressHistory,
+        AddressHistoryCreate,
+        "address_history",
+    ),
+    CollectionName.violations: (Violation, ViolationCreate, "violations"),
+    CollectionName.accidents: (Accident, AccidentCreate, "accidents"),
+    CollectionName.unemployment: (
+        UnemploymentPeriod,
+        UnemploymentPeriodCreate,
+        "unemployment_periods",
+    ),
+    CollectionName.driving_experience: (
+        DrivingExperience,
+        DrivingExperienceCreate,
+        "driving_experience",
+    ),
+}
 
 
 def format_remaining_time(seconds: int) -> str:
@@ -516,6 +570,7 @@ async def get_candidate_application(
 
     app = await candidate.get_application(db)
 
+    await db.refresh(app, ["driving_experience"])
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
     res["ssn"] = app.ssn_decrypted
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
@@ -523,8 +578,269 @@ async def get_candidate_application(
     res["violations"] = [x.model_dump() for x in app.violations]
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
+    res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
 
     return res
+
+
+def _build_application_response(app) -> dict:
+    """Build the standard application response dict."""
+    res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
+    res["ssn"] = app.ssn_decrypted
+    for _, _, rel_attr in COLLECTION_MAP.values():
+        res[rel_attr] = [x.model_dump() for x in getattr(app, rel_attr)]
+    return res
+
+
+@router.patch(
+    "/{candidate_id}/application",
+    response_model=DriverApplicationRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def update_candidate_application(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: DriverApplicationUpdate,
+) -> Any:
+    """Update driver application fields (manager edit)."""
+    app = await candidate.get_application(db)
+
+    PROTECTED_FIELDS = {
+        "promotional_communications_consent",
+        "fcra_consent",
+        "psp_consent",
+        "drug_alcohol_consent",
+        "electronic_signature_consent",
+        "clearinghouse_consent",
+        "mvr_release_consent",
+        "license_compliance_consent",
+        "other_compensated_work_consent",
+        "investigation_release_consent",
+        "drug_alcohol_policy_receipt",
+        "signature_name",
+        "signature_data",
+        "submitted_at",
+        "submission_ip",
+    }
+
+    data = body.model_dump(exclude_unset=True)
+    data = {k: v for k, v in data.items() if k not in PROTECTED_FIELDS}
+
+    if not data:
+        await db.refresh(app, ["driving_experience"])
+        return _build_application_response(app)
+
+    # Build change diff for audit
+    changes = {}
+    for field, value in data.items():
+        if field == "ssn":
+            old_value = app.ssn_decrypted
+            changes["ssn"] = {
+                "old": "[provided]" if old_value else None,
+                "new": "[provided]" if value else None,
+            }
+            continue  # skip the normal comparison below
+        old_value = getattr(app, field, None)
+        if old_value != value:
+            changes[field] = {
+                "old": str(old_value) if old_value is not None else None,
+                "new": str(value) if value is not None else None,
+            }
+
+    # Apply changes
+    for field, value in data.items():
+        if field == "ssn":
+            app.ssn_decrypted = value
+        else:
+            setattr(app, field, value)
+
+    # Set manager modified flag
+    app.manager_modified = True
+    app.manager_modified_at = datetime.now(UTC)
+    app.manager_modified_by_id = current_user.id
+    await app.save(db)
+
+    # Recalculate and persist progress
+    progress, _, _ = app.get_progress()
+    candidate.application_progress = progress
+    await candidate.save(db)
+
+    # Log activity
+    if changes:
+        activity = CandidateActivity(
+            driver_id=candidate.id,
+            type="application_edited",
+            description=f"Application edited by {current_user.first_name} {current_user.last_name} ({len(changes)} field(s) changed)",
+            metadata_={"changes": changes},
+            actor_id=str(current_user.id),
+        )
+        await activity.save(db)
+
+    await db.refresh(app, ["driving_experience"])
+    return _build_application_response(app)
+
+
+@router.post(
+    "/{candidate_id}/application/{collection}",
+    response_model=DriverApplicationRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def add_application_entry(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    collection: CollectionName,
+    body: dict = Body(...),
+) -> Any:
+    """Add a collection entry to the application."""
+    model_cls, schema_cls, rel_attr = COLLECTION_MAP[collection]
+
+    try:
+        validated = schema_cls.model_validate(body)
+    except ValidationError as e:
+        raise HTTPException(status_code=422, detail=e.errors()) from e
+
+    app = await candidate.get_application(db)
+    entry = model_cls(
+        driver_application_id=app.id, **validated.model_dump(exclude_none=True)
+    )
+    await entry.save(db)
+    await db.refresh(app, [rel_attr])
+
+    app.manager_modified = True
+    app.manager_modified_at = datetime.now(UTC)
+    app.manager_modified_by_id = current_user.id
+    await app.save(db)
+
+    progress, _, _ = app.get_progress()
+    candidate.application_progress = progress
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="application_entry_added",
+        description=f"{collection.value} entry added by {current_user.first_name} {current_user.last_name}",
+        metadata_={"collection": collection.value, "entry_id": entry.id},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    await db.refresh(app, ["driving_experience"])
+    return _build_application_response(app)
+
+
+@router.put(
+    "/{candidate_id}/application/{collection}/{entry_id}",
+    response_model=DriverApplicationRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def update_application_entry(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    collection: CollectionName,
+    entry_id: int,
+    body: dict = Body(...),
+) -> Any:
+    """Update a collection entry in the application."""
+    model_cls, schema_cls, rel_attr = COLLECTION_MAP[collection]
+
+    app = await candidate.get_application(db)
+
+    result = await db.execute(
+        select(model_cls).where(
+            model_cls.id == entry_id,
+            model_cls.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalars().one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    try:
+        validated = schema_cls.model_validate(body)
+    except ValidationError as e:
+        raise HTTPException(status_code=422, detail=e.errors()) from e
+    entry_data = validated.model_dump(exclude_unset=True)
+    for field, value in entry_data.items():
+        setattr(entry, field, value)
+    await entry.save(db)
+    await db.refresh(app, [rel_attr])
+
+    app.manager_modified = True
+    app.manager_modified_at = datetime.now(UTC)
+    app.manager_modified_by_id = current_user.id
+    await app.save(db)
+
+    progress, _, _ = app.get_progress()
+    candidate.application_progress = progress
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="application_entry_updated",
+        description=f"{collection.value} entry updated by {current_user.first_name} {current_user.last_name}",
+        metadata_={"collection": collection.value, "entry_id": entry_id},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    await db.refresh(app, ["driving_experience"])
+    return _build_application_response(app)
+
+
+@router.delete(
+    "/{candidate_id}/application/{collection}/{entry_id}",
+    response_model=DriverApplicationRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def delete_application_entry(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    collection: CollectionName,
+    entry_id: int,
+) -> Any:
+    """Delete a collection entry from the application."""
+    model_cls, _, rel_attr = COLLECTION_MAP[collection]
+
+    app = await candidate.get_application(db)
+
+    result = await db.execute(
+        select(model_cls).where(
+            model_cls.id == entry_id,
+            model_cls.driver_application_id == app.id,
+        )
+    )
+    entry = result.scalars().one_or_none()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Entry not found")
+
+    await db.delete(entry)
+    await db.flush()
+    await db.refresh(app, [rel_attr])
+
+    app.manager_modified = True
+    app.manager_modified_at = datetime.now(UTC)
+    app.manager_modified_by_id = current_user.id
+    await app.save(db)
+
+    progress, _, _ = app.get_progress()
+    candidate.application_progress = progress
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="application_entry_deleted",
+        description=f"{collection.value} entry deleted by {current_user.first_name} {current_user.last_name}",
+        metadata_={"collection": collection.value, "entry_id": entry_id},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    await db.refresh(app, ["driving_experience"])
+    return _build_application_response(app)
 
 
 @router.get(

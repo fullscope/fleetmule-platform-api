@@ -824,6 +824,11 @@ class DriverApplicationRead(BaseModel):
 
     messages_history: list[dict] = Field(default_factory=list)
 
+    # Manager modification tracking
+    manager_modified: bool = False
+    manager_modified_at: datetime | None = None
+    manager_modified_by_id: int | None = None
+
     # Relationships
     employment_history: list[EmploymentHistoryRead] = []
     address_history: list[AddressHistoryRead] = []

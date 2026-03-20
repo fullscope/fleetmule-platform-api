@@ -7,9 +7,11 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from src.db.models.candidate import CandidateActivity
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.document import DocumentStatus, EntityDocument, EntityType
 from src.db.models.driver import Driver, LifecycleStage
+from src.db.models.driver_application import DriverApplication, EmploymentHistory
 from src.db.models.user import User
 
 
@@ -235,3 +237,321 @@ class TestAdvanceCandidateStage:
             select(EntityDocument).where(EntityDocument.id == doc_b.id)
         )
         assert result_b.scalar_one().entity_type == EntityType.candidate
+
+
+# ---------------------------------------------------------------------------
+# Helpers for application tests
+# ---------------------------------------------------------------------------
+
+
+async def _make_client_with_membership_app(
+    db: AsyncSession, user: User, *, usdot: str
+) -> Client:
+    c = Client(
+        name="App Test Client",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await c.save(db)
+    m = UserClientMembership(
+        user_id=user.id,
+        client_id=c.id,
+        access_scope="full",
+    )
+    await m.save(db)
+    return c
+
+
+async def _make_candidate_with_application(
+    db: AsyncSession,
+    client_id: int,
+    *,
+    first_name: str = "Test",
+    last_name: str = "Driver",
+) -> tuple[Driver, DriverApplication]:
+    driver = Driver(
+        client_id=client_id,
+        first_name=first_name,
+        last_name=last_name,
+        lifecycle_stage=LifecycleStage.lead,
+    )
+    await driver.save(db)
+    app = DriverApplication(
+        driver_id=driver.id,
+        first_name=first_name,
+        last_name=last_name,
+    )
+    await app.save(db)
+    return driver, app
+
+
+# ---------------------------------------------------------------------------
+# PATCH /{candidate_id}/application
+# ---------------------------------------------------------------------------
+
+
+class TestApplicationEditEndpoint:
+    """Test PATCH /api/v1/clients/{client_id}/candidates/{candidate_id}/application"""
+
+    @pytest.mark.asyncio
+    async def test_patch_application_updates_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH updates simple flat fields and returns updated application."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="APP100001")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Updated", "last_name": "Name", "phone": "5551234567"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["first_name"] == "Updated"
+        assert data["last_name"] == "Name"
+        assert data["phone"] == "5551234567"
+
+    @pytest.mark.asyncio
+    async def test_patch_application_filters_consent_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH silently ignores consent and submission protected fields."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="APP100002")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "first_name": "AllowedUpdate",
+                "fcra_consent": True,
+                "signature_name": "Should Not Change",
+                "submitted_at": "2024-01-01T00:00:00Z",
+            },
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        # Allowed field updated
+        assert data["first_name"] == "AllowedUpdate"
+        # Protected fields must remain unchanged (not overwritten)
+        assert data["fcra_consent"] is None
+        assert data["signature_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_patch_application_sets_manager_modified(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH sets manager_modified=True and manager_modified_by_id."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="APP100003")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Modified"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["manager_modified"] is True
+        assert data["manager_modified_at"] is not None
+        assert data["manager_modified_by_id"] == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_patch_application_creates_activity(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH logs a CandidateActivity with change diff."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="APP100004")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "ActivityTest"},
+        )
+
+        assert resp.status_code == 200
+
+        result = await db.execute(
+            select(CandidateActivity).where(
+                CandidateActivity.driver_id == driver.id,
+                CandidateActivity.type == "application_edited",
+            )
+        )
+        activities = result.scalars().all()
+        assert len(activities) >= 1
+        act = activities[0]
+        assert "changes" in act.metadata_
+        assert "first_name" in act.metadata_["changes"]
+
+    @pytest.mark.asyncio
+    async def test_patch_application_requires_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH returns 403 for users without HIRING_MANAGE permission."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="APP100005")
+        # Give test_user membership but they're a plain manager without hiring.manage
+        m = UserClientMembership(
+            user_id=test_user.id,
+            client_id=c.id,
+            access_scope="full",
+        )
+        await m.save(db)
+
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"first_name": "ShouldFail"},
+        )
+
+        assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# POST/PUT/DELETE /{candidate_id}/application/{collection}
+# ---------------------------------------------------------------------------
+
+
+class TestApplicationCollectionCRUD:
+    """Test collection entry CRUD endpoints on candidate application."""
+
+    @pytest.mark.asyncio
+    async def test_add_collection_entry(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST adds a new employment history entry and returns updated application."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="COL100001")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application/employment",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "employer_name": "Trucking Co",
+                "employer_city": "Chicago",
+                "employer_state": "IL",
+                "start_date": "2022-01-01",
+                "end_date": "2023-06-30",
+            },
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data["employment_history"]) == 1
+        assert data["employment_history"][0]["employer_name"] == "Trucking Co"
+        assert data["manager_modified"] is True
+
+    @pytest.mark.asyncio
+    async def test_update_collection_entry(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PUT updates an existing employment history entry."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="COL100002")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        # Create an entry first
+        entry = EmploymentHistory(
+            driver_application_id=app.id,
+            employer_name="Old Company",
+            employer_city="Dallas",
+            employer_state="TX",
+        )
+        await entry.save(db)
+
+        resp = await client.put(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"employer_name": "New Company", "employer_city": "Austin"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        updated = next(e for e in data["employment_history"] if e["id"] == entry.id)
+        assert updated["employer_name"] == "New Company"
+        assert updated["employer_city"] == "Austin"
+
+    @pytest.mark.asyncio
+    async def test_delete_collection_entry(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE removes a collection entry from the application."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="COL100003")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        entry = EmploymentHistory(
+            driver_application_id=app.id,
+            employer_name="To Delete",
+            employer_city="Miami",
+            employer_state="FL",
+        )
+        await entry.save(db)
+
+        resp = await client.delete(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert all(e["id"] != entry.id for e in data["employment_history"])
+
+    @pytest.mark.asyncio
+    async def test_collection_entry_not_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PUT returns 404 when entry_id does not exist or belongs to another application."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="COL100004")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.put(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application/employment/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"employer_name": "Ghost Company"},
+        )
+
+        assert resp.status_code == 404
