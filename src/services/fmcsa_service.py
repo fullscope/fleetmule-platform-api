@@ -5,11 +5,51 @@ from urllib.parse import quote
 import httpx
 import structlog
 
+from src.schemas.compliance import BasicScoreItem
 from src.schemas.research import CarrierDossier
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 settings = get_settings()
+
+BASIC_THRESHOLDS: dict[str, int] = {
+    "Unsafe Driving": 65,
+    "HOS Compliance": 65,
+    "Hours-of-Service Compliance": 65,
+    "Driver Fitness": 80,
+    "Controlled Substances/Alcohol": 80,
+    "Controlled Substances": 80,
+    "Vehicle Maintenance": 80,
+    "Hazardous Materials Compliance": 80,
+    "Hazmat Compliance": 80,
+    "Crash Indicator": 65,
+}
+
+BASIC_THRESHOLDS_PASSENGER: dict[str, int] = {
+    "Unsafe Driving": 60,
+    "HOS Compliance": 60,
+    "Hours-of-Service Compliance": 60,
+    "Driver Fitness": 75,
+    "Controlled Substances/Alcohol": 75,
+    "Controlled Substances": 75,
+    "Vehicle Maintenance": 75,
+    "Hazardous Materials Compliance": 75,
+    "Hazmat Compliance": 75,
+    "Crash Indicator": 60,
+}
+
+BASIC_KEY_MAP: dict[str, str] = {
+    "Unsafe Driving": "unsafe_driving",
+    "HOS Compliance": "hos_compliance",
+    "Hours-of-Service Compliance": "hos_compliance",
+    "Driver Fitness": "driver_fitness",
+    "Controlled Substances/Alcohol": "controlled_substances",
+    "Controlled Substances": "controlled_substances",
+    "Vehicle Maintenance": "vehicle_maintenance",
+    "Hazardous Materials Compliance": "hazmat_compliance",
+    "Hazmat Compliance": "hazmat_compliance",
+    "Crash Indicator": "crash_indicator",
+}
 
 
 class SimpleCache:
@@ -305,6 +345,104 @@ class FMCSAService:
             dossier.cargo_carried = cargo_carried
 
         return dossier
+
+    @staticmethod
+    def _safe_float(value: Any) -> float | None:
+        """Convert a value to float, returning None on failure."""
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (ValueError, TypeError):
+            return None
+
+    def parse_basics_array(
+        self, basics: dict, is_passenger_carrier: bool = False
+    ) -> list[BasicScoreItem]:
+        """Parse the raw FMCSA basics dict into a list of BasicScoreItem.
+
+        The FMCSA API wraps the array under a ``carrier`` key and may name
+        the array ``basicsArray`` or ``basics``.  Field names follow the
+        FMCSA QC API conventions: ``basicsType``, ``basicsMeasure``,
+        ``basicsPercentile``, ``basicsExceedIndicator``,
+        ``basicsNbrInsp``, ``basicsNbrViol``.
+        """
+        if not basics:
+            return []
+
+        # Unwrap carrier envelope if present
+        data = basics
+        if isinstance(data, dict) and "carrier" in data:
+            data = data["carrier"]
+
+        # Locate the array
+        items: list = []
+        if isinstance(data, dict):
+            items = data.get("basicsArray") or data.get("basics") or []
+        elif isinstance(data, list):
+            items = data
+
+        if not items or not isinstance(items, list):
+            return []
+
+        result: list[BasicScoreItem] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+
+            category = item.get("basicsType") or item.get("basicsCategory") or ""
+            if not category:
+                continue
+
+            category_key = BASIC_KEY_MAP.get(
+                category, category.lower().replace(" ", "_").replace("/", "_")
+            )
+            thresholds = (
+                BASIC_THRESHOLDS_PASSENGER if is_passenger_carrier else BASIC_THRESHOLDS
+            )
+            threshold = thresholds.get(category, 60 if is_passenger_carrier else 65)
+
+            exceed_raw = item.get("basicsExceedIndicator")
+            if isinstance(exceed_raw, bool):
+                exceeds_threshold = exceed_raw
+            elif isinstance(exceed_raw, str):
+                exceeds_threshold = exceed_raw.upper() in ("Y", "YES", "TRUE", "1")
+            elif isinstance(exceed_raw, int):
+                exceeds_threshold = exceed_raw == 1
+            else:
+                exceeds_threshold = False
+
+            road_side_inspections_raw = item.get("basicsNbrInsp")
+            road_side_violations_raw = item.get("basicsNbrViol")
+
+            road_side_inspections: int | None = None
+            if road_side_inspections_raw is not None:
+                try:
+                    road_side_inspections = int(road_side_inspections_raw)
+                except (ValueError, TypeError):
+                    pass
+
+            road_side_violations: int | None = None
+            if road_side_violations_raw is not None:
+                try:
+                    road_side_violations = int(road_side_violations_raw)
+                except (ValueError, TypeError):
+                    pass
+
+            result.append(
+                BasicScoreItem(
+                    category=category,
+                    category_key=category_key,
+                    measure=self._safe_float(item.get("basicsMeasure")),
+                    percentile=self._safe_float(item.get("basicsPercentile")),
+                    exceeds_threshold=exceeds_threshold,
+                    threshold=threshold,
+                    road_side_inspections=road_side_inspections,
+                    road_side_violations=road_side_violations,
+                )
+            )
+
+        return result
 
 
 fmcsa_service_instance = FMCSAService()
