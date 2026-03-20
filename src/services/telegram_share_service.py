@@ -79,6 +79,67 @@ class TelegramShareService:
             )
             return False
 
+    async def send_message(
+        self,
+        chat_id: str,
+        text: str,
+        parse_mode: str = "Markdown",
+    ) -> bool:
+        """POST a text message to the Telegram sendMessage API.
+
+        Returns True on success, False on any error.
+        """
+        send_msg_url = f"{_TELEGRAM_API_BASE}/bot{self._bot_token}/sendMessage"
+        logger.info(
+            "telegram_send_message",
+            chat_id=chat_id,
+            text_length=len(text),
+        )
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as http:
+                payload = {"chat_id": chat_id, "text": text, "parse_mode": parse_mode}
+                response = await http.post(send_msg_url, json=payload)
+
+                if response.status_code == 200 and response.json().get("ok"):
+                    logger.info("telegram_message_sent", chat_id=chat_id)
+                    return True
+
+                # Retry without parse_mode if Telegram can't parse markdown entities
+                if (
+                    response.status_code == 400
+                    and "can't parse entities" in response.text.lower()
+                    and parse_mode is not None
+                ):
+                    logger.warning(
+                        "telegram_parse_mode_fallback",
+                        chat_id=chat_id,
+                        original_parse_mode=parse_mode,
+                    )
+                    fallback = {"chat_id": chat_id, "text": text}
+                    response = await http.post(send_msg_url, json=fallback)
+                    if response.status_code == 200 and response.json().get("ok"):
+                        logger.info(
+                            "telegram_message_sent",
+                            chat_id=chat_id,
+                            parse_mode="plaintext_fallback",
+                        )
+                        return True
+
+                logger.warning(
+                    "telegram_send_message_failed",
+                    chat_id=chat_id,
+                    status_code=response.status_code,
+                    response_body=response.text[:200],
+                )
+                return False
+        except Exception as exc:
+            logger.error(
+                "telegram_send_message_error",
+                chat_id=chat_id,
+                error=str(exc),
+            )
+            return False
+
     async def send_all_client_documents(
         self,
         chat_id: str,

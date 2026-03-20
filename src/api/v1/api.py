@@ -19,6 +19,7 @@ from src.api.v1.endpoints import (
     notifications,
     public,
     research,
+    scheduled_tasks,
     tasks,
     telegram_auth,
     users,
@@ -110,6 +111,11 @@ api_router.include_router(
     bot_dms.router,
     prefix="/clients/{client_id}/bot-dms",
     tags=["bot-dms", "mcp_exclude"],
+)
+api_router.include_router(
+    scheduled_tasks.router,
+    prefix="/clients/{client_id}/scheduled-tasks",
+    tags=["scheduled-tasks"],
 )
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)

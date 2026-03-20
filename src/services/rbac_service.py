@@ -290,6 +290,19 @@ PERMISSION_DEFINITIONS: list[dict] = [
         "description": "Create, edit, and delete global eSign templates (admin only)",
         "category": PERMISSION_CATEGORIES["ESIGN"],
     },
+    # Automation permissions
+    {
+        "key": PERMISSIONS.AUTOMATIONS_VIEW,
+        "name": "View Automations",
+        "description": "View scheduled tasks and their run history",
+        "category": PERMISSION_CATEGORIES["AUTOMATIONS"],
+    },
+    {
+        "key": PERMISSIONS.AUTOMATIONS_MANAGE,
+        "name": "Manage Automations",
+        "description": "Create, edit, pause, and delete scheduled tasks",
+        "category": PERMISSION_CATEGORIES["AUTOMATIONS"],
+    },
 ]
 
 
@@ -355,6 +368,8 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.TEMPLATES_EDIT,
             PERMISSIONS.TEMPLATES_DELETE,
             PERMISSIONS.ESIGN_MANAGE,
+            PERMISSIONS.AUTOMATIONS_VIEW,
+            PERMISSIONS.AUTOMATIONS_MANAGE
         ],
     },
     {
