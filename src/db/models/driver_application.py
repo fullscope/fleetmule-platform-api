@@ -2,7 +2,7 @@ from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Optional
 
 import sqlalchemy as sa
-from sqlmodel import Field, Relationship, SQLModel
+from sqlmodel import Column, Field, Relationship, SQLModel
 
 from src.db.models.base import CRUDMixin, TimestampMixin
 
@@ -325,6 +325,21 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
         default=None, sa_type=sa.DateTime(timezone=True)
     )
     submission_ip: str | None = Field(default=None, max_length=45)
+
+    # Manager modification tracking
+    manager_modified: bool = Field(default=False)
+    manager_modified_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    manager_modified_by_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
 
     # Chat & Application Session Tracking
     messages_history: list[dict] = Field(
