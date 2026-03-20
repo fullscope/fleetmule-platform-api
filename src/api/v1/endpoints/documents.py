@@ -256,6 +256,57 @@ async def upload_document(
     return result.scalar_one()
 
 
+@router.post(
+    "/{document_id}/extract",
+    response_model=EntityDocumentRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def extract_document_data_endpoint(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    document_id: int,
+) -> Any:
+    """Run AI extraction on an existing document and save results to extracted_data."""
+    from src.services.document_extraction_service import extract_document_data
+
+    # Validate document exists and belongs to this client
+    document = await EntityDocument.find(db, document_id)
+    if document is None or document.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
+        )
+
+    # Ensure there is at least one file to extract from
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document_id)
+        .options(selectinload(EntityDocument.files))
+    )
+    document_with_files = result.scalar_one()
+    if not document_with_files.files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Document has no attached files to extract from",
+        )
+
+    try:
+        await extract_document_data(db, document_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    # Reload with files relationship
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document_id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
+
+
 @router.get(
     "/{document_id}",
     response_model=EntityDocumentRead,
