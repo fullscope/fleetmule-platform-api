@@ -216,6 +216,44 @@ jobs:
 
           echo "Deployment complete!"
 
+      - name: Deploy Celery service (worker + beat)
+        run: |
+          DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
+          CLUSTER="fleetmule-platform-${DEPLOY_ENV}"
+          CELERY_SERVICE="fleetmule-api-celery"
+          REGISTRY=${{ steps.ecr-login.outputs.registry }}
+          IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
+
+          # Get current celery task definition
+          aws ecs describe-task-definition \
+            --task-definition $CELERY_SERVICE \
+            --query taskDefinition > celery-task-def.json
+
+          # Update image for ALL containers (worker + beat sidecar), preserve commands
+          jq --arg IMAGE "$IMAGE" \
+            '(.containerDefinitions[].image) = $IMAGE |
+             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+            celery-task-def.json > new-celery-task-def.json
+
+          # Register new task definition revision
+          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://new-celery-task-def.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "New celery task definition: ${NEW_TASK_DEF_ARN}"
+
+          # Update the celery service
+          aws ecs update-service \
+            --cluster $CLUSTER \
+            --service $CELERY_SERVICE \
+            --task-definition "$NEW_TASK_DEF_ARN" \
+            --force-new-deployment
+
+          echo "Waiting for celery service to stabilize..."
+          aws ecs wait services-stable --cluster $CLUSTER --services $CELERY_SERVICE
+          echo "Celery deployment complete!"
+
       - name: Restart agent-tgbot (MCP session flush)
         # Production only — staging bot has no real users and restarting it
         if: github.ref_name == 'production'
