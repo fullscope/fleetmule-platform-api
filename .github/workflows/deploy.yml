@@ -221,12 +221,13 @@ jobs:
           DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
           CLUSTER="fleetmule-platform-${DEPLOY_ENV}"
           CELERY_SERVICE="fleetmule-api-celery"
+          CELERY_TASK_DEF="fleetmule-platform-${DEPLOY_ENV}-celery"
           REGISTRY=${{ steps.ecr-login.outputs.registry }}
           IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
 
-          # Get current celery task definition
+          # Get current celery task definition (environment-specific family)
           aws ecs describe-task-definition \
-            --task-definition $CELERY_SERVICE \
+            --task-definition $CELERY_TASK_DEF \
             --query taskDefinition > celery-task-def.json
 
           # Update image for ALL containers (worker + beat sidecar), preserve commands
@@ -243,11 +244,12 @@ jobs:
 
           echo "New celery task definition: ${NEW_TASK_DEF_ARN}"
 
-          # Update the celery service
+          # Update the celery service (ensure desired-count=1 in case it was scaled down)
           aws ecs update-service \
             --cluster $CLUSTER \
             --service $CELERY_SERVICE \
             --task-definition "$NEW_TASK_DEF_ARN" \
+            --desired-count 1 \
             --force-new-deployment
 
           echo "Waiting for celery service to stabilize..."
