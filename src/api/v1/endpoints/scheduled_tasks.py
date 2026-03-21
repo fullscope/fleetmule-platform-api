@@ -84,6 +84,26 @@ AVAILABLE_TOOLS = [
         "category": "data",
     },
     {
+        "name": "get_dvir_reports",
+        "description": "Get recent DVIR inspection reports with condition, status, and defect counts",
+        "category": "data",
+    },
+    {
+        "name": "get_dvir_open_defects",
+        "description": "Get open/unresolved DVIR defects with severity, category, and repair status",
+        "category": "data",
+    },
+    {
+        "name": "get_fmcsa_inspections",
+        "description": "Get FMCSA/DOT inspection records with violation counts and out-of-service status",
+        "category": "data",
+    },
+    {
+        "name": "get_fmcsa_violations",
+        "description": "Get FMCSA violation details with codes, BASIC categories, and OOS status",
+        "category": "data",
+    },
+    {
         "name": "send_telegram_message",
         "description": "Send a text message to the configured Telegram chat",
         "category": "output",

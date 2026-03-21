@@ -448,6 +448,285 @@ async def get_open_work_orders(ctx: RunContext[CronAgentDeps]) -> str:
     return f"Open Work Orders ({len(work_orders)}):\n" + "\n".join(lines)
 
 
+@register_tool(
+    "get_dvir_reports",
+    "Get recent DVIR (Driver Vehicle Inspection Reports) with condition, status, and defect counts. Filter by days, vehicle_id, or status.",
+    "data",
+)
+async def get_dvir_reports(
+    ctx: RunContext[CronAgentDeps],
+    days: int = 30,
+    vehicle_id: int | None = None,
+    status_filter: str | None = None,
+) -> str:
+    """Return recent DVIR reports for the client with defect counts."""
+    from datetime import UTC, datetime, timedelta
+
+    from sqlmodel import func, select
+
+    from src.db.models.fleet_maintenance import DVIRDefect, DVIRReport, DVIRStatus
+
+    cutoff = datetime.now(UTC) - timedelta(days=days)
+
+    stmt = select(DVIRReport).where(
+        DVIRReport.client_id == ctx.deps.client_id,
+        DVIRReport.submitted_at >= cutoff,
+    )
+
+    if vehicle_id is not None:
+        stmt = stmt.where(DVIRReport.vehicle_id == vehicle_id)
+
+    if status_filter is not None:
+        try:
+            status_enum = DVIRStatus(status_filter.lower())
+            stmt = stmt.where(DVIRReport.status == status_enum)
+        except ValueError:
+            pass
+
+    stmt = stmt.order_by(DVIRReport.submitted_at.desc()).limit(50)
+    result = await ctx.deps.db.exec(stmt)
+    reports = result.all()
+
+    if not reports:
+        return f"No DVIR reports found in the last {days} days."
+
+    lines = []
+    for r in reports:
+        # Count defects for this report
+        count_stmt = select(func.count()).where(DVIRDefect.dvir_id == r.id)
+        count_result = await ctx.deps.db.exec(count_stmt)
+        defect_count = count_result.one()
+
+        insp_type = (
+            r.inspection_type.value
+            if hasattr(r.inspection_type, "value")
+            else str(r.inspection_type)
+        )
+        condition = (
+            r.overall_condition.value
+            if hasattr(r.overall_condition, "value")
+            else str(r.overall_condition)
+        )
+        status = r.status.value if hasattr(r.status, "value") else str(r.status)
+        submitted = r.submitted_at.date() if r.submitted_at else "N/A"
+
+        lines.append(
+            f"- DVIR #{r.id} | {submitted} {insp_type} | Vehicle ID: {r.vehicle_id} | Condition: {condition} | Status: {status}\n"
+            f"  Driver ID: {r.driver_id or 'N/A'} | Odometer: {r.odometer or 'N/A'} | Location: {r.location or 'N/A'} | Defects: {defect_count}"
+        )
+
+    header = f"DVIR Reports ({len(reports)}) — last {days} days"
+    if len(reports) == 50:
+        header += " (showing first 50)"
+    return header + ":\n" + "\n".join(lines)
+
+
+@register_tool(
+    "get_dvir_open_defects",
+    "Get open/unresolved DVIR defects with severity, category, and repair status. Filter by vehicle_id or severity.",
+    "data",
+)
+async def get_dvir_open_defects(
+    ctx: RunContext[CronAgentDeps],
+    vehicle_id: int | None = None,
+    severity_filter: str | None = None,
+) -> str:
+    """Return open DVIR defects for the client."""
+    from sqlmodel import select
+
+    from src.db.models.fleet_maintenance import (
+        DVIRDefect,
+        DVIRDefectSeverity,
+        DVIRDefectStatus,
+    )
+
+    stmt = select(DVIRDefect).where(
+        DVIRDefect.client_id == ctx.deps.client_id,
+        DVIRDefect.status.in_(
+            [
+                DVIRDefectStatus.open,
+                DVIRDefectStatus.acknowledged,
+                DVIRDefectStatus.work_order_created,
+            ]
+        ),
+    )
+
+    if vehicle_id is not None:
+        stmt = stmt.where(DVIRDefect.vehicle_id == vehicle_id)
+
+    if severity_filter is not None:
+        try:
+            severity_enum = DVIRDefectSeverity(severity_filter.lower())
+            stmt = stmt.where(DVIRDefect.severity == severity_enum)
+        except ValueError:
+            pass
+
+    stmt = stmt.order_by(DVIRDefect.created_at.desc()).limit(50)
+    result = await ctx.deps.db.exec(stmt)
+    defects = result.all()
+
+    if not defects:
+        return "No open DVIR defects found."
+
+    lines = []
+    for d in defects:
+        severity_val = (
+            d.severity.value if hasattr(d.severity, "value") else str(d.severity)
+        )
+        category_val = (
+            d.category.value if hasattr(d.category, "value") else str(d.category)
+        )
+        status_val = d.status.value if hasattr(d.status, "value") else str(d.status)
+        severity_label = severity_val.upper().replace("_", " ")
+        requires = "Yes" if d.requires_repair else "No"
+        wo_str = str(d.work_order_id) if d.work_order_id else "N/A"
+
+        lines.append(
+            f"- Defect #{d.id} | [{severity_label}] {category_val} | Vehicle ID: {d.vehicle_id} | DVIR #{d.dvir_id}\n"
+            f"  Description: {d.description}\n"
+            f"  Status: {status_val} | WO ID: {wo_str} | Requires Repair: {requires}"
+        )
+
+    header = f"Open DVIR Defects ({len(defects)})"
+    if len(defects) == 50:
+        header += " (showing first 50)"
+    return header + ":\n" + "\n".join(lines)
+
+
+@register_tool(
+    "get_fmcsa_inspections",
+    "Get FMCSA (DOT) inspection records with violation counts, out-of-service status, and inspection level. Filter by days or state.",
+    "data",
+)
+async def get_fmcsa_inspections(
+    ctx: RunContext[CronAgentDeps],
+    days: int = 365,
+    state: str | None = None,
+) -> str:
+    """Return FMCSA inspection records for the client."""
+    from datetime import date, timedelta
+
+    from sqlmodel import select
+
+    from src.db.models.fmcsa import FmcsaInspection
+
+    cutoff = date.today() - timedelta(days=days)
+
+    stmt = select(FmcsaInspection).where(
+        FmcsaInspection.client_id == ctx.deps.client_id,
+        FmcsaInspection.inspection_date >= cutoff,
+    )
+
+    if state is not None:
+        stmt = stmt.where(FmcsaInspection.state == state.upper())
+
+    stmt = stmt.order_by(FmcsaInspection.inspection_date.desc()).limit(50)
+    result = await ctx.deps.db.exec(stmt)
+    inspections = result.all()
+
+    if not inspections:
+        return f"No FMCSA inspections found in the last {days} days."
+
+    lines = []
+    for insp in inspections:
+        level_str = f"Level {insp.level}" if insp.level is not None else "Level N/A"
+        level_desc = f" ({insp.level_description})" if insp.level_description else ""
+        vehicle_str = f"{insp.vehicle_make or 'N/A'}"
+        vin_str = insp.vin or "N/A"
+        state_str = insp.state or "N/A"
+        hazmat_str = "Yes" if insp.hazmat else "No"
+        oos_veh = "Yes" if insp.oos_vehicle else "No"
+        oos_drv = "Yes" if insp.oos_driver else "No"
+
+        lines.append(
+            f"- Insp #{insp.id} | {insp.inspection_date} | Report: {insp.report_number} | State: {state_str} | {level_str}{level_desc}\n"
+            f"  Vehicle: {vehicle_str} | VIN: {vin_str} | Hazmat: {hazmat_str}\n"
+            f"  Violations: {insp.total_violations_count} total ({insp.driver_violations_count} driver, {insp.vehicle_violations_count} vehicle) | OOS: Vehicle={oos_veh}, Driver={oos_drv}"
+        )
+
+    header = f"FMCSA Inspections ({len(inspections)}) — last {days} days"
+    if len(inspections) == 50:
+        header += " (showing first 50)"
+    return header + ":\n" + "\n".join(lines)
+
+
+@register_tool(
+    "get_fmcsa_violations",
+    "Get FMCSA violation details across inspections with violation codes, BASIC categories, and OOS status. Filter by days or BASIC category.",
+    "data",
+)
+async def get_fmcsa_violations(
+    ctx: RunContext[CronAgentDeps],
+    days: int = 365,
+    basic_category: str | None = None,
+) -> str:
+    """Return FMCSA violation records for the client (joined through inspections)."""
+    from datetime import date, timedelta
+
+    from sqlmodel import col, select
+
+    from src.db.models.fmcsa import FmcsaInspection, FmcsaViolation
+
+    cutoff = date.today() - timedelta(days=days)
+
+    stmt = (
+        select(FmcsaViolation)
+        .join(FmcsaInspection, FmcsaViolation.inspection_id == FmcsaInspection.id)
+        .where(
+            FmcsaInspection.client_id == ctx.deps.client_id,
+            FmcsaInspection.inspection_date >= cutoff,
+        )
+    )
+
+    if basic_category is not None:
+        stmt = stmt.where(
+            col(FmcsaViolation.basic_category).ilike(f"%{basic_category}%")
+        )
+
+    stmt = stmt.order_by(FmcsaInspection.inspection_date.desc()).limit(50)
+    result = await ctx.deps.db.exec(stmt)
+    violations = result.all()
+
+    if not violations:
+        return f"No FMCSA violations found in the last {days} days."
+
+    # Bulk fetch parent inspections for display context
+    inspection_ids = list({v.inspection_id for v in violations})
+    insp_stmt = select(FmcsaInspection).where(FmcsaInspection.id.in_(inspection_ids))
+    insp_result = await ctx.deps.db.exec(insp_stmt)
+    inspections_by_id = {i.id: i for i in insp_result.all()}
+
+    lines = []
+    for v in violations:
+        vtype = (
+            v.violation_type.value
+            if hasattr(v.violation_type, "value")
+            else str(v.violation_type)
+        )
+        oos_str = "Yes" if v.oos_status else "No"
+        severity_str = str(v.severity) if v.severity is not None else "N/A"
+        basic_str = v.basic_category or "N/A"
+        desc_str = v.violation_description or "N/A"
+
+        parent = inspections_by_id.get(v.inspection_id)
+        insp_context = (
+            f"{parent.report_number} ({parent.inspection_date})"
+            if parent
+            else f"Inspection #{v.inspection_id}"
+        )
+
+        lines.append(
+            f"- Viol #{v.id} | Code: {v.violation_code} | BASIC: {basic_str} | Type: {vtype} | OOS: {oos_str}\n"
+            f"  Description: {desc_str} | Severity: {severity_str}\n"
+            f"  Inspection: {insp_context}"
+        )
+
+    header = f"FMCSA Violations ({len(violations)}) — last {days} days"
+    if len(violations) == 50:
+        header += " (showing first 50)"
+    return header + ":\n" + "\n".join(lines)
+
+
 def _format_extracted_data(data: dict) -> str:
     """Format an extracted_data dict as indented key-value lines.
 
