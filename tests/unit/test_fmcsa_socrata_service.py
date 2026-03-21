@@ -16,9 +16,8 @@ from src.db.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
+from src.services.fmcsa_constants import BASIC_CATEGORY_MAP, VIOLATION_CODE_DESCRIPTIONS
 from src.services.fmcsa_socrata_service import (
-    BASIC_CATEGORY_MAP,
-    VIOLATION_CODE_DESCRIPTIONS,
     FMCSASocrataService,
     _parse_date,
     _safe_int,

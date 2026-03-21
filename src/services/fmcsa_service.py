@@ -19,7 +19,9 @@ BASIC_THRESHOLDS: dict[str, int] = {
     "Driver Fitness": 80,
     "Controlled Substances/Alcohol": 80,
     "Controlled Substances": 80,
+    "Drugs/Alcohol": 80,
     "Vehicle Maintenance": 80,
+    "Vehicle Maint.": 80,
     "Hazardous Materials Compliance": 80,
     "Hazmat Compliance": 80,
     "Crash Indicator": 65,
@@ -32,7 +34,9 @@ BASIC_THRESHOLDS_PASSENGER: dict[str, int] = {
     "Driver Fitness": 75,
     "Controlled Substances/Alcohol": 75,
     "Controlled Substances": 75,
+    "Drugs/Alcohol": 75,
     "Vehicle Maintenance": 75,
+    "Vehicle Maint.": 75,
     "Hazardous Materials Compliance": 75,
     "Hazmat Compliance": 75,
     "Crash Indicator": 60,
@@ -45,7 +49,9 @@ BASIC_KEY_MAP: dict[str, str] = {
     "Driver Fitness": "driver_fitness",
     "Controlled Substances/Alcohol": "controlled_substances",
     "Controlled Substances": "controlled_substances",
+    "Drugs/Alcohol": "controlled_substances",
     "Vehicle Maintenance": "vehicle_maintenance",
+    "Vehicle Maint.": "vehicle_maintenance",
     "Hazardous Materials Compliance": "hazmat_compliance",
     "Hazmat Compliance": "hazmat_compliance",
     "Crash Indicator": "crash_indicator",
@@ -178,7 +184,9 @@ class FMCSAService:
         if isinstance(data, dict):
             return data
         elif isinstance(data, list) and len(data) > 0:
-            return data[0] if isinstance(data[0], dict) else {"basics": data}
+            # The FMCSA API returns a list of BASIC category objects.
+            # Wrap the full list so parse_basics_array can find all categories.
+            return {"basicsArray": data}
         return {}
 
     async def get_carrier_cargo(self, dot_number: str) -> list[dict]:
@@ -361,11 +369,17 @@ class FMCSAService:
     ) -> list[BasicScoreItem]:
         """Parse the raw FMCSA basics dict into a list of BasicScoreItem.
 
-        The FMCSA API wraps the array under a ``carrier`` key and may name
-        the array ``basicsArray`` or ``basics``.  Field names follow the
-        FMCSA QC API conventions: ``basicsType``, ``basicsMeasure``,
-        ``basicsPercentile``, ``basicsExceedIndicator``,
-        ``basicsNbrInsp``, ``basicsNbrViol``.
+        Handles two known response formats from the FMCSA QC API:
+
+        **Format A** (older/cached): flat items with string ``basicsType``,
+        ``basicsMeasure``, ``basicsPercentile``, ``basicsNbrInsp``,
+        ``basicsNbrViol``, ``basicsExceedIndicator``.
+
+        **Format B** (current live API): each item wraps data under a
+        ``basic`` key with nested ``basicsType`` object (has ``basicsCode``
+        / ``basicsShortDesc``), ``measureValue``, ``basicsPercentile``
+        (may be ``"Not Public"``), ``totalInspectionWithViolation``,
+        ``totalViolation``, ``exceededFMCSAInterventionThreshold``.
         """
         if not basics:
             return []
@@ -386,11 +400,24 @@ class FMCSAService:
             return []
 
         result: list[BasicScoreItem] = []
-        for item in items:
-            if not isinstance(item, dict):
+        for raw_item in items:
+            if not isinstance(raw_item, dict):
                 continue
 
-            category = item.get("basicsType") or item.get("basicsCategory") or ""
+            # Format B: unwrap "basic" envelope
+            item = raw_item.get("basic", raw_item) if "basic" in raw_item else raw_item
+
+            # Extract category name — may be a string or an object
+            basics_type = item.get("basicsType") or item.get("basicsCategory") or ""
+            if isinstance(basics_type, dict):
+                category = (
+                    basics_type.get("basicsCode")
+                    or basics_type.get("basicsShortDesc")
+                    or ""
+                )
+            else:
+                category = str(basics_type)
+
             if not category:
                 continue
 
@@ -402,7 +429,12 @@ class FMCSAService:
             )
             threshold = thresholds.get(category, 60 if is_passenger_carrier else 65)
 
+            # --- Exceeds threshold ---
+            # Format A: basicsExceedIndicator (bool / "Y" / 1)
+            # Format B: exceededFMCSAInterventionThreshold ("1" = yes, "-1" = no)
             exceed_raw = item.get("basicsExceedIndicator")
+            if exceed_raw is None:
+                exceed_raw = item.get("exceededFMCSAInterventionThreshold")
             if isinstance(exceed_raw, bool):
                 exceeds_threshold = exceed_raw
             elif isinstance(exceed_raw, str):
@@ -412,8 +444,28 @@ class FMCSAService:
             else:
                 exceeds_threshold = False
 
-            road_side_inspections_raw = item.get("basicsNbrInsp")
-            road_side_violations_raw = item.get("basicsNbrViol")
+            # --- Percentile ---
+            # Format B may return "Not Public" as a string
+            percentile_raw = item.get("basicsPercentile")
+            if isinstance(percentile_raw, str) and not percentile_raw.replace(
+                ".", "", 1
+            ).replace("-", "", 1).isdigit():
+                percentile = None  # "Not Public" etc.
+            else:
+                percentile = self._safe_float(percentile_raw)
+
+            # --- Measure ---
+            measure = self._safe_float(
+                item.get("basicsMeasure") or item.get("measureValue")
+            )
+
+            # --- Inspections / Violations ---
+            road_side_inspections_raw = item.get("basicsNbrInsp") or item.get(
+                "totalInspectionWithViolation"
+            )
+            road_side_violations_raw = item.get("basicsNbrViol") or item.get(
+                "totalViolation"
+            )
 
             road_side_inspections: int | None = None
             if road_side_inspections_raw is not None:
@@ -429,12 +481,20 @@ class FMCSAService:
                 except (ValueError, TypeError):
                     pass
 
+            # --- Threshold override from API ---
+            api_threshold = item.get("basicsViolationThreshold")
+            if api_threshold is not None:
+                try:
+                    threshold = int(api_threshold)
+                except (ValueError, TypeError):
+                    pass
+
             result.append(
                 BasicScoreItem(
                     category=category,
                     category_key=category_key,
-                    measure=self._safe_float(item.get("basicsMeasure")),
-                    percentile=self._safe_float(item.get("basicsPercentile")),
+                    measure=measure,
+                    percentile=percentile,
                     exceeds_threshold=exceeds_threshold,
                     threshold=threshold,
                     road_side_inspections=road_side_inspections,

@@ -98,6 +98,8 @@ class FmcsaViolation(TimestampMixin, CRUDMixin, SQLModel, table=True):
     oos_status: bool = Field(default=False)
     basic_category: str | None = Field(default=None, max_length=100)
     severity: int | None = Field(default=None)
+    citation_number: str | None = Field(default=None, max_length=50)
+    unit_number: str | None = Field(default=None, max_length=10)
 
 
 # ──────────────────────────────────────────────

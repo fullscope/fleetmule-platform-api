@@ -27,6 +27,10 @@ from src.schemas.compliance import (
     ViolationRead,
 )
 from src.services.compliance_service import generate_client_alerts
+from src.services.fmcsa_constants import (
+    INSPECTION_FACILITY_MAP,
+    decode_crash_condition,
+)
 from src.services.fmcsa_service import fmcsa_service_instance
 from src.services.fmcsa_socrata_service import get_socrata_service
 
@@ -260,6 +264,57 @@ async def get_inspections(
                 except (ValueError, TypeError):
                     pass
             data.county_code_state = insp.raw_payload.get("county_code_state")
+
+            # Location & context
+            data.location_desc = insp.raw_payload.get("location_desc")
+            data.shipper_name = insp.raw_payload.get("shipper_name")
+
+            # Facility type - decode F/R to Fixed/Roadside
+            facility_code = insp.raw_payload.get("insp_facility")
+            if facility_code:
+                data.insp_facility = INSPECTION_FACILITY_MAP.get(
+                    facility_code, facility_code
+                )
+
+            # Boolean flags
+            data.post_acc_ind = insp.raw_payload.get("post_acc_ind") == "Y"
+            data.traffic_enf = insp.raw_payload.get("traffic_enf") == "Y"
+
+            # Timing
+            data.insp_start_time = insp.raw_payload.get("insp_start_time")
+            data.insp_end_time = insp.raw_payload.get("insp_end_time")
+
+            # Vehicle weight
+            gcvw = insp.raw_payload.get("gross_comb_veh_wt")
+            if gcvw is not None:
+                try:
+                    data.gross_comb_veh_wt = int(gcvw)
+                except (ValueError, TypeError):
+                    pass
+
+            # Unit 2 (trailer) details
+            data.unit_type_desc2 = insp.raw_payload.get("unit_type_desc2")
+            data.unit_make2 = insp.raw_payload.get("unit_make2")
+            data.unit_license2 = insp.raw_payload.get("unit_license2")
+            data.unit_license_state2 = insp.raw_payload.get("unit_license_state2")
+            data.unit_decal_number = insp.raw_payload.get("unit_decal_number")
+
+            # Per-BASIC violation breakdowns (from SMS Input dataset)
+            for field in (
+                "unsafe_viol",
+                "fatigued_viol",
+                "dr_fitness_viol",
+                "subt_alcohol_viol",
+                "vh_maint_viol",
+                "hm_viol",
+            ):
+                val = insp.raw_payload.get(field)
+                if val is not None:
+                    try:
+                        setattr(data, field, int(val))
+                    except (ValueError, TypeError):
+                        pass
+
         enriched.append(data)
 
     return enriched
@@ -324,21 +379,59 @@ async def get_crashes(
         data = CrashRead.model_validate(crash, from_attributes=True)
         if crash.raw_payload:
             data.city = crash.raw_payload.get("city")
-            data.light_condition = crash.raw_payload.get(
-                "light_condition"
-            ) or crash.raw_payload.get("light_cond")
-            data.weather_condition = crash.raw_payload.get(
-                "weather_condition"
-            ) or crash.raw_payload.get("weather_cond")
-            data.road_surface_condition = crash.raw_payload.get(
-                "road_surface_condition"
-            ) or crash.raw_payload.get("road_surface_cond")
+
+            # Decode numeric condition IDs to human-readable strings
+            data.light_condition_decoded = decode_crash_condition(
+                "light_condition_id", crash.raw_payload.get("light_condition_id")
+            )
+            data.weather_condition_decoded = decode_crash_condition(
+                "weather_condition_id", crash.raw_payload.get("weather_condition_id")
+            )
+            data.road_surface_condition_decoded = decode_crash_condition(
+                "road_surface_condition_id",
+                crash.raw_payload.get("road_surface_condition_id"),
+            )
+            data.vehicle_configuration = decode_crash_condition(
+                "vehicle_configuration_id",
+                crash.raw_payload.get("vehicle_configuration_id"),
+            )
+            data.cargo_body_type = decode_crash_condition(
+                "cargo_body_type_id", crash.raw_payload.get("cargo_body_type_id")
+            )
+
+            # Populate the backward-compatible fields too with decoded values
+            data.light_condition = data.light_condition_decoded
+            data.weather_condition = data.weather_condition_decoded
+            data.road_surface_condition = data.road_surface_condition_decoded
+
+            # Additional context
+            data.report_time = crash.raw_payload.get("report_time")
+            data.location = crash.raw_payload.get("location")
+            data.agency = crash.raw_payload.get("agency")
+            data.crash_event_seq_id_desc = crash.raw_payload.get(
+                "crash_event_seq_id_desc"
+            )
+            data.truck_bus_ind = crash.raw_payload.get("truck_bus_ind")
+            data.federal_recordable = crash.raw_payload.get("federal_recordable") == "Y"
+
+            # Vehicles in accident
+            veh_count = crash.raw_payload.get("vehicles_in_accident")
+            if veh_count is not None:
+                try:
+                    data.vehicles_in_accident = int(veh_count)
+                except (ValueError, TypeError):
+                    pass
+
+            # Vehicle license (fix existing logic - actual Socrata field names)
             data.vehicle_license_number = crash.raw_payload.get(
                 "vehicle_license_number"
             ) or crash.raw_payload.get("license_number")
-            data.vehicle_license_state = crash.raw_payload.get(
-                "vehicle_license_state"
-            ) or crash.raw_payload.get("license_state")
+            data.vehicle_license_state = (
+                crash.raw_payload.get("vehicle_license_state")
+                or crash.raw_payload.get("vehicle_lic_state")
+                or crash.raw_payload.get("license_state")
+            )
+
         enriched.append(data)
 
     return enriched

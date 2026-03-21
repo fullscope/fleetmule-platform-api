@@ -51,7 +51,12 @@ async def _add_membership(db: AsyncSession, user: User, carrier: Client) -> None
     await m.save(db)
 
 
-async def _make_inspection(db: AsyncSession, client_id: int, **kwargs) -> FmcsaInspection:
+async def _make_inspection(
+    db: AsyncSession,
+    client_id: int,
+    raw_payload: dict | None = None,
+    **kwargs,
+) -> FmcsaInspection:
     defaults: dict = {
         "client_id": client_id,
         "carrier_usdot": "1234567",
@@ -60,6 +65,8 @@ async def _make_inspection(db: AsyncSession, client_id: int, **kwargs) -> FmcsaI
         "total_violations_count": 2,
     }
     defaults.update(kwargs)
+    if raw_payload is not None:
+        defaults["raw_payload"] = raw_payload
     insp = FmcsaInspection(**defaults)
     await insp.save(db)
     return insp
@@ -867,3 +874,378 @@ class TestPostSyncEndpoint:
         assert len(data["sync_statuses"]) == 2
         # sync_all should NOT have been called
         mock_service.sync_all.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Inspection enrichment — new fields from raw_payload
+# ---------------------------------------------------------------------------
+
+
+class TestInspectionEnrichmentNewFields:
+    """Test that new raw_payload fields are correctly surfaced via InspectionRead."""
+
+    @pytest.mark.asyncio
+    async def test_inspection_enrichment_returns_all_new_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """All 17 new InspectionRead fields are populated from raw_payload."""
+        carrier = await _make_client_with_dot(db, usdot="3452424")
+        await _add_membership(db, admin_user, carrier)
+
+        raw_payload = {
+            # New location/context fields
+            "location_desc": "I-40 WEST NEAR MM42",
+            "shipper_name": "AMAZON",
+            "insp_facility": "R",
+            "post_acc_ind": "N",
+            "traffic_enf": "Y",
+            # New timing fields
+            "insp_start_time": "1015",
+            "insp_end_time": "1055",
+            # New weight field
+            "gross_comb_veh_wt": "120350",
+            # New unit-2 (trailer) fields
+            "unit_type_desc2": "SEMI-TRAILER",
+            "unit_make2": "HYUNDAI TR",
+            "unit_license2": "HV39937",
+            "unit_license_state2": "OR",
+            "unit_decal_number": "35884210",
+            # New per-BASIC violation counts
+            "unsafe_viol": "1",
+            "fatigued_viol": "0",
+            "dr_fitness_viol": "0",
+            "subt_alcohol_viol": "0",
+            "vh_maint_viol": "2",
+            "hm_viol": "0",
+            # Existing enriched fields (must still work)
+            "unit_type_desc": "TRUCK TRACTOR",
+            "unit_make": "FRHT",
+            "unit_license": "3265874",
+            "unit_license_state": "IN",
+            "time_weight": "2",
+            "county_code_state": "NC",
+        }
+
+        await _make_inspection(
+            db,
+            carrier.id,
+            report_number="RPT-ENRICH",
+            raw_payload=raw_payload,
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        item = data[0]
+
+        # Location & context
+        assert item["location_desc"] == "I-40 WEST NEAR MM42"
+        assert item["shipper_name"] == "AMAZON"
+        assert item["insp_facility"] == "Roadside"  # decoded from "R"
+        assert item["post_acc_ind"] is False  # "N" -> False
+        assert item["traffic_enf"] is True   # "Y" -> True
+
+        # Timing
+        assert item["insp_start_time"] == "1015"
+        assert item["insp_end_time"] == "1055"
+
+        # Weight
+        assert item["gross_comb_veh_wt"] == 120350
+
+        # Unit 2 (trailer) details
+        assert item["unit_type_desc2"] == "SEMI-TRAILER"
+        assert item["unit_make2"] == "HYUNDAI TR"
+        assert item["unit_license2"] == "HV39937"
+        assert item["unit_license_state2"] == "OR"
+        assert item["unit_decal_number"] == "35884210"
+
+        # Per-BASIC violation counts
+        assert item["unsafe_viol"] == 1
+        assert item["fatigued_viol"] == 0
+        assert item["dr_fitness_viol"] == 0
+        assert item["subt_alcohol_viol"] == 0
+        assert item["vh_maint_viol"] == 2
+        assert item["hm_viol"] == 0
+
+        # Pre-existing enriched fields still work
+        assert item["unit_type_desc"] == "TRUCK TRACTOR"
+        assert item["time_weight"] == 2.0
+        assert item["county_code_state"] == "NC"
+
+    @pytest.mark.asyncio
+    async def test_inspection_enrichment_facility_fixed_decoded(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """insp_facility code 'F' is decoded to 'Fixed'."""
+        carrier = await _make_client_with_dot(db, usdot="3452425")
+        await _add_membership(db, admin_user, carrier)
+
+        await _make_inspection(
+            db,
+            carrier.id,
+            report_number="RPT-FIXED",
+            raw_payload={"insp_facility": "F"},
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        item = response.json()[0]
+        assert item["insp_facility"] == "Fixed"
+
+    @pytest.mark.asyncio
+    async def test_inspection_enrichment_null_when_no_raw_payload(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """All new enriched fields are None when raw_payload is absent."""
+        carrier = await _make_client_with_dot(db, usdot="3452426")
+        await _add_membership(db, admin_user, carrier)
+
+        await _make_inspection(db, carrier.id, report_number="RPT-NORAW")
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        item = response.json()[0]
+        assert item["location_desc"] is None
+        assert item["shipper_name"] is None
+        assert item["insp_facility"] is None
+        assert item["insp_start_time"] is None
+        assert item["gross_comb_veh_wt"] is None
+        assert item["unit_type_desc2"] is None
+        assert item["unsafe_viol"] is None
+
+
+# ---------------------------------------------------------------------------
+# Crash condition decoding
+# ---------------------------------------------------------------------------
+
+
+class TestCrashConditionDecoding:
+    """Test that crash condition numeric IDs are decoded to human-readable strings."""
+
+    @pytest.mark.asyncio
+    async def test_crash_condition_decoding_returns_decoded_strings(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Decoded condition fields are populated from raw_payload numeric IDs."""
+        carrier = await _make_client_with_dot(db, usdot="3676133")
+        await _add_membership(db, admin_user, carrier)
+
+        raw_payload = {
+            "light_condition_id": "1",
+            "weather_condition_id": "2",
+            "road_surface_condition_id": "1",
+            "vehicle_configuration_id": "5",
+            "cargo_body_type_id": "1",
+            "report_time": "1005",
+            "location": "S CHURCH ST",
+            "agency": "MURFREESBORO POLICE DEPT",
+            "vehicles_in_accident": "2",
+            "crash_event_seq_id_desc": "1:20:COLLISION INVOLVING OTHER MOVABLE OBJECT",
+            "federal_recordable": "Y",
+            "truck_bus_ind": "T",
+            "vehicle_license_number": "3298775",
+            "vehicle_lic_state": "IN",
+            "city": "MURFREESBORO",
+        }
+
+        await _make_crash(
+            db,
+            carrier.id,
+            report_number="CRASH-DECODE",
+            raw_payload=raw_payload,
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/crashes",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        item = data[0]
+
+        # Decoded condition strings
+        assert item["light_condition_decoded"] == "Daylight"
+        assert item["weather_condition_decoded"] == "Rain"
+        assert item["road_surface_condition_decoded"] == "Dry"
+        assert item["vehicle_configuration"] == "Tractor/Semi-Trailer"
+        assert item["cargo_body_type"] == "Van/Enclosed Box"
+
+        # Backward-compatible fields also populated
+        assert item["light_condition"] == "Daylight"
+        assert item["weather_condition"] == "Rain"
+        assert item["road_surface_condition"] == "Dry"
+
+        # Additional context fields
+        assert item["report_time"] == "1005"
+        assert item["location"] == "S CHURCH ST"
+        assert item["agency"] == "MURFREESBORO POLICE DEPT"
+        assert item["vehicles_in_accident"] == 2
+        assert item["crash_event_seq_id_desc"] == (
+            "1:20:COLLISION INVOLVING OTHER MOVABLE OBJECT"
+        )
+        assert item["federal_recordable"] is True
+        assert item["truck_bus_ind"] == "T"
+
+        # City
+        assert item["city"] == "MURFREESBORO"
+
+        # Vehicle license (via vehicle_lic_state fallback)
+        assert item["vehicle_license_number"] == "3298775"
+        assert item["vehicle_license_state"] == "IN"
+
+    @pytest.mark.asyncio
+    async def test_crash_condition_null_when_no_raw_payload(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """All decoded condition fields are None when raw_payload is absent."""
+        carrier = await _make_client_with_dot(db, usdot="3676134")
+        await _add_membership(db, admin_user, carrier)
+
+        await _make_crash(db, carrier.id, report_number="CRASH-NORAW")
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/crashes",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        item = response.json()[0]
+        assert item["light_condition_decoded"] is None
+        assert item["weather_condition_decoded"] is None
+        assert item["road_surface_condition_decoded"] is None
+        assert item["vehicle_configuration"] is None
+        assert item["cargo_body_type"] is None
+        assert item["report_time"] is None
+        assert item["location"] is None
+        assert item["agency"] is None
+
+
+# ---------------------------------------------------------------------------
+# Violation citation_number and unit_number round-trip
+# ---------------------------------------------------------------------------
+
+
+class TestViolationCitationAndUnitNumber:
+    """Test that citation_number and unit_number are stored and returned."""
+
+    @pytest.mark.asyncio
+    async def test_violation_citation_number_and_unit_number_round_trip(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """citation_number and unit_number are returned in ViolationRead response."""
+        carrier = await _make_client_with_dot(db, usdot="9998877")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-CITE")
+        await _make_violation(
+            db,
+            insp.id,
+            violation_code="393.9A",
+            citation_number="DA681789",
+            unit_number="Tractor",
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/violations",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        item = data[0]
+        assert item["citation_number"] == "DA681789"
+        assert item["unit_number"] == "Tractor"
+
+    @pytest.mark.asyncio
+    async def test_violation_citation_null_when_not_set(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """citation_number and unit_number are None when not stored."""
+        carrier = await _make_client_with_dot(db, usdot="9998878")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-NOCITE")
+        await _make_violation(db, insp.id, violation_code="395.8")
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/violations",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        item = response.json()[0]
+        assert item["citation_number"] is None
+        assert item["unit_number"] is None
+
+    @pytest.mark.asyncio
+    async def test_violation_citation_via_inspection_violations_endpoint(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """citation_number and unit_number are also returned by the
+        /inspections/{id}/violations sub-route."""
+        carrier = await _make_client_with_dot(db, usdot="9998879")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-SUBCITE")
+        await _make_violation(
+            db,
+            insp.id,
+            violation_code="396.17C-PI",
+            citation_number="TX123456",
+            unit_number="Trailer",
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/violations",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        item = response.json()[0]
+        assert item["citation_number"] == "TX123456"
+        assert item["unit_number"] == "Trailer"
