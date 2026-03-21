@@ -409,8 +409,8 @@ class FMCSASocrataService:
     # ------------------------------------------------------------------
 
     async def sync_violations(self, client_id: int, db: AsyncSession) -> dict:
-        """For each inspection that has a fmcsa_inspection_id, fetch the
-        corresponding violation records from Socrata and store them.
+        """Fetch violations for all inspections in batches using Socrata
+        $where IN() queries instead of one API call per inspection.
 
         Returns {"inspections_processed": N, "violations_found": M}.
         """
@@ -424,23 +424,127 @@ class FMCSASocrataService:
         )
         inspections = result.scalars().all()
 
-        inspections_processed = 0
-        total_violations = 0
+        if not inspections:
+            logger.info("socrata_sync_violations_done", client_id=client_id,
+                        inspections_processed=0, violations_found=0)
+            return {"inspections_processed": 0, "violations_found": 0}
 
-        for inspection in inspections:
+        # Build lookup: fmcsa_inspection_id -> FmcsaInspection
+        insp_by_fmcsa_id: dict[str, FmcsaInspection] = {}
+        for insp in inspections:
+            if insp.fmcsa_inspection_id:
+                insp_by_fmcsa_id[str(insp.fmcsa_inspection_id)] = insp
+
+        # Delete all existing violations for this client's inspections (fresh sync)
+        insp_ids = [insp.id for insp in inspections]
+        for chunk_start in range(0, len(insp_ids), 500):
+            chunk = insp_ids[chunk_start:chunk_start + 500]
+            existing_result = await db.execute(
+                select(FmcsaViolation).where(FmcsaViolation.inspection_id.in_(chunk))
+            )
+            for v in existing_result.scalars().all():
+                await db.delete(v)
+        await db.commit()
+
+        # Batch-fetch violations using $where inspection_id IN (...)
+        # Socrata supports up to ~8KB URL length, so batch 50 IDs at a time
+        BATCH_SIZE = 50
+        fmcsa_ids = list(insp_by_fmcsa_id.keys())
+        total_violations = 0
+        inspections_with_violations: set[str] = set()
+
+        for batch_start in range(0, len(fmcsa_ids), BATCH_SIZE):
+            batch = fmcsa_ids[batch_start:batch_start + BATCH_SIZE]
+            quoted_ids = ", ".join(f"'{fid}'" for fid in batch)
+            where_clause = f"inspection_id in ({quoted_ids})"
+
             try:
-                count = await self._sync_violations_for_inspection(db, inspection)
-                total_violations += count
-                inspections_processed += 1
+                records = await self._fetch_socrata(
+                    VIOLATIONS_DATASET, {"$where": where_clause}
+                )
             except Exception as exc:
                 logger.warning(
-                    "socrata_violations_inspection_failed",
-                    inspection_id=inspection.id,
-                    fmcsa_inspection_id=inspection.fmcsa_inspection_id,
+                    "socrata_violations_batch_failed",
+                    batch_start=batch_start,
+                    batch_size=len(batch),
                     error=str(exc),
                 )
-            # Rate-limit: small delay between Socrata calls
-            await asyncio.sleep(0.1)
+                continue
+
+            logger.info(
+                "socrata_violations_batch_fetched",
+                batch_start=batch_start,
+                batch_size=len(batch),
+                violations_returned=len(records),
+            )
+
+            for rec in records:
+                try:
+                    rec_insp_id = str(rec.get("inspection_id", ""))
+                    inspection = insp_by_fmcsa_id.get(rec_insp_id)
+                    if not inspection:
+                        continue
+
+                    inspections_with_violations.add(rec_insp_id)
+
+                    # Build violation code
+                    full_code = rec.get("violation_code")
+                    if full_code:
+                        code = str(full_code)
+                    else:
+                        part_no = rec.get("part_no", "")
+                        section = rec.get("part_no_section", "")
+                        if part_no and section:
+                            code = f"{part_no}.{section}"
+                        elif part_no:
+                            code = str(part_no)
+                        else:
+                            continue
+
+                    code = code[:20]
+
+                    description = (
+                        rec.get("violation_description_text")
+                        or rec.get("descr")
+                        or rec.get("description")
+                        or get_violation_description(code)
+                    )
+
+                    vtype = _violation_type_from_code(code)
+                    oos = rec.get("out_of_service_indicator") == "Y"
+                    category_id = str(rec.get("insp_violation_category_id", ""))
+                    basic_cat = BASIC_CATEGORY_MAP.get(category_id)
+                    severity = _safe_int(rec.get("severity_weight")) or None
+
+                    violation = FmcsaViolation(
+                        inspection_id=inspection.id,
+                        fmcsa_inspection_id=inspection.fmcsa_inspection_id,
+                        violation_code=code,
+                        violation_description=description,
+                        violation_type=vtype,
+                        oos_status=oos,
+                        basic_category=basic_cat,
+                        severity=severity,
+                        citation_number=rec.get("citation_number"),
+                        unit_number=VIOLATION_UNIT_MAP.get(
+                            str(rec.get("insp_viol_unit", "")), None
+                        ),
+                    )
+                    db.add(violation)
+                    total_violations += 1
+                except Exception as exc:
+                    logger.warning(
+                        "socrata_violation_parse_failed",
+                        error=str(exc),
+                        record=rec,
+                    )
+
+            # Commit after each batch
+            if total_violations > 0:
+                await db.commit()
+
+            # Small delay between batches for rate-limiting
+            await asyncio.sleep(0.2)
 
         await _upsert_sync_log(
             db,
@@ -453,101 +557,14 @@ class FMCSASocrataService:
         logger.info(
             "socrata_sync_violations_done",
             client_id=client_id,
-            inspections_processed=inspections_processed,
+            inspections_processed=len(inspections),
+            inspections_with_violations=len(inspections_with_violations),
             violations_found=total_violations,
         )
         return {
-            "inspections_processed": inspections_processed,
+            "inspections_processed": len(inspections),
             "violations_found": total_violations,
         }
-
-    async def _sync_violations_for_inspection(
-        self, db: AsyncSession, inspection: FmcsaInspection
-    ) -> int:
-        """Fetch and replace violation records for a single inspection.
-        Returns count of violations inserted.
-        """
-        viol_params = {"inspection_id": inspection.fmcsa_inspection_id}
-        records = await self._fetch_socrata(VIOLATIONS_DATASET, viol_params)
-
-        # Delete existing violations for this inspection (fresh sync)
-        existing_result = await db.execute(
-            select(FmcsaViolation).where(FmcsaViolation.inspection_id == inspection.id)
-        )
-        existing_violations = existing_result.scalars().all()
-        for v in existing_violations:
-            await db.delete(v)
-        if existing_violations:
-            await db.commit()
-
-        inserted = 0
-        for rec in records:
-            try:
-                # Prefer the full violation_code from the Socrata record if present
-                full_code = rec.get("violation_code")
-                if full_code:
-                    code = str(full_code)
-                else:
-                    part_no = rec.get("part_no", "")
-                    section = rec.get("part_no_section", "")
-                    if part_no and section:
-                        code = f"{part_no}.{section}"
-                    elif part_no:
-                        code = str(part_no)
-                    else:
-                        logger.warning(
-                            "socrata_violation_no_code",
-                            inspection_id=inspection.id,
-                            record=rec,
-                        )
-                        continue
-
-                # Truncate code to model max_length=20
-                code = code[:20]
-
-                # Get description from Socrata fields first, fall back to
-                # the constants module (exact match + suffix-stripping fallback)
-                description = (
-                    rec.get("violation_description_text")
-                    or rec.get("descr")
-                    or rec.get("description")
-                    or get_violation_description(code)
-                )
-
-                vtype = _violation_type_from_code(code)
-                oos = rec.get("out_of_service_indicator") == "Y"
-                category_id = str(rec.get("insp_violation_category_id", ""))
-                basic_cat = BASIC_CATEGORY_MAP.get(category_id)
-                severity = _safe_int(rec.get("severity_weight")) or None
-
-                violation = FmcsaViolation(
-                    inspection_id=inspection.id,
-                    fmcsa_inspection_id=inspection.fmcsa_inspection_id,
-                    violation_code=code,
-                    violation_description=description,
-                    violation_type=vtype,
-                    oos_status=oos,
-                    basic_category=basic_cat,
-                    severity=severity,
-                    citation_number=rec.get("citation_number"),
-                    unit_number=VIOLATION_UNIT_MAP.get(
-                        str(rec.get("insp_viol_unit", "")), None
-                    ),
-                )
-                db.add(violation)
-                inserted += 1
-            except Exception as exc:
-                logger.warning(
-                    "socrata_violation_parse_failed",
-                    inspection_id=inspection.id,
-                    error=str(exc),
-                    record=rec,
-                )
-
-        if inserted:
-            await db.commit()
-
-        return inserted
 
     # ------------------------------------------------------------------
     # sync_crashes
