@@ -22,6 +22,12 @@ from src.db.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
+from src.services.fmcsa_constants import (
+    BASIC_CATEGORY_MAP,
+    DRIVER_CFR_PARTS,
+    VIOLATION_UNIT_MAP,
+    get_violation_description,
+)
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -40,80 +46,8 @@ CRASHES_DATASET = "aayw-vxb3.json"  # Crash records
 PAGE_SIZE = 1000
 MAX_PAGES = 10  # Safety limit: max 10,000 records
 
-BASIC_CATEGORY_MAP: dict[str, str] = {
-    "1": "Unsafe Driving",
-    "2": "Hours-of-Service Compliance",
-    "3": "Driver Fitness",
-    "4": "Controlled Substances/Alcohol",
-    "5": "Vehicle Maintenance",
-    "6": "Hazardous Materials Compliance",
-    "7": "Crash Indicator",
-    # Extended vehicle maintenance categories
-    "16": "Vehicle Maintenance",
-    "17": "Vehicle Maintenance",
-    "18": "Vehicle Maintenance",
-    "19": "Vehicle Maintenance",
-    "20": "Vehicle Maintenance",
-    "21": "Vehicle Maintenance",
-    "22": "Vehicle Maintenance",
-    "23": "Vehicle Maintenance",
-    "24": "Vehicle Maintenance",
-    "25": "Vehicle Maintenance",
-    "26": "Vehicle Maintenance",
-    "27": "Vehicle Maintenance",
-    "28": "Vehicle Maintenance",
-    "29": "Vehicle Maintenance",
-    "30": "Vehicle Maintenance",
-}
-
-VIOLATION_CODE_DESCRIPTIONS: dict[str, str] = {
-    # Part 391 - Driver Qualifications
-    "391.11B2-Q": "Driver cannot read and speak English sufficiently",
-    "391.11B3": "Driver not physically qualified",
-    "391.11B7": "Driver lacking valid CDL",
-    "391.41A": "Driver not in possession of medical certificate",
-    # Part 392 - Driving
-    "392.2": "Operating CMV not in accordance with laws",
-    "392.2-SLSD": "State/Local Laws - Speeding",
-    "392.3": "Operating CMV while ill or fatigued",
-    "392.4": "Driver under influence of drugs",
-    "392.5": "Driver under influence of alcohol",
-    "392.16": "Failing to use seat belt",
-    "392.71A": "Using hand-held mobile phone while operating CMV",
-    # Part 393 - Parts and Accessories
-    "393.9A": "Inoperative required lamps",
-    "393.45B2-B-AIR": "Brake hose/tubing - air leak",
-    "393.47D": "Brake hose/tubing chafing/kinking",
-    "393.55A": "Windshield cracked/discolored/obstructed",
-    "393.75A3-TAOL": "Tire - tread depth less than 2/32 inch",
-    "393.75A4": "Tire - flat/audible air leak",
-    "393.95A": "No or defective emergency equipment",
-    "393.100": "Brake system failure or defects",
-    "393.207A-STBW": "Suspension - broken/weakened leaf spring",
-    "393.209A": "Steering mechanism defective",
-    # Part 395 - Hours of Service
-    "395.3A2": "Operating without required minimum off-duty period",
-    "395.8": "No record of duty status",
-    "395.8A": "Not keeping proper record of duty status",
-    "395.8E": "False report of duty status",
-    "395.22H2": "ELD not synchronized with UTC",
-    # Part 396 - Vehicle Maintenance
-    "396.3A1": "Parts/accessories not in safe operating condition",
-    "396.5B-L": "Oil/grease leak",
-    "396.5B-W": "Water leak",
-    "396.11A": "DVIR - no report or missing information",
-    "396.17D": "Annual inspection not performed",
-    # Part 382 - Controlled Substances
-    "382.115": "Failing to implement drug/alcohol testing program",
-    "382.301C": "Operating without pre-employment testing",
-    "382.305": "Failing to implement random testing program",
-    # Part 390 - General
-    "390.19A": "Motor carrier failed to file MCS-150",
-    "390.35A": "Making fraudulent/false entry on record",
-}
-
-# CFR parts that classify as DRIVER violations
-_DRIVER_PARTS = {"391", "392", "395", "382"}
+# BASIC_CATEGORY_MAP, VIOLATION_CODE_DESCRIPTIONS, DRIVER_CFR_PARTS and helpers
+# are imported from src.services.fmcsa_constants above.
 
 
 # ---------------------------------------------------------------------------
@@ -177,7 +111,7 @@ def _safe_int(value: str | int | None, default: int = 0) -> int:
 def _violation_type_from_code(violation_code: str) -> ViolationType:
     """Infer violation type from the CFR part prefix of the violation code."""
     part = violation_code.split(".")[0]
-    if part in _DRIVER_PARTS:
+    if part in DRIVER_CFR_PARTS:
         return ViolationType.driver
     return ViolationType.vehicle
 
@@ -571,12 +505,13 @@ class FMCSASocrataService:
                 # Truncate code to model max_length=20
                 code = code[:20]
 
-                # Get description from Socrata fields first, fall back to hardcoded dict
+                # Get description from Socrata fields first, fall back to
+                # the constants module (exact match + suffix-stripping fallback)
                 description = (
                     rec.get("violation_description_text")
                     or rec.get("descr")
                     or rec.get("description")
-                    or VIOLATION_CODE_DESCRIPTIONS.get(code)
+                    or get_violation_description(code)
                 )
 
                 vtype = _violation_type_from_code(code)
@@ -594,6 +529,10 @@ class FMCSASocrataService:
                     oos_status=oos,
                     basic_category=basic_cat,
                     severity=severity,
+                    citation_number=rec.get("citation_number"),
+                    unit_number=VIOLATION_UNIT_MAP.get(
+                        str(rec.get("insp_viol_unit", "")), None
+                    ),
                 )
                 db.add(violation)
                 inserted += 1

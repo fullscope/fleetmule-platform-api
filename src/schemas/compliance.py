@@ -105,6 +105,30 @@ class InspectionRead(SQLModel):
     unit_type_desc: str | None = None
     time_weight: float | None = None
     county_code_state: str | None = None
+    # Location & context
+    location_desc: str | None = None
+    shipper_name: str | None = None
+    insp_facility: str | None = None  # decoded: "Fixed" or "Roadside"
+    post_acc_ind: bool | None = None
+    traffic_enf: bool | None = None
+    # Timing
+    insp_start_time: str | None = None
+    insp_end_time: str | None = None
+    # Vehicle weight
+    gross_comb_veh_wt: int | None = None
+    # Unit 2 (trailer) details
+    unit_type_desc2: str | None = None
+    unit_make2: str | None = None
+    unit_license2: str | None = None
+    unit_license_state2: str | None = None
+    unit_decal_number: str | None = None
+    # Per-BASIC violation breakdowns (from SMS Input dataset)
+    unsafe_viol: int | None = None
+    fatigued_viol: int | None = None
+    dr_fitness_viol: int | None = None
+    subt_alcohol_viol: int | None = None
+    vh_maint_viol: int | None = None
+    hm_viol: int | None = None
 
 
 class ViolationRead(SQLModel):
@@ -116,6 +140,8 @@ class ViolationRead(SQLModel):
     oos_status: bool = False
     basic_category: str | None = None
     severity: int | None = None
+    citation_number: str | None = None
+    unit_number: str | None = None  # "Driver", "Tractor", or "Trailer"
 
 
 class CrashRead(SQLModel):
@@ -137,6 +163,20 @@ class CrashRead(SQLModel):
     road_surface_condition: str | None = None
     vehicle_license_number: str | None = None
     vehicle_license_state: str | None = None
+    # Decoded condition strings (from numeric IDs)
+    light_condition_decoded: str | None = None
+    weather_condition_decoded: str | None = None
+    road_surface_condition_decoded: str | None = None
+    vehicle_configuration: str | None = None
+    cargo_body_type: str | None = None
+    # Additional context
+    report_time: str | None = None
+    location: str | None = None
+    agency: str | None = None
+    vehicles_in_accident: int | None = None
+    crash_event_seq_id_desc: str | None = None
+    federal_recordable: bool | None = None
+    truck_bus_ind: str | None = None
 
 
 class SyncStatusRead(SQLModel):
