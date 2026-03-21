@@ -194,82 +194,81 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Update task definition and deploy service
+      - name: Deploy API + Celery services (parallel)
         run: |
+          set -euo pipefail
+
           DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
           CLUSTER="fleetmule-platform-${DEPLOY_ENV}"
-          SERVICE="fleetmule-platform-${DEPLOY_ENV}-api"
+          API_SERVICE="fleetmule-platform-${DEPLOY_ENV}-api"
+          CELERY_SERVICE="fleetmule-api-celery"
+          CELERY_TASK_DEF="fleetmule-platform-${DEPLOY_ENV}-celery"
           REGISTRY=${{ steps.ecr-login.outputs.registry }}
           IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
 
-          # Get current task definition
+          # --- Register API task definition ---
           aws ecs describe-task-definition \
             --task-definition fleetmule-platform-${DEPLOY_ENV}-api \
             --query taskDefinition > task-def.json
 
-          # Update image and remove any command override left by the migration task def
           jq --arg IMAGE "$IMAGE" \
             '.containerDefinitions[0].image = $IMAGE |
              del(.containerDefinitions[0].command) |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
             task-def.json > new-task-def.json
 
-          # Register the new task definition
-          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+          API_TASK_DEF_ARN=$(aws ecs register-task-definition \
             --cli-input-json file://new-task-def.json \
             --query 'taskDefinition.taskDefinitionArn' \
             --output text)
+          echo "API task definition: ${API_TASK_DEF_ARN}"
 
-          echo "New task definition: ${NEW_TASK_DEF_ARN}"
-
-          # Update the service to use the new task definition
-          aws ecs update-service \
-            --cluster $CLUSTER \
-            --service $SERVICE \
-            --task-definition "$NEW_TASK_DEF_ARN" \
-            --force-new-deployment
-
-          echo "Waiting for service to stabilize..."
-          aws ecs wait services-stable --cluster $CLUSTER --services $SERVICE
-
-          echo "Deployment complete!"
-
-      - name: Deploy Celery service (worker + beat)
-        run: |
-          DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
-          CLUSTER="fleetmule-platform-${DEPLOY_ENV}"
-          CELERY_SERVICE="fleetmule-api-celery"
-          CELERY_TASK_DEF="fleetmule-platform-${DEPLOY_ENV}-celery"
-          REGISTRY=${{ steps.ecr-login.outputs.registry }}
-          IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
-
-          # Get current celery task definition (environment-specific family)
+          # --- Register Celery task definition ---
           aws ecs describe-task-definition \
             --task-definition $CELERY_TASK_DEF \
             --query taskDefinition > celery-task-def.json
 
-          # Update image for ALL containers (worker + beat sidecar), preserve commands
           jq --arg IMAGE "$IMAGE" \
             '(.containerDefinitions[].image) = $IMAGE |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
             celery-task-def.json > new-celery-task-def.json
 
-          # Register new task definition revision
-          NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
+          CELERY_TASK_DEF_ARN=$(aws ecs register-task-definition \
             --cli-input-json file://new-celery-task-def.json \
             --query 'taskDefinition.taskDefinitionArn' \
             --output text)
+          echo "Celery task definition: ${CELERY_TASK_DEF_ARN}"
 
-          echo "New celery task definition: ${NEW_TASK_DEF_ARN}"
+          # --- Fire both service updates ---
+          aws ecs update-service \
+            --cluster $CLUSTER \
+            --service $API_SERVICE \
+            --task-definition "$API_TASK_DEF_ARN" \
+            --force-new-deployment
 
-          # Update the celery service (ensure desired-count=1 in case it was scaled down)
           aws ecs update-service \
             --cluster $CLUSTER \
             --service $CELERY_SERVICE \
-            --task-definition "$NEW_TASK_DEF_ARN" \
+            --task-definition "$CELERY_TASK_DEF_ARN" \
             --desired-count 1 \
             --force-new-deployment
 
-          echo "Waiting for celery service to stabilize..."
-          aws ecs wait services-stable --cluster $CLUSTER --services $CELERY_SERVICE
-          echo "Celery deployment complete!"
+          # --- Wait for both in parallel ---
+          echo "Waiting for both services to stabilize..."
+
+          aws ecs wait services-stable --cluster $CLUSTER --services $API_SERVICE &
+          API_PID=$!
+
+          aws ecs wait services-stable --cluster $CLUSTER --services $CELERY_SERVICE &
+          CELERY_PID=$!
+
+          API_OK=0
+          CELERY_OK=0
+          wait $API_PID || API_OK=1
+          wait $CELERY_PID || CELERY_OK=1
+
+          if [ "$API_OK" -ne 0 ]; then echo "API service failed to stabilize"; fi
+          if [ "$CELERY_OK" -ne 0 ]; then echo "Celery service failed to stabilize"; fi
+          if [ "$API_OK" -ne 0 ] || [ "$CELERY_OK" -ne 0 ]; then exit 1; fi
+
+          echo "Both services deployed successfully!"
