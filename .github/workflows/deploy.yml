@@ -25,7 +25,8 @@ env:
 
 jobs:
   build-and-push:
-    runs-on: ubuntu-latest
+    # Native ARM64 runner — eliminates QEMU cross-compilation overhead (~10x faster)
+    runs-on: ubuntu-24.04-arm
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
     outputs:
       image_tag: ${{ github.sha }}
@@ -51,11 +52,6 @@ jobs:
             --image-scanning-configuration scanOnPush=true \
             --tags Key=Project,Value=fleetmule-platform Key=ManagedBy,Value=github-actions
 
-      - name: Set up QEMU (for ARM64 cross-compilation)
-        uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -64,7 +60,6 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          platforms: linux/arm64
           push: true
           tags: |
             ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
