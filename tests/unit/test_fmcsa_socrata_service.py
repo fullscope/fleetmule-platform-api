@@ -504,12 +504,14 @@ class TestSyncViolations:
 
         viol_data = [
             {
+                "inspection_id": "FMCSA-001",
                 "part_no": "393",
                 "part_no_section": "9A",
                 "out_of_service_indicator": "Y",
                 "insp_violation_category_id": "5",
             },
             {
+                "inspection_id": "FMCSA-001",
                 "part_no": "395",
                 "part_no_section": "8",
                 "out_of_service_indicator": "N",
@@ -555,11 +557,11 @@ class TestSyncViolations:
         await insp.save(db)
 
         first_violations = [
-            {"part_no": "393", "part_no_section": "9A", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
+            {"inspection_id": "FMCSA-REPL", "part_no": "393", "part_no_section": "9A", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
         ]
         second_violations = [
-            {"part_no": "396", "part_no_section": "17D", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
-            {"part_no": "396", "part_no_section": "3A1", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
+            {"inspection_id": "FMCSA-REPL", "part_no": "396", "part_no_section": "17D", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
+            {"inspection_id": "FMCSA-REPL", "part_no": "396", "part_no_section": "3A1", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
         ]
 
         svc = FMCSASocrataService()
@@ -628,8 +630,8 @@ class TestSyncViolations:
         await insp.save(db)
 
         viol_data = [
-            {"part_no": "391", "part_no_section": "11B3", "out_of_service_indicator": "N", "insp_violation_category_id": "3"},
-            {"part_no": "393", "part_no_section": "9A", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
+            {"inspection_id": "FMCSA-TYPE", "part_no": "391", "part_no_section": "11B3", "out_of_service_indicator": "N", "insp_violation_category_id": "3"},
+            {"inspection_id": "FMCSA-TYPE", "part_no": "393", "part_no_section": "9A", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
         ]
 
         svc = FMCSASocrataService()
