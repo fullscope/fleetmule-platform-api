@@ -100,6 +100,7 @@ async def list_unlinked_documents(
     response_model=PresignedUrlResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    tags=["mcp_exclude"],
 )
 async def generate_presigned_url(
     db: AsyncSessionDep,
@@ -166,6 +167,7 @@ async def create_document(
     response_model=EntityDocumentRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    tags=["mcp_exclude"],
 )
 async def upload_document(
     db: AsyncSessionDep,
