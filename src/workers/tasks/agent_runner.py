@@ -171,7 +171,8 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
 
             # Create pydantic_ai agent
             agent = Agent(
-                "google-gla:gemini-2.5-flash",
+                # TODO: refactor
+                "google-gla:gemini-3.1-pro-preview",
                 deps_type=CronAgentDeps,
                 output_type=str,
                 tools=tool_fns,
