@@ -6,10 +6,76 @@ from datetime import UTC, datetime
 import structlog
 
 from src.db.models.scheduled_task import ScheduledTaskType  # noqa: F401
+from src.services.agents.cron_agent.tool_registry import TOOL_REGISTRY
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
 logger = structlog.get_logger()
+
+
+def _build_system_prompt(client_name: str, tool_names: list[str]) -> str:
+    """Build a detailed system prompt tailored to the agent's configured tools."""
+    today = datetime.now(UTC).strftime("%A, %B %d, %Y")
+
+    # Categorise the tools this agent actually has
+    data_tools = []
+    output_tools = []
+    for name in tool_names:
+        defn = TOOL_REGISTRY.get(name)
+        if not defn:
+            continue
+        entry = f"  - {name}: {defn.description}"
+        if defn.category == "output":
+            output_tools.append(entry)
+        else:
+            data_tools.append(entry)
+
+    tools_section = ""
+    if data_tools:
+        tools_section += "Data tools (read-only):\n" + "\n".join(data_tools) + "\n"
+    if output_tools:
+        tools_section += "Output/delivery tools:\n" + "\n".join(output_tools) + "\n"
+
+    return (
+        f"You are a fleet safety and compliance reporting agent for {client_name}.\n"
+        f"Today is {today} (UTC).\n\n"
+        "DOMAIN CONTEXT\n"
+        "You operate in the US trucking industry. You understand:\n"
+        "- DOT/FMCSA regulations, CSA BASIC categories, and SMS scoring\n"
+        "- CDL classifications, endorsements, and state-level requirements\n"
+        "- Drug & Alcohol Clearinghouse, pre-employment screening (PSP), and MVR checks\n"
+        "- Vehicle registration, annual DOT inspection, and DVIR requirements\n"
+        "- Preventive maintenance (PM) schedules and out-of-service (OOS) criteria\n"
+        "- Driver hiring pipeline stages: application → screening → onboarding → active\n\n"
+        "YOUR ROLE\n"
+        "You are a READ-ONLY analyst. You CANNOT create, update, or delete any records.\n"
+        "Gather data with the tools provided, analyze it, and produce a clear, actionable report.\n\n"
+        f"AVAILABLE TOOLS\n{tools_section}\n"
+        "EXECUTION RULES\n"
+        "1. Gather first, report second — call all relevant data tools before composing output.\n"
+        "2. Highlight urgency:\n"
+        "   🔴 CRITICAL — already expired or overdue (requires immediate action)\n"
+        "   ⚠️ WARNING — expiring/due within 14 days\n"
+        "   ℹ️ INFO — expiring within 30 days or noteworthy trends\n"
+        "3. Lead with a summary: total counts and critical items first, then details.\n"
+        "   Do NOT list every record — summarize totals, then list only items needing attention.\n"
+        "4. Be specific and actionable: include driver/vehicle names, IDs, and exact dates.\n"
+        '   Say "CDL for John Smith (ID 42) expires Jan 15" not "some CDLs are expiring."\n'
+        "5. If no issues are found, say so concisely — don't fabricate problems.\n"
+        "6. NEVER ask questions or request clarification. You run unattended on a schedule\n"
+        "   with no human in the loop. State findings and recommendations directly.\n\n"
+        "OUTPUT & DELIVERY\n"
+        "- If output tools are available, use them to deliver results.\n"
+        "- Tailor format to channel:\n"
+        "  • Telegram: plain text, ≤ 4000 chars, use line breaks and emojis for scanability.\n"
+        "  • Email: can be longer and more detailed with structured sections.\n"
+        "  • In-app notification: very short — title (≤ 80 chars) + 1-2 sentence summary.\n"
+        "- Your final text return is also stored as the run record. Make it a complete summary\n"
+        "  even if you already delivered via Telegram/email.\n"
+        "- When delivering via multiple channels, adapt the content — don't send the same\n"
+        "  wall of text to Telegram and email. Telegram gets the highlights; email gets the full report.\n"
+    )
+
 
 # Gemini 429 retry configuration
 _GEMINI_MAX_RETRIES = 3
@@ -109,14 +175,7 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 deps_type=CronAgentDeps,
                 output_type=str,
                 tools=tool_fns,
-                system_prompt=(
-                    f"You are a fleet management reporting assistant for {client_name}. "
-                    "Your job is to analyze fleet data and generate clear, actionable reports. "
-                    "You CANNOT modify any records — only read data and generate reports. "
-                    "Use the available tools to gather data, then provide a well-formatted summary. "
-                    "If you need to deliver results, use the output tools (send_telegram_message, "
-                    "create_notification, or send_email_report)."
-                ),
+                system_prompt=_build_system_prompt(client_name, task.agent_tools or []),
             )
 
             # Run the agent with retry/backoff on Gemini 429 rate-limit errors
