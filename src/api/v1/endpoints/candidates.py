@@ -1611,7 +1611,7 @@ async def run_psp(
     if not candidate.license_number or not candidate.license_state:
         raise HTTPException(
             status_code=400,
-            detail="Driver license number and state are required for PSP check",
+            detail="Driver license number and state (in XX format) are required for PSP check",
         )
 
     if not candidate.date_of_birth:
