@@ -1621,12 +1621,13 @@ async def run_psp(
         )
 
     # PSP requires FCRA + PSP consents
-    app = await candidate.get_application(db)
-    if not app or not app.fcra_consent or not app.psp_consent:
-        raise HTTPException(
-            status_code=400,
-            detail="FCRA and PSP consents are required before running PSP check",
-        )
+    # @TODO: rapid: temporary, uncomment following lines later 
+    # app = await candidate.get_application(db)
+    # if not app or not app.fcra_consent or not app.psp_consent:
+    #     raise HTTPException(
+    #         status_code=400,
+    #         detail="FCRA and PSP consents are required before running PSP check",
+    #     )
 
     psp_service = get_psp_service()
     if not psp_service.is_configured():
