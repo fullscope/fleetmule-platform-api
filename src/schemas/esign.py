@@ -336,6 +336,7 @@ class EsignPackageRead(SQLModel):
     entity_id: int
     signer_name: str
     signer_email: str
+    signer_token: UUID
     status: EsignPackageStatus
     completed_at: datetime | None = None
     archived_at: datetime | None = None
