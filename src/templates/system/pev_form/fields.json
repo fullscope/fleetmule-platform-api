@@ -390,6 +390,7 @@
           "label": "Date Signed",
           "type": "date",
           "filled_by": "employer",
+          "auto_filled": true,
           "required": true,
           "placeholder": "MM/DD/YYYY",
           "sample_value": "03/25/2026"
