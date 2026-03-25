@@ -2001,11 +2001,13 @@ async def get_esign_package(
         )
         documents.append(doc_info)
 
-        # Count by agreement status for accuracy with multi-signer agreements
-        if agreement.status == EsignAgreementStatus.completed:
+        # Count by signer status to handle multi-signer agreements correctly.
+        # agreement.status stays "pending" until ALL signers sign, so checking
+        # it would treat already-signed documents as incomplete for this signer.
+        if matching_signer.status == EsignSignerStatus.signed:
             completed_documents += 1
         elif current_document_index == len(agreements_sorted):
-            # First non-completed document
+            # First document this signer has not yet signed
             current_document_index = idx
 
     # 7. Update package status to in_progress on first view (when pending)
