@@ -101,6 +101,16 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
 
+async def _expire_document_if_due(db: AsyncSession, doc: EntityDocument) -> None:
+    """Mark document as expired if its expiry_date has passed."""
+    if doc.expiry_date is None:
+        return
+    now = datetime.now(UTC)
+    if _ensure_utc(doc.expiry_date) < now and doc.status != DocumentStatus.expired:
+        doc.status = DocumentStatus.expired
+        db.add(doc)
+
+
 # ---------------------------------------------------------------------------
 # Per-driver checks
 # ---------------------------------------------------------------------------
@@ -192,6 +202,9 @@ async def _check_medical_cert(
     )
     result = await db.exec(stmt)
     med_doc = result.one_or_none()
+
+    if med_doc is not None:
+        await _expire_document_if_due(db, med_doc)
 
     if med_doc is None or med_doc.expiry_date is None:
         # Missing medical cert on active driver → warning
@@ -349,6 +362,9 @@ async def _check_client_insurance(db: AsyncSession, client: Client) -> tuple[int
     result = await db.exec(stmt)
     ins_doc = result.one_or_none()
 
+    if ins_doc is not None:
+        await _expire_document_if_due(db, ins_doc)
+
     if ins_doc is None or ins_doc.expiry_date is None:
         return new, updated
 
@@ -400,6 +416,9 @@ async def _check_mcs150(db: AsyncSession, client: Client) -> tuple[int, int]:
     result = await db.exec(stmt)
     mcs_doc = result.one_or_none()
 
+    if mcs_doc is not None:
+        await _expire_document_if_due(db, mcs_doc)
+
     if mcs_doc is None or mcs_doc.expiry_date is None:
         return new, updated
 
@@ -450,6 +469,9 @@ async def _check_ucr(db: AsyncSession, client: Client) -> tuple[int, int]:
     result = await db.exec(stmt)
     ucr_doc = result.one_or_none()
 
+    if ucr_doc is not None:
+        await _expire_document_if_due(db, ucr_doc)
+
     if ucr_doc is None or ucr_doc.expiry_date is None:
         return new, updated
 
@@ -499,6 +521,9 @@ async def _check_boc3(db: AsyncSession, client: Client) -> tuple[int, int]:
     )
     result = await db.exec(stmt)
     boc_doc = result.one_or_none()
+
+    if boc_doc is not None:
+        await _expire_document_if_due(db, boc_doc)
 
     if boc_doc is None or boc_doc.expiry_date is None:
         return new, updated

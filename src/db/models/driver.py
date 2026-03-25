@@ -137,6 +137,7 @@ class DriverBase(SQLModel):
     driver_type: DriverType = Field(default=DriverType.company)
     has_password: bool = Field(default=False)
     notes: str | None = Field(default=None)
+    emergency_contact: str | None = Field(default=None)
 
     # Lifecycle
     lifecycle_stage: LifecycleStage = Field(default=LifecycleStage.lead)
