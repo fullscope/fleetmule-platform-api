@@ -53,6 +53,8 @@ from src.schemas.driver_application import (
     ViolationCreate,
 )
 from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
+from src.schemas.research import CarrierSuggestion
+from src.services.fmcsa_service import fmcsa_service_instance
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -416,6 +418,33 @@ async def patch_application(
     await driver.save(db)
 
     return _build_app_response(driver, app)
+
+
+@router.get("/apply/{token}/carriers/search", response_model=list[CarrierSuggestion])
+async def search_carriers_for_application(
+    db: AsyncSessionDep,
+    token: str,
+    q: str = Query(
+        ..., min_length=3, max_length=100, description="Carrier name to search"
+    ),
+) -> list[CarrierSuggestion]:
+    """Search FMCSA carriers by name for employment history auto-fill."""
+    await _get_driver_by_token(db, token)
+    results = await fmcsa_service_instance.get_carriers_by_name(q)
+    return [
+        CarrierSuggestion(
+            legal_name=c.legal_name,
+            dba_name=c.dba_name,
+            dot_number=c.dot_number,
+            mc_number=c.mc_number,
+            phone=c.phone,
+            address=c.address,
+            city=c.city,
+            state=c.state,
+            zip=c.zip,
+        )
+        for c in results
+    ]
 
 
 # --- Employment History CRUD ---

@@ -33,6 +33,7 @@ class DriverCreate(SQLModel):
     status: DriverStatus = DriverStatus.active
     driver_type: DriverType = DriverType.company
     notes: Optional[str] = None
+    emergency_contact: Optional[str] = None
 
     lifecycle_stage: LifecycleStage = LifecycleStage.lead
     recruiter_assigned: Optional[str] = None
@@ -64,6 +65,7 @@ class DriverUpdate(SQLModel):
     status: Optional[DriverStatus] = None
     driver_type: Optional[DriverType] = None
     notes: Optional[str] = None
+    emergency_contact: Optional[str] = None
 
     lifecycle_stage: Optional[LifecycleStage] = None
     recruiter_assigned: Optional[str] = None
@@ -102,6 +104,7 @@ class DriverRead(SQLModel):
     driver_type: DriverType
     has_password: bool
     notes: Optional[str] = None
+    emergency_contact: Optional[str] = None
     archived_at: Optional[datetime] = None
     archived_reason: Optional[str] = None
     created_at: Optional[datetime] = None
