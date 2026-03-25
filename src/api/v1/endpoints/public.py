@@ -1223,6 +1223,15 @@ def _filter_sections_for_signer(
                     section_fields.append(field)
                 continue
 
+            # Always include sender pre-filled fields (rendered read-only on frontend)
+            if field.get("filled_by") == "sender" and field.get("id") in existing_values:
+                section_fields.append(field)
+                continue
+
+            # Skip auto-filled fields not from sender (e.g., date_signed)
+            if field.get("auto_filled") and field.get("filled_by") != "sender":
+                continue
+
             field_role = field.get("signer_role")
             # Include if: field is assigned to this signer's role,
             # OR field has no role and hasn't been filled yet
