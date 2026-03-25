@@ -21,6 +21,7 @@ class Settings(
     APP_NAME: str = "Application"
     ENV: EnvironmentType = "dev"
     DEBUG: bool = True
+    ENABLE_DOCS: bool = True
     LOG_LEVEL: LogLevelType = "DEBUG"
 
     model_config = SettingsConfigDict(
@@ -37,7 +38,7 @@ def get_settings(env: EnvironmentType | None = None) -> Settings:
     if env is None:
         env = Settings().ENV
     if env == "prod":
-        return Settings(DEBUG=False, LOG_LEVEL="WARNING", ENV="prod")
+        return Settings(DEBUG=False, LOG_LEVEL="WARNING", ENV="prod", ENABLE_DOCS=False)
     return Settings()
 
 
