@@ -22,6 +22,7 @@ class EmailInboxes(BaseModel):
     default: str = ""
     info: str = ""
     notifications: str = ""
+    pev: str = ""
 
     def get(self, name: str) -> str | None:
         """Resolve an inbox name to its email address."""

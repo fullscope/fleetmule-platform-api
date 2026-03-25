@@ -39,6 +39,38 @@ class EsignFieldDef(SQLModel):
     )
 
 
+class EsignRepeatableSubFieldDef(SQLModel):
+    """A single sub-field within a repeatable group."""
+
+    id: str
+    label: str
+    type: str = "text"
+    required: bool = False
+    placeholder: str | None = None
+    options: list[str] | None = None
+    default_value: str | None = None
+
+
+class EsignRepeatableGroupDef(SQLModel):
+    """Definition of a repeatable field group (e.g., accident records).
+
+    Lives inside a section's fields array with type='repeatable_group'.
+    Values are stored flat in field_values using double-underscore indexing:
+    {group_id}__{index}__{sub_field_id} (e.g., accidents__0__date).
+    """
+
+    id: str
+    type: str = "repeatable_group"
+    label: str
+    signer_role: str | None = None
+    filled_by: str | None = None
+    required: bool = False
+    min_rows: int = 0
+    max_rows: int = 10
+    default_rows: int = 0
+    fields: list[EsignRepeatableSubFieldDef] = []
+
+
 class EsignSectionDef(SQLModel):
     """Definition of a form section within a template."""
 

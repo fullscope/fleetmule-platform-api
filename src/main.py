@@ -17,6 +17,7 @@ from src.routes.bot import (
     router as bot_router,  # TODO: remove — temporary bot integration
 )
 from src.services.rbac_service import seed_rbac
+from src.services.system_templates import sync_system_templates
 from src.settings import get_settings
 
 settings = get_settings()
@@ -44,6 +45,7 @@ async def lifespan(app: FastAPI):
         # Seed RBAC permissions and roles (idempotent)
         async with AsyncSessionPool() as db:
             await seed_rbac(db)
+            await sync_system_templates(db)
 
             # Ensure initial admin user exists (idempotent, all environments)
             if settings.INITIAL_ADMIN_EMAIL:

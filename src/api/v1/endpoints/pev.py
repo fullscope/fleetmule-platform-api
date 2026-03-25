@@ -1,0 +1,491 @@
+"""PEV (Previous Employment Verification) endpoints.
+
+Nested under /clients/{client_id}/candidates/{driver_id}/pev.
+"""
+
+from typing import Any
+
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+from sqlmodel import select
+
+from src.api.deps import (
+    AsyncSessionDep,
+    ClientDep,
+    CurrentUser,
+    require_permission,
+)
+from src.db.models.driver import Driver
+from src.db.models.driver_application import DriverApplication, EmploymentHistory
+from src.db.models.esign import EsignAgreement, EsignArtifactType
+from src.db.models.pev import PevAttemptMethod, PevRequest, PevRequestStatus
+from src.db.models.rbac import PERMISSIONS
+from src.schemas.common import DownloadUrlResponse
+from src.schemas.pev import (
+    PevAttemptRead,
+    PevBulkSendResponse,
+    PevRequestDetailRead,
+    PevRequestRead,
+    PevSendRequest,
+    PevUpdateRequest,
+)
+from src.services.pev_service import pev_service
+
+logger = structlog.get_logger(__name__)
+
+router = APIRouter()
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+async def _enrich_pev_request(db: AsyncSession, pev_req: PevRequest) -> PevRequestRead:
+    """Add esign_agreement_status and esign_signing_url from linked agreement."""
+    data = PevRequestRead.model_validate(pev_req, from_attributes=True)
+    if pev_req.esign_agreement_id:
+        agreement = await EsignAgreement.find(db, pev_req.esign_agreement_id)
+        if agreement:
+            data.esign_agreement_status = agreement.status.value
+            if agreement.signers:
+                signer = agreement.signers[0]
+                data.esign_signer_status = signer.status.value
+                data.esign_signing_url = pev_service.get_signing_url(
+                    str(agreement.uuid), str(signer.token)
+                )
+    # Load attempts from relationship
+    data.attempts = [
+        PevAttemptRead.model_validate(a, from_attributes=True) for a in pev_req.attempts
+    ]
+    return data
+
+
+async def _get_pev_request_or_404(
+    db: AsyncSession, pev_id: int, driver_id: int, client_id: int
+) -> PevRequest:
+    """Load a PevRequest, raising 404 if not found or not scoped to this driver/client."""
+    pev_req = await PevRequest.find(db, pev_id)
+    if (
+        pev_req is None
+        or pev_req.driver_id != driver_id
+        or pev_req.client_id != client_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="PEV request not found",
+        )
+    return pev_req
+
+
+async def _sync_pev_with_employment(
+    db: AsyncSession, driver_id: int, client_id: int
+) -> None:
+    """Ensure every EmploymentHistory entry has a corresponding PevRequest.
+
+    Lazily creates missing PevRequests so the list endpoint always reflects
+    the current state of the driver's employment history.  Errors are caught
+    and logged so they never break the list endpoint.
+    """
+    try:
+        result = await db.execute(
+            select(DriverApplication)
+            .join(Driver, Driver.id == DriverApplication.driver_id)
+            .where(
+                DriverApplication.driver_id == driver_id,
+                Driver.client_id == client_id,
+            )
+            .options(selectinload(DriverApplication.employment_history))
+        )
+        application = result.scalars().first()
+        if not application:
+            return
+
+        existing_result = await db.execute(
+            select(PevRequest).where(
+                PevRequest.driver_id == driver_id,
+                PevRequest.client_id == client_id,
+            )
+        )
+        existing_pev_requests = existing_result.scalars().all()
+        covered_entry_ids = {
+            r.employment_history_id
+            for r in existing_pev_requests
+            if r.employment_history_id is not None
+        }
+
+        for entry in application.employment_history:
+            if entry.id in covered_entry_ids:
+                continue
+            pev_request = PevRequest(
+                employment_history_id=entry.id,
+                driver_id=driver_id,
+                client_id=client_id,
+                employer_name=entry.employer_name,
+                employer_email=entry.employer_email,
+                status=PevRequestStatus.pending,
+            )
+            try:
+                await pev_request.save(db)
+            except IntegrityError:
+                await db.rollback()
+                logger.debug(
+                    "pev_sync_race_duplicate",
+                    employment_history_id=entry.id,
+                    driver_id=driver_id,
+                )
+                continue
+            logger.info(
+                "pev_sync_created",
+                pev_request_id=pev_request.id,
+                employment_history_id=entry.id,
+                driver_id=driver_id,
+                client_id=client_id,
+            )
+    except Exception:
+        logger.exception(
+            "pev_sync_failed",
+            driver_id=driver_id,
+            client_id=client_id,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/",
+    response_model=list[PevRequestRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def list_pev_requests(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+) -> Any:
+    """List all PEV requests for a candidate."""
+    # Verify driver belongs to this client
+    driver = await Driver.find(db, driver_id)
+    if not driver or driver.client_id != client.id:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    # Lazy-sync: ensure every employment entry has a PEV request
+    await _sync_pev_with_employment(db, driver_id, client.id)
+
+    result = await db.execute(
+        select(PevRequest).where(
+            PevRequest.driver_id == driver_id,
+            PevRequest.client_id == client.id,
+        )
+    )
+    pev_requests = result.scalars().all()
+
+    enriched = []
+    for pev_req in pev_requests:
+        enriched.append(await _enrich_pev_request(db, pev_req))
+    return enriched
+
+
+@router.get(
+    "/{pev_id}",
+    response_model=PevRequestDetailRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def get_pev_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    pev_id: int,
+) -> Any:
+    """Get a single PEV request with full employment context."""
+    pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
+
+    # Base enrichment
+    base = await _enrich_pev_request(db, pev_req)
+    detail_data = base.model_dump()
+
+    # Load linked EmploymentHistory for employment context
+    employment = None
+    if pev_req.employment_history_id:
+        result = await db.execute(
+            select(EmploymentHistory).where(
+                EmploymentHistory.id == pev_req.employment_history_id
+            )
+        )
+        employment = result.scalars().first()
+    if employment:
+        detail_data["employer_phone"] = employment.employer_phone
+        detail_data["employer_address"] = employment.employer_address
+        detail_data["employer_city"] = employment.employer_city
+        detail_data["employer_state"] = employment.employer_state
+        detail_data["position_held"] = employment.position_held
+        detail_data["start_date"] = employment.start_date
+        detail_data["end_date"] = employment.end_date
+
+    # Load employer responses from signer's filled_fields
+    if pev_req.status == PevRequestStatus.completed and pev_req.esign_agreement_id:
+        agreement = await EsignAgreement.find(db, pev_req.esign_agreement_id)
+        if agreement and agreement.signers:
+            signer = agreement.signers[0]
+            if signer.filled_fields:
+                detail_data["employer_responses"] = signer.filled_fields
+
+    return PevRequestDetailRead.model_validate(detail_data)
+
+
+@router.post(
+    "/{pev_id}/send",
+    response_model=PevRequestRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def send_pev_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    pev_id: int,
+    body: PevSendRequest | None = None,
+) -> Any:
+    """Manually send or resend a PEV request to the employer.
+
+    An optional body can supply a new ``employer_email`` to override what
+    is currently stored on the request before sending.
+    """
+    pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
+
+    # Update email if provided in request body (also sync to EmploymentHistory)
+    if body and body.employer_email:
+        pev_req.employer_email = body.employer_email
+        await pev_req.save(db)
+        if pev_req.employment_history_id:
+            result = await db.execute(
+                select(EmploymentHistory).where(
+                    EmploymentHistory.id == pev_req.employment_history_id
+                )
+            )
+            employment = result.scalars().first()
+            if employment:
+                employment.employer_email = body.employer_email
+                await employment.save(db)
+
+    # If already linked to a completed/voided agreement use void_and_resend
+    if pev_req.esign_agreement_id:
+        agreement = await EsignAgreement.find(db, pev_req.esign_agreement_id)
+        if agreement and agreement.status.value in ("completed", "voided"):
+            await pev_service.void_and_resend(
+                db=db,
+                pev_request=pev_req,
+                triggered_by_user_id=current_user.id,
+            )
+            await db.refresh(pev_req)
+            return await _enrich_pev_request(db, pev_req)
+
+    await pev_service.send_pev_email(
+        db=db,
+        pev_request=pev_req,
+        method=PevAttemptMethod.manual,
+        triggered_by_user_id=current_user.id,
+    )
+    await db.refresh(pev_req)
+    return await _enrich_pev_request(db, pev_req)
+
+
+@router.patch(
+    "/{pev_id}",
+    response_model=PevRequestRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def update_pev_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    pev_id: int,
+    body: PevUpdateRequest,
+) -> Any:
+    """Update the employer email on a PEV request.
+
+    Also syncs the email back to the linked EmploymentHistory record so
+    the application data stays consistent.
+    """
+    pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
+
+    pev_req.employer_email = body.employer_email
+    await pev_req.save(db)
+
+    # Sync email to EmploymentHistory
+    if pev_req.employment_history_id:
+        result = await db.execute(
+            select(EmploymentHistory).where(
+                EmploymentHistory.id == pev_req.employment_history_id
+            )
+        )
+        employment = result.scalars().first()
+        if employment:
+            employment.employer_email = body.employer_email
+            await employment.save(db)
+
+    logger.info(
+        "pev_email_updated",
+        pev_request_id=pev_req.id,
+        driver_id=driver_id,
+        updated_by=current_user.id,
+    )
+
+    return await _enrich_pev_request(db, pev_req)
+
+
+@router.post(
+    "/send-all",
+    response_model=PevBulkSendResponse,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def send_all_pev_requests(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+) -> Any:
+    """Bulk send all pending/unsent PEV requests for a candidate.
+
+    Iterates PEV requests in ``pending`` or ``sent`` status that have an
+    employer email set and dispatches a manual send for each.
+
+    Returns a summary: ``{"sent": int, "skipped": int, "errors": list[str]}``.
+    """
+    # Verify driver belongs to this client
+    driver = await Driver.find(db, driver_id)
+    if not driver or driver.client_id != client.id:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    result = await db.execute(
+        select(PevRequest).where(
+            PevRequest.driver_id == driver_id,
+            PevRequest.client_id == client.id,
+            PevRequest.status.in_([PevRequestStatus.pending, PevRequestStatus.sent]),
+            PevRequest.employer_email.is_not(None),
+        )
+    )
+    pev_requests = result.scalars().all()
+
+    sent = 0
+    skipped = 0
+    errors: list[str] = []
+
+    for pev_req in pev_requests:
+        if not pev_req.employer_email:
+            skipped += 1
+            continue
+        try:
+            await pev_service.send_pev_email(
+                db=db,
+                pev_request=pev_req,
+                method=PevAttemptMethod.manual,
+                triggered_by_user_id=current_user.id,
+            )
+            sent += 1
+        except Exception as exc:
+            error_msg = f"Failed for pev_request_id={pev_req.id}"
+            errors.append(error_msg)
+            logger.error(
+                "pev_send_all_error",
+                pev_request_id=pev_req.id,
+                driver_id=driver_id,
+                error=str(exc),
+            )
+
+    logger.info(
+        "pev_send_all_complete",
+        driver_id=driver_id,
+        sent=sent,
+        skipped=skipped,
+        errors_count=len(errors),
+    )
+
+    return {"sent": sent, "skipped": skipped, "errors": errors}
+
+
+@router.get(
+    "/{pev_id}/download",
+    response_model=DownloadUrlResponse,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+)
+async def download_pev_pdf(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    pev_id: int,
+) -> Any:
+    """Download the completed PEV PDF for the given PEV request.
+
+    Returns a presigned S3 URL for the final signed PDF artifact.
+    Only available once the PEV request is in ``completed`` status.
+    """
+    pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
+
+    if pev_req.status != PevRequestStatus.completed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="PEV request is not completed yet",
+        )
+
+    if not pev_req.esign_agreement_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No eSign agreement linked to this PEV request",
+        )
+
+    agreement = await EsignAgreement.find(db, pev_req.esign_agreement_id)
+    if not agreement:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="eSign agreement not found",
+        )
+
+    from src.db.models.esign import EsignArtifact
+
+    result = await db.execute(
+        select(EsignArtifact).where(
+            EsignArtifact.agreement_id == agreement.id,
+            EsignArtifact.type == EsignArtifactType.final_pdf,
+        )
+    )
+    artifact = result.scalar_one_or_none()
+
+    if not artifact:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="PDF artifact not found",
+        )
+
+    from src.services.s3_service import get_s3_service
+
+    s3_service = get_s3_service()
+
+    if not s3_service.object_exists(artifact.s3_key):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found in storage",
+        )
+
+    url = s3_service.get_presigned_download_url(
+        object_name=artifact.s3_key,
+        expiration=3600,
+        filename=artifact.filename or f"pev-{pev_req.id}.pdf",
+    )
+
+    if not url:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not generate download URL for document",
+        )
+
+    return {"url": url}

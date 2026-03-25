@@ -17,6 +17,7 @@ from src.api.v1.endpoints import (
     fleet_maintenance,
     insurance_contacts,
     notifications,
+    pev,
     public,
     research,
     scheduled_tasks,
@@ -51,6 +52,11 @@ api_router.include_router(
     candidates.router,
     prefix="/clients/{client_id}/candidates",
     tags=["candidates"],
+)
+api_router.include_router(
+    pev.router,
+    prefix="/clients/{client_id}/candidates/{driver_id}/pev",
+    tags=["pev"],
 )
 api_router.include_router(
     documents.router,

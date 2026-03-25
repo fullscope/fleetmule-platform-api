@@ -933,3 +933,462 @@ class TestFormBasedSigning:
         # Verify the agreement completed normally
         await db.refresh(agreement)
         assert agreement.status.value == "completed"
+
+
+# ---------------------------------------------------------------------------
+# Helpers for repeatable group tests
+# ---------------------------------------------------------------------------
+
+_REPEAT_TEMPLATE_HTML = (
+    "<h1>Agreement</h1>"
+    "<!-- REPEAT:accidents -->"
+    "<p>{{accidents__INDEX__date}}</p>"
+    "<!-- END:accidents -->"
+)
+
+_REPEAT_FIELDS_DEF = {
+    "sections": [
+        {
+            "id": "accidents_section",
+            "title": "Accident Records",
+            "order": 1,
+            "fields": [
+                {
+                    "id": "accidents",
+                    "type": "repeatable_group",
+                    "label": "Accident Records",
+                    "signer_role": "driver",
+                    "min_rows": 0,
+                    "max_rows": 5,
+                    "default_rows": 0,
+                    "fields": [
+                        {
+                            "id": "date",
+                            "label": "Accident Date",
+                            "type": "date",
+                            "required": True,
+                        },
+                        {
+                            "id": "location",
+                            "label": "Location",
+                            "type": "text",
+                            "required": False,
+                        },
+                    ],
+                },
+            ],
+        },
+    ],
+    "signer_roles": [{"role": "driver", "label": "Driver", "order": 1}],
+}
+
+_REPEAT_FIELDS_WITH_MIN = {
+    "sections": [
+        {
+            "id": "accidents_section",
+            "title": "Accident Records",
+            "order": 1,
+            "fields": [
+                {
+                    "id": "accidents",
+                    "type": "repeatable_group",
+                    "label": "Accident Records",
+                    "signer_role": "driver",
+                    "min_rows": 1,
+                    "max_rows": 5,
+                    "default_rows": 0,
+                    "fields": [
+                        {
+                            "id": "date",
+                            "label": "Accident Date",
+                            "type": "date",
+                            "required": True,
+                        },
+                    ],
+                },
+            ],
+        },
+    ],
+    "signer_roles": [{"role": "driver", "label": "Driver", "order": 1}],
+}
+
+
+async def _make_repeatable_group_fixtures(db, *, usdot: str, fields_def: dict):
+    """Create client, template, agreement, and signer for repeatable group tests."""
+    test_client = Client(
+        name=f"Repeat Group Co {usdot}",
+        usdot_number=usdot,
+        driver_count=5,
+        vehicle_count=5,
+    )
+    await test_client.save(db)
+
+    template = EsignTemplate(
+        client_id=test_client.id,
+        name="Repeat Group Agreement",
+        content_html=_REPEAT_TEMPLATE_HTML,
+        fields_definition=fields_def,
+        status=EsignStatus.active,
+    )
+    await template.save(db)
+
+    agreement = EsignAgreement(
+        client_id=test_client.id,
+        template_id=template.id,
+        entity_type="driver",
+        entity_id=1,
+        status="pending",
+    )
+    await agreement.save(db)
+
+    signer = EsignSigner(
+        agreement_id=agreement.id,
+        name="Repeat Signer",
+        email="repeat@example.com",
+        status="pending",
+        order=1,
+    )
+    await signer.save(db)
+
+    return agreement, signer
+
+
+class TestRepeatableGroupSigning:
+    """Tests for repeatable field group validation in the signing flow."""
+
+    @pytest.mark.asyncio
+    async def test_get_document_includes_repeatable_group(
+        self, client: AsyncClient, db
+    ):
+        """GET returns repeatable group field in sections for the matching signer role."""
+        agreement, signer = await _make_repeatable_group_fixtures(
+            db, usdot="7710001", fields_def=_REPEAT_FIELDS_DEF
+        )
+
+        with patch(
+            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["signer_role"] == "driver"
+
+        # The accidents repeatable_group field must be present in sections
+        all_fields = [
+            field
+            for section in data["sections"]
+            for field in section["fields"]
+        ]
+        group_fields = [f for f in all_fields if f.get("type") == "repeatable_group"]
+        assert len(group_fields) == 1
+        group = group_fields[0]
+        assert group["id"] == "accidents"
+        assert group["label"] == "Accident Records"
+        # Nested sub-fields must be passed through
+        assert isinstance(group["fields"], list)
+        assert len(group["fields"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_repeatable_group_excluded_for_other_signer_role(
+        self, client: AsyncClient, db
+    ):
+        """Repeatable group assigned to 'driver' role is not shown to 'company_rep' signer."""
+        test_client = Client(
+            name="Rep Exclusion Co",
+            usdot_number="7710002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        # Template with accident group for driver + a regular rep field
+        fields_def = {
+            "sections": [
+                {
+                    "id": "s1",
+                    "title": "Section 1",
+                    "order": 1,
+                    "fields": [
+                        {
+                            "id": "accidents",
+                            "type": "repeatable_group",
+                            "label": "Accident Records",
+                            "signer_role": "driver",
+                            "min_rows": 0,
+                            "max_rows": 5,
+                            "fields": [],
+                        },
+                        {
+                            "id": "rep_name",
+                            "label": "Rep Name",
+                            "type": "text",
+                            "required": True,
+                            "signer_role": "company_rep",
+                        },
+                    ],
+                }
+            ],
+            "signer_roles": [
+                {"role": "driver", "label": "Driver", "order": 1},
+                {"role": "company_rep", "label": "Company Rep", "order": 2},
+            ],
+        }
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Two Role Repeat Agreement",
+            content_html="<p>test</p>",
+            fields_definition=fields_def,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        rep_signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Company Rep",
+            email="rep@example.com",
+            status="pending",
+            order=1,
+        )
+        await rep_signer.save(db)
+
+        with patch(
+            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{rep_signer.token}"
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        all_fields = [
+            field
+            for section in data["sections"]
+            for field in section["fields"]
+        ]
+        group_ids = [f["id"] for f in all_fields if f.get("type") == "repeatable_group"]
+        # accidents group is for driver role — must NOT appear for company_rep
+        assert "accidents" not in group_ids
+
+    @pytest.mark.asyncio
+    async def test_sign_with_zero_repeatable_rows_succeeds(
+        self, client: AsyncClient, db
+    ):
+        """Signing with count=0 is accepted when min_rows=0."""
+        agreement, signer = await _make_repeatable_group_fixtures(
+            db, usdot="7710003", fields_def=_REPEAT_FIELDS_DEF
+        )
+
+        payload = {
+            "signer_name": "Repeat Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "accidents__count": "0",
+            },
+        }
+
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "success"
+
+    @pytest.mark.asyncio
+    async def test_sign_with_valid_repeatable_rows_succeeds(
+        self, client: AsyncClient, db
+    ):
+        """Signing with two rows that satisfy required sub-fields succeeds."""
+        agreement, signer = await _make_repeatable_group_fixtures(
+            db, usdot="7710004", fields_def=_REPEAT_FIELDS_DEF
+        )
+
+        payload = {
+            "signer_name": "Repeat Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "accidents__count": "2",
+                "accidents__0__date": "2024-01-15",
+                "accidents__0__location": "I-95",
+                "accidents__1__date": "2024-06-01",
+                "accidents__1__location": "Hwy 40",
+            },
+        }
+
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "success"
+
+    @pytest.mark.asyncio
+    async def test_sign_below_min_rows_returns_400(self, client: AsyncClient, db):
+        """Signing with fewer rows than min_rows returns 400."""
+        agreement, signer = await _make_repeatable_group_fixtures(
+            db, usdot="7710005", fields_def=_REPEAT_FIELDS_WITH_MIN
+        )
+
+        payload = {
+            "signer_name": "Repeat Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "accidents__count": "0",  # min_rows is 1
+            },
+        }
+
+        with patch(
+            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert "1" in detail
+        assert "Accident Records" in detail
+
+    @pytest.mark.asyncio
+    async def test_sign_above_max_rows_returns_400(self, client: AsyncClient, db):
+        """Signing with more rows than max_rows returns 400."""
+        agreement, signer = await _make_repeatable_group_fixtures(
+            db, usdot="7710006", fields_def=_REPEAT_FIELDS_DEF
+        )
+
+        payload = {
+            "signer_name": "Repeat Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "accidents__count": "10",  # max_rows is 5
+            },
+        }
+
+        with patch(
+            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert "5" in detail
+        assert "Accident Records" in detail
+
+    @pytest.mark.asyncio
+    async def test_sign_missing_required_subfield_returns_400(
+        self, client: AsyncClient, db
+    ):
+        """Signing with count=1 but missing required sub-field returns 400."""
+        agreement, signer = await _make_repeatable_group_fixtures(
+            db, usdot="7710007", fields_def=_REPEAT_FIELDS_DEF
+        )
+
+        payload = {
+            "signer_name": "Repeat Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "accidents__count": "1",
+                # accidents__0__date intentionally omitted (required)
+                "accidents__0__location": "I-95",
+            },
+        }
+
+        with patch(
+            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert "Accident Date" in detail
+        assert "row 1" in detail
+
+    @pytest.mark.asyncio
+    async def test_sign_invalid_count_string_treated_as_zero(
+        self, client: AsyncClient, db
+    ):
+        """Non-numeric count is treated as 0 — succeeds when min_rows=0."""
+        agreement, signer = await _make_repeatable_group_fixtures(
+            db, usdot="7710008", fields_def=_REPEAT_FIELDS_DEF
+        )
+
+        payload = {
+            "signer_name": "Repeat Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "accidents__count": "abc",
+            },
+        }
+
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200

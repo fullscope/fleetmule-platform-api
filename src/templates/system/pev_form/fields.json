@@ -1,0 +1,400 @@
+{
+  "sections": [
+    {
+      "id": "section_1_authorization",
+      "title": "Section 1 — Driver Authorization (49 CFR 391.23)",
+      "description": "This section is pre-filled from the driver's application. It constitutes the driver's authorization for you to release safety performance history information.",
+      "fields": [
+        {
+          "id": "applicant_name",
+          "label": "Applicant Full Name",
+          "type": "text",
+          "filled_by": "sender",
+          "auto_filled": true,
+          "required": false,
+          "sample_value": "James R. Thompson"
+        },
+        {
+          "id": "applicant_ssn_last4",
+          "label": "SSN (Last 4 Digits)",
+          "type": "text",
+          "filled_by": "sender",
+          "auto_filled": true,
+          "required": false,
+          "sample_value": "4829"
+        },
+        {
+          "id": "applicant_dob",
+          "label": "Date of Birth",
+          "type": "date",
+          "filled_by": "sender",
+          "auto_filled": true,
+          "required": false,
+          "sample_value": "06/15/1985"
+        },
+        {
+          "id": "applicant_address",
+          "label": "Current Address",
+          "type": "text",
+          "filled_by": "sender",
+          "auto_filled": true,
+          "required": false,
+          "sample_value": "742 Evergreen Terrace, Dallas, TX 75201"
+        },
+        {
+          "id": "authorization_date",
+          "label": "Date of Authorization",
+          "type": "date",
+          "filled_by": "sender",
+          "auto_filled": true,
+          "required": false,
+          "sample_value": "03/10/2026"
+        },
+        {
+          "id": "applicant_signature_image",
+          "label": "Applicant Signature",
+          "type": "text",
+          "filled_by": "sender",
+          "auto_filled": true,
+          "required": false,
+          "description": "Base64 signature image from driver application",
+          "sample_value": "<i>James R. Thompson</i>"
+        },
+        {
+          "id": "hiring_company_name",
+          "label": "Hiring Company Name",
+          "type": "text",
+          "filled_by": "sender",
+          "auto_filled": true,
+          "required": false,
+          "sample_value": "Eagle Express Logistics LLC"
+        },
+        {
+          "id": "previous_company_name",
+          "label": "Previous Employer Name",
+          "type": "text",
+          "filled_by": "sender",
+          "auto_filled": true,
+          "required": false,
+          "sample_value": "Midwest Freight Lines Inc."
+        }
+      ]
+    },
+    {
+      "id": "section_2_employment_accident",
+      "title": "Section 2 — Employment & Accident History",
+      "description": "Please complete all fields for the applicant listed above. This information is required under 49 CFR 391.23.",
+      "fields": [
+        {
+          "id": "was_employed",
+          "label": "Was this applicant employed by your company?",
+          "type": "select",
+          "options": ["Yes", "No"],
+          "filled_by": "employer",
+          "required": true,
+          "sample_value": "Yes"
+        },
+        {
+          "id": "employment_from",
+          "label": "Employment From (MM/YYYY)",
+          "type": "text",
+          "filled_by": "employer",
+          "required": true,
+          "placeholder": "MM/YYYY",
+          "sample_value": "03/2021"
+        },
+        {
+          "id": "employment_to",
+          "label": "Employment To (MM/YYYY)",
+          "type": "text",
+          "filled_by": "employer",
+          "required": true,
+          "placeholder": "MM/YYYY",
+          "sample_value": "11/2024"
+        },
+        {
+          "id": "drove_motor_vehicle",
+          "label": "Did applicant drive a motor vehicle for your company?",
+          "type": "select",
+          "options": ["Yes", "No"],
+          "filled_by": "employer",
+          "required": true,
+          "sample_value": "Yes"
+        },
+        {
+          "id": "vehicle_type",
+          "label": "Type of Equipment Operated",
+          "type": "select",
+          "options": ["Straight Truck", "Tractor Trailer", "Bus", "Other"],
+          "filled_by": "employer",
+          "required": false,
+          "sample_value": "Tractor Trailer"
+        },
+        {
+          "id": "vehicle_type_other",
+          "label": "If Other, please specify",
+          "type": "text",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "e.g., Tanker, Flatbed"
+        },
+        {
+          "id": "position_held",
+          "label": "Position Held / Job Title",
+          "type": "text",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "e.g., OTR Driver, Local Delivery",
+          "sample_value": "OTR Driver"
+        },
+        {
+          "id": "reason_for_leaving",
+          "label": "Reason for Leaving",
+          "type": "select",
+          "options": ["Discharged", "Resignation", "Lay Off", "Military Duty", "Other"],
+          "filled_by": "employer",
+          "required": false,
+          "sample_value": "Resignation"
+        },
+        {
+          "id": "eligible_for_rehire",
+          "label": "Eligible for Rehire?",
+          "type": "select",
+          "options": ["Yes", "No"],
+          "filled_by": "employer",
+          "required": true,
+          "sample_value": "Yes"
+        },
+        {
+          "id": "no_safety_history",
+          "label": "No safety performance history to report",
+          "type": "checkbox",
+          "filled_by": "employer",
+          "required": false
+        },
+        {
+          "id": "no_accident_data",
+          "label": "No accident register data for this driver",
+          "type": "checkbox",
+          "filled_by": "employer",
+          "required": false
+        },
+        {
+          "id": "accidents",
+          "type": "repeatable_group",
+          "label": "Accident Records",
+          "filled_by": "employer",
+          "min_rows": 0,
+          "max_rows": 10,
+          "default_rows": 0,
+          "fields": [
+            {"id": "date", "label": "Date", "type": "text", "required": false, "sample_value": "08/14/2023"},
+            {"id": "location", "label": "Location", "type": "text", "required": false, "sample_value": "I-35, Oklahoma City, OK"},
+            {"id": "injuries", "label": "Number of Injuries", "type": "text", "required": false, "sample_value": "0"},
+            {"id": "fatalities_hazmat", "label": "Fatalities / Hazmat Spill", "type": "text", "required": false, "sample_value": "No"}
+          ]
+        },
+        {
+          "id": "other_accidents_info",
+          "label": "Additional Accident Information",
+          "type": "textarea",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "Provide any additional accident details not captured above...",
+          "sample_value": "Minor fender-bender in parking lot, no injuries or citations."
+        }
+      ]
+    },
+    {
+      "id": "section_3_drug_alcohol",
+      "title": "Section 3 — Drug & Alcohol History (49 CFR Part 382)",
+      "description": "For the period of employment indicated above, please answer the following questions regarding drug and alcohol testing.",
+      "fields": [
+        {
+          "id": "not_subject_to_dot_testing",
+          "label": "Applicant was NOT subject to DOT drug/alcohol testing",
+          "type": "checkbox",
+          "filled_by": "employer",
+          "required": false
+        },
+        {
+          "id": "dot_testing_from",
+          "label": "DOT Testing Period From (MM/YYYY)",
+          "type": "text",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "MM/YYYY",
+          "sample_value": "03/2021"
+        },
+        {
+          "id": "dot_testing_to",
+          "label": "DOT Testing Period To (MM/YYYY)",
+          "type": "text",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "MM/YYYY",
+          "sample_value": "11/2024"
+        },
+        {
+          "id": "q1_alcohol_test_positive",
+          "label": "Q1: Did the applicant test positive or have a confirmed alcohol concentration of 0.04 or greater?",
+          "type": "select",
+          "options": ["Yes", "No"],
+          "filled_by": "employer",
+          "required": true,
+          "sample_value": "No"
+        },
+        {
+          "id": "q2_drug_test_positive",
+          "label": "Q2: Did the applicant test positive on a controlled substances test?",
+          "type": "select",
+          "options": ["Yes", "No"],
+          "filled_by": "employer",
+          "required": true,
+          "sample_value": "No"
+        },
+        {
+          "id": "q3_refused_test",
+          "label": "Q3: Did the applicant refuse to submit to a post-accident, random, reasonable suspicion, or follow-up test?",
+          "type": "select",
+          "options": ["Yes", "No"],
+          "filled_by": "employer",
+          "required": true,
+          "sample_value": "No"
+        },
+        {
+          "id": "q4_other_violations",
+          "label": "Q4: Did the applicant violate any other provision of 49 CFR Part 382 or 49 CFR Part 40?",
+          "type": "select",
+          "options": ["Yes", "No"],
+          "filled_by": "employer",
+          "required": true,
+          "sample_value": "No"
+        },
+        {
+          "id": "q5_completed_sap_rehab",
+          "label": "Q5: If the applicant violated a DOT drug/alcohol regulation, did the applicant complete a SAP-prescribed rehabilitation program?",
+          "type": "select",
+          "options": ["Yes", "No", "N/A"],
+          "filled_by": "employer",
+          "required": false,
+          "sample_value": "N/A"
+        },
+        {
+          "id": "q6_subsequent_violation",
+          "label": "Q6: After completing a SAP-prescribed rehabilitation program, did the applicant subsequently violate any DOT drug/alcohol regulations?",
+          "type": "select",
+          "options": ["Yes", "No", "N/A"],
+          "filled_by": "employer",
+          "required": false,
+          "sample_value": "N/A"
+        }
+      ]
+    },
+    {
+      "id": "section_4_contact",
+      "title": "Section 4 — Contact Information",
+      "description": "Please provide the contact information for the person completing this form.",
+      "fields": [
+        {
+          "id": "contact_name",
+          "label": "Name of Person Completing This Form",
+          "type": "text",
+          "filled_by": "employer",
+          "required": true,
+          "placeholder": "Full name",
+          "sample_value": "Patricia M. Davis"
+        },
+        {
+          "id": "contact_title",
+          "label": "Title",
+          "type": "text",
+          "filled_by": "employer",
+          "required": true,
+          "placeholder": "e.g., HR Manager, Safety Director",
+          "sample_value": "HR Manager"
+        },
+        {
+          "id": "contact_phone",
+          "label": "Phone Number",
+          "type": "text",
+          "filled_by": "employer",
+          "required": true,
+          "placeholder": "(555) 555-5555",
+          "sample_value": "(405) 555-0173"
+        },
+        {
+          "id": "contact_email",
+          "label": "Email Address",
+          "type": "text",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "email@company.com",
+          "sample_value": "pdavis@midwestfreight.com"
+        },
+        {
+          "id": "company_name",
+          "label": "Company Name",
+          "type": "text",
+          "filled_by": "sender",
+          "auto_filled": true,
+          "required": false,
+          "sample_value": "Midwest Freight Lines Inc."
+        },
+        {
+          "id": "company_street",
+          "label": "Company Street Address",
+          "type": "text",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "123 Main St",
+          "sample_value": "8900 Industrial Blvd"
+        },
+        {
+          "id": "company_city",
+          "label": "City",
+          "type": "text",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "City",
+          "sample_value": "Oklahoma City"
+        },
+        {
+          "id": "company_state",
+          "label": "State",
+          "type": "text",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "State",
+          "sample_value": "OK"
+        },
+        {
+          "id": "company_zip",
+          "label": "ZIP Code",
+          "type": "text",
+          "filled_by": "employer",
+          "required": false,
+          "placeholder": "12345",
+          "sample_value": "73129"
+        },
+        {
+          "id": "employer_signature",
+          "label": "Signature of Authorized Representative",
+          "type": "signature",
+          "filled_by": "employer",
+          "signer_role": "employer",
+          "required": true
+        },
+        {
+          "id": "date_signed",
+          "label": "Date Signed",
+          "type": "date",
+          "filled_by": "employer",
+          "required": true,
+          "placeholder": "MM/DD/YYYY",
+          "sample_value": "03/25/2026"
+        }
+      ]
+    }
+  ]
+}

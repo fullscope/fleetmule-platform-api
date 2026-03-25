@@ -32,12 +32,17 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.scheduler.poll_due_tasks",
         "schedule": 60.0,
     },
+    "process-pev-retries": {
+        "task": "src.workers.tasks.pev_retry.process_pev_retries",
+        "schedule": 300.0,  # every 5 minutes
+    },
 }
 
 app.conf.include = [
     "src.workers.tasks.scheduler",
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.agent_runner",
+    "src.workers.tasks.pev_retry",
 ]
 
 
