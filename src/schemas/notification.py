@@ -24,3 +24,9 @@ class NotificationRead(SQLModel):
 
 class UnreadCountResponse(SQLModel):
     count: int
+
+
+class BulkReadResponse(SQLModel):
+    """Response for bulk mark-as-read operation."""
+
+    updated: int

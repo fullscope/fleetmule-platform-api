@@ -6,7 +6,11 @@ from sqlmodel import func, select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.db.models.notification import UserNotification
-from src.schemas.notification import NotificationRead, UnreadCountResponse
+from src.schemas.notification import (
+    BulkReadResponse,
+    NotificationRead,
+    UnreadCountResponse,
+)
 
 router = APIRouter()
 
@@ -66,7 +70,9 @@ async def mark_as_read(
     return notification
 
 
-@router.post("/read-all", status_code=status.HTTP_200_OK)
+@router.post(
+    "/read-all", response_model=BulkReadResponse, status_code=status.HTTP_200_OK
+)
 async def mark_all_as_read(
     db: AsyncSessionDep,
     current_user: CurrentUser,
