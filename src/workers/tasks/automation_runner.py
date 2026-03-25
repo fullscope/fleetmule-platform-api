@@ -227,6 +227,10 @@ async def _handle_expiration_reminder(db, task, _run):
         expiry = doc.expiry_date
         if expiry < now:
             urgency = "expired"
+            # Auto-transition document status
+            if doc.status != DocumentStatus.expired:
+                doc.status = DocumentStatus.expired
+                db.add(doc)
         elif expiry < warning_cutoff:
             urgency = "critical"
         else:
@@ -256,6 +260,8 @@ async def _handle_expiration_reminder(db, task, _run):
                 "urgency": urgency,
             }
         )
+
+    await db.commit()
 
     # Sort: expired first, then critical, then warning
     urgency_order = {"expired": 0, "critical": 1, "warning": 2}
