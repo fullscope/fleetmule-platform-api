@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>FMCSA Previous Employment Verification — 49 CFR 391.23</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: Helvetica, Arial, sans-serif;
+      font-size: 11pt;
+      color: #1a1a1a;
+      background: #fff;
+      padding: 20px 10px;
+      max-width: 900px;
+      margin: 0 auto;
+    }
+    h1 {
+      font-size: 14pt;
+      text-align: center;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 4px;
+    }
+    .subtitle {
+      text-align: center;
+      font-size: 10pt;
+      color: #555;
+      margin-bottom: 24px;
+    }
+    .section {
+      border: 1px solid #b0bec5;
+      border-radius: 4px;
+      margin-bottom: 20px;
+      overflow: hidden;
+    }
+    .section-header {
+      background: #6c79ff;
+      color: #fff;
+      padding: 8px 14px;
+      font-size: 11pt;
+      font-weight: bold;
+    }
+    .section-desc {
+      background: #eef0ff;
+      padding: 8px 14px;
+      font-size: 9.5pt;
+      color: #444;
+      border-bottom: 1px solid #b0bec5;
+    }
+    .section-body {
+      padding: 14px;
+    }
+    /* Table-based field rows (WeasyPrint-safe replacement for flexbox) */
+    table.field-row {
+      table-layout: fixed;
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      margin-bottom: 12px;
+    }
+    td.field-group {
+      vertical-align: top;
+      padding: 0 6px 10px;
+    }
+    td.field-group:first-child {
+      padding-left: 0;
+    }
+    td.field-group:last-child {
+      padding-right: 0;
+    }
+    .field-label {
+      font-size: 9pt;
+      font-weight: bold;
+      color: #546e7a;
+      margin-bottom: 3px;
+    }
+    .field-value {
+      border-bottom: 1px solid #555;
+      min-height: 22px;
+      padding: 2px 4px;
+      font-size: 10.5pt;
+      background: transparent;
+    }
+    .field-value.readonly {
+      background: #f9fafb;
+      color: #333;
+    }
+    .sig-box {
+      border: 1px solid #555;
+      height: 60px;
+      text-align: center;
+      background: #f9fafb;
+      overflow: hidden;
+    }
+    .sig-box img {
+      max-height: 56px;
+      max-width: 100%;
+    }
+    /* Checkbox items */
+    .checkbox-item {
+      padding: 4px 0;
+    }
+    .check-box {
+      border: 1px solid #555;
+      min-width: 16px;
+      height: 16px;
+      display: inline-block;
+      text-align: center;
+      line-height: 14px;
+      vertical-align: middle;
+      padding: 0 3px;
+      font-size: 9pt;
+    }
+    .checkbox-item span {
+      font-size: 9.5pt;
+      vertical-align: middle;
+    }
+    /* Accident table */
+    table.accident-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 9.5pt;
+      margin-top: 6px;
+    }
+    table.accident-table th {
+      background: #eef0ff;
+      border: 1px solid #b0bec5;
+      padding: 5px 8px;
+      text-align: left;
+      font-weight: bold;
+    }
+    table.accident-table td {
+      border: 1px solid #b0bec5;
+      padding: 4px 8px;
+      min-height: 26px;
+    }
+    /* Q&A rows (Drug & Alcohol) — table-based */
+    table.q-row {
+      table-layout: fixed;
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      margin-bottom: 10px;
+    }
+    td.q-label {
+      font-size: 9.5pt;
+      vertical-align: top;
+      padding-right: 10px;
+    }
+    td.q-answer {
+      border-bottom: 1px solid #555;
+      width: 80px;
+      min-height: 20px;
+      text-align: center;
+      font-size: 10pt;
+      vertical-align: top;
+    }
+    .notice {
+      font-size: 8.5pt;
+      color: #555;
+      margin-top: 10px;
+      border-top: 1px solid #b0bec5;
+      padding-top: 8px;
+    }
+    .auth-notice {
+      background: #fff8e1;
+      border-left: 4px solid #f9a825;
+      padding: 8px 12px;
+      font-size: 9pt;
+      color: #5d4037;
+      margin-bottom: 12px;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>Previous Employment Verification</h1>
+  <p class="subtitle">Safety Performance History Request — 49 CFR 391.23 &amp; 49 CFR Part 40</p>
+
+  <!-- ================================================================ -->
+  <!-- SECTION 1 — DRIVER AUTHORIZATION                                  -->
+  <!-- ================================================================ -->
+  <div class="section">
+    <div class="section-header">Section 1 — Driver Authorization</div>
+    <div class="section-desc">
+      The following information was provided by the driver-applicant and constitutes
+      their written authorization for the release of safety performance history information
+      as required by 49 CFR 391.23(a). This section is pre-filled and read-only.
+    </div>
+    <div class="section-body">
+      <div class="auth-notice">
+        This driver has authorized <strong>{{hiring_company_name}}</strong> to obtain
+        safety performance history from <strong>{{previous_company_name}}</strong>.
+        Federal regulations require you to respond within 30 days.
+      </div>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Applicant Full Name</div>
+          <div class="field-value readonly">{{applicant_name}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">SSN (Last 4)</div>
+          <div class="field-value readonly">{{applicant_ssn_last4}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Date of Birth</div>
+          <div class="field-value readonly">{{applicant_dob}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Current Address</div>
+          <div class="field-value readonly">{{applicant_address}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Date of Authorization</div>
+          <div class="field-value readonly">{{authorization_date}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Hiring Company</div>
+          <div class="field-value readonly">{{hiring_company_name}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Your Company (Previous Employer)</div>
+          <div class="field-value readonly">{{previous_company_name}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Applicant Signature</div>
+          <div class="sig-box">
+            {{applicant_signature_image}}
+          </div>
+        </td>
+      </tr></table>
+    </div>
+  </div>
+
+  <!-- ================================================================ -->
+  <!-- SECTION 2 — EMPLOYMENT & ACCIDENT HISTORY                         -->
+  <!-- ================================================================ -->
+  <div class="section">
+    <div class="section-header">Section 2 — Employment &amp; Accident History</div>
+    <div class="section-desc">
+      Please complete all fields based on your employment records for the applicant above.
+      Accident data must cover the 3-year period of employment per 49 CFR 391.23(d).
+    </div>
+    <div class="section-body">
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Was applicant employed by your company? *</div>
+          <div class="field-value">{{was_employed}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Employment From (MM/YYYY) *</div>
+          <div class="field-value">{{employment_from}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Employment To (MM/YYYY) *</div>
+          <div class="field-value">{{employment_to}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Did applicant drive a motor vehicle? *</div>
+          <div class="field-value">{{drove_motor_vehicle}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Type of Equipment Operated</div>
+          <div class="field-value">{{vehicle_type}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">If Other, specify</div>
+          <div class="field-value">{{vehicle_type_other}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Position Held / Job Title</div>
+          <div class="field-value">{{position_held}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Reason for Leaving</div>
+          <div class="field-value">{{reason_for_leaving}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Eligible for Rehire? *</div>
+          <div class="field-value">{{eligible_for_rehire}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">&nbsp;</div>
+          <div class="checkbox-item">
+            <span class="check-box">{{no_safety_history}}</span>
+            <span>No safety performance history to report</span>
+          </div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">&nbsp;</div>
+          <div class="checkbox-item">
+            <span class="check-box">{{no_accident_data}}</span>
+            <span>No accident register data for this driver</span>
+          </div>
+        </td>
+      </tr></table>
+
+      <p style="font-weight:bold;font-size:9.5pt;margin-bottom:6px;">
+        Accident Register (list accidents for the applicable 3-year period):
+      </p>
+      <table class="accident-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Date</th>
+            <th>Location</th>
+            <th>Injuries</th>
+            <th>Fatalities / Hazmat Spill</th>
+          </tr>
+        </thead>
+        <tbody>
+          <!-- REPEAT:accidents -->
+          <tr>
+            <td>ROW_NUM</td>
+            <td>{{accidents__INDEX__date}}</td>
+            <td>{{accidents__INDEX__location}}</td>
+            <td>{{accidents__INDEX__injuries}}</td>
+            <td>{{accidents__INDEX__fatalities_hazmat}}</td>
+          </tr>
+          <!-- END:accidents -->
+        </tbody>
+      </table>
+
+      <table class="field-row" style="margin-top:12px;"><tr>
+        <td class="field-group">
+          <div class="field-label">Additional Accident Information</div>
+          <div class="field-value" style="min-height:50px;">{{other_accidents_info}}</div>
+        </td>
+      </tr></table>
+    </div>
+  </div>
+
+  <!-- ================================================================ -->
+  <!-- SECTION 3 — DRUG & ALCOHOL HISTORY                                -->
+  <!-- ================================================================ -->
+  <div class="section">
+    <div class="section-header">Section 3 — Drug &amp; Alcohol Testing History (49 CFR Part 382)</div>
+    <div class="section-desc">
+      For the period of employment indicated above, please answer the following questions
+      regarding drug and alcohol testing under DOT regulations.
+    </div>
+    <div class="section-body">
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">&nbsp;</div>
+          <div class="checkbox-item">
+            <span class="check-box">{{not_subject_to_dot_testing}}</span>
+            <span>Applicant was NOT subject to DOT drug/alcohol testing requirements</span>
+          </div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">DOT Testing Period From (MM/YYYY)</div>
+          <div class="field-value">{{dot_testing_from}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">DOT Testing Period To (MM/YYYY)</div>
+          <div class="field-value">{{dot_testing_to}}</div>
+        </td>
+      </tr></table>
+
+      <table class="q-row"><tr>
+        <td class="q-label">
+          <strong>Q1.</strong> Did the applicant test positive, or have a confirmed alcohol
+          concentration of 0.04 or greater? *
+        </td>
+        <td class="q-answer">{{q1_alcohol_test_positive}}</td>
+      </tr></table>
+
+      <table class="q-row"><tr>
+        <td class="q-label">
+          <strong>Q2.</strong> Did the applicant test positive on a controlled substances test? *
+        </td>
+        <td class="q-answer">{{q2_drug_test_positive}}</td>
+      </tr></table>
+
+      <table class="q-row"><tr>
+        <td class="q-label">
+          <strong>Q3.</strong> Did the applicant refuse to submit to a post-accident, random,
+          reasonable suspicion, or follow-up alcohol or controlled substances test? *
+        </td>
+        <td class="q-answer">{{q3_refused_test}}</td>
+      </tr></table>
+
+      <table class="q-row"><tr>
+        <td class="q-label">
+          <strong>Q4.</strong> Did the applicant violate any other provision of 49 CFR Part 382
+          subpart B or 49 CFR Part 40? *
+        </td>
+        <td class="q-answer">{{q4_other_violations}}</td>
+      </tr></table>
+
+      <table class="q-row"><tr>
+        <td class="q-label">
+          <strong>Q5.</strong> If the applicant violated a DOT drug/alcohol regulation,
+          did the employee complete a SAP-prescribed rehabilitation program?
+        </td>
+        <td class="q-answer">{{q5_completed_sap_rehab}}</td>
+      </tr></table>
+
+      <table class="q-row"><tr>
+        <td class="q-label">
+          <strong>Q6.</strong> After completing a SAP-prescribed rehabilitation program,
+          did the applicant subsequently violate any DOT drug/alcohol regulations?
+        </td>
+        <td class="q-answer">{{q6_subsequent_violation}}</td>
+      </tr></table>
+    </div>
+  </div>
+
+  <!-- ================================================================ -->
+  <!-- SECTION 4 — CONTACT INFORMATION                                   -->
+  <!-- ================================================================ -->
+  <div class="section">
+    <div class="section-header">Section 4 — Contact Information</div>
+    <div class="section-desc">
+      Please provide the contact details of the person completing this form.
+    </div>
+    <div class="section-body">
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Name of Person Completing This Form *</div>
+          <div class="field-value">{{contact_name}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Title *</div>
+          <div class="field-value">{{contact_title}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Phone Number *</div>
+          <div class="field-value">{{contact_phone}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Email Address</div>
+          <div class="field-value">{{contact_email}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Company Name</div>
+          <div class="field-value readonly">{{company_name}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Company Street Address</div>
+          <div class="field-value">{{company_street}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">City</div>
+          <div class="field-value">{{company_city}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">State</div>
+          <div class="field-value">{{company_state}}</div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">ZIP Code</div>
+          <div class="field-value">{{company_zip}}</div>
+        </td>
+      </tr></table>
+
+      <table class="field-row"><tr>
+        <td class="field-group">
+          <div class="field-label">Signature of Authorized Representative *</div>
+          <div class="sig-box">
+            {{employer_signature}}
+          </div>
+        </td>
+        <td class="field-group">
+          <div class="field-label">Date Signed *</div>
+          <div class="field-value">{{date_signed}}</div>
+        </td>
+      </tr></table>
+
+    </div>
+  </div>
+
+  <p class="notice">
+    Under 49 CFR 391.23, previous employers are required to respond to this request within
+    30 days of receipt. Failure to respond may be reported to the FMCSA. Information provided
+    is subject to the Driver Privacy Protection Act (18 U.S.C. 2721 et seq.).
+    This form is provided electronically via Fleetmule on behalf of the requesting carrier.
+  </p>
+
+</body>
+</html>

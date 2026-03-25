@@ -380,6 +380,53 @@ class BaseEmailService(ABC):
             ],
         )
 
+    def send_pev_request(
+        self,
+        employer_email: str,
+        applicant_name: str,
+        previous_company_name: str,
+        signing_url: str,
+    ) -> dict | bool:
+        """Send PEV (Previous Employment Verification) request to a previous employer."""
+        safe_applicant = html.escape(applicant_name)
+        safe_company = html.escape(previous_company_name)
+        safe_url = html.escape(signing_url)
+        body_html = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="font-family:Arial,sans-serif;color:#333;max-width:600px;margin:0 auto;">
+  <div style="padding:32px 24px;">
+    <p style="margin:0 0 16px;">Hey,</p>
+    <p style="margin:0 0 16px;">
+      I'm requesting employment verification for <strong>{safe_applicant}</strong>,
+      who indicated they worked for <strong>{safe_company}</strong> (your company).
+    </p>
+    <p style="margin:0 0 16px;">
+      This verification is required under federal regulation (49 CFR &sect;391.23).
+      Please click the button below to complete the verification form &mdash;
+      it only takes a few minutes.
+    </p>
+    <div style="text-align:center;margin:32px 0;">
+      <a href="{safe_url}"
+         style="display:inline-block;background:#2563eb;color:#ffffff;
+                text-decoration:none;padding:14px 28px;border-radius:8px;
+                font-size:15px;font-weight:600;">
+        Complete Verification Form
+      </a>
+    </div>
+    <p style="margin:0 0 4px;">Best,</p>
+    <p style="margin:0 0 4px;font-weight:600;">Molly</p>
+    <p style="margin:0;color:#718096;font-size:13px;">FleetMule Compliance Team</p>
+  </div>
+</body>
+</html>"""
+        return self._send_email_raw(
+            to=employer_email,
+            subject=f"Fleetmule PEV Request - {applicant_name.replace(chr(10), ' ').replace(chr(13), ' ')}",
+            html=body_html,
+            from_email=self.get_inbox("pev"),
+        )
+
     def send_application_confirmation(
         self,
         driver: Driver,

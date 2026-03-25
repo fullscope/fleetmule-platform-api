@@ -98,6 +98,12 @@ from .notification import (
     NotificationType,
     UserNotification,
 )
+from .pev import (
+    PevAttempt,
+    PevAttemptMethod,
+    PevRequest,
+    PevRequestStatus,
+)
 from .rbac import (
     PERMISSION_CATEGORIES,
     PERMISSIONS,
@@ -232,4 +238,9 @@ __all__ = [
     "ViolationType",
     "FmcsaDataType",
     "FmcsaSyncStatus",
+    # PEV
+    "PevRequest",
+    "PevAttempt",
+    "PevRequestStatus",
+    "PevAttemptMethod",
 ]

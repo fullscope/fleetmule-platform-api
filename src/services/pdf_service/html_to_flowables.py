@@ -89,6 +89,10 @@ class _HTMLToFlowablesParser(HTMLParser):
         # Track which <span> tags opened a <font> so we close correctly
         self._span_has_font: list[bool] = []
 
+        # Skip content inside <style>, <head>, <script> etc.
+        self._skip_content: bool = False
+        self._skip_tag: str | None = None
+
         # Table parsing state
         self._in_table: bool = False
         # list[list[dict]] where each cell dict has keys:
@@ -310,6 +314,17 @@ class _HTMLToFlowablesParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list) -> None:
         attrs_dict = dict(attrs)
 
+        # ---- Skip structural / non-renderable tags -------------------
+        # Complete HTML documents may contain <html>, <head>, <style>,
+        # <body>, <meta>, <script> etc.  We ignore the wrapper tags and
+        # suppress all data inside <style>, <head>, and <script>.
+        if tag in ("style", "head", "script"):
+            self._skip_content = True
+            self._skip_tag = tag
+            return
+        if tag in ("html", "body", "meta", "title", "link", "!doctype"):
+            return  # silently ignore wrapper tags
+
         # ---- Table handling ------------------------------------------
         if tag == "table":
             self._flush_inline()
@@ -521,6 +536,14 @@ class _HTMLToFlowablesParser(HTMLParser):
             return
 
     def handle_endtag(self, tag: str) -> None:
+        # ---- End of skip-content tags --------------------------------
+        if tag == self._skip_tag:
+            self._skip_content = False
+            self._skip_tag = None
+            return
+        if tag in ("html", "body"):
+            return  # silently ignore wrapper close tags
+
         # ---- Table handling ------------------------------------------
         if tag == "table":
             self._flush_table()
@@ -586,6 +609,10 @@ class _HTMLToFlowablesParser(HTMLParser):
             return
 
     def handle_data(self, data: str) -> None:
+        # Skip content inside <style>, <head>, <script>
+        if self._skip_content:
+            return
+
         if self._in_table:
             if self._current_cell_buf is not None:
                 self._current_cell_buf.append(html_module.escape(data, quote=False))

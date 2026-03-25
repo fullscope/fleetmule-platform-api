@@ -13,6 +13,7 @@ class EsignCategory(CIEnum):
     onboarding = "onboarding"
     safety = "safety"
     contract = "contract"
+    pev = "pev"
 
 
 class EsignStatus(CIEnum):
@@ -22,6 +23,7 @@ class EsignStatus(CIEnum):
 
 class EsignAgreementEntityType(CIEnum):
     driver = "driver"
+    employer = "employer"
 
 
 class EsignAgreementStatus(CIEnum):

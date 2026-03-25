@@ -1,3 +1,4 @@
+import html as html_module
 import re
 from datetime import UTC, datetime
 from enum import Enum
@@ -1146,6 +1147,19 @@ async def sign_application(
 
     background_tasks.add_task(_send_application_email)
 
+    # Trigger PEV requests for all previous employers (fire-and-forget)
+    async def _trigger_pev_requests() -> None:
+        try:
+            from src.services.pev_service import pev_service
+
+            await pev_service.create_pev_requests_for_application(
+                db, driver.id, driver.client_id
+            )
+        except Exception:
+            logger.exception("pev_trigger_failed", driver_id=driver.id)
+
+    background_tasks.add_task(_trigger_pev_requests)
+
     return {"status": "success"}
 
 
@@ -1171,6 +1185,15 @@ def _filter_sections_for_signer(
     for section in sections:
         section_fields = []
         for field in section.get("fields", []):
+            # Handle repeatable groups separately — they carry their own role info
+            if field.get("type") == "repeatable_group":
+                group_role = field.get("signer_role") or field.get("filled_by")
+                if group_role == signer_role or (
+                    not group_role and field.get("id") not in existing_values
+                ):
+                    section_fields.append(field)
+                continue
+
             field_role = field.get("signer_role")
             # Include if: field is assigned to this signer's role,
             # OR field has no role and hasn't been filled yet
@@ -1188,15 +1211,55 @@ def _filter_sections_for_signer(
     return filtered
 
 
+_REPEAT_BLOCK_RE = re.compile(
+    r"<!--\s*REPEAT:(\w+)\s*-->(.*?)<!--\s*END:\1\s*-->",
+    re.DOTALL,
+)
+
+
+def _expand_repeat_blocks(html: str, values: dict) -> str:
+    """Expand <!-- REPEAT:group_id -->...<!-- END:group_id --> blocks.
+
+    For each REPEAT block, reads {group_id}__count from values to determine
+    how many copies to generate. Each copy replaces the literal INDEX with
+    the 0-based index and ROW_NUM with the 1-based row number.
+
+    Templates without REPEAT blocks pass through unchanged.
+    """
+
+    def expand_block(match: re.Match) -> str:
+        group_id = match.group(1)
+        template_row = match.group(2)
+        count_str = values.get(f"{group_id}__count", "0")
+        try:
+            count = int(count_str) if count_str else 0
+        except (ValueError, TypeError):
+            count = 0
+        if count <= 0:
+            return ""
+        rows = []
+        for i in range(count):
+            row = template_row.replace("INDEX", str(i))
+            row = row.replace("ROW_NUM", str(i + 1))
+            rows.append(row)
+        return "".join(rows)
+
+    return _REPEAT_BLOCK_RE.sub(expand_block, html)
+
+
 def _compile_esign_html_public(
     content_html: str,
     values: dict,
     fields_definition: dict | None = None,
+    use_label_fallback: bool = True,
 ) -> str:
     """Replace {{field_id}} placeholders with values (leave unfilled ones as-is)."""
     from src.services.pdf_service.utils import format_field_label
 
-    # Build field_id -> label lookup and field_id -> type lookup from fields_definition
+    # Phase 1: Expand repeatable group blocks
+    content_html = _expand_repeat_blocks(content_html, values)
+
+    # Phase 2: Build field_id -> label lookup and field_id -> type lookup
     label_lookup: dict[str, str] = {}
     type_lookup: dict[str, str] = {}
     if fields_definition:
@@ -1211,14 +1274,19 @@ def _compile_esign_html_public(
         key = match.group(1)
         value = values.get(key)
         if value is None:
-            label = label_lookup.get(key)
-            if label:
-                return label
-            return format_field_label(key)
+            if use_label_fallback:
+                label = label_lookup.get(key)
+                if label:
+                    return label
+                return format_field_label(key)
+            return ""
         # Render checkbox values as human-readable text
         if type_lookup.get(key) == "checkbox":
             return "Yes" if str(value).lower() in ("true", "1", "yes") else "No"
-        return str(value)
+        val_str = str(value)
+        if val_str.startswith("<img"):
+            return val_str
+        return html_module.escape(val_str)
 
     return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
 
@@ -1472,7 +1540,8 @@ async def _generate_signed_document_pdf(
             field_values, signers, template.fields_definition
         )
         compiled_html = _compile_esign_html_public(
-            template.content_html or "", field_values, template.fields_definition
+            template.content_html or "", field_values, template.fields_definition,
+            use_label_fallback=False,
         )
         pdf_bytes = await asyncio.get_event_loop().run_in_executor(
             None,
@@ -1482,7 +1551,8 @@ async def _generate_signed_document_pdf(
     else:
         # Default: ReportLab html_to_flowables + appended signatures section
         compiled_html = _compile_esign_html_public(
-            template.content_html or "", field_values, template.fields_definition
+            template.content_html or "", field_values, template.fields_definition,
+            use_label_fallback=False,
         )
         pdf_bytes = await asyncio.get_event_loop().run_in_executor(
             None,
@@ -1855,7 +1925,7 @@ async def get_esign_package(
 
     # 5. Load agreements ordered by package_order
     agreements_sorted = sorted(
-        package.agreements or [], key=lambda a: (a.package_order or 0)
+        package.agreements or [], key=lambda a: a.package_order or 0
     )
 
     # 6. Build document info list; determine current document index
@@ -1978,6 +2048,10 @@ async def sign_esign_document(
 
     # 2b. Process field values (for form-based templates)
     if signature_in.field_values:
+        # Auto-fill date_signed with today's date if not provided
+        if "date_signed" not in signature_in.field_values:
+            signature_in.field_values["date_signed"] = datetime.now(UTC).strftime("%m/%d/%Y")
+
         form_template = await EsignTemplate.find(db, agreement.template_id)
 
         # Validate required fields for this signer's role
@@ -1986,14 +2060,53 @@ async def sign_esign_document(
             sections = form_template.fields_definition.get("sections", [])
             for section in sections:
                 for field_def in section.get("fields", []):
+                    # Handle repeatable groups
+                    if field_def.get("type") == "repeatable_group":
+                        group_id = field_def["id"]
+                        count_key = f"{group_id}__count"
+                        field_values = signature_in.field_values or {}
+                        count_str = field_values.get(count_key, "0")
+                        try:
+                            count = int(count_str) if count_str else 0
+                        except (ValueError, TypeError):
+                            count = 0
+
+                        min_rows = field_def.get("min_rows", 0)
+                        max_rows = field_def.get("max_rows", 10)
+
+                        if count < min_rows:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"At least {min_rows} {field_def['label']} entries required",
+                            )
+                        if count > max_rows:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Maximum {max_rows} {field_def['label']} entries allowed",
+                            )
+
+                        # Validate required sub-fields within each row
+                        for sub_field in field_def.get("fields", []):
+                            if sub_field.get("required"):
+                                for i in range(count):
+                                    flat_key = f"{group_id}__{i}__{sub_field['id']}"
+                                    if not field_values.get(flat_key):
+                                        raise HTTPException(
+                                            status_code=400,
+                                            detail=f"Required field '{sub_field['label']}' missing in {field_def['label']} row {i + 1}",
+                                        )
+                        continue  # Skip normal field validation
+
                     field_role = field_def.get("signer_role")
                     if field_role and field_role != signer_role:
                         continue  # Skip fields for other signers
                     if field_def.get("filled_by") == "sender":
                         continue  # Sender fields validated at creation time
-                    if field_def.get("required") and not signature_in.field_values.get(
-                        field_def["id"]
-                    ):
+                    if field_def.get("type") == "signature":
+                        continue  # Signature validated via signature_data, not field_values
+                    if field_def.get("required") and not (
+                        signature_in.field_values or {}
+                    ).get(field_def["id"]):
                         raise HTTPException(
                             status_code=400,
                             detail=f"Required field '{field_def.get('label', field_def['id'])}' is missing",
@@ -2045,6 +2158,14 @@ async def sign_esign_document(
         agreement.status = EsignAgreementStatus.completed
         agreement.completed_at = datetime.now(UTC)
         await agreement.save(db)
+
+        # Check if this agreement is linked to a PEV request and mark it completed
+        try:
+            from src.services.pev_service import pev_service
+
+            await pev_service.handle_pev_completion(db, agreement.id)
+        except Exception:
+            logger.exception("pev_completion_hook_failed", agreement_id=agreement.id)
 
         # Get all signers and template info
         result = await db.exec(

@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from typing import Any
 
+import structlog
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -89,6 +90,7 @@ settings = get_settings()
 email_service = get_email_service()
 
 router = APIRouter()
+logger = structlog.get_logger(__name__)
 
 
 class ConsentType(str, Enum):
@@ -725,6 +727,24 @@ async def add_application_entry(
         actor_id=str(current_user.id),
     )
     await activity.save(db)
+
+    # Auto-create PEV request for new employment entries
+    if collection == CollectionName.employment:
+        from src.services.pev_service import pev_service
+
+        try:
+            await pev_service.create_pev_request_for_entry(
+                db=db,
+                entry=entry,
+                driver_id=candidate.id,
+                client_id=candidate.client_id,
+            )
+        except Exception:
+            logger.exception(
+                "pev_auto_create_failed",
+                entry_id=entry.id,
+                driver_id=candidate.id,
+            )
 
     await db.refresh(app, ["driving_experience"])
     return _build_application_response(app)
@@ -1621,7 +1641,7 @@ async def run_psp(
         )
 
     # PSP requires FCRA + PSP consents
-    # @TODO: rapid: temporary, uncomment following lines later 
+    # @TODO: rapid: temporary, uncomment following lines later
     # app = await candidate.get_application(db)
     # if not app or not app.fcra_consent or not app.psp_consent:
     #     raise HTTPException(
