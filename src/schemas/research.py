@@ -53,3 +53,15 @@ class CarrierDossier(BaseModel):
     crashes_injury: Optional[int] = None
     crashes_tow: Optional[int] = None
     basics: dict[str, Any] = Field(default_factory=dict)
+
+
+class CarrierSuggestion(BaseModel):
+    legal_name: str | None = None
+    dba_name: str | None = None
+    dot_number: str | None = None
+    mc_number: str | None = None
+    phone: str | None = None
+    address: str | None = None
+    city: str | None = None
+    state: str | None = None
+    zip: str | None = None
