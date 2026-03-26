@@ -38,16 +38,19 @@ from src.db.models.rbac import PERMISSIONS
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.esign import (
     EsignAgreementCreate,
+    EsignAgreementListRead,
     EsignAgreementRead,
     EsignAgreementUpdate,
     EsignPackageAgreementRead,
     EsignPackageCreate,
+    EsignPackageListRead,
     EsignPackageRead,
     EsignPreviewPdfRequest,
     EsignSendPreview,
     EsignSendPreviewField,
     EsignSendPreviewSection,
     EsignSignerRead,
+    EsignSignerSummaryRead,
     EsignTemplateCreate,
     EsignTemplateListRead,
     EsignTemplateRead,
@@ -202,6 +205,14 @@ async def upload_global_template_pdf(
 
     s3_service = get_s3_service()
     file_bytes = await file.read()
+
+    MAX_TEMPLATE_FILE_SIZE = 50 * 1024 * 1024  # 50MB
+    if len(file_bytes) > MAX_TEMPLATE_FILE_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_FILE_SIZE // (1024 * 1024)}MB",
+        )
+
     s3_key = f"esign/templates/global/{uuid4()}/{file.filename}"
 
     success = s3_service.upload_file(
@@ -218,7 +229,11 @@ async def upload_global_template_pdf(
     return {"s3_key": s3_key, "filename": file.filename, "size_bytes": len(file_bytes)}
 
 
-@global_router.get("/global-templates/{template_id}", response_model=EsignTemplateRead)
+@global_router.get(
+    "/global-templates/{template_id}",
+    response_model=EsignTemplateRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+)
 async def get_global_template(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -384,7 +399,7 @@ async def preview_pdf(
             )
         except RuntimeError:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Failed to render document. Check the HTML/CSS syntax.",
             ) from None
     elif request.renderer_type == RendererType.pdf_overlay:
@@ -574,11 +589,18 @@ async def list_templates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    limit: int = Query(default=50, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List eSign templates (excludes content_html for performance)."""
-    stmt = select(EsignTemplate).where(
-        EsignTemplate.client_id == client.id,
-        EsignTemplate.status == EsignStatus.active,
+    stmt = (
+        select(EsignTemplate)
+        .where(
+            EsignTemplate.client_id == client.id,
+            EsignTemplate.status == EsignStatus.active,
+        )
+        .offset(offset)
+        .limit(limit)
     )
     result = await db.execute(stmt)
     templates = result.scalars().all()
@@ -611,7 +633,7 @@ async def get_template(
     "/templates",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def create_template(
     db: AsyncSessionDep,
@@ -629,7 +651,11 @@ async def create_template(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Either s3_key (PDF upload), content_html (form-based), or overlay_config (PDF overlay) is required",
         )
-    template = EsignTemplate(client_id=client.id, **template_in.model_dump())
+    template = EsignTemplate(
+        client_id=client.id,
+        is_global=False,
+        **template_in.model_dump(exclude={"is_global"}),
+    )
     await template.save(db)
     return template
 
@@ -637,7 +663,7 @@ async def create_template(
 @router.patch(
     "/templates/{template_id}",
     response_model=EsignTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def update_template(
     db: AsyncSessionDep,
@@ -672,6 +698,11 @@ async def download_template(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
         )
 
+    if not template.s3_key:
+        raise HTTPException(
+            status_code=404, detail="Template has no downloadable PDF file"
+        )
+
     from src.services.s3_service import get_s3_service
 
     s3_service = get_s3_service()
@@ -700,7 +731,7 @@ async def download_template(
 @router.post(
     "/templates/{template_id}/preview",
     response_model=EsignTemplatePreviewResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def preview_template(
     db: AsyncSessionDep,
@@ -746,7 +777,7 @@ async def preview_template(
 @router.delete(
     "/templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def delete_template(
     db: AsyncSessionDep,
@@ -768,7 +799,7 @@ async def delete_template(
 @router.get(
     "/templates/{template_id}/send-preview",
     response_model=EsignSendPreview,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def send_preview(
     db: AsyncSessionDep,
@@ -877,7 +908,7 @@ async def send_preview(
     "/templates/import/{global_template_id}",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def import_global_template(
     db: AsyncSessionDep,
@@ -916,12 +947,18 @@ async def import_global_template(
     return new_template
 
 
-@router.get("/agreements", response_model=list[EsignAgreementRead])
+@router.get(
+    "/agreements",
+    response_model=list[EsignAgreementListRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
 async def list_agreements(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
     archived: bool = False,
+    limit: int = Query(default=50, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List eSign agreements for the client."""
     stmt = (
@@ -937,6 +974,7 @@ async def list_agreements(
         stmt = stmt.where(EsignAgreement.archived_at.is_not(None))
     else:
         stmt = stmt.where(EsignAgreement.archived_at.is_(None))
+    stmt = stmt.offset(offset).limit(limit)
     result = await db.execute(stmt)
     agreements = result.scalars().all()
 
@@ -945,7 +983,8 @@ async def list_agreements(
         data = agreement.model_dump()
         data["template_name"] = agreement.template.name if agreement.template else None
         data["signers"] = [
-            EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
+            EsignSignerSummaryRead.model_validate(s).model_dump()
+            for s in agreement.signers
         ]
         response.append(data)
     return response
@@ -955,7 +994,7 @@ async def list_agreements(
     "/agreements",
     response_model=EsignAgreementRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def create_agreement(
     db: AsyncSessionDep,
@@ -999,6 +1038,13 @@ async def create_agreement(
 
     # 3. Resolve auto-fill field values from the template's fields_definition
     template_for_autofill = await EsignTemplate.find(db, agreement_in.template_id)
+    if not template_for_autofill:
+        raise HTTPException(status_code=404, detail="Template not found")
+    if (
+        template_for_autofill.client_id != client.id
+        and not template_for_autofill.is_global
+    ):
+        raise HTTPException(status_code=404, detail="Template not found")
     pre_filled_values: dict[str, str] = _resolve_auto_fill_values(
         template_for_autofill.fields_definition if template_for_autofill else None,
         auto_fill_context,
@@ -1015,7 +1061,7 @@ async def create_agreement(
     )
     if missing:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={
                 "message": "Required sender fields are missing",
                 "missing_fields": missing,
@@ -1099,7 +1145,11 @@ async def create_agreement(
     return data
 
 
-@router.get("/agreements/{agreement_id}", response_model=EsignAgreementRead)
+@router.get(
+    "/agreements/{agreement_id}",
+    response_model=EsignAgreementRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
 async def get_agreement(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -1132,7 +1182,7 @@ async def get_agreement(
 @router.post(
     "/agreements/{agreement_id}/void",
     response_model=EsignAgreementRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def void_agreement(
     db: AsyncSessionDep,
@@ -1176,7 +1226,11 @@ async def void_agreement(
     return data
 
 
-@router.get("/agreements/{agreement_id}/download", response_model=DownloadUrlResponse)
+@router.get(
+    "/agreements/{agreement_id}/download",
+    response_model=DownloadUrlResponse,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
 async def download_agreement(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -1238,7 +1292,7 @@ async def download_agreement(
 
 @router.delete(
     "/agreements/{agreement_id}",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def delete_agreement(
     db: AsyncSessionDep,
@@ -1259,7 +1313,7 @@ async def delete_agreement(
 
 @router.post(
     "/agreements/{agreement_id}/archive",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def archive_agreement(
     db: AsyncSessionDep,
@@ -1287,7 +1341,7 @@ async def archive_agreement(
 
 @router.post(
     "/agreements/{agreement_id}/restore",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def restore_agreement(
     db: AsyncSessionDep,
@@ -1314,7 +1368,7 @@ async def restore_agreement(
 @router.patch(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def update_agreement(
     db: AsyncSessionDep,
@@ -1383,7 +1437,7 @@ def _build_package_read(package: EsignPackage) -> dict:
     "/packages",
     response_model=EsignPackageRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def create_package(
     db: AsyncSessionDep,
@@ -1507,7 +1561,7 @@ async def create_package(
         )
         if missing:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={
                     "message": "Required sender fields are missing",
                     "missing_fields": missing,
@@ -1571,14 +1625,16 @@ async def create_package(
 
 @router.get(
     "/packages",
-    response_model=list[EsignPackageRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    response_model=list[EsignPackageListRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def list_packages(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
     archived: bool = False,
+    limit: int = Query(default=50, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List eSign packages for the client."""
     stmt = (
@@ -1593,6 +1649,7 @@ async def list_packages(
         stmt = stmt.where(EsignPackage.archived_at.is_not(None))
     else:
         stmt = stmt.where(EsignPackage.archived_at.is_(None))
+    stmt = stmt.offset(offset).limit(limit)
     result = await db.execute(stmt)
     packages = result.scalars().all()
 
@@ -1601,8 +1658,8 @@ async def list_packages(
 
 @router.get(
     "/packages/{package_id}",
-    response_model=EsignPackageRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    response_model=EsignPackageListRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def get_package(
     db: AsyncSessionDep,
@@ -1628,8 +1685,8 @@ async def get_package(
 
 @router.post(
     "/packages/{package_id}/void",
-    response_model=EsignPackageRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    response_model=EsignPackageListRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def void_package(
     db: AsyncSessionDep,
@@ -1670,7 +1727,7 @@ async def void_package(
 
 @router.delete(
     "/packages/{package_id}",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def delete_package(
     db: AsyncSessionDep,
@@ -1696,7 +1753,7 @@ async def delete_package(
 
 @router.post(
     "/packages/{package_id}/archive",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def archive_package(
     db: AsyncSessionDep,
@@ -1737,7 +1794,7 @@ async def archive_package(
 
 @router.post(
     "/packages/{package_id}/restore",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def restore_package(
     db: AsyncSessionDep,
