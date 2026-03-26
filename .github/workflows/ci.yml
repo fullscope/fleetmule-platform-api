@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
 
 concurrency:
@@ -23,6 +25,9 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
+
       - name: Install dependencies
         run: uv sync
 
@@ -37,3 +42,6 @@ jobs:
           APP_ENV: test
           APP_SECRET_KEY: test-secret-key-minimum-32-bytes-long
           APP_DATABASE_URL: "sqlite+aiosqlite://"
+          AWS_ACCESS_KEY_ID: testing
+          AWS_SECRET_ACCESS_KEY: testing
+          AWS_DEFAULT_REGION: us-east-1

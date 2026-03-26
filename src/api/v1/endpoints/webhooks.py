@@ -5,10 +5,10 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, Request
 from sqlmodel import select
 
-logger = structlog.get_logger()
-
 from src.api.deps import AsyncSessionDep
 from src.db.models.driver import Driver
+
+logger = structlog.get_logger()
 
 router = APIRouter()
 
@@ -154,22 +154,16 @@ async def tazworks_webhook(
     order_detail = payload.get("orderDetail") or {}
 
     order_guid: str = (
-        payload.get("orderGuid")
-        or order_detail.get("orderGuid")
-        or ""
+        payload.get("orderGuid") or order_detail.get("orderGuid") or ""
     ).strip()
     if not order_guid:
         return {"status": "received"}
 
     raw_status: str = (
-        payload.get("orderStatus")
-        or order_detail.get("status")
-        or ""
-    ).strip().lower()
+        (payload.get("orderStatus") or order_detail.get("status") or "").strip().lower()
+    )
     report_url: str | None = (
-        payload.get("reportUrl")
-        or order_detail.get("reportUrl")
-        or None
+        payload.get("reportUrl") or order_detail.get("reportUrl") or None
     )
 
     # Normalize TazWorks orderStatus → our standard values

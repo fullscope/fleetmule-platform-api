@@ -351,7 +351,9 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
         created_users[email] = user
         logger.info("seed_user_created", email=user.email, role=user.role)
-        print(f"[DEV SEED] Created user {user.email} ({user.role.value}) — password: {password}")  # noqa: T201
+        print(
+            f"[DEV SEED] Created user {user.email} ({user.role.value}) — password: {password}"
+        )  # noqa: T201
 
     # 2. Create Clients (4 total)
     clients_data = [
@@ -495,9 +497,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
         if not client:
             continue
 
-        hire_date = datetime.now(UTC) - timedelta(
-            days=(30 + count_drivers % 365)
-        )
+        hire_date = datetime.now(UTC) - timedelta(days=(30 + count_drivers % 365))
         driver = Driver(
             first_name=d["first"],
             last_name=d["last"],
@@ -685,7 +685,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
     # 7. Create Vehicle Assignments (link active drivers to tractors)
     count_assignments = 0
-    for email, driver in created_drivers.items():
+    for _email, driver in created_drivers.items():
         if driver.status != DriverStatus.active:
             continue
 
@@ -741,8 +741,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
             f"Driver onboarded to {client_name}",
             f"New vehicle assignment in {client_name}",
             f"Candidate application submitted to {client_name}",
-            f"Vehicle inspection completed",
-            f"Safety audit passed",
+            "Vehicle inspection completed",
+            "Safety audit passed",
         ]
 
         for i, text in enumerate(activity_texts[:3]):
@@ -992,7 +992,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
     count_documents = 0
 
     for driver in all_seeded_drivers[:40]:  # Documents for first 40 drivers
-        for doc_type, entity_type_str in DOCUMENT_TYPES[:4]:  # Driver docs only
+        for doc_type, _entity_type_str in DOCUMENT_TYPES[:4]:  # Driver docs only
             existing_doc_res = await db.exec(
                 select(EntityDocument).where(
                     EntityDocument.entity_id == driver.id,
@@ -1041,7 +1041,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
     vehicle_list = vehicle_list_res.all()
 
     for vehicle in vehicle_list:
-        for doc_type, entity_type_str in DOCUMENT_TYPES[4:]:  # Vehicle docs only
+        for doc_type, _entity_type_str in DOCUMENT_TYPES[4:]:  # Vehicle docs only
             existing_vdoc_res = await db.exec(
                 select(EntityDocument).where(
                     EntityDocument.entity_id == vehicle.id,

@@ -1,5 +1,3 @@
-from typing import Optional
-
 import sqlalchemy as sa
 from sqlmodel import Column, Field, SQLModel, UniqueConstraint
 
@@ -126,20 +124,20 @@ class PERMISSIONS:
 class Permission(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "permissions"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
     key: str = Field(nullable=False, unique=True, max_length=100, index=True)
     name: str = Field(nullable=False, max_length=255)
-    description: Optional[str] = Field(default=None)
+    description: str | None = Field(default=None)
     category: str = Field(nullable=False, max_length=50, index=True)
 
 
 class Role(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "roles"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
     key: str = Field(nullable=False, unique=True, max_length=50, index=True)
     name: str = Field(nullable=False, max_length=100)
-    description: Optional[str] = Field(default=None)
+    description: str | None = Field(default=None)
     is_system: bool = Field(default=True)
 
 
@@ -149,7 +147,7 @@ class RolePermission(TimestampMixin, CRUDMixin, SQLModel, table=True):
         UniqueConstraint("role_id", "permission_id", name="uq_role_permission"),
     )
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
     role_id: int = Field(
         default=None,
         sa_column=Column(
@@ -174,7 +172,7 @@ class UserRoleAssignment(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "user_roles"
     __table_args__ = (UniqueConstraint("user_id", "role_id", name="uq_user_role"),)
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
     user_id: int = Field(
         default=None,
         sa_column=Column(

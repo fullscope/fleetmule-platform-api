@@ -1,5 +1,5 @@
 from datetime import UTC, date, datetime
-from typing import Any, Optional
+from typing import Any
 
 import sqlalchemy as sa
 from sqlmodel import Column, Field, SQLModel
@@ -119,7 +119,7 @@ class DVIRDefectStatus(CIEnum):
 class OdometerEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "odometer_events"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     vehicle_id: int = Field(
         sa_column=Column(
@@ -132,11 +132,13 @@ class OdometerEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
 
     miles: int = Field(nullable=False)
     source: OdometerSource = Field(default=OdometerSource.manual)
-    source_ref_id: Optional[str] = Field(default=None, max_length=255)
+    source_ref_id: str | None = Field(default=None, max_length=255)
     reported_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC), nullable=False, sa_type=sa.DateTime(timezone=True)
+        default_factory=lambda: datetime.now(UTC),
+        nullable=False,
+        sa_type=sa.DateTime(timezone=True),
     )
-    created_by: Optional[int] = Field(
+    created_by: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -155,7 +157,7 @@ class OdometerEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
 class MaintenanceServiceType(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "maintenance_service_types"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     client_id: int = Field(
         sa_column=Column(
@@ -168,7 +170,7 @@ class MaintenanceServiceType(TimestampMixin, CRUDMixin, SQLModel, table=True):
 
     name: str = Field(nullable=False, max_length=100)
     category: ServiceCategory = Field(default=ServiceCategory.other)
-    default_interval_miles: Optional[int] = Field(default=None)
+    default_interval_miles: int | None = Field(default=None)
     is_active: bool = Field(default=True)
 
 
@@ -221,7 +223,7 @@ DEFAULT_SERVICE_TYPES = [
 class PMSchedule(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "pm_schedules"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     vehicle_id: int = Field(
         sa_column=Column(
@@ -240,7 +242,7 @@ class PMSchedule(TimestampMixin, CRUDMixin, SQLModel, table=True):
         )
     )
 
-    service_type_id: Optional[int] = Field(
+    service_type_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -251,15 +253,15 @@ class PMSchedule(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
     service_name: str = Field(nullable=False, max_length=200)
 
-    interval_miles: Optional[int] = Field(default=None)
-    interval_days: Optional[int] = Field(default=None)
+    interval_miles: int | None = Field(default=None)
+    interval_days: int | None = Field(default=None)
     due_soon_threshold_miles: int = Field(default=1000)
 
-    last_service_miles: Optional[int] = Field(default=None)
-    last_service_date: Optional[date] = Field(default=None)
+    last_service_miles: int | None = Field(default=None)
+    last_service_date: date | None = Field(default=None)
 
-    next_due_miles: Optional[int] = Field(default=None)
-    next_due_date: Optional[date] = Field(default=None)
+    next_due_miles: int | None = Field(default=None)
+    next_due_date: date | None = Field(default=None)
 
     status: PMScheduleStatus = Field(default=PMScheduleStatus.ok)
     is_enabled: bool = Field(default=True)
@@ -273,7 +275,7 @@ class PMSchedule(TimestampMixin, CRUDMixin, SQLModel, table=True):
 class MaintenanceRecord(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "maintenance_records"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     vehicle_id: int = Field(
         sa_column=Column(
@@ -284,7 +286,7 @@ class MaintenanceRecord(TimestampMixin, CRUDMixin, SQLModel, table=True):
         )
     )
 
-    service_type_id: Optional[int] = Field(
+    service_type_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -293,7 +295,7 @@ class MaintenanceRecord(TimestampMixin, CRUDMixin, SQLModel, table=True):
             index=True,
         ),
     )
-    work_order_id: Optional[int] = Field(
+    work_order_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -304,11 +306,11 @@ class MaintenanceRecord(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
 
     performed_at: datetime = Field(nullable=False, sa_type=sa.DateTime(timezone=True))
-    odometer_miles: Optional[int] = Field(default=None)
-    description: Optional[str] = Field(default=None)
+    odometer_miles: int | None = Field(default=None)
+    description: str | None = Field(default=None)
     cost_total: float = Field(default=0.0)
 
-    created_by: Optional[int] = Field(
+    created_by: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -327,7 +329,7 @@ class MaintenanceRecord(TimestampMixin, CRUDMixin, SQLModel, table=True):
 class WorkOrder(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "work_orders"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     vehicle_id: int = Field(
         sa_column=Column(
@@ -350,14 +352,14 @@ class WorkOrder(TimestampMixin, CRUDMixin, SQLModel, table=True):
         nullable=False, max_length=50, unique=True, index=True
     )
     title: str = Field(nullable=False, max_length=500)
-    description: Optional[str] = Field(default=None)
+    description: str | None = Field(default=None)
 
     status: WorkOrderStatus = Field(default=WorkOrderStatus.open)
     priority: WorkOrderPriority = Field(default=WorkOrderPriority.medium)
     source: WorkOrderSource = Field(default=WorkOrderSource.manual)
-    source_ref_id: Optional[str] = Field(default=None, max_length=255)
+    source_ref_id: str | None = Field(default=None, max_length=255)
 
-    assigned_to: Optional[int] = Field(
+    assigned_to: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -366,19 +368,23 @@ class WorkOrder(TimestampMixin, CRUDMixin, SQLModel, table=True):
             index=True,
         ),
     )
-    vendor_name: Optional[str] = Field(default=None, max_length=255)
+    vendor_name: str | None = Field(default=None, max_length=255)
 
-    estimated_cost: Optional[float] = Field(default=None)
-    actual_cost: Optional[float] = Field(default=None)
-    odometer_at_service: Optional[int] = Field(default=None)
-    resolution_notes: Optional[str] = Field(default=None)
+    estimated_cost: float | None = Field(default=None)
+    actual_cost: float | None = Field(default=None)
+    odometer_at_service: int | None = Field(default=None)
+    resolution_notes: str | None = Field(default=None)
 
     opened_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC), nullable=False, sa_type=sa.DateTime(timezone=True)
+        default_factory=lambda: datetime.now(UTC),
+        nullable=False,
+        sa_type=sa.DateTime(timezone=True),
     )
-    completed_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
 
-    created_by: Optional[int] = Field(
+    created_by: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -397,7 +403,7 @@ class WorkOrder(TimestampMixin, CRUDMixin, SQLModel, table=True):
 class WorkOrderStatusEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "work_order_status_events"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     work_order_id: int = Field(
         sa_column=Column(
@@ -408,11 +414,11 @@ class WorkOrderStatusEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
         )
     )
 
-    from_status: Optional[str] = Field(default=None, max_length=50)
+    from_status: str | None = Field(default=None, max_length=50)
     to_status: str = Field(nullable=False, max_length=50)
-    note: Optional[str] = Field(default=None)
+    note: str | None = Field(default=None)
 
-    changed_by: Optional[int] = Field(
+    changed_by: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -422,7 +428,9 @@ class WorkOrderStatusEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
         ),
     )
     changed_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC), nullable=False, sa_type=sa.DateTime(timezone=True)
+        default_factory=lambda: datetime.now(UTC),
+        nullable=False,
+        sa_type=sa.DateTime(timezone=True),
     )
 
 
@@ -434,7 +442,7 @@ class WorkOrderStatusEvent(TimestampMixin, CRUDMixin, SQLModel, table=True):
 class MaintenanceAlert(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "maintenance_alerts"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     client_id: int = Field(
         sa_column=Column(
@@ -448,7 +456,7 @@ class MaintenanceAlert(TimestampMixin, CRUDMixin, SQLModel, table=True):
     type: MaintenanceAlertType = Field(nullable=False)
     severity: MaintenanceAlertSeverity = Field(nullable=False)
 
-    vehicle_id: Optional[int] = Field(
+    vehicle_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -456,7 +464,7 @@ class MaintenanceAlert(TimestampMixin, CRUDMixin, SQLModel, table=True):
             nullable=True,
         ),
     )
-    work_order_id: Optional[int] = Field(
+    work_order_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -464,7 +472,7 @@ class MaintenanceAlert(TimestampMixin, CRUDMixin, SQLModel, table=True):
             nullable=True,
         ),
     )
-    pm_schedule_id: Optional[int] = Field(
+    pm_schedule_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -474,7 +482,7 @@ class MaintenanceAlert(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
 
     title: str = Field(nullable=False, max_length=255)
-    message: Optional[str] = Field(default=None)
+    message: str | None = Field(default=None)
     dedupe_key: str = Field(nullable=False, max_length=255, index=True)
     is_read: bool = Field(default=False)
 
@@ -487,7 +495,7 @@ class MaintenanceAlert(TimestampMixin, CRUDMixin, SQLModel, table=True):
 class DVIRReport(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "dvir_reports"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     vehicle_id: int = Field(
         sa_column=Column(
@@ -506,7 +514,7 @@ class DVIRReport(TimestampMixin, CRUDMixin, SQLModel, table=True):
         )
     )
 
-    driver_id: Optional[int] = Field(
+    driver_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -520,20 +528,22 @@ class DVIRReport(TimestampMixin, CRUDMixin, SQLModel, table=True):
     overall_condition: DVIROverallCondition = Field(default=DVIROverallCondition.ok)
     status: DVIRStatus = Field(default=DVIRStatus.satisfactory)
 
-    odometer: Optional[int] = Field(default=None)
-    location: Optional[str] = Field(default=None, max_length=255)
-    notes: Optional[str] = Field(default=None)
+    odometer: int | None = Field(default=None)
+    location: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None)
 
     # Legacy JSON defects field (kept for backward compat)
-    defects: Optional[Any] = Field(
-        default=None, sa_column=Column(sa.JSON, nullable=True)
-    )
+    defects: Any | None = Field(default=None, sa_column=Column(sa.JSON, nullable=True))
 
-    driver_signature: Optional[str] = Field(default=None, max_length=500)
-    mechanic_signature: Optional[str] = Field(default=None, max_length=500)
-    certified_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    driver_signature: str | None = Field(default=None, max_length=500)
+    mechanic_signature: str | None = Field(default=None, max_length=500)
+    certified_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
     submitted_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC), nullable=False, sa_type=sa.DateTime(timezone=True)
+        default_factory=lambda: datetime.now(UTC),
+        nullable=False,
+        sa_type=sa.DateTime(timezone=True),
     )
 
 
@@ -545,7 +555,7 @@ class DVIRReport(TimestampMixin, CRUDMixin, SQLModel, table=True):
 class DVIRItem(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "dvir_items"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     dvir_id: int = Field(
         sa_column=Column(
@@ -559,7 +569,7 @@ class DVIRItem(TimestampMixin, CRUDMixin, SQLModel, table=True):
     item_key: str = Field(nullable=False, max_length=100)
     item_label: str = Field(nullable=False, max_length=255)
     status: DVIRItemStatus = Field(nullable=False)
-    comment: Optional[str] = Field(default=None)
+    comment: str | None = Field(default=None)
 
 
 # ──────────────────────────────────────────────
@@ -570,7 +580,7 @@ class DVIRItem(TimestampMixin, CRUDMixin, SQLModel, table=True):
 class DVIRDefect(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "dvir_defects"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     client_id: int = Field(
         sa_column=Column(
@@ -604,7 +614,7 @@ class DVIRDefect(TimestampMixin, CRUDMixin, SQLModel, table=True):
 
     status: DVIRDefectStatus = Field(default=DVIRDefectStatus.open)
 
-    work_order_id: Optional[int] = Field(
+    work_order_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -614,7 +624,7 @@ class DVIRDefect(TimestampMixin, CRUDMixin, SQLModel, table=True):
         ),
     )
 
-    created_by: Optional[int] = Field(
+    created_by: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,

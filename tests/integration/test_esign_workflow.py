@@ -179,8 +179,8 @@ class TestEsignAgreementCreation:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
-        # API may create anyway or validate template exists
-        assert response.status_code in [201, 404, 400]
+        assert response.status_code == 404
+        assert "template not found" in response.json()["detail"].lower()
 
 
 class TestEsignAgreementDownload:

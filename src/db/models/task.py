@@ -1,5 +1,4 @@
-from datetime import UTC, datetime, date
-from typing import Optional
+from datetime import date, datetime
 
 import sqlalchemy as sa
 from sqlmodel import Column, Field, SQLModel
@@ -25,7 +24,7 @@ class TaskStatus(CIEnum):
 class Task(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "tasks"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
     client_id: int = Field(
         sa_column=Column(
@@ -37,12 +36,12 @@ class Task(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
 
     title: str = Field(nullable=False, max_length=500)
-    description: Optional[str] = Field(default=None)
+    description: str | None = Field(default=None)
 
     priority: TaskPriority = Field(default=TaskPriority.normal)
     status: TaskStatus = Field(default=TaskStatus.todo)
 
-    assignee_id: Optional[int] = Field(
+    assignee_id: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -52,16 +51,16 @@ class Task(TimestampMixin, CRUDMixin, SQLModel, table=True):
         ),
     )
 
-    due_date: Optional[date] = Field(default=None)
+    due_date: date | None = Field(default=None)
 
     module: str = Field(default="general", max_length=50)
 
-    linked_entity_type: Optional[str] = Field(default=None, max_length=50)
-    linked_entity_id: Optional[int] = Field(default=None)
+    linked_entity_type: str | None = Field(default=None, max_length=50)
+    linked_entity_id: int | None = Field(default=None)
 
-    notes: Optional[str] = Field(default=None)
+    notes: str | None = Field(default=None)
 
-    completed_by: Optional[int] = Field(
+    completed_by: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
@@ -69,9 +68,11 @@ class Task(TimestampMixin, CRUDMixin, SQLModel, table=True):
             nullable=True,
         ),
     )
-    completed_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
 
-    created_by: Optional[int] = Field(
+    created_by: int | None = Field(
         default=None,
         sa_column=Column(
             sa.Integer,
