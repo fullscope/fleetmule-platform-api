@@ -21,6 +21,8 @@ class FmcsaDataType(CIEnum):
     crashes = "crashes"
     violations = "violations"
     basics = "basics"
+    carrier_profile = "carrier_profile"
+    insurance = "insurance"
 
 
 class FmcsaSyncStatus(CIEnum):
@@ -131,6 +133,97 @@ class FmcsaCrash(TimestampMixin, CRUDMixin, SQLModel, table=True):
     hazmat_released: bool = Field(default=False)
     vehicle_vin: str | None = Field(default=None, max_length=20)
     vehicle_make: str | None = Field(default=None, max_length=100)
+    raw_payload: dict | None = Field(
+        default=None,
+        sa_column=Column("raw_payload", sa.JSON, nullable=True),
+    )
+
+
+# ──────────────────────────────────────────────
+# FmcsaCarrierProfile
+# ──────────────────────────────────────────────
+
+
+class FmcsaCarrierProfile(TimestampMixin, CRUDMixin, SQLModel, table=True):
+    __tablename__ = "fmcsa_carrier_profiles"
+    __table_args__ = (
+        UniqueConstraint("client_id", name="uq_fmcsa_carrier_profile_client"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    client_id: int = Field(
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("clients.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    carrier_usdot: str = Field(nullable=False, max_length=20, index=True)
+    legal_name: str | None = Field(default=None, max_length=255)
+    dba_name: str | None = Field(default=None, max_length=255)
+    email_address: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, max_length=50)
+    fax: str | None = Field(default=None, max_length=50)
+    cell_phone: str | None = Field(default=None, max_length=50)
+    company_officer_1: str | None = Field(default=None, max_length=255)
+    company_officer_2: str | None = Field(default=None, max_length=255)
+    mailing_street: str | None = Field(default=None, max_length=500)
+    mailing_city: str | None = Field(default=None, max_length=100)
+    mailing_state: str | None = Field(default=None, max_length=50)
+    mailing_zip: str | None = Field(default=None, max_length=20)
+    mailing_country: str | None = Field(default=None, max_length=10)
+    phy_street: str | None = Field(default=None, max_length=500)
+    phy_city: str | None = Field(default=None, max_length=100)
+    phy_state: str | None = Field(default=None, max_length=50)
+    phy_zip: str | None = Field(default=None, max_length=20)
+    phy_country: str | None = Field(default=None, max_length=10)
+    total_drivers: int | None = Field(default=None)
+    total_power_units: int | None = Field(default=None)
+    hmflag: str | None = Field(default=None, max_length=5)
+    mcs150_mileage: int | None = Field(default=None)
+    raw_payload: dict | None = Field(
+        default=None,
+        sa_column=Column("raw_payload", sa.JSON, nullable=True),
+    )
+
+
+# ──────────────────────────────────────────────
+# FmcsaInsurance
+# ──────────────────────────────────────────────
+
+
+class FmcsaInsurance(TimestampMixin, CRUDMixin, SQLModel, table=True):
+    __tablename__ = "fmcsa_insurance"
+    __table_args__ = (
+        UniqueConstraint(
+            "client_id",
+            "coverage_type",
+            "policy_surety_number",
+            name="uq_fmcsa_insurance_client_coverage_policy",
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    client_id: int = Field(
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("clients.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    carrier_usdot: str = Field(nullable=False, max_length=20, index=True)
+    coverage_type: str = Field(nullable=False, max_length=100)
+    insurance_carrier_name: str | None = Field(default=None, max_length=255)
+    policy_surety_number: str = Field(default="", max_length=100)
+    coverage_from: date | None = Field(default=None)
+    coverage_to: date | None = Field(default=None)
+    effective_date: date | None = Field(default=None)
+    cancellation_date: date | None = Field(default=None)
+    coverage_amount: int | None = Field(default=None)
+    coverage_amount_str: str | None = Field(default=None, max_length=50)
+    status: str | None = Field(default=None, max_length=50)
     raw_payload: dict | None = Field(
         default=None,
         sa_column=Column("raw_payload", sa.JSON, nullable=True),

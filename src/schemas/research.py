@@ -22,6 +22,9 @@ class CarrierDossier(BaseModel):
     zip: str | None = None
     country: str | None = None
     phone: str | None = None
+    email: str | None = None
+    fax: str | None = None
+    cell_phone: str | None = None
     operation_classification: str | None = None
     is_passenger_carrier: bool | None = None
     cargo_carried: list[str] = Field(default_factory=list)
@@ -61,6 +64,7 @@ class CarrierSuggestion(BaseModel):
     dot_number: str | None = None
     mc_number: str | None = None
     phone: str | None = None
+    email: str | None = None
     address: str | None = None
     city: str | None = None
     state: str | None = None

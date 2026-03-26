@@ -179,6 +179,49 @@ class CrashRead(SQLModel):
     truck_bus_ind: str | None = None
 
 
+class CarrierProfileRead(SQLModel):
+    id: int
+    email_address: str | None = None
+    phone: str | None = None
+    fax: str | None = None
+    cell_phone: str | None = None
+    company_officer_1: str | None = None
+    company_officer_2: str | None = None
+    legal_name: str | None = None
+    dba_name: str | None = None
+    mailing_street: str | None = None
+    mailing_city: str | None = None
+    mailing_state: str | None = None
+    mailing_zip: str | None = None
+    mailing_country: str | None = None
+    phy_street: str | None = None
+    phy_city: str | None = None
+    phy_state: str | None = None
+    phy_zip: str | None = None
+    phy_country: str | None = None
+    total_drivers: int | None = None
+    total_power_units: int | None = None
+    hmflag: str | None = None
+    mcs150_mileage: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class InsuranceRecordRead(SQLModel):
+    id: int
+    coverage_type: str
+    insurance_carrier_name: str | None = None
+    policy_surety_number: str | None = None
+    coverage_from: date | None = None
+    coverage_to: date | None = None
+    effective_date: date | None = None
+    cancellation_date: date | None = None
+    coverage_amount: int | None = None
+    coverage_amount_str: str | None = None
+    status: str | None = None
+    created_at: datetime | None = None
+
+
 class SyncStatusRead(SQLModel):
     data_type: str
     last_synced_at: datetime | None = None
@@ -193,4 +236,6 @@ class SyncResponse(SQLModel):
     violations: dict | None = None
     crashes: dict | None = None
     basics: dict | None = None
+    carrier_profile: dict | None = None
+    insurance: dict | None = None
     sync_statuses: list[SyncStatusRead] = []

@@ -14,9 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.db.models.fmcsa import (
+    FmcsaCarrierProfile,
     FmcsaCrash,
     FmcsaDataType,
     FmcsaInspection,
+    FmcsaInsurance,
     FmcsaSyncLog,
     FmcsaSyncStatus,
     FmcsaViolation,
@@ -43,6 +45,8 @@ INSPECTIONS_VIF_DATASET = (
 )
 VIOLATIONS_DATASET = "876r-jsdb.json"  # Individual violation codes per inspection
 CRASHES_DATASET = "aayw-vxb3.json"  # Crash records
+CARRIER_BASICS_DATASET = "az4n-8mr2.json"  # Carrier Basics (carrier profile)
+INSURANCE_DATASET = "qh9u-swkp.json"  # Insurance records
 PAGE_SIZE = 1000
 MAX_PAGES = 10  # Safety limit: max 10,000 records
 
@@ -694,14 +698,252 @@ class FMCSASocrataService:
         return True
 
     # ------------------------------------------------------------------
+    # sync_carrier_profile
+    # ------------------------------------------------------------------
+
+    async def sync_carrier_profile(
+        self, client_id: int, usdot: str, db: AsyncSession
+    ) -> dict:
+        """Fetch carrier profile from the Carrier Basics Socrata dataset and upsert.
+
+        Expects 0-1 records per DOT number. Upserts by client_id (one profile per
+        client). Returns {"records_found": N, "records_upserted": M}.
+        """
+        logger.info(
+            "socrata_sync_carrier_profile_start", client_id=client_id, usdot=usdot
+        )
+
+        params = {"dot_number": usdot}
+        records = await self._fetch_socrata(CARRIER_BASICS_DATASET, params)
+        records_found = len(records)
+
+        if not records:
+            await _upsert_sync_log(
+                db,
+                client_id=client_id,
+                data_type=FmcsaDataType.carrier_profile,
+                status=FmcsaSyncStatus.success,
+                record_count=0,
+            )
+            logger.info(
+                "socrata_sync_carrier_profile_done",
+                client_id=client_id,
+                records_found=0,
+                records_upserted=0,
+            )
+            return {"records_found": 0, "records_upserted": 0}
+
+        rec = records[0]
+
+        result = await db.execute(
+            select(FmcsaCarrierProfile).where(
+                FmcsaCarrierProfile.client_id == client_id
+            )
+        )
+        existing = result.scalar_one_or_none()
+
+        def _safe_int_or_none(value: str | int | None) -> int | None:
+            if value is None:
+                return None
+            try:
+                return int(value)
+            except (ValueError, TypeError):
+                return None
+
+        if existing is None:
+            profile = FmcsaCarrierProfile(
+                client_id=client_id,
+                carrier_usdot=usdot,
+                legal_name=rec.get("legal_name"),
+                dba_name=rec.get("dba_name"),
+                email_address=rec.get("email_address"),
+                phone=rec.get("telephone"),
+                fax=rec.get("fax"),
+                cell_phone=rec.get("cell_phone"),
+                company_officer_1=rec.get("company_officer_1"),
+                company_officer_2=rec.get("company_officer_2"),
+                mailing_street=rec.get("mailing_address"),
+                mailing_city=rec.get("mailing_city"),
+                mailing_state=rec.get("mailing_state"),
+                mailing_zip=rec.get("mailing_zip"),
+                mailing_country=rec.get("mailing_country"),
+                phy_street=rec.get("phy_street"),
+                phy_city=rec.get("phy_city"),
+                phy_state=rec.get("phy_state"),
+                phy_zip=rec.get("phy_zip"),
+                phy_country=rec.get("phy_country"),
+                total_drivers=_safe_int_or_none(rec.get("total_drivers")),
+                total_power_units=_safe_int_or_none(rec.get("total_power_units")),
+                hmflag=rec.get("hmflag"),
+                mcs150_mileage=_safe_int_or_none(rec.get("mcs150_mileage")),
+                raw_payload=rec,
+            )
+            db.add(profile)
+        else:
+            existing.carrier_usdot = usdot
+            existing.legal_name = rec.get("legal_name")
+            existing.dba_name = rec.get("dba_name")
+            existing.email_address = rec.get("email_address")
+            existing.phone = rec.get("telephone")
+            existing.fax = rec.get("fax")
+            existing.cell_phone = rec.get("cell_phone")
+            existing.company_officer_1 = rec.get("company_officer_1")
+            existing.company_officer_2 = rec.get("company_officer_2")
+            existing.mailing_street = rec.get("mailing_address")
+            existing.mailing_city = rec.get("mailing_city")
+            existing.mailing_state = rec.get("mailing_state")
+            existing.mailing_zip = rec.get("mailing_zip")
+            existing.mailing_country = rec.get("mailing_country")
+            existing.phy_street = rec.get("phy_street")
+            existing.phy_city = rec.get("phy_city")
+            existing.phy_state = rec.get("phy_state")
+            existing.phy_zip = rec.get("phy_zip")
+            existing.phy_country = rec.get("phy_country")
+            existing.total_drivers = _safe_int_or_none(rec.get("total_drivers"))
+            existing.total_power_units = _safe_int_or_none(rec.get("total_power_units"))
+            existing.hmflag = rec.get("hmflag")
+            existing.mcs150_mileage = _safe_int_or_none(rec.get("mcs150_mileage"))
+            existing.raw_payload = rec
+            db.add(existing)
+
+        await db.commit()
+
+        await _upsert_sync_log(
+            db,
+            client_id=client_id,
+            data_type=FmcsaDataType.carrier_profile,
+            status=FmcsaSyncStatus.success,
+            record_count=1,
+        )
+
+        logger.info(
+            "socrata_sync_carrier_profile_done",
+            client_id=client_id,
+            records_found=records_found,
+            records_upserted=1,
+        )
+        return {"records_found": records_found, "records_upserted": 1}
+
+    # ------------------------------------------------------------------
+    # sync_insurance
+    # ------------------------------------------------------------------
+
+    async def sync_insurance(
+        self, client_id: int, usdot: str, db: AsyncSession
+    ) -> dict:
+        """Fetch insurance records from the FMCSA Insurance Socrata dataset and upsert.
+
+        Zero-pads the DOT number to 8 digits as required by this dataset.
+        Upserts by (client_id, coverage_type, policy_surety_number).
+        Returns {"records_found": N, "records_upserted": M}.
+        """
+        logger.info("socrata_sync_insurance_start", client_id=client_id, usdot=usdot)
+
+        padded_dot = usdot.zfill(8)
+        params = {"dot_number": padded_dot}
+        records = await self._fetch_socrata(INSURANCE_DATASET, params)
+        records_found = len(records)
+        upserted = 0
+
+        for rec in records:
+            coverage_type = rec.get("coverage_type") or ""
+            if not coverage_type:
+                logger.warning(
+                    "socrata_insurance_no_coverage_type",
+                    client_id=client_id,
+                    record=rec,
+                )
+                continue
+
+            policy_surety_number = rec.get("policy_surety_number") or ""
+
+            try:
+                existing_result = await db.execute(
+                    select(FmcsaInsurance).where(
+                        FmcsaInsurance.client_id == client_id,
+                        FmcsaInsurance.coverage_type == coverage_type,
+                        FmcsaInsurance.policy_surety_number == policy_surety_number,
+                    )
+                )
+                existing = existing_result.scalar_one_or_none()
+
+                coverage_amount_raw = rec.get("coverage_amount")
+                coverage_amount: int | None = None
+                coverage_amount_str: str | None = None
+                if coverage_amount_raw is not None:
+                    coverage_amount_str = str(coverage_amount_raw)
+                    try:
+                        coverage_amount = int(coverage_amount_raw)
+                    except (ValueError, TypeError):
+                        pass
+
+                if existing is None:
+                    insurance = FmcsaInsurance(
+                        client_id=client_id,
+                        carrier_usdot=usdot,
+                        coverage_type=coverage_type,
+                        insurance_carrier_name=rec.get("insurance_carrier_name"),
+                        policy_surety_number=policy_surety_number,
+                        coverage_from=_parse_date(rec.get("coverage_from")),
+                        coverage_to=_parse_date(rec.get("coverage_to")),
+                        effective_date=_parse_date(rec.get("effective_date")),
+                        cancellation_date=_parse_date(rec.get("cancellation_date")),
+                        coverage_amount=coverage_amount,
+                        coverage_amount_str=coverage_amount_str,
+                        status=rec.get("status"),
+                        raw_payload=rec,
+                    )
+                    db.add(insurance)
+                else:
+                    existing.carrier_usdot = usdot
+                    existing.insurance_carrier_name = rec.get("insurance_carrier_name")
+                    existing.coverage_from = _parse_date(rec.get("coverage_from"))
+                    existing.coverage_to = _parse_date(rec.get("coverage_to"))
+                    existing.effective_date = _parse_date(rec.get("effective_date"))
+                    existing.cancellation_date = _parse_date(
+                        rec.get("cancellation_date")
+                    )
+                    existing.coverage_amount = coverage_amount
+                    existing.coverage_amount_str = coverage_amount_str
+                    existing.status = rec.get("status")
+                    existing.raw_payload = rec
+                    db.add(existing)
+
+                await db.commit()
+                upserted += 1
+            except Exception as exc:
+                logger.warning(
+                    "socrata_insurance_upsert_failed",
+                    client_id=client_id,
+                    coverage_type=coverage_type,
+                    error=str(exc),
+                )
+
+        await _upsert_sync_log(
+            db,
+            client_id=client_id,
+            data_type=FmcsaDataType.insurance,
+            status=FmcsaSyncStatus.success,
+            record_count=upserted,
+        )
+
+        logger.info(
+            "socrata_sync_insurance_done",
+            client_id=client_id,
+            records_found=records_found,
+            records_upserted=upserted,
+        )
+        return {"records_found": records_found, "records_upserted": upserted}
+
+    # ------------------------------------------------------------------
     # sync_all
     # ------------------------------------------------------------------
 
     async def sync_all(self, client_id: int, usdot: str, db: AsyncSession) -> dict:
-        """Orchestrate sync_inspections -> sync_violations -> sync_crashes.
+        """Orchestrate sync_inspections -> sync_violations -> sync_crashes
+        -> sync_carrier_profile -> sync_insurance.
 
-        Each step runs sequentially (violations depend on inspections having
-        fmcsa_inspection_id values). Errors in one step are caught so partial
+        Each step runs sequentially. Errors in one step are caught so partial
         success is possible. Returns a combined result dict.
         """
         logger.info("socrata_sync_all_start", client_id=client_id, usdot=usdot)
@@ -765,6 +1007,48 @@ class FMCSASocrataService:
                 db,
                 client_id=client_id,
                 data_type=FmcsaDataType.crashes,
+                status=FmcsaSyncStatus.failed,
+                record_count=0,
+                error_message=str(exc)[:1000],
+            )
+
+        # Step 4: Carrier Profile
+        try:
+            result["carrier_profile"] = await self.sync_carrier_profile(
+                client_id=client_id, usdot=usdot, db=db
+            )
+        except Exception as exc:
+            logger.error(
+                "socrata_sync_all_carrier_profile_error",
+                client_id=client_id,
+                error=str(exc),
+            )
+            result["carrier_profile"] = {"error": str(exc)}
+            await _upsert_sync_log(
+                db,
+                client_id=client_id,
+                data_type=FmcsaDataType.carrier_profile,
+                status=FmcsaSyncStatus.failed,
+                record_count=0,
+                error_message=str(exc)[:1000],
+            )
+
+        # Step 5: Insurance
+        try:
+            result["insurance"] = await self.sync_insurance(
+                client_id=client_id, usdot=usdot, db=db
+            )
+        except Exception as exc:
+            logger.error(
+                "socrata_sync_all_insurance_error",
+                client_id=client_id,
+                error=str(exc),
+            )
+            result["insurance"] = {"error": str(exc)}
+            await _upsert_sync_log(
+                db,
+                client_id=client_id,
+                data_type=FmcsaDataType.insurance,
                 status=FmcsaSyncStatus.failed,
                 record_count=0,
                 error_message=str(exc)[:1000],

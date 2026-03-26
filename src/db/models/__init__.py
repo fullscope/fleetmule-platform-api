@@ -84,9 +84,11 @@ from .fleet_maintenance import (
     WorkOrderStatusEvent,
 )
 from .fmcsa import (
+    FmcsaCarrierProfile,
     FmcsaCrash,
     FmcsaDataType,
     FmcsaInspection,
+    FmcsaInsurance,
     FmcsaSyncLog,
     FmcsaSyncStatus,
     FmcsaViolation,
@@ -234,6 +236,8 @@ __all__ = [
     "FmcsaInspection",
     "FmcsaViolation",
     "FmcsaCrash",
+    "FmcsaCarrierProfile",
+    "FmcsaInsurance",
     "FmcsaSyncLog",
     "ViolationType",
     "FmcsaDataType",
