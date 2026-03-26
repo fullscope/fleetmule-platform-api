@@ -110,6 +110,14 @@ class VehicleRead(SQLModel):
     current_driver: Optional[DriverRead] = None
 
 
+class VehicleListResponse(SQLModel):
+    items: list[VehicleRead]
+    total: int
+    offset: int
+    limit: int
+    has_more: bool
+
+
 class VehicleAssignmentCreate(SQLModel):
     driver_id: int
     role: AssignmentRole = AssignmentRole.primary

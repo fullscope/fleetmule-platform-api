@@ -53,3 +53,11 @@ class TaskRead(SQLModel):
     created_by: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+
+class TaskListResponse(SQLModel):
+    items: list[TaskRead]
+    total: int
+    offset: int
+    limit: int
+    has_more: bool
