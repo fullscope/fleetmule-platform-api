@@ -244,24 +244,24 @@ async def create_scheduled_task(
     if data.get("task_type") == ScheduledTaskType.cron_agent.value:
         if not data.get("agent_prompt"):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="agent_prompt is required for cron_agent task type",
             )
         if not data.get("agent_tools"):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="agent_tools is required for cron_agent task type",
             )
         if data.get("agent_prompt") and len(data["agent_prompt"]) > 2000:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="agent_prompt must not exceed 2000 characters",
             )
-        # Enforce minimum interval of 1 minute for cron_agent
-        if data.get("interval_minutes") and data["interval_minutes"] < 1:
+        # Enforce minimum interval of 720 minutes (12 hours) for cron_agent
+        if data.get("interval_minutes") and data["interval_minutes"] < 720:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="cron_agent tasks require a minimum interval of 1 minute",
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="cron_agent tasks require a minimum interval of 12 hours (720 minutes)",
             )
         # Enforce max 3 cron_agents per client
         count_stmt = select(func.count(ScheduledTask.id)).where(
@@ -272,7 +272,7 @@ async def create_scheduled_task(
         existing_count = count_result.scalar_one()
         if existing_count >= 3:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Maximum of 3 cron_agent tasks allowed per client",
             )
 
@@ -412,14 +412,17 @@ async def trigger_scheduled_task(
     )
 
     # Dispatch to Celery worker
-    if task.task_type == ScheduledTaskType.cron_agent:
-        from src.workers.tasks.agent_runner import execute_cron_agent
+    try:
+        if task.task_type == ScheduledTaskType.cron_agent:
+            from src.workers.tasks.agent_runner import execute_cron_agent
 
-        execute_cron_agent.delay(task.id, run.id)
-    else:
-        from src.workers.tasks.automation_runner import execute_automation
+            execute_cron_agent.delay(task.id, run.id)
+        else:
+            from src.workers.tasks.automation_runner import execute_automation
 
-        execute_automation.delay(task.id, run.id)
+            execute_automation.delay(task.id, run.id)
+    except Exception:
+        logger.warning("celery_dispatch_failed", task_id=task.id, run_id=run.id)
 
     return run
 
