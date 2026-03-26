@@ -11,6 +11,7 @@ from httpx import AsyncClient
 from src.db.models.client import Client
 from src.db.models.esign import (
     EsignAgreement,
+    EsignAgreementStatus,
     EsignSigner,
     EsignStatus,
     EsignTemplate,
@@ -161,7 +162,8 @@ class TestPublicSigningDocument:
             f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
         )
 
-        assert response.status_code in [400, 200]
+        assert response.status_code == 400
+        assert "already signed" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
     async def test_get_esign_document_voided_agreement(self, client: AsyncClient, db):
@@ -205,7 +207,8 @@ class TestPublicSigningDocument:
             f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
         )
 
-        assert response.status_code in [400, 200]
+        assert response.status_code == 400
+        assert "voided" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
     async def test_sign_document_success(self, client: AsyncClient, db):
@@ -252,12 +255,8 @@ class TestPublicSigningDocument:
         }
 
         with (
-            patch(
-                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-            ),
-            patch(
-                "src.services.pdf_service.pdf_service", new=_mock_pdf()
-            ),
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
                 "src.services.email_service.get_email_service",
                 return_value=MagicMock(),
@@ -319,7 +318,8 @@ class TestPublicSigningDocument:
             json=signature_data,
         )
 
-        assert response.status_code in [400, 200]
+        assert response.status_code == 400
+        assert "mismatch" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
     async def test_sign_document_out_of_order(self, client: AsyncClient, db):
@@ -381,7 +381,8 @@ class TestPublicSigningDocument:
             json=signature_data,
         )
 
-        assert response.status_code in [400, 200]
+        assert response.status_code == 400
+        assert "not your turn" in response.json()["detail"].lower()
 
 
 # ---------------------------------------------------------------------------
@@ -389,9 +390,7 @@ class TestPublicSigningDocument:
 # ---------------------------------------------------------------------------
 
 _FORM_TEMPLATE_HTML = (
-    "<h1>Agreement</h1>"
-    "<p>Driver: {{driver_name}}</p>"
-    "<p>Date: {{sign_date}}</p>"
+    "<h1>Agreement</h1><p>Driver: {{driver_name}}</p><p>Date: {{sign_date}}</p>"
 )
 
 _FORM_FIELDS_SINGLE_SIGNER = {
@@ -487,7 +486,7 @@ def _mock_s3():
     """Return a MagicMock that satisfies all S3 calls made by the signing endpoint."""
     s3 = MagicMock()
     s3.object_exists.return_value = False
-    s3.upload_file.return_value = None
+    s3.upload_file.return_value = True
     s3.get_presigned_download_url.return_value = "https://s3.example.com/signed"
     s3.download_file.return_value = _MINIMAL_PDF
     return s3
@@ -552,9 +551,7 @@ class TestFormBasedSigning:
         )
         await signer.save(db)
 
-        with patch(
-            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-        ):
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
             response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
             )
@@ -610,9 +607,7 @@ class TestFormBasedSigning:
         )
         await signer.save(db)
 
-        with patch(
-            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-        ):
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
             response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
             )
@@ -672,9 +667,7 @@ class TestFormBasedSigning:
         }
 
         with (
-            patch(
-                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-            ),
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
                 "src.services.pdf_service.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
@@ -750,9 +743,7 @@ class TestFormBasedSigning:
             },
         }
 
-        with patch(
-            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-        ):
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
             response = await client.post(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
                 json=payload,
@@ -823,9 +814,7 @@ class TestFormBasedSigning:
         }
 
         with (
-            patch(
-                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-            ),
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
                 "src.services.pdf_service.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
@@ -843,9 +832,7 @@ class TestFormBasedSigning:
         assert sign_response.status_code == 200
 
         # Now GET as second signer
-        with patch(
-            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-        ):
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
             get_response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}"
             )
@@ -911,12 +898,8 @@ class TestFormBasedSigning:
         }
 
         with (
-            patch(
-                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-            ),
-            patch(
-                "src.services.pdf_service.pdf_service", new=_mock_pdf()
-            ),
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
                 "src.services.email_service.get_email_service",
                 return_value=MagicMock(),
@@ -1065,9 +1048,7 @@ class TestRepeatableGroupSigning:
             db, usdot="7710001", fields_def=_REPEAT_FIELDS_DEF
         )
 
-        with patch(
-            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-        ):
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
             response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
             )
@@ -1078,9 +1059,7 @@ class TestRepeatableGroupSigning:
 
         # The accidents repeatable_group field must be present in sections
         all_fields = [
-            field
-            for section in data["sections"]
-            for field in section["fields"]
+            field for section in data["sections"] for field in section["fields"]
         ]
         group_fields = [f for f in all_fields if f.get("type") == "repeatable_group"]
         assert len(group_fields) == 1
@@ -1160,13 +1139,11 @@ class TestRepeatableGroupSigning:
             name="Company Rep",
             email="rep@example.com",
             status="pending",
-            order=1,
+            order=2,
         )
         await rep_signer.save(db)
 
-        with patch(
-            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-        ):
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
             response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{rep_signer.token}"
             )
@@ -1174,9 +1151,7 @@ class TestRepeatableGroupSigning:
         assert response.status_code == 200
         data = response.json()
         all_fields = [
-            field
-            for section in data["sections"]
-            for field in section["fields"]
+            field for section in data["sections"] for field in section["fields"]
         ]
         group_ids = [f["id"] for f in all_fields if f.get("type") == "repeatable_group"]
         # accidents group is for driver role — must NOT appear for company_rep
@@ -1201,9 +1176,7 @@ class TestRepeatableGroupSigning:
         }
 
         with (
-            patch(
-                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-            ),
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
                 "src.services.pdf_service.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
@@ -1244,9 +1217,7 @@ class TestRepeatableGroupSigning:
         }
 
         with (
-            patch(
-                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-            ),
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
                 "src.services.pdf_service.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
@@ -1280,9 +1251,7 @@ class TestRepeatableGroupSigning:
             },
         }
 
-        with patch(
-            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-        ):
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
             response = await client.post(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
                 json=payload,
@@ -1309,9 +1278,7 @@ class TestRepeatableGroupSigning:
             },
         }
 
-        with patch(
-            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-        ):
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
             response = await client.post(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
                 json=payload,
@@ -1342,9 +1309,7 @@ class TestRepeatableGroupSigning:
             },
         }
 
-        with patch(
-            "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-        ):
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
             response = await client.post(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
                 json=payload,
@@ -1374,9 +1339,7 @@ class TestRepeatableGroupSigning:
         }
 
         with (
-            patch(
-                "src.services.s3_service.get_s3_service", return_value=_mock_s3()
-            ),
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
                 "src.services.pdf_service.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
@@ -1392,3 +1355,388 @@ class TestRepeatableGroupSigning:
             )
 
         assert response.status_code == 200
+
+
+class TestPartiallySignedStatus:
+    """Tests that a multi-signer agreement transitions to partially_signed after first signer."""
+
+    @pytest.mark.asyncio
+    async def test_first_signer_sets_partially_signed_status(
+        self, client: AsyncClient, db
+    ):
+        """After the first of two signers signs, agreement status becomes partially_signed."""
+        test_client = Client(
+            name="Partial Sign Co",
+            usdot_number="8800001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Two Signer Doc",
+            content_html="<p>Agreement</p>",
+            fields_definition=_FORM_FIELDS_TWO_SIGNERS,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer1 = EsignSigner(
+            agreement_id=agreement.id,
+            name="Driver One",
+            email="driver1@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer1.save(db)
+
+        signer2 = EsignSigner(
+            agreement_id=agreement.id,
+            name="Rep One",
+            email="rep1@example.com",
+            status="pending",
+            order=2,
+        )
+        await signer2.save(db)
+
+        payload = {
+            "signer_name": "Driver One",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {"driver_name": "Driver One"},
+        }
+
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer1.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+
+        await db.refresh(agreement)
+        assert agreement.status == EsignAgreementStatus.partially_signed
+
+    @pytest.mark.asyncio
+    async def test_last_signer_sets_completed_status(self, client: AsyncClient, db):
+        """After all signers sign, agreement status becomes completed."""
+        test_client = Client(
+            name="Complete Sign Co",
+            usdot_number="8800002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Complete Two Signer Doc",
+            content_html="<p>Agreement</p>",
+            fields_definition=_FORM_FIELDS_TWO_SIGNERS,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer1 = EsignSigner(
+            agreement_id=agreement.id,
+            name="Driver Two",
+            email="driver2@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer1.save(db)
+
+        signer2 = EsignSigner(
+            agreement_id=agreement.id,
+            name="Rep Two",
+            email="rep2@example.com",
+            status="pending",
+            order=2,
+        )
+        await signer2.save(db)
+
+        # First signer signs
+        payload1 = {
+            "signer_name": "Driver Two",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {"driver_name": "Driver Two"},
+        }
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            r1 = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer1.token}",
+                json=payload1,
+            )
+        assert r1.status_code == 200
+
+        # Second signer signs
+        payload2 = {
+            "signer_name": "Rep Two",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {"rep_name": "Rep Two"},
+        }
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            r2 = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}",
+                json=payload2,
+            )
+        assert r2.status_code == 200
+
+        await db.refresh(agreement)
+        assert agreement.status == EsignAgreementStatus.completed
+
+
+class TestS3UploadFailure:
+    """Tests that S3 upload failures are handled correctly during signing completion."""
+
+    def _mock_s3_failing(self):
+        """Return a MagicMock where upload_file always returns False."""
+        s3 = MagicMock()
+        s3.object_exists.return_value = False
+        s3.upload_file.return_value = False
+        s3.get_presigned_download_url.return_value = "https://s3.example.com/signed"
+        s3.download_file.return_value = _MINIMAL_PDF
+        return s3
+
+    @pytest.mark.asyncio
+    async def test_s3_failure_returns_500_legacy_flow(self, client: AsyncClient, db):
+        """When S3 upload fails on legacy flow, endpoint returns 500."""
+        test_client = Client(
+            name="S3 Fail Legacy Co",
+            usdot_number="9900001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="S3 Fail Legacy Doc",
+            s3_key="docs/fail.pdf",
+            fields_definition={},
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Fail Signer",
+            email="fail@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        payload = {
+            "signer_name": "Fail Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service",
+                return_value=self._mock_s3_failing(),
+            ),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 500
+        assert "Failed to store signed document" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_s3_failure_returns_500_html_flow(self, client: AsyncClient, db):
+        """When S3 upload fails on content_html flow, endpoint returns 500."""
+        test_client = Client(
+            name="S3 Fail HTML Co",
+            usdot_number="9900002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="S3 Fail HTML Doc",
+            content_html="<p>Agreement</p>",
+            fields_definition=_FORM_FIELDS_SINGLE_SIGNER,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="HTML Fail Signer",
+            email="htmlfail@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        payload = {
+            "signer_name": "HTML Fail Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "driver_name": "HTML Fail Signer",
+                "sign_date": "03/26/2026",
+            },
+        }
+
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service",
+                return_value=self._mock_s3_failing(),
+            ),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 500
+        assert "Failed to store signed document" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_s3_success_does_not_return_500(self, client: AsyncClient, db):
+        """Confirm that with a successful S3 upload the endpoint returns 200."""
+        test_client = Client(
+            name="S3 OK Co",
+            usdot_number="9900003",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="S3 OK Doc",
+            s3_key="docs/ok.pdf",
+            fields_definition={},
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="OK Signer",
+            email="ok@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        payload = {
+            "signer_name": "OK Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "success"
