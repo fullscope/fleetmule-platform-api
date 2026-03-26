@@ -84,12 +84,12 @@ async def get_application(
     It does NOT gate on application_link_last_sent_at, so that consents
     and application pages can independently decide access.
     """
-    result = await db.exec(
+    result = await db.execute(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.one_or_none()
+    driver = result.scalars().one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -125,8 +125,8 @@ async def get_application(
 
 async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
     """Lookup driver by application token with basic validation."""
-    result = await db.exec(select(Driver).where(Driver.application_token == token))
-    driver = result.one_or_none()
+    result = await db.execute(select(Driver).where(Driver.application_token == token))
+    driver = result.scalars().one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -190,12 +190,12 @@ async def get_consent_info(
     It does NOT require application_link_last_sent_at, allowing recruiters
     to send consent links independently from application links.
     """
-    result = await db.exec(
+    result = await db.execute(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.one_or_none()
+    driver = result.scalars().one_or_none()
 
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
@@ -224,12 +224,12 @@ async def get_consent_values(
     application_consent_last_sent_at to be set but does NOT check
     application status, so it works even before the app has been submitted.
     """
-    result = await db.exec(
+    result = await db.execute(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.one_or_none()
+    driver = result.scalars().one_or_none()
 
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
@@ -279,12 +279,12 @@ async def patch_consents(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Update consent fields for a driver application."""
-    result = await db.exec(
+    result = await db.execute(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.one_or_none()
+    driver = result.scalars().one_or_none()
 
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
@@ -484,13 +484,13 @@ async def update_employment(
     from src.db.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(EmploymentHistory).where(
             EmploymentHistory.id == entry_id,
             EmploymentHistory.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -518,13 +518,13 @@ async def delete_employment(
     from src.db.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(EmploymentHistory).where(
             EmploymentHistory.id == entry_id,
             EmploymentHistory.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -576,13 +576,13 @@ async def update_violation(
     from src.db.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(Violation).where(
             Violation.id == entry_id,
             Violation.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -610,13 +610,13 @@ async def delete_violation(
     from src.db.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(Violation).where(
             Violation.id == entry_id,
             Violation.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -666,13 +666,13 @@ async def update_accident(
     from src.db.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(Accident).where(
             Accident.id == entry_id,
             Accident.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -700,13 +700,13 @@ async def delete_accident(
     from src.db.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(Accident).where(
             Accident.id == entry_id,
             Accident.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -758,13 +758,13 @@ async def update_address_history(
     from src.db.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(AddressHistory).where(
             AddressHistory.id == entry_id,
             AddressHistory.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -792,13 +792,13 @@ async def delete_address_history(
     from src.db.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(AddressHistory).where(
             AddressHistory.id == entry_id,
             AddressHistory.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -850,13 +850,13 @@ async def update_unemployment(
     from src.db.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(UnemploymentPeriod).where(
             UnemploymentPeriod.id == entry_id,
             UnemploymentPeriod.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -884,13 +884,13 @@ async def delete_unemployment(
     from src.db.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(UnemploymentPeriod).where(
             UnemploymentPeriod.id == entry_id,
             UnemploymentPeriod.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -942,13 +942,13 @@ async def update_driving_experience(
     from src.db.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(DrivingExperience).where(
             DrivingExperience.id == entry_id,
             DrivingExperience.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -976,13 +976,13 @@ async def delete_driving_experience(
     from src.db.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.exec(
+    result = await db.execute(
         select(DrivingExperience).where(
             DrivingExperience.id == entry_id,
             DrivingExperience.driver_application_id == app.id,
         )
     )
-    entry = result.one_or_none()
+    entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -1374,8 +1374,11 @@ def _inject_signature_field_values(
                 sig_data = first_sig
 
             if sig_data:
+                if not sig_data.startswith("data:image/"):
+                    continue
+                safe_sig_data = html_module.escape(sig_data, quote=True)
                 field_values[fid] = (
-                    f'<img src="{sig_data}" '
+                    f'<img src="{safe_sig_data}" '
                     f'style="max-height: 50px; max-width: 200px;" />'
                 )
 
@@ -1669,10 +1672,10 @@ async def get_esign_document(
 ) -> Any:
     """Get agreement info for signing."""
     # 1. Fetch Agreement
-    result = await db.exec(
+    result = await db.execute(
         select(EsignAgreement).where(EsignAgreement.uuid == agreement_uuid)
     )
-    agreement = result.one_or_none()
+    agreement = result.scalars().one_or_none()
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found")
 
@@ -1680,13 +1683,13 @@ async def get_esign_document(
         raise HTTPException(status_code=400, detail="Agreement is voided")
 
     # 2. Fetch Signer
-    result = await db.exec(
+    result = await db.execute(
         select(EsignSigner).where(
             EsignSigner.agreement_id == agreement.id,
             EsignSigner.token == signer_token,
         )
     )
-    signer = result.one_or_none()
+    signer = result.scalars().one_or_none()
     if not signer:
         raise HTTPException(status_code=404, detail="Signer not found")
 
@@ -1785,10 +1788,10 @@ async def preview_esign_pdf(
     except ValueError:
         raise HTTPException(status_code=404, detail="Agreement not found") from None
 
-    result = await db.exec(
+    result = await db.execute(
         select(EsignAgreement).where(EsignAgreement.uuid == agreement_uuid_parsed)
     )
-    agreement = result.one_or_none()
+    agreement = result.scalars().one_or_none()
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found")
 
@@ -1801,13 +1804,13 @@ async def preview_esign_pdf(
     except ValueError:
         raise HTTPException(status_code=404, detail="Signer not found") from None
 
-    result = await db.exec(
+    result = await db.execute(
         select(EsignSigner).where(
             EsignSigner.agreement_id == agreement.id,
             EsignSigner.token == signer_token_parsed,
         )
     )
-    signer = result.one_or_none()
+    signer = result.scalars().one_or_none()
     if not signer:
         raise HTTPException(status_code=404, detail="Signer not found")
 
@@ -1826,12 +1829,12 @@ async def preview_esign_pdf(
 
     # 6. Build signer_roles with real names/emails from DB signers so the
     #    preview shows actual signer identities instead of generic labels.
-    all_signers_result = await db.exec(
+    all_signers_result = await db.execute(
         select(EsignSigner)
         .where(EsignSigner.agreement_id == agreement.id)
         .order_by(EsignSigner.order)
     )
-    all_signers = all_signers_result.all()
+    all_signers = all_signers_result.scalars().all()
 
     signer_roles: list[dict] = []
     role_defs = (template.fields_definition or {}).get("signer_roles", [])
@@ -1953,10 +1956,10 @@ async def get_esign_package(
         raise HTTPException(status_code=404, detail="Package not found") from None
 
     # 2. Look up package
-    result = await db.exec(
+    result = await db.execute(
         select(EsignPackage).where(EsignPackage.uuid == package_uuid_parsed)
     )
-    package = result.one_or_none()
+    package = result.scalars().one_or_none()
     if not package:
         raise HTTPException(status_code=404, detail="Package not found")
 
@@ -2054,10 +2057,10 @@ async def sign_esign_document(
     s3_service = get_s3_service()
 
     # 1. Fetch Agreement
-    result = await db.exec(
+    result = await db.execute(
         select(EsignAgreement).where(EsignAgreement.uuid == agreement_uuid)
     )
-    agreement = result.one_or_none()
+    agreement = result.scalars().one_or_none()
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found")
 
@@ -2065,31 +2068,47 @@ async def sign_esign_document(
         raise HTTPException(status_code=400, detail="Agreement is voided")
 
     # 2. Fetch Signer
-    result = await db.exec(
+    result = await db.execute(
         select(EsignSigner).where(
             EsignSigner.agreement_id == agreement.id,
             EsignSigner.token == signer_token,
         )
     )
-    signer = result.one_or_none()
+    signer = result.scalars().one_or_none()
     if not signer:
         raise HTTPException(status_code=404, detail="Signer not found")
+
+    # Acquire row-level locks before status checks to prevent race conditions
+    # on concurrent signing requests for the same signer.
+    from sqlalchemy import select as sa_select
+
+    lock_result = await db.execute(
+        sa_select(EsignSigner).where(EsignSigner.id == signer.id).with_for_update()
+    )
+    signer = lock_result.scalar_one()
+
+    agreement_lock_result = await db.execute(
+        sa_select(EsignAgreement)
+        .where(EsignAgreement.id == agreement.id)
+        .with_for_update()
+    )
+    agreement = agreement_lock_result.scalar_one()
 
     if signer.status == EsignSignerStatus.signed:
         raise HTTPException(status_code=400, detail="Already signed")
 
-    if signature_in.signer_name != signer.name:
+    if signature_in.signer_name.strip().lower() != signer.name.strip().lower():
         raise HTTPException(status_code=400, detail="Signer name mismatch")
 
     # Validate turn - all lower order signers must be signed
-    result = await db.exec(
+    result = await db.execute(
         select(EsignSigner).where(
             EsignSigner.agreement_id == agreement.id,
             EsignSigner.order < signer.order,
             EsignSigner.status != EsignSignerStatus.signed,
         )
     )
-    pending_lower_signers = result.all()
+    pending_lower_signers = result.scalars().all()
     if pending_lower_signers:
         raise HTTPException(status_code=400, detail="Not your turn to sign")
 
@@ -2192,7 +2211,7 @@ async def sign_esign_document(
     await event.save(db)
 
     # 4. Check if all signers are done
-    result = await db.exec(
+    result = await db.execute(
         select(EsignSigner)
         .where(
             EsignSigner.agreement_id == agreement.id,
@@ -2200,7 +2219,7 @@ async def sign_esign_document(
         )
         .order_by(EsignSigner.order)
     )
-    remaining_signers = result.all()
+    remaining_signers = result.scalars().all()
 
     if not remaining_signers:
         # Everyone signed -> Complete agreement
@@ -2217,12 +2236,12 @@ async def sign_esign_document(
             logger.exception("pev_completion_hook_failed", agreement_id=agreement.id)
 
         # Get all signers and template info
-        result = await db.exec(
+        result = await db.execute(
             select(EsignSigner)
             .where(EsignSigner.agreement_id == agreement.id)
             .order_by(EsignSigner.order)
         )
-        all_signers = result.all()
+        all_signers = result.scalars().all()
 
         template = await EsignTemplate.find(db, agreement.template_id)
         agreement_title = template.name if template else "Signed Document"
@@ -2239,11 +2258,20 @@ async def sign_esign_document(
             )
 
             doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
-            s3_service.upload_file(
+            doc_upload_ok = s3_service.upload_file(
                 file_content=document_pdf_bytes,
                 object_name=doc_s3_key,
                 content_type="application/pdf",
             )
+            if not doc_upload_ok:
+                logger.error(
+                    "s3_upload_failed",
+                    agreement_id=agreement.id,
+                    s3_key=doc_s3_key,
+                )
+                raise HTTPException(
+                    status_code=500, detail="Failed to store signed document"
+                )
 
             doc_artifact = EsignArtifact(
                 agreement_id=agreement.id,
@@ -2261,11 +2289,20 @@ async def sign_esign_document(
             )
 
             doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
-            s3_service.upload_file(
+            doc_upload_ok = s3_service.upload_file(
                 file_content=document_pdf_bytes,
                 object_name=doc_s3_key,
                 content_type="application/pdf",
             )
+            if not doc_upload_ok:
+                logger.error(
+                    "s3_upload_failed",
+                    agreement_id=agreement.id,
+                    s3_key=doc_s3_key,
+                )
+                raise HTTPException(
+                    status_code=500, detail="Failed to store signed document"
+                )
 
             doc_artifact = EsignArtifact(
                 agreement_id=agreement.id,
@@ -2283,11 +2320,20 @@ async def sign_esign_document(
             )
 
             doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
-            s3_service.upload_file(
+            doc_upload_ok = s3_service.upload_file(
                 file_content=document_pdf_bytes,
                 object_name=doc_s3_key,
                 content_type="application/pdf",
             )
+            if not doc_upload_ok:
+                logger.error(
+                    "s3_upload_failed",
+                    agreement_id=agreement.id,
+                    s3_key=doc_s3_key,
+                )
+                raise HTTPException(
+                    status_code=500, detail="Failed to store signed document"
+                )
 
             doc_artifact = EsignArtifact(
                 agreement_id=agreement.id,
@@ -2306,11 +2352,20 @@ async def sign_esign_document(
             )
 
             s3_key = f"esign/agreements/{agreement.uuid}/signed.pdf"
-            s3_service.upload_file(
+            legacy_upload_ok = s3_service.upload_file(
                 file_content=pdf_bytes,
                 object_name=s3_key,
                 content_type="application/pdf",
             )
+            if not legacy_upload_ok:
+                logger.error(
+                    "s3_upload_failed",
+                    agreement_id=agreement.id,
+                    s3_key=s3_key,
+                )
+                raise HTTPException(
+                    status_code=500, detail="Failed to store signed document"
+                )
 
             artifact = EsignArtifact(
                 agreement_id=agreement.id,
@@ -2328,11 +2383,20 @@ async def sign_esign_document(
             signers=all_signers,
         )
         audit_s3_key = f"esign/agreements/{agreement.uuid}/audit_certificate.pdf"
-        s3_service.upload_file(
+        audit_upload_ok = s3_service.upload_file(
             file_content=audit_pdf_bytes,
             object_name=audit_s3_key,
             content_type="application/pdf",
         )
+        if not audit_upload_ok:
+            logger.error(
+                "s3_upload_failed",
+                agreement_id=agreement.id,
+                s3_key=audit_s3_key,
+            )
+            raise HTTPException(
+                status_code=500, detail="Failed to store audit certificate"
+            )
         audit_artifact = EsignArtifact(
             agreement_id=agreement.id,
             type=EsignArtifactType.audit_log,
@@ -2367,7 +2431,10 @@ async def sign_esign_document(
                     await pkg.save(db)
 
     else:
-        # More signers left -> Email the next one
+        # More signers left -> mark partially signed and email the next one
+        agreement.status = EsignAgreementStatus.partially_signed
+        await agreement.save(db)
+
         next_signer = remaining_signers[0]
         template = await EsignTemplate.find(db, agreement.template_id)
         agreement_title = template.name if template else "Document"
@@ -2522,8 +2589,8 @@ async def chat_with_agent(
     from src.services.agents.application_agent import application_agent
     from src.services.document_processor import process_document
 
-    result = await db.exec(select(Driver).where(Driver.application_token == token))
-    driver = result.one_or_none()
+    result = await db.execute(select(Driver).where(Driver.application_token == token))
+    driver = result.scalars().one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -2592,8 +2659,8 @@ async def link_telegram_account(
 ) -> Any:
     """Link a Telegram chat to a driver application."""
 
-    result = await db.exec(select(Driver).where(Driver.application_token == token))
-    driver = result.one_or_none()
+    result = await db.execute(select(Driver).where(Driver.application_token == token))
+    driver = result.scalars().one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -2623,18 +2690,18 @@ async def get_telegram_session(
     """Lookup telegram application context."""
     from src.db.models.driver_application import DriverApplication
 
-    result = await db.exec(
+    result = await db.execute(
         select(DriverApplication)
         .where(DriverApplication.telegram_chat_id == telegram_chat_id)
         .limit(1)
     )
-    app = result.one_or_none()
+    app = result.scalars().one_or_none()
 
     if not app:
         raise HTTPException(status_code=404, detail="Application context not found")
 
-    result = await db.exec(select(Driver).where(Driver.id == app.driver_id))
-    driver = result.one_or_none()
+    result = await db.execute(select(Driver).where(Driver.id == app.driver_id))
+    driver = result.scalars().one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Driver not found")
@@ -2659,12 +2726,12 @@ async def export_public_consent_pdf(
 
     from src.services.pdf_service import pdf_service
 
-    result = await db.exec(
+    result = await db.execute(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.one_or_none()
+    driver = result.scalars().one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")

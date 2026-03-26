@@ -81,10 +81,10 @@ async def get_current_user(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid bot API key",
             )
-        result = await db.exec(
+        result = await db.execute(
             select(User).where(User.telegram_chat_id == x_telegram_user_id)
         )
-        user = result.first()
+        user = result.scalars().first()
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,

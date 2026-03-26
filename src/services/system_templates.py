@@ -59,13 +59,13 @@ async def sync_system_templates(db: AsyncSession) -> None:
             content_html = html_path.read_text(encoding="utf-8")
 
         # Find existing global template by name
-        result = await db.execute(
+        result = await db.exec(
             select(EsignTemplate).where(
                 EsignTemplate.name == template_name,
                 EsignTemplate.is_global == True,  # noqa: E712
             )
         )
-        existing = result.scalars().first()
+        existing = result.first()
 
         try:
             if existing:
