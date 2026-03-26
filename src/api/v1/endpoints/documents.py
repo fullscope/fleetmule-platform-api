@@ -296,7 +296,7 @@ async def extract_document_data_endpoint(
         await extract_document_data(db, document_id)
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
 
@@ -385,7 +385,7 @@ async def download_document_file(
     """Get a presigned S3 download URL for the file."""
     if disposition not in ("attachment", "inline"):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="disposition must be 'attachment' or 'inline'",
         )
 
