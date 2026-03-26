@@ -80,9 +80,13 @@ class ScheduledTaskRunRead(SQLModel):
         if hasattr(data, "__dict__"):
             # ORM model — check the attribute
             if getattr(data, "error_message", None):
-                data.error_message = "Task execution failed. Please try again or contact support."
+                data.error_message = (
+                    "Task execution failed. Please try again or contact support."
+                )
         elif isinstance(data, dict) and data.get("error_message"):
-            data["error_message"] = "Task execution failed. Please try again or contact support."
+            data["error_message"] = (
+                "Task execution failed. Please try again or contact support."
+            )
         return data
 
 

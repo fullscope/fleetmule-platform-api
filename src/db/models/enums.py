@@ -1,7 +1,7 @@
 import enum
 
 
-class CIEnum(str, enum.Enum):
+class CIEnum(enum.StrEnum):
     """Case-insensitive string enum — accepts 'LOW', 'Low', 'low', etc."""
 
     @classmethod

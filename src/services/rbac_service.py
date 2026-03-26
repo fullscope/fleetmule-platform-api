@@ -369,7 +369,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.TEMPLATES_DELETE,
             PERMISSIONS.ESIGN_MANAGE,
             PERMISSIONS.AUTOMATIONS_VIEW,
-            PERMISSIONS.AUTOMATIONS_MANAGE
+            PERMISSIONS.AUTOMATIONS_MANAGE,
         ],
     },
     {
@@ -394,6 +394,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.USERS_INVITE,
             PERMISSIONS.CREDENTIALS_MANAGE,
             PERMISSIONS.DOCUMENTS_UPLOAD,
+            PERMISSIONS.ESIGN_MANAGE,
         ],
     },
     {
@@ -415,6 +416,7 @@ DEFAULT_ROLES: list[dict] = [
             # Recently added
             PERMISSIONS.ASSETS_VIEW,
             PERMISSIONS.FLEET_VIEW,
+            PERMISSIONS.ESIGN_MANAGE,
         ],
     },
     {

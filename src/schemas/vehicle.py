@@ -1,5 +1,4 @@
 from datetime import datetime
-from typing import Optional
 
 from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
@@ -15,24 +14,24 @@ from src.schemas.driver import DriverRead
 
 class VehicleCreate(SQLModel):
     unit_number: str
-    vin: Optional[str] = None
-    make: Optional[str] = None
-    model: Optional[str] = None
-    year: Optional[int] = None
-    license_plate: Optional[str] = None
-    license_plate_state: Optional[str] = None
+    vin: str | None = None
+    make: str | None = None
+    model: str | None = None
+    year: int | None = None
+    license_plate: str | None = None
+    license_plate_state: str | None = None
     type: VehicleType = VehicleType.tractor
     status: VehicleStatus = VehicleStatus.active
-    color: Optional[str] = None
-    engine_type: Optional[str] = None
-    body_class: Optional[str] = None
-    gvwr: Optional[str] = None
-    odometer_miles: Optional[int] = None
-    registration_expiry: Optional[datetime] = None
-    inspection_expiry: Optional[datetime] = None
-    registered_address: Optional[str] = None
-    notes: Optional[str] = None
-    linked_trailer_id: Optional[int] = None
+    color: str | None = None
+    engine_type: str | None = None
+    body_class: str | None = None
+    gvwr: str | None = None
+    odometer_miles: int | None = None
+    registration_expiry: datetime | None = None
+    inspection_expiry: datetime | None = None
+    registered_address: str | None = None
+    notes: str | None = None
+    linked_trailer_id: int | None = None
 
     @field_validator("status", mode="before")
     @classmethod
@@ -48,25 +47,25 @@ class VehicleCreate(SQLModel):
 class VehicleUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    unit_number: Optional[str] = None
-    vin: Optional[str] = None
-    make: Optional[str] = None
-    model: Optional[str] = None
-    year: Optional[int] = None
-    license_plate: Optional[str] = None
-    license_plate_state: Optional[str] = None
-    type: Optional[VehicleType] = None
-    status: Optional[VehicleStatus] = None
-    color: Optional[str] = None
-    engine_type: Optional[str] = None
-    body_class: Optional[str] = None
-    gvwr: Optional[str] = None
-    odometer_miles: Optional[int] = None
-    registration_expiry: Optional[datetime] = None
-    inspection_expiry: Optional[datetime] = None
-    registered_address: Optional[str] = None
-    notes: Optional[str] = None
-    linked_trailer_id: Optional[int] = None
+    unit_number: str | None = None
+    vin: str | None = None
+    make: str | None = None
+    model: str | None = None
+    year: int | None = None
+    license_plate: str | None = None
+    license_plate_state: str | None = None
+    type: VehicleType | None = None
+    status: VehicleStatus | None = None
+    color: str | None = None
+    engine_type: str | None = None
+    body_class: str | None = None
+    gvwr: str | None = None
+    odometer_miles: int | None = None
+    registration_expiry: datetime | None = None
+    inspection_expiry: datetime | None = None
+    registered_address: str | None = None
+    notes: str | None = None
+    linked_trailer_id: int | None = None
 
     @field_validator("status", mode="before")
     @classmethod
@@ -83,31 +82,31 @@ class VehicleRead(SQLModel):
     id: int
     client_id: int
     unit_number: str
-    vin: Optional[str] = None
-    make: Optional[str] = None
-    model: Optional[str] = None
-    year: Optional[int] = None
-    license_plate: Optional[str] = None
-    license_plate_state: Optional[str] = None
+    vin: str | None = None
+    make: str | None = None
+    model: str | None = None
+    year: int | None = None
+    license_plate: str | None = None
+    license_plate_state: str | None = None
     type: VehicleType
     status: VehicleStatus
-    color: Optional[str] = None
-    engine_type: Optional[str] = None
-    body_class: Optional[str] = None
-    gvwr: Optional[str] = None
-    odometer_miles: Optional[int] = None
-    registration_expiry: Optional[datetime] = None
-    inspection_expiry: Optional[datetime] = None
-    registered_address: Optional[str] = None
-    notes: Optional[str] = None
-    linked_trailer_id: Optional[int] = None
+    color: str | None = None
+    engine_type: str | None = None
+    body_class: str | None = None
+    gvwr: str | None = None
+    odometer_miles: int | None = None
+    registration_expiry: datetime | None = None
+    inspection_expiry: datetime | None = None
+    registered_address: str | None = None
+    notes: str | None = None
+    linked_trailer_id: int | None = None
 
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
-    archived_at: Optional[datetime] = None
-    archived_reason: Optional[str] = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    archived_at: datetime | None = None
+    archived_reason: str | None = None
 
-    current_driver: Optional[DriverRead] = None
+    current_driver: DriverRead | None = None
 
 
 class VehicleListResponse(SQLModel):
@@ -131,12 +130,12 @@ class VehicleAssignmentRead(SQLModel):
     role: AssignmentRole
     status: AssignmentStatus
     start_date: datetime
-    end_date: Optional[datetime] = None
-    ended_by_user_id: Optional[str] = None
-    notes: Optional[str] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    end_date: datetime | None = None
+    ended_by_user_id: str | None = None
+    notes: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
-    driver_first_name: Optional[str] = None
-    driver_last_name: Optional[str] = None
-    vehicle_unit_number: Optional[str] = None
+    driver_first_name: str | None = None
+    driver_last_name: str | None = None
+    vehicle_unit_number: str | None = None

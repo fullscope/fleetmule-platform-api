@@ -58,8 +58,12 @@ class EntityDocumentBase(SQLModel):
     document_type: str = Field(nullable=False, max_length=50)  # CDL, Medical Card, etc.
     status: DocumentStatus = Field(default=DocumentStatus.pending_review)
 
-    issue_date: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
-    expiry_date: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    issue_date: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    expiry_date: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
 
     extracted_data: dict | None = Field(
         default=None,
@@ -70,7 +74,9 @@ class EntityDocumentBase(SQLModel):
         sa_column=Column("validation_errors", sa.JSON, nullable=True),
     )
 
-    reviewed_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    reviewed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
     reviewed_by_id: str | None = Field(default=None, max_length=255)
 
     notes: str | None = Field(default=None)
@@ -113,7 +119,9 @@ class EntityDocumentFileBase(SQLModel):
     page_count: int | None = Field(default=None)
     is_primary: bool = Field(default=False)
 
-    uploaded_at: datetime = Field(default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True))
+    uploaded_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True)
+    )
     uploaded_by_id: str | None = Field(default=None, max_length=255)
 
 

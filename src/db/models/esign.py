@@ -245,7 +245,7 @@ class EsignSignerBase(SQLModel):
 
     signed_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
     ip_address: str | None = Field(default=None, max_length=50)
-    signature_data: str | None = Field(default=None)
+    signature_data: str | None = Field(default=None, max_length=500000)
 
     # Fields filled by this signer (audit trail per signer, form-based flow)
     filled_fields: dict | None = Field(

@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 from src.db.models.esign import (
@@ -202,6 +202,23 @@ class EsignSignerRead(SQLModel):
     created_at: datetime
 
 
+class EsignSignerSummaryRead(SQLModel):
+    """Signer read schema without the secret signing token.
+
+    Used in list-level responses to avoid leaking tokens.
+    """
+
+    id: int
+    agreement_id: int
+    name: str
+    email: str
+    role: EsignSignerRole
+    order: int
+    status: EsignSignerStatus
+    signed_at: datetime | None = None
+    created_at: datetime
+
+
 class EsignAgreementRead(SQLModel):
     id: int
     uuid: UUID
@@ -221,9 +238,34 @@ class EsignAgreementRead(SQLModel):
     package_id: int | None = None
 
 
+class EsignAgreementListRead(SQLModel):
+    """Agreement read schema for list endpoints — signers omit the secret token."""
+
+    id: int
+    uuid: UUID
+    client_id: int
+    template_id: int
+    name: str | None = None
+    entity_type: EsignAgreementEntityType
+    entity_id: int
+    status: EsignAgreementStatus
+    completed_at: datetime | None = None
+    archived_at: datetime | None = None
+    field_values: dict | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+    signers: list[EsignSignerSummaryRead] = []
+    template_name: str | None = None
+    package_id: int | None = None
+
+
 # ---------------------------------------------------------------------------
 # Signature / signing schemas
 # ---------------------------------------------------------------------------
+
+
+_SIGNATURE_DATA_MAX_LENGTH = 500_000
+_SIGNATURE_DATA_PREFIX = "data:image/"
 
 
 class EsignSignatureCreate(SQLModel):
@@ -231,6 +273,19 @@ class EsignSignatureCreate(SQLModel):
     signature_data: str
     user_agent: str
     field_values: dict | None = None
+
+    @field_validator("signature_data")
+    @classmethod
+    def validate_signature_data(cls, v: str) -> str:
+        if len(v) > _SIGNATURE_DATA_MAX_LENGTH:
+            raise ValueError(
+                f"signature_data exceeds maximum allowed size of {_SIGNATURE_DATA_MAX_LENGTH} characters"
+            )
+        if not v.startswith(_SIGNATURE_DATA_PREFIX):
+            raise ValueError(
+                "signature_data must be a valid image data URI starting with 'data:image/'"
+            )
+        return v
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +380,29 @@ class EsignPackageAgreementRead(SQLModel):
     status: EsignAgreementStatus
     package_order: int
     completed_at: datetime | None = None
+
+
+class EsignPackageListRead(SQLModel):
+    """Package read schema for list/detail/void endpoints — excludes the secret signer_token.
+
+    Use this everywhere except the create response, where the creator needs
+    the signing link immediately after creation.
+    """
+
+    id: int
+    uuid: UUID
+    client_id: int
+    name: str
+    entity_type: EsignAgreementEntityType
+    entity_id: int
+    signer_name: str
+    signer_email: str
+    status: EsignPackageStatus
+    completed_at: datetime | None = None
+    archived_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+    agreements: list[EsignPackageAgreementRead] = []
 
 
 class EsignPackageRead(SQLModel):

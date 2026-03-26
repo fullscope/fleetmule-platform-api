@@ -1,6 +1,3 @@
-
-
-
 # TODO: remove:
 # We will use pydantic_ai.Agent() for vision search/extract
 class OCRService:
