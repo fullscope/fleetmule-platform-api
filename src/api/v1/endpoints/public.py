@@ -1,7 +1,7 @@
 import html as html_module
 import re
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
@@ -60,7 +60,7 @@ router = APIRouter()
 logger = structlog.get_logger()
 
 
-class ConsentType(str, Enum):
+class ConsentType(StrEnum):
     fcra = "fcra"
     psp = "psp"
     clearinghouse = "clearinghouse"
@@ -1224,7 +1224,10 @@ def _filter_sections_for_signer(
                 continue
 
             # Always include sender pre-filled fields (rendered read-only on frontend)
-            if field.get("filled_by") == "sender" and field.get("id") in existing_values:
+            if (
+                field.get("filled_by") == "sender"
+                and field.get("id") in existing_values
+            ):
                 section_fields.append(field)
                 continue
 
@@ -1578,7 +1581,9 @@ async def _generate_signed_document_pdf(
             field_values, signers, template.fields_definition
         )
         compiled_html = _compile_esign_html_public(
-            template.content_html or "", field_values, template.fields_definition,
+            template.content_html or "",
+            field_values,
+            template.fields_definition,
             use_label_fallback=False,
         )
         pdf_bytes = await asyncio.get_event_loop().run_in_executor(
@@ -1589,7 +1594,9 @@ async def _generate_signed_document_pdf(
     else:
         # Default: ReportLab html_to_flowables + appended signatures section
         compiled_html = _compile_esign_html_public(
-            template.content_html or "", field_values, template.fields_definition,
+            template.content_html or "",
+            field_values,
+            template.fields_definition,
             use_label_fallback=False,
         )
         pdf_bytes = await asyncio.get_event_loop().run_in_executor(
@@ -2090,7 +2097,9 @@ async def sign_esign_document(
     if signature_in.field_values:
         # Auto-fill date_signed with today's date if not provided
         if "date_signed" not in signature_in.field_values:
-            signature_in.field_values["date_signed"] = datetime.now(UTC).strftime("%m/%d/%Y")
+            signature_in.field_values["date_signed"] = datetime.now(UTC).strftime(
+                "%m/%d/%Y"
+            )
 
         form_template = await EsignTemplate.find(db, agreement.template_id)
 

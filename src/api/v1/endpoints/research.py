@@ -1,6 +1,6 @@
-from typing import Any, List, Optional
+from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 
 from src.api.deps import CurrentUser, require_permission
 from src.db.models.rbac import PERMISSIONS
@@ -16,7 +16,7 @@ router = APIRouter()
     dependencies=[Depends(require_permission(PERMISSIONS.RESEARCH_VIEW))],
 )
 async def get_carrier(
-    current_user: CurrentUser, dot: Optional[str] = None, mc: Optional[str] = None
+    current_user: CurrentUser, dot: str | None = None, mc: str | None = None
 ) -> Any:
     """
     Look up a motor carrier by DOT number or MC number.
@@ -34,7 +34,7 @@ async def get_carrier(
 
 @router.get(
     "/carriers/name/{name}",
-    response_model=List[CarrierDossier],
+    response_model=list[CarrierDossier],
     dependencies=[Depends(require_permission(PERMISSIONS.RESEARCH_VIEW))],
 )
 async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
@@ -46,7 +46,7 @@ async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
 
 @router.get(
     "/carrier/{dot}/inspections",
-    response_model=List[Any],
+    response_model=list[Any],
     dependencies=[Depends(require_permission(PERMISSIONS.RESEARCH_VIEW))],
 )
 async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
@@ -58,7 +58,7 @@ async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
 
 @router.get(
     "/carrier/{dot}/crashes",
-    response_model=List[Any],
+    response_model=list[Any],
     dependencies=[Depends(require_permission(PERMISSIONS.RESEARCH_VIEW))],
 )
 async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:

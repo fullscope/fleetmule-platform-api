@@ -20,7 +20,9 @@ class ApplicationSignatureBase(SQLModel):
     signature_data: str | None = Field(default=None)  # drawn signature as base64 PNG
     ip_address: str | None = Field(default=None, max_length=50)
     user_agent: str | None = Field(default=None, max_length=500)
-    signed_at: datetime = Field(default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True))
+    signed_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True)
+    )
 
 
 class ApplicationSignature(

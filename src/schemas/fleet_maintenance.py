@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
@@ -22,7 +22,6 @@ from src.db.models.fleet_maintenance import (
     WorkOrderStatus,
 )
 
-
 # ──────────────────────────────────────────────
 # Odometer Event
 # ──────────────────────────────────────────────
@@ -31,7 +30,7 @@ from src.db.models.fleet_maintenance import (
 class OdometerEventCreate(SQLModel):
     miles: int
     source: OdometerSource = OdometerSource.manual
-    source_ref_id: Optional[str] = None
+    source_ref_id: str | None = None
 
 
 class OdometerEventRead(SQLModel):
@@ -39,10 +38,10 @@ class OdometerEventRead(SQLModel):
     vehicle_id: int
     miles: int
     source: OdometerSource
-    source_ref_id: Optional[str] = None
+    source_ref_id: str | None = None
     reported_at: datetime
-    created_by: Optional[str] = None
-    created_at: Optional[datetime] = None
+    created_by: str | None = None
+    created_at: datetime | None = None
 
 
 # ──────────────────────────────────────────────
@@ -53,7 +52,7 @@ class OdometerEventRead(SQLModel):
 class ServiceTypeCreate(SQLModel):
     name: str
     category: ServiceCategory = ServiceCategory.other
-    default_interval_miles: Optional[int] = None
+    default_interval_miles: int | None = None
     is_active: bool = True
 
 
@@ -62,9 +61,9 @@ class ServiceTypeRead(SQLModel):
     client_id: int
     name: str
     category: ServiceCategory
-    default_interval_miles: Optional[int] = None
+    default_interval_miles: int | None = None
     is_active: bool
-    created_at: Optional[datetime] = None
+    created_at: datetime | None = None
 
 
 # ──────────────────────────────────────────────
@@ -73,15 +72,15 @@ class ServiceTypeRead(SQLModel):
 
 
 class PMScheduleCreate(SQLModel):
-    service_type_id: Optional[int] = None
+    service_type_id: int | None = None
     service_name: str
-    interval_miles: Optional[int] = None
-    interval_days: Optional[int] = None
+    interval_miles: int | None = None
+    interval_days: int | None = None
     due_soon_threshold_miles: int = 1000
-    last_service_miles: Optional[int] = None
-    last_service_date: Optional[date] = None
-    next_due_miles: Optional[int] = None
-    next_due_date: Optional[date] = None
+    last_service_miles: int | None = None
+    last_service_date: date | None = None
+    next_due_miles: int | None = None
+    next_due_date: date | None = None
     status: PMScheduleStatus = PMScheduleStatus.ok
     is_enabled: bool = True
 
@@ -89,39 +88,39 @@ class PMScheduleCreate(SQLModel):
 class PMScheduleUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    service_name: Optional[str] = None
-    interval_miles: Optional[int] = None
-    interval_days: Optional[int] = None
-    due_soon_threshold_miles: Optional[int] = None
-    last_service_miles: Optional[int] = None
-    last_service_date: Optional[date] = None
-    next_due_miles: Optional[int] = None
-    next_due_date: Optional[date] = None
-    status: Optional[PMScheduleStatus] = None
-    is_enabled: Optional[bool] = None
+    service_name: str | None = None
+    interval_miles: int | None = None
+    interval_days: int | None = None
+    due_soon_threshold_miles: int | None = None
+    last_service_miles: int | None = None
+    last_service_date: date | None = None
+    next_due_miles: int | None = None
+    next_due_date: date | None = None
+    status: PMScheduleStatus | None = None
+    is_enabled: bool | None = None
 
 
 class PMScheduleRead(SQLModel):
     id: int
     vehicle_id: int
     client_id: int
-    service_type_id: Optional[int] = None
+    service_type_id: int | None = None
     service_name: str
-    interval_miles: Optional[int] = None
-    interval_days: Optional[int] = None
+    interval_miles: int | None = None
+    interval_days: int | None = None
     due_soon_threshold_miles: int = 1000
-    last_service_miles: Optional[int] = None
-    last_service_date: Optional[date] = None
-    next_due_miles: Optional[int] = None
-    next_due_date: Optional[date] = None
+    last_service_miles: int | None = None
+    last_service_date: date | None = None
+    next_due_miles: int | None = None
+    next_due_date: date | None = None
     status: PMScheduleStatus
     is_enabled: bool = True
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
     # Enrichment (added at endpoint level)
-    service_type_name: Optional[str] = None
-    remaining_miles: Optional[int] = None
+    service_type_name: str | None = None
+    remaining_miles: int | None = None
 
 
 # ──────────────────────────────────────────────
@@ -130,28 +129,28 @@ class PMScheduleRead(SQLModel):
 
 
 class MaintenanceRecordCreate(SQLModel):
-    service_type_id: Optional[int] = None
-    work_order_id: Optional[int] = None
+    service_type_id: int | None = None
+    work_order_id: int | None = None
     performed_at: datetime
-    odometer_miles: Optional[int] = None
-    description: Optional[str] = None
+    odometer_miles: int | None = None
+    description: str | None = None
     cost_total: float = 0.0
 
 
 class MaintenanceRecordRead(SQLModel):
     id: int
     vehicle_id: int
-    service_type_id: Optional[int] = None
-    work_order_id: Optional[int] = None
+    service_type_id: int | None = None
+    work_order_id: int | None = None
     performed_at: datetime
-    odometer_miles: Optional[int] = None
-    description: Optional[str] = None
+    odometer_miles: int | None = None
+    description: str | None = None
     cost_total: float
-    created_by: Optional[str] = None
-    created_at: Optional[datetime] = None
+    created_by: str | None = None
+    created_at: datetime | None = None
 
     # Enrichment
-    service_type_name: Optional[str] = None
+    service_type_name: str | None = None
 
 
 # ──────────────────────────────────────────────
@@ -161,39 +160,39 @@ class MaintenanceRecordRead(SQLModel):
 
 class WorkOrderCreate(SQLModel):
     title: str
-    description: Optional[str] = None
+    description: str | None = None
     status: WorkOrderStatus = WorkOrderStatus.open
     priority: WorkOrderPriority = WorkOrderPriority.medium
     source: WorkOrderSource = WorkOrderSource.manual
-    assigned_to: Optional[str] = None
-    vendor_name: Optional[str] = None
-    estimated_cost: Optional[float] = None
-    actual_cost: Optional[float] = None
-    odometer_at_service: Optional[int] = None
+    assigned_to: str | None = None
+    vendor_name: str | None = None
+    estimated_cost: float | None = None
+    actual_cost: float | None = None
+    odometer_at_service: int | None = None
 
 
 class WorkOrderUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    title: Optional[str] = None
-    description: Optional[str] = None
-    priority: Optional[WorkOrderPriority] = None
-    assigned_to: Optional[str] = None
-    vendor_name: Optional[str] = None
-    estimated_cost: Optional[float] = None
-    actual_cost: Optional[float] = None
-    odometer_at_service: Optional[int] = None
-    resolution_notes: Optional[str] = None
+    title: str | None = None
+    description: str | None = None
+    priority: WorkOrderPriority | None = None
+    assigned_to: str | None = None
+    vendor_name: str | None = None
+    estimated_cost: float | None = None
+    actual_cost: float | None = None
+    odometer_at_service: int | None = None
+    resolution_notes: str | None = None
 
 
 class WorkOrderStatusChange(SQLModel):
     to_status: WorkOrderStatus
-    note: Optional[str] = None
+    note: str | None = None
 
 
 class WorkOrderCompleteRequest(SQLModel):
-    resolution_notes: Optional[str] = None
-    actual_cost: Optional[float] = None
+    resolution_notes: str | None = None
+    actual_cost: float | None = None
 
 
 class WorkOrderRead(SQLModel):
@@ -202,36 +201,36 @@ class WorkOrderRead(SQLModel):
     client_id: int
     work_order_number: str
     title: str
-    description: Optional[str] = None
+    description: str | None = None
     status: WorkOrderStatus
     priority: WorkOrderPriority
     source: WorkOrderSource = WorkOrderSource.manual
-    source_ref_id: Optional[str] = None
-    assigned_to: Optional[str] = None
-    vendor_name: Optional[str] = None
-    estimated_cost: Optional[float] = None
-    actual_cost: Optional[float] = None
-    odometer_at_service: Optional[int] = None
-    resolution_notes: Optional[str] = None
-    opened_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
-    created_by: Optional[str] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    source_ref_id: str | None = None
+    assigned_to: str | None = None
+    vendor_name: str | None = None
+    estimated_cost: float | None = None
+    actual_cost: float | None = None
+    odometer_at_service: int | None = None
+    resolution_notes: str | None = None
+    opened_at: datetime | None = None
+    completed_at: datetime | None = None
+    created_by: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
     # Enrichment
-    days_open: Optional[int] = None
-    is_overdue: Optional[bool] = None
-    vehicle_unit_number: Optional[str] = None
+    days_open: int | None = None
+    is_overdue: bool | None = None
+    vehicle_unit_number: str | None = None
 
 
 class WorkOrderStatusEventRead(SQLModel):
     id: int
     work_order_id: int
-    from_status: Optional[str] = None
+    from_status: str | None = None
     to_status: str
-    note: Optional[str] = None
-    changed_by: Optional[str] = None
+    note: str | None = None
+    changed_by: str | None = None
     changed_at: datetime
 
 
@@ -245,15 +244,15 @@ class MaintenanceAlertRead(SQLModel):
     client_id: int
     type: MaintenanceAlertType
     severity: MaintenanceAlertSeverity
-    vehicle_id: Optional[int] = None
-    work_order_id: Optional[int] = None
-    pm_schedule_id: Optional[int] = None
+    vehicle_id: int | None = None
+    work_order_id: int | None = None
+    pm_schedule_id: int | None = None
     title: str
-    message: Optional[str] = None
+    message: str | None = None
     dedupe_key: str
     is_read: bool
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 class MaintenanceAlertUpdate(SQLModel):
@@ -269,7 +268,7 @@ class DVIRItemCreate(SQLModel):
     item_key: str
     item_label: str
     status: DVIRItemStatus
-    comment: Optional[str] = None
+    comment: str | None = None
 
 
 class DVIRItemRead(SQLModel):
@@ -278,8 +277,8 @@ class DVIRItemRead(SQLModel):
     item_key: str
     item_label: str
     status: DVIRItemStatus
-    comment: Optional[str] = None
-    created_at: Optional[datetime] = None
+    comment: str | None = None
+    created_at: datetime | None = None
 
 
 class DVIRDefectRead(SQLModel):
@@ -292,62 +291,62 @@ class DVIRDefectRead(SQLModel):
     description: str
     requires_repair: bool
     status: DVIRDefectStatus
-    work_order_id: Optional[int] = None
-    created_by: Optional[str] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    work_order_id: int | None = None
+    created_by: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
     # Enrichment
-    vehicle_unit_number: Optional[str] = None
+    vehicle_unit_number: str | None = None
 
 
 class DVIRDefectUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    status: Optional[DVIRDefectStatus] = None
-    requires_repair: Optional[bool] = None
+    status: DVIRDefectStatus | None = None
+    requires_repair: bool | None = None
 
 
 class DVIRReportCreate(SQLModel):
-    driver_id: Optional[int] = None
+    driver_id: int | None = None
     inspection_type: DVIRInspectionType = DVIRInspectionType.pre_trip
-    odometer: Optional[int] = None
-    location: Optional[str] = None
-    notes: Optional[str] = None
-    driver_signature: Optional[str] = None
-    items: Optional[list[DVIRItemCreate]] = None
+    odometer: int | None = None
+    location: str | None = None
+    notes: str | None = None
+    driver_signature: str | None = None
+    items: list[DVIRItemCreate] | None = None
 
 
 class DVIRReportUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    status: Optional[DVIRStatus] = None
-    mechanic_signature: Optional[str] = None
-    certified_at: Optional[datetime] = None
+    status: DVIRStatus | None = None
+    mechanic_signature: str | None = None
+    certified_at: datetime | None = None
 
 
 class DVIRReportRead(SQLModel):
     id: int
     vehicle_id: int
     client_id: int
-    driver_id: Optional[int] = None
+    driver_id: int | None = None
     inspection_type: DVIRInspectionType
     overall_condition: DVIROverallCondition = DVIROverallCondition.ok
     status: DVIRStatus
-    odometer: Optional[int] = None
-    location: Optional[str] = None
-    notes: Optional[str] = None
-    defects: Optional[list[dict[str, Any]]] = None
-    driver_signature: Optional[str] = None
-    mechanic_signature: Optional[str] = None
-    certified_at: Optional[datetime] = None
-    submitted_at: Optional[datetime] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    odometer: int | None = None
+    location: str | None = None
+    notes: str | None = None
+    defects: list[dict[str, Any]] | None = None
+    driver_signature: str | None = None
+    mechanic_signature: str | None = None
+    certified_at: datetime | None = None
+    submitted_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
     # Enrichment
-    vehicle_unit_number: Optional[str] = None
-    defect_count: Optional[int] = None
+    vehicle_unit_number: str | None = None
+    defect_count: int | None = None
 
 
 # ──────────────────────────────────────────────
@@ -357,9 +356,9 @@ class DVIRReportRead(SQLModel):
 
 class VINDecodeResult(SQLModel):
     vin: str
-    year: Optional[str] = None
-    make: Optional[str] = None
-    model: Optional[str] = None
-    body_class: Optional[str] = None
-    gvwr: Optional[str] = None
-    fuel_type: Optional[str] = None
+    year: str | None = None
+    make: str | None = None
+    model: str | None = None
+    body_class: str | None = None
+    gvwr: str | None = None
+    fuel_type: str | None = None

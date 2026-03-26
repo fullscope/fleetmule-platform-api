@@ -1,57 +1,57 @@
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 
 class CarrierDossier(BaseModel):
-    dot_number: Optional[str] = None
-    mc_number: Optional[str] = None
-    ein: Optional[str] = None
-    legal_name: Optional[str] = None
-    dba_name: Optional[str] = None
-    entity_status: Optional[str] = None
-    authority_status: Optional[str] = None
-    common_authority_status: Optional[str] = None
-    contract_authority_status: Optional[str] = None
-    broker_authority_status: Optional[str] = None
-    total_drivers: Optional[int] = None
-    total_power_units: Optional[int] = None
-    address: Optional[str] = None
-    city: Optional[str] = None
-    state: Optional[str] = None
-    zip: Optional[str] = None
-    country: Optional[str] = None
-    phone: Optional[str] = None
-    operation_classification: Optional[str] = None
-    is_passenger_carrier: Optional[bool] = None
+    dot_number: str | None = None
+    mc_number: str | None = None
+    ein: str | None = None
+    legal_name: str | None = None
+    dba_name: str | None = None
+    entity_status: str | None = None
+    authority_status: str | None = None
+    common_authority_status: str | None = None
+    contract_authority_status: str | None = None
+    broker_authority_status: str | None = None
+    total_drivers: int | None = None
+    total_power_units: int | None = None
+    address: str | None = None
+    city: str | None = None
+    state: str | None = None
+    zip: str | None = None
+    country: str | None = None
+    phone: str | None = None
+    operation_classification: str | None = None
+    is_passenger_carrier: bool | None = None
     cargo_carried: list[str] = Field(default_factory=list)
     # Insurance
-    bipd_insurance_on_file: Optional[str] = None
-    bipd_insurance_required: Optional[str] = None
-    bipd_required_amount: Optional[str] = None
-    cargo_insurance_on_file: Optional[str] = None
-    cargo_insurance_required: Optional[str] = None
-    bond_insurance_on_file: Optional[str] = None
-    bond_insurance_required: Optional[str] = None
+    bipd_insurance_on_file: str | None = None
+    bipd_insurance_required: str | None = None
+    bipd_required_amount: str | None = None
+    cargo_insurance_on_file: str | None = None
+    cargo_insurance_required: str | None = None
+    bond_insurance_on_file: str | None = None
+    bond_insurance_required: str | None = None
     # Safety & compliance
-    safety_rating: Optional[str] = None
-    safety_rating_date: Optional[str] = None
-    out_of_service_date: Optional[str] = None
-    mcs150_date: Optional[str] = None
-    mcs150_mileage: Optional[int] = None
-    mcs150_outdated: Optional[str] = None
-    iss_score: Optional[str] = None
+    safety_rating: str | None = None
+    safety_rating_date: str | None = None
+    out_of_service_date: str | None = None
+    mcs150_date: str | None = None
+    mcs150_mileage: int | None = None
+    mcs150_outdated: str | None = None
+    iss_score: str | None = None
     # Inspections
-    inspections_total: Optional[int] = None
-    inspections_vehicle_oos_rate: Optional[float] = None
-    inspections_driver_oos_rate: Optional[float] = None
-    driver_oos_rate_national_average: Optional[str] = None
-    vehicle_oos_rate_national_average: Optional[str] = None
+    inspections_total: int | None = None
+    inspections_vehicle_oos_rate: float | None = None
+    inspections_driver_oos_rate: float | None = None
+    driver_oos_rate_national_average: str | None = None
+    vehicle_oos_rate_national_average: str | None = None
     # Crashes
-    crashes_total: Optional[int] = None
-    crashes_fatal: Optional[int] = None
-    crashes_injury: Optional[int] = None
-    crashes_tow: Optional[int] = None
+    crashes_total: int | None = None
+    crashes_fatal: int | None = None
+    crashes_injury: int | None = None
+    crashes_tow: int | None = None
     basics: dict[str, Any] = Field(default_factory=dict)
 
 

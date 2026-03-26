@@ -1,5 +1,5 @@
 import time
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -63,7 +63,7 @@ class SimpleCache:
         self.cache: dict[str, tuple[Any, float]] = {}
         self.ttl = ttl_seconds
 
-    def get(self, key: str) -> Optional[Any]:
+    def get(self, key: str) -> Any | None:
         if key in self.cache:
             value, timestamp = self.cache[key]
             if time.time() - timestamp < self.ttl:
@@ -82,7 +82,7 @@ class FMCSAService:
         self.web_key = settings.FMCSA_WEBKEY
         self.cache = SimpleCache(ttl_seconds=3600)
 
-    async def _request(self, path: str) -> Optional[Any]:
+    async def _request(self, path: str) -> Any | None:
         if not self.web_key:
             logger.warning("FMCSA_WEBKEY is not set.")
             return None
@@ -199,11 +199,11 @@ class FMCSAService:
 
     def _parse_dossier(
         self,
-        data: Optional[dict],
-        dot_number: Optional[str] = None,
-        mc_number: Optional[str] = None,
-        basics: Optional[dict] = None,
-        cargo: Optional[list] = None,
+        data: dict | None,
+        dot_number: str | None = None,
+        mc_number: str | None = None,
+        basics: dict | None = None,
+        cargo: list | None = None,
     ) -> CarrierDossier:
         dossier = CarrierDossier(dot_number=dot_number, mc_number=mc_number)
         if not data:
@@ -447,9 +447,10 @@ class FMCSAService:
             # --- Percentile ---
             # Format B may return "Not Public" as a string
             percentile_raw = item.get("basicsPercentile")
-            if isinstance(percentile_raw, str) and not percentile_raw.replace(
-                ".", "", 1
-            ).replace("-", "", 1).isdigit():
+            if (
+                isinstance(percentile_raw, str)
+                and not percentile_raw.replace(".", "", 1).replace("-", "", 1).isdigit()
+            ):
                 percentile = None  # "Not Public" etc.
             else:
                 percentile = self._safe_float(percentile_raw)

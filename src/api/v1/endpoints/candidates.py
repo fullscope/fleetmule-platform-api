@@ -1,6 +1,6 @@
 import secrets
 from datetime import UTC, datetime
-from enum import Enum, StrEnum
+from enum import StrEnum
 from typing import Any
 
 import structlog
@@ -93,7 +93,7 @@ router = APIRouter()
 logger = structlog.get_logger(__name__)
 
 
-class ConsentType(str, Enum):
+class ConsentType(StrEnum):
     fcra = "fcra"
     psp = "psp"
     clearinghouse = "clearinghouse"

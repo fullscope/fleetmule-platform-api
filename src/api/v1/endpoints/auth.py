@@ -62,8 +62,8 @@ async def google_login(request: Request):
 async def auth_callback(request: Request, db: AsyncSessionDep):
     try:
         token = await oauth.google.authorize_access_token(request)
-    except Exception:
-        raise HTTPException(status_code=400, detail="OAuth error")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="OAuth error") from exc
 
     user_info = token.get("userinfo")
     if not user_info:

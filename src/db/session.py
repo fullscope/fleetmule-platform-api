@@ -5,7 +5,6 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.settings import settings
 
-
 engine = create_async_engine(settings.DATABASE_URL, **settings.DB_ENGINE_OPTIONS)
 
 AsyncSessionPool = async_sessionmaker(

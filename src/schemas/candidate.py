@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
 from sqlmodel import SQLModel
 
@@ -10,7 +10,7 @@ from src.schemas.driver import DriverRead
 
 class StageUpdate(SQLModel):
     stage: LifecycleStage
-    notes: Optional[str] = None
+    notes: str | None = None
 
 
 class HiringFlagCreate(SQLModel):
@@ -26,25 +26,25 @@ class HiringFlagRead(SQLModel):
     severity: str
     message: str
     status: FlagStatus
-    resolved_at: Optional[datetime] = None
-    resolved_by_id: Optional[str] = None
+    resolved_at: datetime | None = None
+    resolved_by_id: str | None = None
     created_at: datetime
 
 
 class CdlReviewUpdate(SQLModel):
     status: Literal["verified", "failed"]
-    notes: Optional[str] = None
+    notes: str | None = None
 
 
 class DrugTestScheduleRequest(SQLModel):
     scheduling_url: str
-    clinic_name: Optional[str] = None
-    scheduled_date: Optional[str] = None
+    clinic_name: str | None = None
+    scheduled_date: str | None = None
 
 
 class DrugTestResultRequest(SQLModel):
     result: Literal["passed", "failed", "cancelled"]
-    notes: Optional[str] = None
+    notes: str | None = None
 
 
 class MarkStepCompleteRequest(SQLModel):
@@ -59,27 +59,27 @@ class MarkStepCompleteRequest(SQLModel):
         "orientation",
         "road_test",
     ]
-    notes: Optional[str] = None
+    notes: str | None = None
 
 
 class OrientationScheduleRequest(SQLModel):
     scheduled_date: str
-    notes: Optional[str] = None
+    notes: str | None = None
 
 
 class OrientationResultRequest(SQLModel):
     result: Literal["completed", "no_show"]
-    notes: Optional[str] = None
+    notes: str | None = None
 
 
 class RoadTestScheduleRequest(SQLModel):
     scheduled_date: str
-    notes: Optional[str] = None
+    notes: str | None = None
 
 
 class RoadTestResultRequest(SQLModel):
     result: Literal["passed", "failed"]
-    notes: Optional[str] = None
+    notes: str | None = None
 
 
 class SendApplicationRequest(SQLModel):
@@ -91,15 +91,15 @@ class SendApplicationRequest(SQLModel):
 
 class SendSmsRequest(SQLModel):
     sms_type: str
-    custom_message: Optional[str] = None
+    custom_message: str | None = None
 
 
 class CandidateActivityRead(SQLModel):
     id: int
     type: str
     description: str
-    metadata_: Optional[dict[str, Any]] = None
-    actor_id: Optional[str] = None
+    metadata_: dict[str, Any] | None = None
+    actor_id: str | None = None
     created_at: datetime
 
 
@@ -107,16 +107,16 @@ class VerificationResult(SQLModel):
     """Unified response schema for MVR, Background Check, Clearinghouse, and PSP status."""
 
     verification_type: str
-    status: Optional[str] = None
-    result: Optional[str] = None
-    requested_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
-    report_url: Optional[str] = None
+    status: str | None = None
+    result: str | None = None
+    requested_at: datetime | None = None
+    completed_at: datetime | None = None
+    report_url: str | None = None
     # PSP aggregate stats (populated for PSP checks only)
-    inspection_count: Optional[int] = None
-    violation_count: Optional[int] = None
-    crash_count: Optional[int] = None
-    oos_rate: Optional[float] = None
+    inspection_count: int | None = None
+    violation_count: int | None = None
+    crash_count: int | None = None
+    oos_rate: float | None = None
 
 
 class ClearinghouseQueryRequest(SQLModel):

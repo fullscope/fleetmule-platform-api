@@ -286,7 +286,7 @@ async def extract_passport_data(image_bytes: bytes) -> ExtractedPassportData:
     """Extracts fields from a Passport."""
     prompt = """
     Extract information from this passport photo page.
-    
+
     Required fields:
     - Full name (as shown)
     - Date of birth
@@ -295,7 +295,7 @@ async def extract_passport_data(image_bytes: bytes) -> ExtractedPassportData:
     - Nationality
     - Expiration date
     - Sex
-    
+
     Also extract from MRZ (Machine Readable Zone) if visible.
     Return as structured JSON with confidence scores.
     """

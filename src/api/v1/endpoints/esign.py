@@ -1360,7 +1360,7 @@ def _build_package_read(package: EsignPackage) -> dict:
     """Build the EsignPackageRead response dict from a loaded EsignPackage."""
     agreements_data = []
     for agreement in sorted(
-        package.agreements or [], key=lambda a: (a.package_order or 0)
+        package.agreements or [], key=lambda a: a.package_order or 0
     ):
         agreements_data.append(
             EsignPackageAgreementRead(
