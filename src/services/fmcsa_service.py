@@ -112,6 +112,94 @@ class FMCSAService:
             logger.error("FMCSA API error", path=path, error=str(e))
             raise
 
+    async def _fetch_socrata_contact(self, dot_number: str) -> dict | None:
+        """Fetch carrier contact info (email, fax, cell) from Socrata Census File."""
+        cache_key = f"socrata_contact_{dot_number}"
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        url = "https://data.transportation.gov/resource/az4n-8mr2.json"
+        params = {"dot_number": dot_number, "$limit": "1"}
+        headers = {}
+        if settings.SOCRATA_APP_TOKEN:
+            headers["X-App-Token"] = settings.SOCRATA_APP_TOKEN
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(url, params=params, headers=headers)
+                response.raise_for_status()
+                records = response.json()
+
+            if records and isinstance(records, list):
+                record = records[0]
+                self.cache.set(cache_key, record)
+                return record
+
+            self.cache.set(cache_key, None)
+            return None
+        except Exception as e:
+            logger.warning(
+                "Socrata contact lookup failed", dot_number=dot_number, error=str(e)
+            )
+            return None
+
+    async def _fetch_socrata_contacts_batch(
+        self, dot_numbers: list[str]
+    ) -> dict[str, dict]:
+        """Fetch contact info for multiple DOT numbers in one Socrata call."""
+        if not dot_numbers:
+            return {}
+
+        # Check cache first; only query uncached numbers
+        result: dict[str, dict] = {}
+        uncached: list[str] = []
+        for dot in dot_numbers:
+            cache_key = f"socrata_contact_{dot}"
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                result[dot] = cached
+            else:
+                uncached.append(dot)
+
+        if not uncached:
+            return result
+
+        quoted = ", ".join(f"'{d}'" for d in uncached)
+        where_clause = f"dot_number in ({quoted})"
+        url = "https://data.transportation.gov/resource/az4n-8mr2.json"
+        params = {"$where": where_clause, "$limit": str(len(uncached))}
+        headers = {}
+        if settings.SOCRATA_APP_TOKEN:
+            headers["X-App-Token"] = settings.SOCRATA_APP_TOKEN
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(url, params=params, headers=headers)
+                response.raise_for_status()
+                records = response.json()
+
+            if records and isinstance(records, list):
+                for record in records:
+                    dot = str(record.get("dot_number", ""))
+                    if dot:
+                        self.cache.set(f"socrata_contact_{dot}", record)
+                        result[dot] = record
+
+            # Cache None for any DOT numbers that returned no results
+            for dot in uncached:
+                if dot not in result:
+                    self.cache.set(f"socrata_contact_{dot}", None)
+
+            return result
+        except Exception as e:
+            logger.warning(
+                "Socrata batch contact lookup failed",
+                dot_numbers=dot_numbers,
+                error=str(e),
+            )
+            return result
+
     async def get_carrier_by_dot(self, dot_number: str) -> CarrierDossier:
         data = await self._request(f"carriers/{dot_number}")
 
@@ -123,12 +211,27 @@ class FMCSAService:
         basics = await self.get_carrier_basics(dot_number)
         cargo = await self.get_carrier_cargo(dot_number)
 
-        return self._parse_dossier(
+        dossier = self._parse_dossier(
             data,
             dot_number=dot_number,
             basics=basics,
             cargo=cargo,
         )
+
+        try:
+            contact = await self._fetch_socrata_contact(dot_number)
+            if contact:
+                dossier.email = contact.get("email_address")
+                dossier.fax = contact.get("fax")
+                dossier.cell_phone = contact.get("cell_phone")
+        except Exception as e:
+            logger.warning(
+                "Socrata enrichment failed for DOT lookup",
+                dot_number=dot_number,
+                error=str(e),
+            )
+
+        return dossier
 
     async def get_carrier_by_mc(self, mc_number: str) -> CarrierDossier:
         # Sometimes FMCSA requires docket-number/{mc_number}
@@ -150,13 +253,30 @@ class FMCSAService:
             basics = await self.get_carrier_basics(dot_number)
             cargo = await self.get_carrier_cargo(dot_number)
 
-        return self._parse_dossier(
+        dossier = self._parse_dossier(
             data,
             mc_number=mc_number,
             dot_number=dot_number if dot_number else None,
             basics=basics,
             cargo=cargo,
         )
+
+        if dot_number:
+            try:
+                contact = await self._fetch_socrata_contact(dot_number)
+                if contact:
+                    dossier.email = contact.get("email_address")
+                    dossier.fax = contact.get("fax")
+                    dossier.cell_phone = contact.get("cell_phone")
+            except Exception as e:
+                logger.warning(
+                    "Socrata enrichment failed for MC lookup",
+                    mc_number=mc_number,
+                    dot_number=dot_number,
+                    error=str(e),
+                )
+
+        return dossier
 
     async def get_carriers_by_name(self, name: str) -> list[CarrierDossier]:
         encoded_name = quote(name.strip())
@@ -177,6 +297,25 @@ class FMCSAService:
                     results.append(dossier)
                 if len(results) >= 10:
                     break
+
+        if results:
+            dot_numbers = [d.dot_number for d in results if d.dot_number]
+            if dot_numbers:
+                try:
+                    contacts = await self._fetch_socrata_contacts_batch(dot_numbers)
+                    for dossier in results:
+                        if dossier.dot_number and dossier.dot_number in contacts:
+                            contact = contacts[dossier.dot_number]
+                            dossier.email = contact.get("email_address")
+                            dossier.fax = contact.get("fax")
+                            dossier.cell_phone = contact.get("cell_phone")
+                except Exception as e:
+                    logger.warning(
+                        "Socrata enrichment failed for name search",
+                        name=name,
+                        error=str(e),
+                    )
+
         return results
 
     async def get_carrier_basics(self, dot_number: str) -> dict:

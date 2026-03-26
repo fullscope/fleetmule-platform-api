@@ -438,6 +438,7 @@ async def search_carriers_for_application(
             dot_number=c.dot_number,
             mc_number=c.mc_number,
             phone=c.phone,
+            email=c.email,
             address=c.address,
             city=c.city,
             state=c.state,

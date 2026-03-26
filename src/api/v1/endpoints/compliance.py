@@ -12,16 +12,24 @@ from src.api.deps import (
     require_permission,
 )
 from src.db.models.client import Alert, AlertCategory, AlertSeverity, AlertStatus
-from src.db.models.fmcsa import FmcsaCrash, FmcsaInspection, FmcsaViolation
+from src.db.models.fmcsa import (
+    FmcsaCarrierProfile,
+    FmcsaCrash,
+    FmcsaInspection,
+    FmcsaInsurance,
+    FmcsaViolation,
+)
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.compliance import (
     AlertGenerateResponse,
     AlertRead,
     AlertSummary,
+    CarrierProfileRead,
     CarrierSafetyOverview,
     ComplianceBasicsResponse,
     CrashRead,
     InspectionRead,
+    InsuranceRecordRead,
     SyncResponse,
     SyncStatusRead,
     ViolationRead,
@@ -468,6 +476,42 @@ async def get_violations(
 
 
 @router.get(
+    "/carrier-profile",
+    response_model=CarrierProfileRead | None,
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+)
+async def get_carrier_profile(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get the FMCSA carrier profile for this client from the cached database."""
+    result = await db.execute(
+        select(FmcsaCarrierProfile).where(FmcsaCarrierProfile.client_id == client.id)
+    )
+    return result.scalar_one_or_none()
+
+
+@router.get(
+    "/insurance",
+    response_model=list[InsuranceRecordRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+)
+async def get_insurance_records(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get FMCSA insurance records for this client from the cached database."""
+    result = await db.execute(
+        select(FmcsaInsurance)
+        .where(FmcsaInsurance.client_id == client.id)
+        .order_by(FmcsaInsurance.coverage_type)
+    )
+    return result.scalars().all()
+
+
+@router.get(
     "/sync-status",
     response_model=list[SyncStatusRead],
     dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
@@ -555,5 +599,7 @@ async def sync_compliance_data(
         violations=result.get("violations"),
         crashes=result.get("crashes"),
         basics=basics_result,
+        carrier_profile=result.get("carrier_profile"),
+        insurance=result.get("insurance"),
         sync_statuses=[SyncStatusRead(**s) for s in sync_statuses_raw],
     )
