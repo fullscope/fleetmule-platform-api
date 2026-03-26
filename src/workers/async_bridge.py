@@ -7,7 +7,6 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.settings import settings
 
-
 _worker_loop: asyncio.AbstractEventLoop | None = None
 
 

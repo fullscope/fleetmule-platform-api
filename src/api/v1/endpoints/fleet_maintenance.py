@@ -18,6 +18,7 @@ from src.api.deps import (
 )
 from src.db.models.driver import Vehicle
 from src.db.models.fleet_maintenance import (
+    DEFAULT_SERVICE_TYPES,
     DVIRDefect,
     DVIRDefectStatus,
     DVIRItem,
@@ -37,7 +38,6 @@ from src.db.models.fleet_maintenance import (
     WorkOrderSource,
     WorkOrderStatus,
     WorkOrderStatusEvent,
-    DEFAULT_SERVICE_TYPES,
 )
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.fleet_maintenance import (
@@ -338,7 +338,10 @@ async def update_pm_schedule(
     update_data = data.model_dump(exclude_unset=True)
 
     # Recompute next_due_miles if interval changed
-    if "interval_miles" in update_data and update_data["interval_miles"] != schedule.interval_miles:
+    if (
+        "interval_miles" in update_data
+        and update_data["interval_miles"] != schedule.interval_miles
+    ):
         baseline = schedule.last_service_miles or 0
         update_data["next_due_miles"] = baseline + update_data["interval_miles"]
 
@@ -455,9 +458,8 @@ async def create_maintenance_record(
 
 async def _generate_work_order_number(db: AsyncSessionDep, client_id: int) -> str:
     """Generate a sequential work order number like WO-000123."""
-    stmt = (
-        select(func.max(WorkOrder.work_order_number))
-        .where(WorkOrder.client_id == client_id)
+    stmt = select(func.max(WorkOrder.work_order_number)).where(
+        WorkOrder.client_id == client_id
     )
     result = await db.execute(stmt)
     last = result.scalar_one_or_none()
@@ -473,10 +475,10 @@ def _enrich_work_order(wo: WorkOrder, vehicle_unit: str | None = None) -> WorkOr
     data = WorkOrderRead.model_validate(wo)
     now = datetime.now(UTC)
     if wo.opened_at:
-        opened = wo.opened_at if wo.opened_at.tzinfo else wo.opened_at.replace(tzinfo=UTC)
-        data.days_open = floor(
-            (now - opened).total_seconds() / 86400
+        opened = (
+            wo.opened_at if wo.opened_at.tzinfo else wo.opened_at.replace(tzinfo=UTC)
         )
+        data.days_open = floor((now - opened).total_seconds() / 86400)
         data.is_overdue = (
             wo.status in (WorkOrderStatus.open, WorkOrderStatus.in_progress)
             and (data.days_open or 0) > 7
@@ -537,8 +539,7 @@ async def list_vehicle_work_orders(
     stmt = stmt.order_by(WorkOrder.created_at.desc())
     result = await db.execute(stmt)
     return [
-        _enrich_work_order(wo, vehicle.unit_number)
-        for wo in result.scalars().all()
+        _enrich_work_order(wo, vehicle.unit_number) for wo in result.scalars().all()
     ]
 
 
@@ -735,9 +736,7 @@ async def list_maintenance_alerts(
     type: MaintenanceAlertType | None = None,
     severity: MaintenanceAlertSeverity | None = None,
 ):
-    stmt = select(MaintenanceAlert).where(
-        MaintenanceAlert.client_id == client.id
-    )
+    stmt = select(MaintenanceAlert).where(MaintenanceAlert.client_id == client.id)
     if unread_only:
         stmt = stmt.where(MaintenanceAlert.is_read.is_(False))
     if type is not None:
@@ -1009,13 +1008,9 @@ async def create_dvir_report(
         has_defects = any(item.status.value == "defect" for item in data.items)
 
     overall_condition = (
-        DVIROverallCondition.defects_found
-        if has_defects
-        else DVIROverallCondition.ok
+        DVIROverallCondition.defects_found if has_defects else DVIROverallCondition.ok
     )
-    dvir_status = (
-        DVIRStatus.defects_noted if has_defects else DVIRStatus.satisfactory
-    )
+    dvir_status = DVIRStatus.defects_noted if has_defects else DVIRStatus.satisfactory
 
     dvir = DVIRReport(
         vehicle_id=vehicle.id,
@@ -1059,7 +1054,8 @@ async def create_dvir_report(
                     vehicle_id=vehicle.id,
                     category=category,
                     severity=severity,
-                    description=item_data.comment or f"{item_data.item_label} defect reported",
+                    description=item_data.comment
+                    or f"{item_data.item_label} defect reported",
                     requires_repair=requires_repair,
                     status=DVIRDefectStatus.open,
                     created_by=current_user.id,
@@ -1359,9 +1355,7 @@ async def list_vehicle_dvir_defects(
 # VIN Decode (open to any authenticated user)
 # ══════════════════════════════════════════════
 
-NHTSA_DECODE_URL = (
-    "https://vpic.nhtsa.dot.gov/api/vehicles/decodevin/{vin}?format=json"
-)
+NHTSA_DECODE_URL = "https://vpic.nhtsa.dot.gov/api/vehicles/decodevin/{vin}?format=json"
 
 
 @vin_router.get(
@@ -1374,9 +1368,7 @@ async def decode_vin(
 ):
     vin = vin.strip().upper()
     if len(vin) != 17:
-        raise HTTPException(
-            status_code=400, detail="VIN must be exactly 17 characters"
-        )
+        raise HTTPException(status_code=400, detail="VIN must be exactly 17 characters")
 
     # Check cache
     now = datetime.now(UTC)
@@ -1393,12 +1385,12 @@ async def decode_vin(
             resp = await http_client.get(url)
             resp.raise_for_status()
             data = resp.json()
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
         logger.exception("NHTSA VIN decode failed", vin=vin)
         raise HTTPException(
             status_code=502,
             detail="Failed to decode VIN from NHTSA",
-        )
+        ) from exc
 
     # Parse NHTSA results — they return a flat list of {Variable, Value} pairs
     results_list = data.get("Results", [])

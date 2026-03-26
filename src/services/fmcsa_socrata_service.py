@@ -425,8 +425,12 @@ class FMCSASocrataService:
         inspections = result.scalars().all()
 
         if not inspections:
-            logger.info("socrata_sync_violations_done", client_id=client_id,
-                        inspections_processed=0, violations_found=0)
+            logger.info(
+                "socrata_sync_violations_done",
+                client_id=client_id,
+                inspections_processed=0,
+                violations_found=0,
+            )
             return {"inspections_processed": 0, "violations_found": 0}
 
         # Build lookup: fmcsa_inspection_id -> FmcsaInspection
@@ -438,7 +442,7 @@ class FMCSASocrataService:
         # Delete all existing violations for this client's inspections (fresh sync)
         insp_ids = [insp.id for insp in inspections]
         for chunk_start in range(0, len(insp_ids), 500):
-            chunk = insp_ids[chunk_start:chunk_start + 500]
+            chunk = insp_ids[chunk_start : chunk_start + 500]
             existing_result = await db.execute(
                 select(FmcsaViolation).where(FmcsaViolation.inspection_id.in_(chunk))
             )
@@ -454,7 +458,7 @@ class FMCSASocrataService:
         inspections_with_violations: set[str] = set()
 
         for batch_start in range(0, len(fmcsa_ids), BATCH_SIZE):
-            batch = fmcsa_ids[batch_start:batch_start + BATCH_SIZE]
+            batch = fmcsa_ids[batch_start : batch_start + BATCH_SIZE]
             quoted_ids = ", ".join(f"'{fid}'" for fid in batch)
             where_clause = f"inspection_id in ({quoted_ids})"
 

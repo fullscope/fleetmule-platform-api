@@ -1,5 +1,4 @@
 from datetime import datetime
-from typing import Optional
 
 import sqlalchemy as sa
 from sqlmodel import Column, Field, SQLModel
@@ -38,8 +37,10 @@ class CandidateChecklistBase(SQLModel):
     stage: str = Field(nullable=False, max_length=50)
     item_key: str = Field(nullable=False, max_length=100)
     status: CandidateChecklistStatus = Field(default=CandidateChecklistStatus.pending)
-    completed_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
-    completed_by_id: Optional[str] = Field(default=None, max_length=255)
+    completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    completed_by_id: str | None = Field(default=None, max_length=255)
 
 
 class CandidateChecklist(
@@ -47,7 +48,7 @@ class CandidateChecklist(
 ):
     __tablename__ = "candidate_checklists"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
 
 class CandidateActivityBase(SQLModel):
@@ -62,11 +63,11 @@ class CandidateActivityBase(SQLModel):
     )
     type: str = Field(nullable=False, max_length=50)  # stage_change, note, email, etc.
     description: str = Field(nullable=False)
-    metadata_: Optional[dict] = Field(
+    metadata_: dict | None = Field(
         default=None,
         sa_column=Column("metadata", sa.JSON, nullable=True),
     )
-    actor_id: Optional[str] = Field(default=None, max_length=255)
+    actor_id: str | None = Field(default=None, max_length=255)
 
 
 class CandidateActivity(
@@ -74,7 +75,7 @@ class CandidateActivity(
 ):
     __tablename__ = "candidate_activities"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)
 
 
 class HiringFlagBase(SQLModel):
@@ -91,11 +92,13 @@ class HiringFlagBase(SQLModel):
     severity: str = Field(default="warning", max_length=20)
     message: str = Field(nullable=False)
     status: FlagStatus = Field(default=FlagStatus.open)
-    resolved_at: Optional[datetime] = Field(default=None, sa_type=sa.DateTime(timezone=True))
-    resolved_by_id: Optional[str] = Field(default=None, max_length=255)
+    resolved_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    resolved_by_id: str | None = Field(default=None, max_length=255)
 
 
 class HiringFlag(HiringFlagBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "hiring_flags"
 
-    id: Optional[int] = Field(default=None, primary_key=True)
+    id: int | None = Field(default=None, primary_key=True)

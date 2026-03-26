@@ -1,7 +1,7 @@
 """Data models, enums, and shared module-level state for bulk intake."""
 
 import asyncio
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 import structlog
@@ -13,7 +13,7 @@ logger = structlog.get_logger()
 _GEMINI_SEMAPHORE = asyncio.Semaphore(5)
 
 
-class IntakeAction(str, Enum):
+class IntakeAction(StrEnum):
     created_driver = "created_driver"
     created_vehicle = "created_vehicle"
     linked_document = "linked_document"

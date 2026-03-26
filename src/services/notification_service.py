@@ -134,7 +134,9 @@ async def notify_screening_complete(
         title=f"{screening_type} Complete",
         message=f"{candidate_name} {screening_type} result: {status_text}.",
         db=db,
-        priority=NotificationPriority.high if not passed else NotificationPriority.normal,
+        priority=NotificationPriority.high
+        if not passed
+        else NotificationPriority.normal,
         action_url=f"/clients/{client_id}/hiring/candidates/{candidate_id}",
         entity_type="driver",
         entity_id=candidate_id,
