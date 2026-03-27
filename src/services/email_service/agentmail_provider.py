@@ -22,13 +22,13 @@ class AgentMailEmailService(BaseEmailService):
 
     def _ensure_inboxes(self) -> None:
         """Idempotently create AgentMail inboxes that don't exist yet."""
-        if settings.DEBUG_MOCK_EMAIL_SERVICE:
-            logger.info("agentmail_inbox_ensure_skipped", reason="mock_email_enabled")
-            return
-
-        if not settings.agentmail.api_key:
-            logger.warning("agentmail_inbox_ensure_skipped", reason="missing_api_key")
-            return
+        # if settings.DEBUG_MOCK_EMAIL_SERVICE:
+        #     logger.info("agentmail_inbox_ensure_skipped", reason="mock_email_enabled")
+        #     return
+        #
+        # if not settings.agentmail.api_key:
+        #     logger.warning("agentmail_inbox_ensure_skipped", reason="missing_api_key")
+        #     return
 
         for name, addr in self._provider_inboxes.all_inboxes().items():
             username, domain = addr.split("@")
