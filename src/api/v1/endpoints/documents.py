@@ -1,8 +1,6 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from fastapi import Query
-from sqlalchemy import func
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
@@ -27,7 +25,6 @@ from src.db.models.rbac import PERMISSIONS
 from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
-    DocumentListResponse,
     DocumentLinkRequest,
     EntityDocumentCreate,
     EntityDocumentFileCreate,
@@ -48,7 +45,7 @@ router = APIRouter()
 
 @router.get(
     "/",
-    response_model=DocumentListResponse,
+    response_model=list[EntityDocumentRead],
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
 )
 async def list_documents(
@@ -57,8 +54,6 @@ async def list_documents(
     client: ClientDep,
     entity_type: str | None = None,
     entity_id: int | None = None,
-    limit: int = Query(default=10, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List documents for a specific entity or all client documents."""
     stmt = (
@@ -72,18 +67,8 @@ async def list_documents(
     if entity_id:
         stmt = stmt.where(EntityDocument.entity_id == entity_id)
 
-    count_stmt = select(func.count()).select_from(stmt.subquery())
-    total = (await db.execute(count_stmt)).scalar_one()
-    paginated_stmt = stmt.offset(offset).limit(limit)
-    result = await db.execute(paginated_stmt)
-    items = result.scalars().all()
-    return DocumentListResponse(
-        items=items,
-        total=total,
-        offset=offset,
-        limit=limit,
-        has_more=(offset + len(items)) < total,
-    )
+    result = await db.execute(stmt)
+    return result.scalars().all()
 
 
 @router.get(

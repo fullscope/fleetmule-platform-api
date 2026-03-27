@@ -99,16 +99,9 @@ app.add_middleware(
     same_site="lax",  # Crucial for OAuth redirects
 )
 
-cors_origins = list(
-    dict.fromkeys(
-        origin
-        for origin in (
-            [o.strip() for o in settings.CORS_ORIGINS.split(",")]
-            + [settings.FRONTEND_BASE_URL.strip()]
-        )
-        if origin
-    )
-)
+cors_origins = [origin.strip() for origin in settings.CORS_ORIGINS.split(",")] + [
+    settings.FRONTEND_BASE_URL
+]
 
 app.add_middleware(
     CORSMiddleware,
