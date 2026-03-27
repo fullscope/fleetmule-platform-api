@@ -28,7 +28,12 @@ from src.api.deps import AsyncSessionDep
 from src.db.models.application import ApplicationSignature
 from src.db.models.candidate import CandidateActivity
 from src.db.models.client import Activity, AlertSeverity
-from src.db.models.driver import ApplicationStatus, Driver, LifecycleStage
+from src.db.models.driver import (
+    ApplicationConsentStatus,
+    ApplicationStatus,
+    Driver,
+    LifecycleStage,
+)
 from src.db.models.esign import (
     EsignAgreement,
     EsignAgreementStatus,
@@ -318,9 +323,10 @@ async def patch_consents(
 
     await app.save(db)
 
-    # Recalculate and persist progress
+    # Recalculate and persist progress; mark consent as submitted
     progress, _, _ = app.get_progress()
     driver.application_progress = progress
+    driver.application_consent_status = ApplicationConsentStatus.submitted
     await driver.save(db)
 
     # Send consent confirmation email with PDF in background
