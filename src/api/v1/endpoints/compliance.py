@@ -45,9 +45,13 @@ from src.services.fmcsa_socrata_service import get_socrata_service
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
+alerts_router = APIRouter()
 
 
-@router.get(
+# ---------- Alerts (excluded from MCP — feature is broken) ----------
+
+
+@alerts_router.get(
     "/alerts",
     response_model=list[AlertRead],
     dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
@@ -76,7 +80,7 @@ async def list_alerts(
     return result.scalars().all()
 
 
-@router.post(
+@alerts_router.post(
     "/alerts/generate",
     response_model=AlertGenerateResponse,
     dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
@@ -91,7 +95,7 @@ async def trigger_alert_generation(
     return AlertGenerateResponse(**counts)
 
 
-@router.post(
+@alerts_router.post(
     "/alerts/{alert_id}/resolve",
     response_model=AlertRead,
     dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
@@ -116,7 +120,7 @@ async def resolve_alert(
     return alert
 
 
-@router.post(
+@alerts_router.post(
     "/alerts/{alert_id}/dismiss",
     response_model=AlertRead,
     dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
@@ -141,7 +145,7 @@ async def dismiss_alert(
     return alert
 
 
-@router.get(
+@alerts_router.get(
     "/alerts/summary",
     response_model=AlertSummary,
     dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
