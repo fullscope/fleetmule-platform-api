@@ -70,6 +70,7 @@ from src.schemas.candidate import (
 from src.schemas.driver import (
     CDLScanResult,
     DriverCreate,
+    DriverListResponse,
     DriverRead,
     DriverUpdate,
 )
@@ -155,7 +156,7 @@ def format_remaining_time(seconds: int) -> str:
         return f"{secs} second{'s' if secs > 1 else ''}"
 
 
-@router.get("/", response_model=list[DriverRead])
+@router.get("/", response_model=DriverListResponse)
 async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -164,6 +165,8 @@ async def list_candidates(
     status_filter: str | None = None,
     search: str | None = None,
     archived_only: bool = False,
+    limit: int = Query(default=10, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List candidates for a client.
 
@@ -203,8 +206,19 @@ async def list_candidates(
             )
         )
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    count_stmt = select(func.count()).select_from(stmt.subquery())
+    total = (await db.execute(count_stmt)).scalar_one()
+
+    paginated_stmt = stmt.offset(offset).limit(limit)
+    result = await db.execute(paginated_stmt)
+    items = result.scalars().all()
+    return DriverListResponse(
+        items=items,
+        total=total,
+        offset=offset,
+        limit=limit,
+        has_more=(offset + len(items)) < total,
+    )
 
 
 @router.post(
