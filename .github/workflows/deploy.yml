@@ -102,12 +102,18 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Get current task definition
+      - name: Get current task definition and container config
         run: |
           DEPLOY_ENV=${{ github.ref_name == 'production' && 'production' || 'staging' }}
           aws ecs describe-task-definition \
             --task-definition fleetmule-platform-${DEPLOY_ENV}-api \
             --query taskDefinition > task-def.json
+
+          # Fetch canonical env var config from SSM (written by Terraform)
+          aws ssm get-parameter \
+            --name "/fleetmule-platform-api/${DEPLOY_ENV}/container-config" \
+            --query 'Parameter.Value' \
+            --output text > container-config.json
 
       - name: Register migration task definition and run migrations
         run: |
@@ -116,9 +122,12 @@ jobs:
           REGISTRY=${{ steps.ecr-login.outputs.registry }}
           IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
 
-          # Update the image tag and override the command to run alembic
+          # Update image, merge env vars from Terraform (SSM), and override command for alembic
           jq --arg IMAGE "$IMAGE" \
+             --slurpfile CONFIG container-config.json \
             '.containerDefinitions[0].image = $IMAGE |
+             .containerDefinitions[0].secrets = $CONFIG[0].secrets |
+             .containerDefinitions[0].environment = $CONFIG[0].environment |
              .containerDefinitions[0].command = ["alembic", "upgrade", "head"] |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
             task-def.json > migration-task-def.json
@@ -206,13 +215,22 @@ jobs:
           REGISTRY=${{ steps.ecr-login.outputs.registry }}
           IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
 
+          # --- Fetch canonical env var config from SSM (written by Terraform) ---
+          aws ssm get-parameter \
+            --name "/fleetmule-platform-api/${DEPLOY_ENV}/container-config" \
+            --query 'Parameter.Value' \
+            --output text > container-config.json
+
           # --- Register API task definition ---
           aws ecs describe-task-definition \
             --task-definition fleetmule-platform-${DEPLOY_ENV}-api \
             --query taskDefinition > task-def.json
 
           jq --arg IMAGE "$IMAGE" \
+             --slurpfile CONFIG container-config.json \
             '.containerDefinitions[0].image = $IMAGE |
+             .containerDefinitions[0].secrets = $CONFIG[0].secrets |
+             .containerDefinitions[0].environment = $CONFIG[0].environment |
              del(.containerDefinitions[0].command) |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
             task-def.json > new-task-def.json
@@ -229,7 +247,10 @@ jobs:
             --query taskDefinition > celery-task-def.json
 
           jq --arg IMAGE "$IMAGE" \
+             --slurpfile CONFIG container-config.json \
             '(.containerDefinitions[].image) = $IMAGE |
+             (.containerDefinitions[].secrets) = $CONFIG[0].secrets |
+             (.containerDefinitions[].environment) = $CONFIG[0].environment |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
             celery-task-def.json > new-celery-task-def.json
 
