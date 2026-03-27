@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy import func
 from sqlmodel import or_, select
 
@@ -26,6 +26,7 @@ from src.db.models.rbac import PERMISSIONS
 from src.schemas.driver import (
     CDLScanResult,
     DriverCreate,
+    DriverListResponse,
     DriverRead,
     DriverTerminateRequest,
     DriverUpdate,
@@ -37,7 +38,7 @@ logger = structlog.get_logger()
 router = APIRouter()
 
 
-@router.get("/", response_model=list[DriverRead])
+@router.get("/", response_model=DriverListResponse)
 async def list_drivers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -46,6 +47,8 @@ async def list_drivers(
     lifecycle_stage: LifecycleStage | None = None,
     include_archived: bool = False,
     archived_only: bool = False,
+    limit: int = Query(default=10, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List drivers for this client.
 
@@ -85,8 +88,18 @@ async def list_drivers(
             )
         )
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    count_stmt = select(func.count()).select_from(stmt.subquery())
+    total = (await db.execute(count_stmt)).scalar_one()
+    paginated_stmt = stmt.offset(offset).limit(limit)
+    result = await db.execute(paginated_stmt)
+    items = result.scalars().all()
+    return DriverListResponse(
+        items=items,
+        total=total,
+        offset=offset,
+        limit=limit,
+        has_more=(offset + len(items)) < total,
+    )
 
 
 @router.post(

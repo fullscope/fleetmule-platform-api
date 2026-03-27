@@ -97,6 +97,14 @@ class EntityDocumentRead(SQLModel):
     files: list[EntityDocumentFileRead] = []
 
 
+class DocumentListResponse(SQLModel):
+    items: list[EntityDocumentRead]
+    total: int
+    offset: int
+    limit: int
+    has_more: bool
+
+
 class TelegramShareResponse(SQLModel):
     sent_count: int
     failed_count: int
