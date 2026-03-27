@@ -177,14 +177,6 @@ class DriverRead(SQLModel):
     psp_oos_rate: float | None = None
 
 
-class DriverListResponse(SQLModel):
-    items: list[DriverRead]
-    total: int
-    offset: int
-    limit: int
-    has_more: bool
-
-
 class DriverTerminateRequest(SQLModel):
     termination_date: date
     reason: str | None = None

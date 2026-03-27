@@ -2,7 +2,6 @@ from datetime import date, datetime
 
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
-from typing import Optional
 
 from src.db.models.task import TaskPriority, TaskStatus
 
@@ -45,19 +44,11 @@ class TaskRead(SQLModel):
     assignee_id: int | None = None
     due_date: date | None = None
     module: str
-    linked_entity_type: Optional[str] = None
-    linked_entity_id: Optional[int] = None
-    notes: Optional[str] = None
-    completed_by: Optional[int] = None
-    completed_at: Optional[datetime] = None
-    created_by: Optional[int] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
-
-
-class TaskListResponse(SQLModel):
-    items: list[TaskRead]
-    total: int
-    offset: int
-    limit: int
-    has_more: bool
+    linked_entity_type: str | None = None
+    linked_entity_id: int | None = None
+    notes: str | None = None
+    completed_by: int | None = None
+    completed_at: datetime | None = None
+    created_by: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None

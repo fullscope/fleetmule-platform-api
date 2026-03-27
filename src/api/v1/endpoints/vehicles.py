@@ -1,8 +1,7 @@
 from datetime import UTC, datetime
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlmodel import select
 
@@ -27,7 +26,6 @@ from src.schemas.vehicle import (
     VehicleAssignmentCreate,
     VehicleAssignmentRead,
     VehicleCreate,
-    VehicleListResponse,
     VehicleRead,
     VehicleUpdate,
 )
@@ -51,7 +49,7 @@ class UnassignDriver(BaseModel):
 
 @router.get(
     "/",
-    response_model=VehicleListResponse,
+    response_model=list[VehicleRead],
     dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
 )
 async def list_vehicles(
@@ -60,8 +58,6 @@ async def list_vehicles(
     type: VehicleType | None = None,
     status: VehicleStatus | None = None,
     search: str | None = None,
-    limit: int = Query(default=10, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
 ):
     stmt = select(Vehicle).where(
         Vehicle.client_id == client.id, Vehicle.archived_at.is_(None)
@@ -79,20 +75,10 @@ async def list_vehicles(
         )
 
     stmt = stmt.order_by(Vehicle.created_at.desc())
-    count_stmt = select(func.count()).select_from(stmt.subquery())
-    total = (await db.execute(count_stmt)).scalar_one()
-
-    paginated_stmt = stmt.offset(offset).limit(limit)
-    result = await db.execute(paginated_stmt)
+    result = await db.execute(stmt)
     vehicles = result.scalars().all()
 
-    return VehicleListResponse(
-        items=vehicles,
-        total=total,
-        offset=offset,
-        limit=limit,
-        has_more=(offset + len(vehicles)) < total,
-    )
+    return vehicles
 
 
 @router.post(
