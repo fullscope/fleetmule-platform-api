@@ -2,6 +2,7 @@ from datetime import date, datetime
 
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
+from typing import Optional
 
 from src.db.models.task import TaskPriority, TaskStatus
 
