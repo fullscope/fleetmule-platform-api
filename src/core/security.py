@@ -27,7 +27,8 @@ class TokenData(BaseModel):
 
 password_hash = PasswordHash((Argon2Hasher(),))
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+# Keep OpenAPI auth metadata aligned with the actual login endpoint.
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
 
 def verify_password(plain_password, hashed_password) -> bool:

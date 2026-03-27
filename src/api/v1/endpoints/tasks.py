@@ -1,7 +1,8 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy import func
 from sqlmodel import select
 
 from src.api.deps import (
@@ -13,14 +14,14 @@ from src.api.deps import (
 )
 from src.db.models.rbac import PERMISSIONS
 from src.db.models.task import Task, TaskPriority, TaskStatus
-from src.schemas.task import TaskCreate, TaskRead, TaskUpdate
+from src.schemas.task import TaskCreate, TaskListResponse, TaskRead, TaskUpdate
 
 router = APIRouter()
 
 
 @router.get(
     "/",
-    response_model=list[TaskRead],
+    response_model=TaskListResponse,
     dependencies=[Depends(require_permission(PERMISSIONS.TASKS_VIEW))],
 )
 async def list_tasks(
@@ -33,6 +34,8 @@ async def list_tasks(
     module: str | None = None,
     linked_entity_type: str | None = None,
     linked_entity_id: int | None = None,
+    limit: int = Query(default=10, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List tasks for this client with optional filters."""
     stmt = select(Task).where(Task.client_id == client.id)
@@ -51,8 +54,18 @@ async def list_tasks(
         stmt = stmt.where(Task.linked_entity_id == linked_entity_id)
 
     stmt = stmt.order_by(Task.created_at.desc())
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    count_stmt = select(func.count()).select_from(stmt.subquery())
+    total = (await db.execute(count_stmt)).scalar_one()
+    paginated_stmt = stmt.offset(offset).limit(limit)
+    result = await db.execute(paginated_stmt)
+    items = result.scalars().all()
+    return TaskListResponse(
+        items=items,
+        total=total,
+        offset=offset,
+        limit=limit,
+        has_more=(offset + len(items)) < total,
+    )
 
 
 @router.post(
