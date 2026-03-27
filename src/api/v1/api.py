@@ -89,6 +89,11 @@ api_router.include_router(
     tags=["tasks"],
 )
 api_router.include_router(
+    compliance.alerts_router,
+    prefix="/clients/{client_id}/compliance",
+    tags=["compliance", "mcp_exclude"],
+)
+api_router.include_router(
     compliance.router,
     prefix="/clients/{client_id}/compliance",
     tags=["compliance"],
