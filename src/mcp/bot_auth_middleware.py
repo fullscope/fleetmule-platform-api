@@ -60,7 +60,12 @@ logger = structlog.get_logger(__name__)
 _BOT_TOKEN_PREFIX = "bot:"
 
 # Scopes granted to bot sessions — must satisfy FastMCP's required_scopes list.
-_BOT_SCOPES: list[str] = ["openid"]
+# Must include all scopes that the GoogleProvider requires, otherwise MultiAuth
+# inherits the server's required_scopes and rejects the bot token with 403.
+_BOT_SCOPES: list[str] = [
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+]
 
 
 # ---------------------------------------------------------------------------
