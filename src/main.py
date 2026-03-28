@@ -142,6 +142,10 @@ if settings.MCP_BASE_URL:
 # Must be done AFTER all routes are registered (from_fastapi discovers routes at
 # call time) and BEFORE the server starts (lifespan reads this global on startup).
 _mcp_server = FastMCP.from_fastapi(app, name="FleetMule MCP", auth=_mcp_auth)
+
+from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
+
+_mcp_server.add_middleware(ToolCallLoggingMiddleware())
 _mcp_server.disable(tags={"mcp_exclude"})
 # path="/" places the Streamable HTTP endpoint at the root of the mounted sub-app.
 # Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that
