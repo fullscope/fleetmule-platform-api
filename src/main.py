@@ -123,12 +123,27 @@ app.include_router(
 
 from fastmcp import FastMCP  # noqa: E402
 
-# ── MCP server with optional OAuth 2.1 (for Claude custom connector) ──
+# ── MCP server: OAuth 2.1 (Claude Desktop) + bot API key (agent-tgbot) ──
+#
+# When MCP_BASE_URL is set, OAuth 2.1 via Google is enabled for Claude Desktop
+# users.  We wrap the GoogleProvider in MultiAuth so that the BotTokenVerifier
+# is also tried — this allows the Telegram agent-tgbot to authenticate with
+# signed synthetic bearer tokens (injected by BotApiKeyAuthMiddleware below).
+#
+# When MCP_BASE_URL is not set (local dev / no OAuth), _mcp_auth is None and
+# the MCP server is unauthenticated.  BotApiKeyAuthMiddleware is still applied
+# but produces no-op pass-through for requests without bot headers.
+from src.mcp.bot_auth_middleware import (  # noqa: E402
+    BotApiKeyAuthMiddleware,
+    BotTokenVerifier,
+)
+
 _mcp_auth = None
 if settings.MCP_BASE_URL:
+    from fastmcp.server.auth.auth import MultiAuth  # noqa: E402
     from fastmcp.server.auth.providers.google import GoogleProvider  # noqa: E402
 
-    _mcp_auth = GoogleProvider(
+    _google_provider = GoogleProvider(
         client_id=settings.GOOGLE_CLIENT_ID,
         client_secret=settings.GOOGLE_CLIENT_SECRET,
         base_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
@@ -136,6 +151,10 @@ if settings.MCP_BASE_URL:
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
         jwt_signing_key=settings.SECRET_KEY.get_secret_value(),
         require_authorization_consent=True,
+    )
+    _mcp_auth = MultiAuth(
+        server=_google_provider,
+        verifiers=[BotTokenVerifier(bot_api_key=settings.BOT_API_KEY)],
     )
 
 # Build the MCP ASGI app and store in the module global that lifespan references.
@@ -151,7 +170,17 @@ _mcp_server.disable(tags={"mcp_exclude"})
 # Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that
 # MCPServerStreamableHTTP clients can connect to just settings.MCP_SERVER_URL.
 _mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lifespan
-app.mount(settings.MCP_PATH, _mcp_http_app)
+
+# Wrap the MCP ASGI app with BotApiKeyAuthMiddleware so that the Telegram
+# agent-tgbot can authenticate with X-Bot-Api-Key + X-Telegram-User-Id
+# headers even when OAuth 2.1 is enabled for Claude Desktop users.
+# The middleware converts valid bot headers into signed synthetic bearer
+# tokens that BotTokenVerifier (registered in MultiAuth above) then accepts.
+_mcp_http_app_with_bot_auth = BotApiKeyAuthMiddleware(
+    _mcp_http_app,
+    bot_api_key=settings.BOT_API_KEY,
+)
+app.mount(settings.MCP_PATH, _mcp_http_app_with_bot_auth)
 
 # RFC 9728 / RFC 8414: OAuth discovery routes (/.well-known/*) must be served at the
 # root of the domain, not inside the mounted sub-app.  FastMCP provides a helper that
