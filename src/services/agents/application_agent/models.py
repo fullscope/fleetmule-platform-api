@@ -11,6 +11,7 @@ APPLICATION_SECTIONS = OrderedDict(
                 "email",
                 "phone",
                 "ssn",
+                "emergency_contact_info",
                 "date_available",
                 "legal_right_to_work",
             ],

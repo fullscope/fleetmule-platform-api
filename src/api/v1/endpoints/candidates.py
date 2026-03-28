@@ -84,6 +84,13 @@ from src.schemas.driver_application import (
     ViolationCreate,
 )
 from src.services.email_service import get_email_service
+from src.services.sms_service import (
+    SmsAuthenticationError,
+    SmsDeliveryError,
+    SmsInvalidNumberError,
+    SmsNotConfiguredError,
+    get_sms_service,
+)
 from src.settings.settings import get_settings
 
 settings = get_settings()
@@ -388,8 +395,6 @@ async def send_application(
     body: SendApplicationRequest | None = None,
 ) -> Any:
     """Send application link to candidate via email and/or SMS."""
-    from src.services.sms_service import get_sms_service
-
     send_email = body.send_email if body else True
     send_sms = body.send_sms if body else False
 
@@ -442,20 +447,17 @@ async def send_application(
         )
         sms_service = get_sms_service()
         if sms_service.is_configured():
-            try:
-                background_tasks.add_task(
-                    sms_service.send_hiring_sms,
-                    candidate,
-                    "application_link",
-                    {
-                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                        "clientName": client.name,
-                        "applicationLink": application_link,
-                    },
-                )
-                channels.append("sms")
-            except Exception:
-                warnings.append("Failed to queue SMS")
+            background_tasks.add_task(
+                sms_service.send_hiring_sms,
+                candidate,
+                "application_link",
+                {
+                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                    "clientName": client.name,
+                    "applicationLink": application_link,
+                },
+            )
+            channels.append("sms")
         else:
             warnings.append("SMS service is not configured")
 
@@ -2031,19 +2033,38 @@ async def send_sms(
     body: SendSmsRequest,
 ) -> Any:
     """Send an SMS to the candidate using a hiring template."""
-    from src.services.sms_service import get_sms_service
-
     sms_service = get_sms_service()
-    result = await sms_service.send_hiring_sms(
-        candidate,
-        body.sms_type,
-        {
-            "candidateName": f"{candidate.first_name} {candidate.last_name}",
-            "clientName": client.name,
-            "customMessage": body.custom_message,
-        },
-    )
-    return {"success": result.get("success", False)}
+    try:
+        await sms_service.send_hiring_sms(
+            candidate,
+            body.sms_type,
+            {
+                "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                "clientName": client.name,
+                "customMessage": body.custom_message,
+            },
+        )
+    except SmsNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="SMS service is not configured on this server",
+        ) from exc
+    except SmsInvalidNumberError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid or missing phone number: {exc}",
+        ) from exc
+    except SmsAuthenticationError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="SMS service authentication failed. Contact your administrator.",
+        ) from exc
+    except SmsDeliveryError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to deliver SMS. Please check the recipient's phone number and try again.",
+        ) from exc
+    return {"success": True}
 
 
 # ──────────────────────────────────────────────

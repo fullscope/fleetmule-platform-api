@@ -9,12 +9,44 @@ from __future__ import annotations
 import re
 
 import structlog
+from twilio.base.exceptions import TwilioRestException
 from twilio.rest import Client as TwilioClient
 
 from src.db.models.driver import Driver
 from src.settings.settings import get_settings
 
 logger = structlog.get_logger()
+
+# ---------------------------------------------------------------------------
+# Exception hierarchy
+# ---------------------------------------------------------------------------
+
+_PLACEHOLDER_VALUES = {"", "PLACEHOLDER", "placeholder", "your_value_here"}
+
+
+class SmsServiceError(Exception):
+    """Base exception for all SMS service failures."""
+
+
+class SmsNotConfiguredError(SmsServiceError):
+    """Raised when Twilio credentials are missing or contain placeholder values."""
+
+
+class SmsAuthenticationError(SmsServiceError):
+    """Raised when Twilio rejects the request due to invalid credentials (HTTP 401/403)."""
+
+
+class SmsInvalidNumberError(SmsServiceError):
+    """Raised when the destination phone number is invalid or unreachable (HTTP 400 / 21211 etc.)."""
+
+
+class SmsDeliveryError(SmsServiceError):
+    """Raised for all other Twilio API errors (rate limits, carrier issues, etc.)."""
+
+
+# ---------------------------------------------------------------------------
+# Service
+# ---------------------------------------------------------------------------
 
 
 class SmsService:
@@ -26,7 +58,23 @@ class SmsService:
         self._client: TwilioClient | None = None
 
     def is_configured(self) -> bool:
-        return bool(self._account_sid and self._auth_token and self._from_number)
+        """Return True only when all three Twilio credentials are present and non-placeholder."""
+        return (
+            bool(self._account_sid)
+            and self._account_sid not in _PLACEHOLDER_VALUES
+            and bool(self._auth_token)
+            and self._auth_token not in _PLACEHOLDER_VALUES
+            and bool(self._from_number)
+            and self._from_number not in _PLACEHOLDER_VALUES
+        )
+
+    def _assert_configured(self) -> None:
+        """Raise SmsNotConfiguredError immediately if credentials are missing or placeholder."""
+        if not self.is_configured():
+            raise SmsNotConfiguredError(
+                "Twilio credentials are not configured. "
+                "Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_PHONE_NUMBER."
+            )
 
     def _get_client(self) -> TwilioClient:
         if self._client is None:
@@ -63,25 +111,6 @@ class SmsService:
 
         # Default: just prepend +
         return f"+{digits}"
-
-    async def send_application_sms(
-        self,
-        driver: Driver,
-        client_name: str,
-        application_url: str,
-    ) -> dict:
-        """Send application invitation SMS."""
-        if not self.is_configured():
-            logger.warn("sms_not_configured")
-            return {"success": False, "error": "Twilio not configured"}
-
-        first_name = driver.first_name
-        message_body = (
-            f"Hi {first_name}, you've been invited to complete a driver "
-            f"application for {client_name}: {application_url}"
-        )
-
-        return await self._send(driver.phone, message_body)
 
     @staticmethod
     def get_hiring_sms_template(sms_type: str, params: dict) -> str:
@@ -193,23 +222,33 @@ class SmsService:
         driver: Driver,
         sms_type: str,
         params: dict,
-    ) -> dict:
-        """Build message from template and send via Twilio."""
-        if not self.is_configured():
-            logger.warn("sms_not_configured")
-            return {"success": False, "error": "Twilio not configured"}
+    ) -> None:
+        """Build message from template and send via Twilio.
+
+        Raises:
+            SmsNotConfiguredError: Twilio credentials missing or placeholder.
+            SmsInvalidNumberError: Driver has no phone or number rejected by Twilio.
+            SmsAuthenticationError: Twilio auth failure (bad credentials).
+            SmsDeliveryError: Any other Twilio API error.
+        """
+        self._assert_configured()
 
         if not driver.phone:
-            logger.warn("sms_no_phone", driver_id=driver.id)
-            return {"success": False, "error": "No phone number"}
+            raise SmsInvalidNumberError(f"Driver {driver.id} has no phone number")
 
         message_body = self.get_hiring_sms_template(sms_type, params)
-        return await self._send(driver.phone, message_body)
+        await self._send(driver.phone, message_body)
 
-    async def _send(self, to_phone: str | None, body: str) -> dict:
-        """Low-level send via Twilio SDK."""
+    async def _send(self, to_phone: str | None, body: str) -> None:
+        """Low-level send via Twilio SDK.
+
+        Raises:
+            SmsInvalidNumberError: Phone number is None/empty or Twilio rejects it as invalid.
+            SmsAuthenticationError: Twilio returns HTTP 401 or 403.
+            SmsDeliveryError: Any other TwilioRestException or unexpected error.
+        """
         if not to_phone:
-            return {"success": False, "error": "No phone number"}
+            raise SmsInvalidNumberError("No phone number provided")
 
         formatted = self.format_phone_number(to_phone)
         logger.info("sms_sending", to=formatted)
@@ -222,10 +261,29 @@ class SmsService:
                 from_=self._from_number,
             )
             logger.info("sms_sent", sid=message.sid)
-            return {"success": True, "message_sid": message.sid}
+        except TwilioRestException as exc:
+            logger.error(
+                "sms_send_failed",
+                error=str(exc),
+                twilio_code=exc.code,
+                twilio_status=exc.status,
+            )
+            # HTTP 401 / 403 → authentication failure
+            if exc.status in (401, 403):
+                raise SmsAuthenticationError(
+                    f"Twilio authentication failed: {exc}"
+                ) from exc
+            # Twilio error codes for invalid/unreachable numbers:
+            # 21211 (invalid 'To' number), 21212, 21214, 21215, 21216, 21217, 21219,
+            # 21612 (cannot send with current To/From combo), 21614 (not a mobile number)
+            if exc.code in (21211, 21214, 21215, 21216, 21217, 21219, 21612, 21614):
+                raise SmsInvalidNumberError(
+                    f"Invalid or unreachable phone number '{formatted}': {exc}"
+                ) from exc
+            raise SmsDeliveryError(f"Twilio delivery error: {exc}") from exc
         except Exception as exc:
             logger.error("sms_send_failed", error=str(exc))
-            return {"success": False, "error": str(exc)}
+            raise SmsDeliveryError(f"Unexpected SMS error: {exc}") from exc
 
 
 # Module-level lazy singleton
