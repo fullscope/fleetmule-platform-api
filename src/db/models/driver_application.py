@@ -465,6 +465,7 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
             "has_prior_fmcsr_conviction",
             "residence_3plus_years",
             "ssn",
+            "emergency_contact_info",
         ]
 
         if self.was_in_military:

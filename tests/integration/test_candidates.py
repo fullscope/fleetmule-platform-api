@@ -2,6 +2,8 @@
 Integration tests for the candidate advance endpoint.
 """
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -555,3 +557,175 @@ class TestApplicationCollectionCRUD:
         )
 
         assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# POST /{candidate_id}/send-sms
+# ---------------------------------------------------------------------------
+
+
+async def _make_candidate_with_phone(
+    db: AsyncSession,
+    client_id: int,
+    *,
+    first_name: str = "SMS",
+    last_name: str = "Candidate",
+    phone: str = "5559990001",
+) -> Driver:
+    driver = Driver(
+        client_id=client_id,
+        first_name=first_name,
+        last_name=last_name,
+        lifecycle_stage=LifecycleStage.lead,
+        phone=phone,
+    )
+    await driver.save(db)
+    return driver
+
+
+class TestSendSmsEndpoint:
+    """Test POST /api/v1/clients/{client_id}/candidates/{candidate_id}/send-sms"""
+
+    @pytest.mark.asyncio
+    async def test_send_sms_success_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Happy path: mocked send_hiring_sms succeeds and endpoint returns 200 with success=True."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100001")
+        candidate = await _make_candidate_with_phone(db, c.id)
+
+        with patch(
+            "src.services.sms_service.SmsService.send_hiring_sms",
+            new_callable=AsyncMock,
+        ) as mock_send:
+            mock_send.return_value = None
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"sms_type": "application_received"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"success": True}
+
+    @pytest.mark.asyncio
+    async def test_send_sms_not_configured_returns_503(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """SmsNotConfiguredError from send_hiring_sms maps to HTTP 503."""
+        from src.services.sms_service import SmsNotConfiguredError
+
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100002")
+        candidate = await _make_candidate_with_phone(db, c.id)
+
+        with patch(
+            "src.services.sms_service.SmsService.send_hiring_sms",
+            new_callable=AsyncMock,
+            side_effect=SmsNotConfiguredError("Twilio not configured"),
+        ):
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"sms_type": "application_received"},
+            )
+
+        assert resp.status_code == 503
+        assert "not configured" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_send_sms_invalid_number_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """SmsInvalidNumberError from send_hiring_sms maps to HTTP 422."""
+        from src.services.sms_service import SmsInvalidNumberError
+
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100003")
+        candidate = await _make_candidate_with_phone(db, c.id)
+
+        with patch(
+            "src.services.sms_service.SmsService.send_hiring_sms",
+            new_callable=AsyncMock,
+            side_effect=SmsInvalidNumberError("Invalid phone number"),
+        ):
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"sms_type": "application_received"},
+            )
+
+        assert resp.status_code == 422
+        assert "phone number" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_send_sms_authentication_error_returns_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """SmsAuthenticationError from send_hiring_sms maps to HTTP 502."""
+        from src.services.sms_service import SmsAuthenticationError
+
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100004")
+        candidate = await _make_candidate_with_phone(db, c.id)
+
+        with patch(
+            "src.services.sms_service.SmsService.send_hiring_sms",
+            new_callable=AsyncMock,
+            side_effect=SmsAuthenticationError("Invalid credentials"),
+        ):
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"sms_type": "application_received"},
+            )
+
+        assert resp.status_code == 502
+        assert "authentication" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_send_sms_delivery_error_returns_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """SmsDeliveryError from send_hiring_sms maps to HTTP 502 with sanitized message."""
+        from src.services.sms_service import SmsDeliveryError
+
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100005")
+        candidate = await _make_candidate_with_phone(db, c.id)
+
+        with patch(
+            "src.services.sms_service.SmsService.send_hiring_sms",
+            new_callable=AsyncMock,
+            side_effect=SmsDeliveryError(
+                "Twilio delivery error: Account SID AC123 internal metadata xyz"
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"sms_type": "application_received"},
+            )
+
+        assert resp.status_code == 502
+        detail = resp.json()["detail"]
+        # Must be the sanitized message — must NOT leak raw Twilio response
+        assert "AC123" not in detail
+        assert "internal metadata" not in detail
+        assert "deliver" in detail.lower()
