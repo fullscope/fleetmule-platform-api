@@ -149,6 +149,15 @@ _mcp_server.disable(tags={"mcp_exclude"})
 _mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lifespan
 app.mount(settings.MCP_PATH, _mcp_http_app)
 
+# RFC 9728 / RFC 8414: OAuth discovery routes (/.well-known/*) must be served at the
+# root of the domain, not inside the mounted sub-app.  FastMCP provides a helper that
+# returns these routes — we insert them at the top of the parent app's route list so
+# they are matched before other routes.
+# See: https://gofastmcp.com/deployment/http#mounting-authenticated-servers
+if _mcp_auth:
+    for route in _mcp_auth.get_well_known_routes(mcp_path="/"):
+        app.routes.insert(0, route)
+
 
 @app.get("/")
 async def root():
