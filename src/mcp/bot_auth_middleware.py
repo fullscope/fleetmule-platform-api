@@ -98,7 +98,7 @@ def _verify_bot_token(token: str, bot_api_key: str) -> str | None:
     """
     if not token.startswith(_BOT_TOKEN_PREFIX):
         return None
-    rest = token[len(_BOT_TOKEN_PREFIX):]
+    rest = token[len(_BOT_TOKEN_PREFIX) :]
     parts = rest.split(":", 1)
     if len(parts) != 2:
         return None
@@ -203,14 +203,10 @@ class BotApiKeyAuthMiddleware:
                 bot_token = _make_bot_token(telegram_user_id, self._bot_api_key)
                 bearer_value = f"Bearer {bot_token}".encode()
 
-                raw_headers: list[tuple[bytes, bytes]] = list(
-                    scope.get("headers", [])
-                )
+                raw_headers: list[tuple[bytes, bytes]] = list(scope.get("headers", []))
                 # Remove any existing Authorization header to avoid conflicts.
                 raw_headers = [
-                    (k, v)
-                    for k, v in raw_headers
-                    if k.lower() != b"authorization"
+                    (k, v) for k, v in raw_headers if k.lower() != b"authorization"
                 ]
                 raw_headers.append((b"authorization", bearer_value))
                 scope = {**scope, "headers": raw_headers}
