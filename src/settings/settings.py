@@ -38,7 +38,7 @@ def get_settings(env: EnvironmentType | None = None) -> Settings:
     if env is None:
         env = Settings().ENV
     if env == "prod":
-        return Settings(DEBUG=False, LOG_LEVEL="WARNING", ENV="prod", ENABLE_DOCS=False)
+        return Settings(DEBUG=False, LOG_LEVEL="INFO", ENV="prod", ENABLE_DOCS=False)
     return Settings()
 
 
