@@ -101,6 +101,26 @@ async def get_current_user(
         )
         return user
 
+    # Path 3: MCP OAuth — resolve user from FastMCP access token (ContextVar)
+    try:
+        from fastmcp.server.dependencies import get_access_token as _mcp_get_token
+
+        mcp_token = _mcp_get_token()
+        if mcp_token and mcp_token.claims:
+            email = mcp_token.claims.get("email")
+            if email:
+                result = await db.execute(select(User).where(User.email == email))
+                user = result.scalars().first()
+                if user and user.is_active:
+                    structlog.contextvars.bind_contextvars(
+                        user_id=user.id,
+                        user_email=user.email,
+                        auth_method="mcp_oauth",
+                    )
+                    return user
+    except (ImportError, RuntimeError):
+        pass
+
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Not authenticated",
