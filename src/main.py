@@ -123,10 +123,25 @@ app.include_router(
 
 from fastmcp import FastMCP  # noqa: E402
 
+# ── MCP server with optional OAuth 2.1 (for Claude custom connector) ──
+_mcp_auth = None
+if settings.MCP_BASE_URL:
+    from fastmcp.server.auth.providers.google import GoogleProvider  # noqa: E402
+
+    _mcp_auth = GoogleProvider(
+        client_id=settings.GOOGLE_CLIENT_ID,
+        client_secret=settings.GOOGLE_CLIENT_SECRET,
+        base_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
+        issuer_url=settings.MCP_BASE_URL,
+        required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
+        jwt_signing_key=settings.SECRET_KEY.get_secret_value(),
+        require_authorization_consent=True,
+    )
+
 # Build the MCP ASGI app and store in the module global that lifespan references.
 # Must be done AFTER all routes are registered (from_fastapi discovers routes at
 # call time) and BEFORE the server starts (lifespan reads this global on startup).
-_mcp_server = FastMCP.from_fastapi(app, name="FleetMule MCP")
+_mcp_server = FastMCP.from_fastapi(app, name="FleetMule MCP", auth=_mcp_auth)
 _mcp_server.disable(tags={"mcp_exclude"})
 # path="/" places the Streamable HTTP endpoint at the root of the mounted sub-app.
 # Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that

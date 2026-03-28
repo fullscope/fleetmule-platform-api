@@ -15,6 +15,7 @@ class SecuritySettings(BaseSettings):
     BOT_API_KEY: str = ""
 
     MCP_PATH: str = "/mcp-9f7b2c4e1a3d"
+    MCP_BASE_URL: str = ""  # Public URL for MCP OAuth callbacks
 
     # @field_validator("SECRET_KEY")
     # @classmethod
