@@ -67,7 +67,9 @@ async def extract_document_data(db: AsyncSession, document_id: int) -> dict:
 
     # Run AI extraction
     try:
-        extraction_result = await process_document(file_bytes)
+        extraction_result = await process_document(
+            file_bytes, document_type_hint=document.document_type
+        )
     except Exception as exc:
         logger.error(
             "document_extraction_failed",
