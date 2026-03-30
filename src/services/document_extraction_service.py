@@ -86,8 +86,30 @@ async def extract_document_data(db: AsyncSession, document_id: int) -> dict:
     else:
         extracted_data = {"raw": str(extraction_result)}
 
-    # Persist
+    # Generate labels + summary (best-effort — never fail the extraction)
+    from src.services.document_label_service import (
+        generate_labels_and_summary,
+        load_entity_context,
+    )
+
+    entity_context = await load_entity_context(
+        db, document.entity_type, document.entity_id, document.client_id
+    )
+
+    try:
+        labels, summary = await generate_labels_and_summary(
+            extracted_data, document.document_type, entity_context
+        )
+    except Exception as exc:
+        logger.warning(
+            "label_generation_failed", document_id=document_id, error=str(exc)
+        )
+        labels, summary = [], ""
+
+    # Persist all three
     document.extracted_data = extracted_data
+    document.labels = labels
+    document.summary = summary
     await document.save(db)
 
     logger.info(

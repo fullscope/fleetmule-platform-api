@@ -2,6 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 
 from src.api.deps import (
@@ -25,6 +26,7 @@ from src.db.models.rbac import PERMISSIONS
 from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
+    DocumentLabelAdd,
     DocumentLinkRequest,
     EntityDocumentCreate,
     EntityDocumentFileCreate,
@@ -177,11 +179,18 @@ async def upload_document(
     entity_type: str = Form(...),
     entity_id: int = Form(...),
     document_type: str = Form("Other"),
+    use_ai: bool = Form(True),
 ) -> Any:
     """Upload a document file directly to the backend.
 
     The backend handles S3 upload, creates document + file records, and returns
     the full document with file info.
+
+    When ``use_ai`` is ``True`` (default), AI extraction runs automatically
+    after the upload completes. Extraction is best-effort — if it fails the
+    upload still succeeds and the error is logged as a warning. The returned
+    document will include ``labels``, ``summary``, and ``extracted_data`` when
+    extraction succeeds.
     """
     # Validate entity_type
     from src.db.models.document import EntityType as ET
@@ -249,6 +258,19 @@ async def upload_document(
         db=db,
     )
 
+    # Auto-extract with AI when requested (best-effort, never fails the upload)
+    if use_ai:
+        try:
+            from src.services.document_extraction_service import extract_document_data
+
+            await extract_document_data(db, document.id)
+        except Exception as exc:
+            import structlog
+
+            structlog.get_logger(__name__).warning(
+                "auto_extraction_failed", document_id=document.id, error=str(exc)
+            )
+
     # Reload with files relationship
     result = await db.execute(
         select(EntityDocument)
@@ -304,6 +326,125 @@ async def extract_document_data_endpoint(
     result = await db.execute(
         select(EntityDocument)
         .where(EntityDocument.id == document_id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
+
+
+@router.post(
+    "/{document_id}/labels",
+    response_model=EntityDocumentRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def add_document_label(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    document: DocumentDep,
+    label_in: DocumentLabelAdd,
+) -> Any:
+    """Add a manual label to a document.
+
+    Labels flag issues or highlight important information about documents
+    (e.g. 'CDL Expiring Soon', 'Name Mismatch', 'Verified').
+
+    Severity levels:
+
+    - ``info``: neutral or positive observation
+    - ``warning``: needs attention
+    - ``danger``: critical issue requiring action
+    """
+    from datetime import UTC, datetime
+
+    current_labels = list(document.labels or [])
+    current_labels.append(
+        {
+            "name": label_in.name,
+            "severity": label_in.severity,
+            "category": label_in.category,
+            "source": "manual",
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    document.labels = current_labels
+    flag_modified(document, "labels")
+    await document.save(db)
+
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
+
+
+@router.patch(
+    "/{document_id}/labels/{label_index}",
+    response_model=EntityDocumentRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def update_document_label(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    document: DocumentDep,
+    label_index: int,
+    label_in: DocumentLabelAdd,
+) -> Any:
+    """Update an existing label by its position index (0-based).
+
+    Only the provided fields are updated. The ``source`` field is preserved
+    from the original label.
+    """
+    current_labels = list(document.labels or [])
+    if label_index < 0 or label_index >= len(current_labels):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Label index {label_index} out of range (0–{len(current_labels) - 1})",
+        )
+
+    existing = dict(current_labels[label_index])  # copy to avoid shared-ref mutation
+    update_data = label_in.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        existing[field] = value
+    current_labels[label_index] = existing
+    document.labels = current_labels
+    flag_modified(document, "labels")  # force SQLAlchemy to emit UPDATE for JSON column
+    await document.save(db)
+
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
+
+
+@router.delete(
+    "/{document_id}/labels/{label_index}",
+    response_model=EntityDocumentRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+)
+async def delete_document_label(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    document: DocumentDep,
+    label_index: int,
+) -> Any:
+    """Remove a label from the document by its position index (0-based)."""
+    current_labels = list(document.labels or [])
+    if label_index < 0 or label_index >= len(current_labels):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Label index {label_index} out of range (0–{len(current_labels) - 1})",
+        )
+
+    current_labels.pop(label_index)
+    document.labels = current_labels
+    flag_modified(document, "labels")
+    await document.save(db)
+
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
     return result.scalar_one()
