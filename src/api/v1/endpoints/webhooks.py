@@ -1,8 +1,11 @@
+import hashlib
+import hmac
+import json
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
@@ -248,5 +251,75 @@ async def resend_webhook(
     # Process event
     event_type = payload.get("type")
     print(f"Received Resend event: {event_type}")
+
+    return {"status": "received"}
+
+
+@router.post("/agentphone/sms")
+async def agentphone_sms_webhook(
+    request: Request,
+) -> Any:
+    """Handle AgentPhone inbound SMS webhooks.
+
+    AgentPhone sends a POST request with an HMAC SHA-256 signature in the
+    ``x-agentphone-signature`` header when an inbound message is received.
+
+    Expected JSON payload (``agent.message`` event)::
+
+        {
+          "event": "agent.message",
+          "agent_id": "...",
+          "conversation_id": "...",
+          "from": "+15551234567",
+          "body": "Hello"
+        }
+
+    Configure webhook URL in the AgentPhone dashboard or via the provisioning
+    script at ``scripts/setup_agentphone.py``::
+
+        <base_url>/api/v1/webhooks/agentphone/sms
+    """
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    webhook_secret = settings.agentphone_sms.webhook_secret
+
+    # Verify HMAC SHA-256 signature when a webhook secret is configured.
+    # When no secret is set, log a warning — operators should always
+    # configure APP_AGENTPHONE_SMS__WEBHOOK_SECRET in production.
+    raw_body = await request.body()
+
+    if webhook_secret:
+        signature_header = request.headers.get("x-agentphone-signature", "")
+        expected = hmac.new(
+            webhook_secret.encode(),
+            raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected, signature_header):
+            logger.warning("agentphone_sms_webhook_invalid_signature")
+            raise HTTPException(status_code=403, detail="Invalid webhook signature")
+    else:
+        logger.warning(
+            "agentphone_sms_webhook_no_secret",
+            hint="Set APP_AGENTPHONE_SMS__WEBHOOK_SECRET to verify inbound webhooks",
+        )
+
+    payload = json.loads(raw_body)
+
+    event = payload.get("event", "")
+    from_number = payload.get("from", "")
+    body_preview = (payload.get("body") or "")[:80]
+    agent_id = payload.get("agent_id", "")
+    conversation_id = payload.get("conversation_id", "")
+
+    logger.info(
+        "agentphone_sms_inbound",
+        event=event,
+        from_number=from_number,
+        body_preview=body_preview,
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+    )
 
     return {"status": "received"}

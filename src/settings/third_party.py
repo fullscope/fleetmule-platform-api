@@ -93,6 +93,27 @@ class FmcsaPspConfig(BaseModel):
 
 
 # ------------------------------------------------------------------
+# SMS provider config (nested models)
+# ------------------------------------------------------------------
+class AgentPhoneSmsConfig(BaseModel):
+    """AgentPhone SMS API credentials.
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_AGENTPHONE_SMS__API_KEY        — Bearer token from AgentPhone dashboard
+        APP_AGENTPHONE_SMS__AGENT_ID       — AgentPhone agent UUID
+        APP_AGENTPHONE_SMS__PHONE_NUMBER   — E.164 phone number attached to the agent
+        APP_AGENTPHONE_SMS__WEBHOOK_SECRET — HMAC secret for inbound webhook verification
+
+    Only required when APP_SMS_DEFAULT_PROVIDER=agentphone.
+    """
+
+    api_key: str = ""
+    agent_id: str = ""
+    phone_number: str = ""
+    webhook_secret: str = ""
+
+
+# ------------------------------------------------------------------
 # Third-party settings
 # ------------------------------------------------------------------
 class ThirdPartySettings(BaseSettings):
@@ -144,6 +165,10 @@ class ThirdPartySettings(BaseSettings):
     TWILIO_ACCOUNT_SID: str = Field("", validation_alias="TWILIO_ACCOUNT_SID")
     TWILIO_AUTH_TOKEN: str = Field("", validation_alias="TWILIO_AUTH_TOKEN")
     TWILIO_PHONE_NUMBER: str = Field("", validation_alias="TWILIO_PHONE_NUMBER")
+
+    # SMS — provider selection + per-provider config
+    sms_default_provider: Literal["twilio", "agentphone"] = "agentphone"
+    agentphone_sms: AgentPhoneSmsConfig = Field(default_factory=AgentPhoneSmsConfig)
 
     # Telegram
     TELEGRAM_BOT_TOKEN: str = Field("", validation_alias="TELEGRAM_BOT_TOKEN")
