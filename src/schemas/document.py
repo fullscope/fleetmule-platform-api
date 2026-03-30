@@ -6,6 +6,24 @@ from sqlmodel import SQLModel
 from src.db.models.document import DocumentStatus, EntityType
 
 
+class DocumentLabel(SQLModel):
+    """A label/tag on a document indicating an issue or notable info."""
+
+    name: str
+    severity: str = "info"  # "info" | "warning" | "danger"
+    source: str = "manual"  # "ai" | "manual"
+    category: str | None = None
+    created_at: datetime | None = None
+
+
+class DocumentLabelAdd(SQLModel):
+    """Add a new label to a document."""
+
+    name: str
+    severity: str = "info"
+    category: str | None = None
+
+
 class EntityDocumentCreate(SQLModel):
     entity_type: EntityType
     entity_id: int
@@ -27,6 +45,8 @@ class EntityDocumentUpdate(SQLModel):
     expiry_date: datetime | None = None
     notes: str | None = None
     validation_errors: dict | None = None
+    labels: list[dict] | None = None
+    summary: str | None = None
 
 
 class PresignedUrlRequest(SQLModel):
@@ -88,6 +108,8 @@ class EntityDocumentRead(SQLModel):
     expiry_date: datetime | None = None
     extracted_data: dict | None = None
     validation_errors: dict | None = None
+    labels: list[dict] | None = None
+    summary: str | None = None
     reviewed_at: datetime | None = None
     reviewed_by_id: str | None = None
     notes: str | None = None

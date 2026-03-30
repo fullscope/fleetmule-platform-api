@@ -1689,6 +1689,9 @@ async def get_esign_document(
     if agreement.status == EsignAgreementStatus.voided:
         raise HTTPException(status_code=400, detail="Agreement is voided")
 
+    if agreement.status == EsignAgreementStatus.completed:
+        raise HTTPException(status_code=400, detail="Already signed")
+
     # 2. Fetch Signer
     result = await db.execute(
         select(EsignSigner).where(

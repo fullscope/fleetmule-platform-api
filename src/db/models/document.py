@@ -74,6 +74,12 @@ class EntityDocumentBase(SQLModel):
         sa_column=Column("validation_errors", sa.JSON, nullable=True),
     )
 
+    labels: list[dict] | None = Field(
+        default=None,
+        sa_column=Column("labels", sa.JSON, nullable=True),
+    )
+    summary: str | None = Field(default=None, sa_type=sa.Text)
+
     reviewed_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )
