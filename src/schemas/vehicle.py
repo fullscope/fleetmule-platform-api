@@ -123,7 +123,7 @@ class VehicleAssignmentRead(SQLModel):
     status: AssignmentStatus
     start_date: datetime
     end_date: datetime | None = None
-    ended_by_user_id: str | None = None
+    ended_by_user_id: int | None = None
     notes: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
