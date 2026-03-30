@@ -18,10 +18,15 @@ logger = structlog.get_logger()
 class DocumentValidation(BaseModel):
     document_type: str = Field(
         description=(
-            "Type of the document: 'CDL', 'Passport', 'Driver License', "
-            "'State ID', 'SSN Card', 'Vehicle Registration', 'Vehicle Title', "
-            "'Medical Card', 'Insurance Certificate', 'W-9', 'Agreement', "
-            "'Unknown'"
+            "Type of the document. Possible values: 'CDL', 'Passport', "
+            "'Driver License', 'State ID', 'SSN Card', 'Vehicle Registration', "
+            "'Vehicle Title', 'Medical Card', 'Insurance Certificate', 'W-9', "
+            "'Agreement', 'PSP Report', 'MVR Report', "
+            "'FMCSA National Registry Verification', "
+            "'Clearinghouse Query Result', 'Drug Test Results', "
+            "'Road Test Certificate', 'Driver Application', 'Consent Form', "
+            "'IRP Registration', 'IFTA License', 'Vehicle Inspection Certificate', "
+            "'Tax Permit', 'Lease Agreement', 'Enrollment Form', 'Unknown'"
         )
     )
     confidence_score: float = Field(
@@ -177,6 +182,141 @@ class ExtractedW9Data(BaseModel):
     )
 
 
+class ExtractedPSPReportData(BaseModel):
+    driver_name: str | None = Field(description="Full name of the driver")
+    date_of_birth: date | None = Field(description="Driver date of birth in YYYY-MM-DD")
+    license_number: str | None = Field(description="Driver license number")
+    license_state: str | None = Field(description="State that issued the license")
+    report_date: date | None = Field(description="Date the PSP report was generated")
+    report_number: str | None = Field(description="PSP report reference/order number")
+    crash_records: list[dict] = Field(
+        default_factory=list,
+        description=(
+            "List of crash records. Each dict has keys: date, type, "
+            "fatalities, injuries, tow_away"
+        ),
+    )
+    inspection_records: list[dict] = Field(
+        default_factory=list,
+        description=(
+            "List of roadside inspection records. Each dict has keys: "
+            "date, report_number, type, violations_count, out_of_service"
+        ),
+    )
+    total_crashes: int | None = Field(
+        description="Total number of crash records in the report"
+    )
+    total_inspections: int | None = Field(
+        description="Total number of inspection records in the report"
+    )
+    total_violations: int | None = Field(
+        description="Total number of violations across all inspections"
+    )
+    total_out_of_service: int | None = Field(
+        description="Total number of out-of-service orders"
+    )
+    oos_rate: float | None = Field(
+        description="Out-of-service rate as a decimal (e.g., 0.25 for 25%)"
+    )
+    confidence_score: float = Field(
+        description="Overall confidence score for extraction (0.0 to 1.0)"
+    )
+
+
+class ExtractedMVRReportData(BaseModel):
+    driver_name: str | None = Field(description="Full name of the driver")
+    date_of_birth: date | None = Field(description="Driver date of birth in YYYY-MM-DD")
+    license_number: str | None = Field(description="Driver license number")
+    license_state: str | None = Field(
+        description="State that issued the driver license"
+    )
+    license_status: str | None = Field(
+        description="Current license status (valid, suspended, revoked, expired, etc.)"
+    )
+    license_class: str | None = Field(
+        description="License class (A, B, C, D, or state-specific)"
+    )
+    license_expiration: date | None = Field(
+        description="License expiration date in YYYY-MM-DD"
+    )
+    violations: list[dict] = Field(
+        default_factory=list,
+        description=(
+            "List of traffic violations. Each dict has keys: "
+            "date, description, points, disposition"
+        ),
+    )
+    accidents: list[dict] = Field(
+        default_factory=list,
+        description=("List of accident records. Each dict has keys: date, description"),
+    )
+    suspensions: list[dict] = Field(
+        default_factory=list,
+        description=(
+            "List of license suspension/revocation records. Each dict has keys: "
+            "start_date, end_date, reason"
+        ),
+    )
+    report_date: date | None = Field(description="Date the MVR report was generated")
+    ordering_entity: str | None = Field(
+        description="Entity that ordered the MVR report"
+    )
+    confidence_score: float = Field(
+        description="Overall confidence score for extraction (0.0 to 1.0)"
+    )
+
+
+class GenericDocumentData(BaseModel):
+    document_type: str = Field(
+        description="The detected or inferred type of this document"
+    )
+    title: str | None = Field(description="The document title or heading if visible")
+    subject_name: str | None = Field(
+        description="Name of the person or entity the document is about"
+    )
+    dates: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "All dates found in the document. Key is the date label "
+            "(e.g., 'issue_date', 'expiration_date'), value is the date string "
+            "as it appears (may be partial like 'March 2025')"
+        ),
+    )
+    identifiers: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "License numbers, policy numbers, permit numbers, reference IDs. "
+            "Key is the identifier type, value is the identifier value."
+        ),
+    )
+    key_findings: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Important facts, determinations, results, or conclusions from the document"
+        ),
+    )
+    entities_mentioned: list[str] = Field(
+        default_factory=list,
+        description="People, companies, agencies, or other named entities mentioned",
+    )
+    status_or_result: str | None = Field(
+        description=(
+            "The overall status, outcome, or result of the document "
+            "(e.g., 'Passed', 'Negative', 'Qualified', 'Approved')"
+        )
+    )
+    additional_details: dict[str, str] = Field(
+        default_factory=dict,
+        description="Any other important key-value pairs not captured above",
+    )
+    raw_text_excerpt: str | None = Field(
+        description="First ~500 characters of visible text for searchability"
+    )
+    confidence_score: float = Field(
+        description="Overall confidence score for extraction (0.0 to 1.0)"
+    )
+
+
 # --- Image Preprocessing ---
 
 
@@ -211,10 +351,19 @@ def preprocess_image(image_bytes: bytes) -> bytes:
         return image_bytes
 
 
-async def detect_document_type(image_bytes: bytes) -> DocumentValidation:
+async def detect_document_type(
+    image_bytes: bytes,
+    document_type_hint: str | None = None,
+) -> DocumentValidation:
     """Detects the document type and quality."""
-    prompt = """
-    Analyze this document and determine what type it is.
+    hint_prefix = ""
+    if document_type_hint:
+        hint_prefix = (
+            f'The user indicated this is a "{document_type_hint}". '
+            "Use this as a strong hint but verify against what you see.\n\n"
+        )
+
+    prompt = f"""{hint_prefix}Analyze this document and determine what type it is.
 
     Possible types:
     - Commercial Driver's License (CDL)
@@ -227,7 +376,20 @@ async def detect_document_type(image_bytes: bytes) -> DocumentValidation:
     - Medical Card (DOT Medical Examiner's Certificate)
     - Insurance Certificate (Certificate of Liability Insurance / COI)
     - W-9 (Request for Taxpayer Identification Number)
-    - Agreement (contract, lease agreement, employment agreement)
+    - PSP Report (Pre-Employment Screening Program)
+    - MVR Report (Motor Vehicle Record)
+    - FMCSA National Registry Verification
+    - Clearinghouse Query Result
+    - Drug Test Results
+    - Road Test Certificate
+    - Driver Application
+    - Consent Form (MVR/PSP/Background)
+    - IRP Registration (Cab Card)
+    - IFTA License
+    - Vehicle Inspection Certificate
+    - Tax Permit
+    - Lease Agreement
+    - Enrollment Form
     - Other/Unknown
 
     Respond with:
@@ -469,27 +631,181 @@ async def extract_w9_data(image_bytes: bytes) -> ExtractedW9Data:
     return result.output
 
 
-async def process_document(image_bytes: bytes) -> dict[str, Any] | BaseModel:
+async def extract_psp_report_data(image_bytes: bytes) -> ExtractedPSPReportData:
+    """Extracts structured data from a FMCSA Pre-Employment Screening Program (PSP) report."""
+    prompt = """
+    Extract all information from this FMCSA Pre-Employment Screening Program (PSP) report.
+
+    This document should have a header referencing "Pre-Employment Screening Program"
+    or "PSP" and will contain a driver's safety history.
+
+    Driver identification:
+    - Full name
+    - Date of birth (YYYY-MM-DD)
+    - Driver's license number
+    - License state (2-letter code)
+    - Report date / order date
+    - Report reference number or order number
+
+    Crash records section (5-year history):
+    - Extract EVERY crash record listed
+    - For each crash: date (YYYY-MM-DD), type (e.g., fatal, injury, tow-away),
+      number of fatalities, number of injuries, tow_away (true/false)
+    - Count total crashes
+
+    Roadside inspection records section (3-year history):
+    - Extract EVERY inspection record listed
+    - For each inspection: date (YYYY-MM-DD), report number, inspection type
+      (e.g., driver, vehicle, hazmat), number of violations, out_of_service (true/false)
+    - Count total inspections, total violations, total out-of-service orders
+
+    Summary statistics:
+    - Total crashes
+    - Total inspections
+    - Total violations
+    - Total out-of-service orders
+    - Out-of-service rate (as decimal, e.g., 0.25 for 25%)
+
+    Return as structured JSON. Use null for any field not found.
+    Include an overall confidence score (0.0 to 1.0).
+    """
+    media_type = "application/pdf" if image_bytes.startswith(b"%PDF") else "image/jpeg"
+    result = await vision_agent.run(
+        [prompt, BinaryContent(data=image_bytes, media_type=media_type)],
+        output_type=ExtractedPSPReportData,
+    )
+    return result.output
+
+
+async def extract_mvr_report_data(image_bytes: bytes) -> ExtractedMVRReportData:
+    """Extracts structured data from a Motor Vehicle Record (MVR) report."""
+    prompt = """
+    Extract all information from this Motor Vehicle Record (MVR) report.
+
+    MVR formats vary by state. Look for the driver's license history summary.
+
+    Driver information:
+    - Full name
+    - Date of birth (YYYY-MM-DD)
+    - Driver's license number
+    - Issuing state (2-letter code)
+    - License status (valid, suspended, revoked, expired, cancelled, etc.)
+    - License class (A, B, C, D, or state-specific designation)
+    - License expiration date (YYYY-MM-DD)
+
+    Violation records:
+    - Extract EVERY violation listed (speeding, reckless driving, DUI, etc.)
+    - For each violation: date (YYYY-MM-DD), description, points assessed (null if
+      not shown), disposition (convicted, dismissed, etc.)
+
+    Accident records:
+    - Extract EVERY accident record
+    - For each accident: date (YYYY-MM-DD), brief description
+
+    Suspension/revocation history:
+    - Extract EVERY suspension or revocation entry
+    - For each: start_date (YYYY-MM-DD), end_date (YYYY-MM-DD or null if ongoing),
+      reason for suspension
+
+    Report metadata:
+    - Report date / pull date (YYYY-MM-DD)
+    - Ordering entity (company or person who requested the report)
+
+    Return as structured JSON. Use null for any field not found.
+    Include an overall confidence score (0.0 to 1.0).
+    """
+    media_type = "application/pdf" if image_bytes.startswith(b"%PDF") else "image/jpeg"
+    result = await vision_agent.run(
+        [prompt, BinaryContent(data=image_bytes, media_type=media_type)],
+        output_type=ExtractedMVRReportData,
+    )
+    return result.output
+
+
+async def extract_generic_document_data(
+    image_bytes: bytes,
+    detected_type: str,
+    document_type_hint: str | None = None,
+) -> GenericDocumentData:
+    """Extracts all visible information from any document type as structured data.
+
+    Used as an intelligent fallback for document types without a dedicated extractor.
+    Replaces the old {'document_type': 'unknown'} dead end.
+    """
+    type_context = document_type_hint or detected_type or "Unknown"
+    prompt = f"""
+    Extract ALL visible information from this document.
+    The document appears to be: {type_context}
+
+    Extract the following:
+
+    1. title: The document title or main heading text
+    2. subject_name: The name of the person or company this document is about
+    3. dates: ALL dates found — return as a dict where the key describes the date
+       (e.g., "issue_date", "expiration_date", "test_date") and the value is the
+       date string exactly as it appears on the document
+    4. identifiers: ALL reference numbers, license numbers, policy numbers, permit
+       numbers, certificate numbers, etc. — return as dict with descriptive keys
+    5. key_findings: A list of the most important facts, determinations, results,
+       or conclusions stated in the document (e.g., "Negative result",
+       "Driver qualified", "Certificate expires 2025-06-01")
+    6. entities_mentioned: All named people, companies, agencies, or organizations
+    7. status_or_result: The overall status or outcome
+       (e.g., "Passed", "Negative", "Qualified", "Approved", "Expired")
+    8. additional_details: Any other important information not captured above,
+       as key-value pairs
+    9. raw_text_excerpt: Copy the first ~500 characters of visible text verbatim
+
+    Return as structured JSON. Include an overall confidence score (0.0 to 1.0).
+    """
+    media_type = "application/pdf" if image_bytes.startswith(b"%PDF") else "image/jpeg"
+    result = await vision_agent.run(
+        [prompt, BinaryContent(data=image_bytes, media_type=media_type)],
+        output_type=GenericDocumentData,
+    )
+    return result.output
+
+
+async def process_document(
+    image_bytes: bytes,
+    document_type_hint: str | None = None,
+) -> dict[str, Any] | BaseModel:
     """
     Main entry point.
     1. Preprocess image
-    2. Detect document type
+    2. Detect document type (with optional hint)
     3. Dispatch to specific extractor
     4. Return structured data or error
     """
     try:
         processed_img = preprocess_image(image_bytes)
 
-        #    # 1. Detect Type
-        doc_type_result = await detect_document_type(processed_img)
+        # 1. Detect Type (pass hint so the model knows what to look for)
+        doc_type_result = await detect_document_type(
+            processed_img, document_type_hint=document_type_hint
+        )
 
         # Proceed regardless of confidence score as per user request
         # but still log/track if needed (omitted for brevity)
 
         doc_type = doc_type_result.document_type.upper()
 
+        # If detection returned UNKNOWN but a hint was provided, use the hint
+        # for routing so we at least run the best-fit extractor.
+        hint_upper = (document_type_hint or "").upper()
+        if "UNKNOWN" in doc_type and hint_upper:
+            doc_type = hint_upper
+
         # Step 2: Route to Extractor
-        if "CDL" in doc_type or "COMMERCIAL" in doc_type:
+
+        # PSP must be checked before the generic LICENSE check to avoid misrouting
+        if "PSP" in doc_type or "PRE-EMPLOYMENT SCREENING" in doc_type:
+            return await extract_psp_report_data(processed_img)
+
+        elif "MVR" in doc_type or "MOTOR VEHICLE RECORD" in doc_type:
+            return await extract_mvr_report_data(processed_img)
+
+        elif "CDL" in doc_type or "COMMERCIAL" in doc_type:
             return await extract_cdl_data(processed_img)
 
         elif "PASSPORT" in doc_type:
@@ -517,17 +833,12 @@ async def process_document(image_bytes: bytes) -> dict[str, Any] | BaseModel:
         elif "W-9" in doc_type or "W9" in doc_type or "TAX" in doc_type:
             return await extract_w9_data(processed_img)
 
-        elif "AGREEMENT" in doc_type or "CONTRACT" in doc_type:
-            return {
-                "document_type": doc_type_result.document_type,
-                "details": doc_type_result.model_dump(),
-            }
-
         else:
-            return {
-                "document_type": "unknown",
-                "details": doc_type_result.model_dump(),
-            }
+            # Generic intelligent fallback for all other document types
+            # (agreements, drug tests, road test certs, clearinghouse results, etc.)
+            return await extract_generic_document_data(
+                processed_img, doc_type_result.document_type, document_type_hint
+            )
 
     except Exception as e:
         logger.error(f"Document processing failed: {str(e)}")
