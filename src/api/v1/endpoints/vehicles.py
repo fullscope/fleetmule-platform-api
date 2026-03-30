@@ -370,7 +370,7 @@ async def unassign_driver(
     assignment.status = AssignmentStatus.ended
     assignment.end_date = datetime.now(UTC)
     assignment.notes = data.notes
-    assignment.ended_by_user_id = str(current_user.id)
+    assignment.ended_by_user_id = current_user.id
     db.add(assignment)
     await db.commit()
     await db.refresh(assignment)
