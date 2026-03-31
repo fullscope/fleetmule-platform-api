@@ -1,4 +1,5 @@
 import re
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -27,6 +28,8 @@ from src.db.models.esign import (
     EsignAgreementEntityType,
     EsignAgreementStatus,
     EsignArtifactType,
+    EsignEvent,
+    EsignEventType,
     EsignPackage,
     EsignPackageStatus,
     EsignSigner,
@@ -498,7 +501,6 @@ async def preview_pdf(
             ) from None
 
         # Build mock signers from signer_roles for the signatures page
-        from datetime import UTC, datetime
         from io import BytesIO
         from types import SimpleNamespace
 
@@ -1031,6 +1033,23 @@ async def create_agreement(
     from src.services.email_service import get_email_service
     from src.settings.settings import get_settings
 
+    # ── Throttle guard: prevent duplicate sends within 2 minutes ──
+    throttle_window = datetime.now(UTC) - timedelta(seconds=120)
+    recent_stmt = select(EsignAgreement.id).where(
+        EsignAgreement.client_id == client.id,
+        EsignAgreement.template_id == agreement_in.template_id,
+        EsignAgreement.entity_id == agreement_in.entity_id,
+        EsignAgreement.entity_type == agreement_in.entity_type,
+        EsignAgreement.created_at >= throttle_window,
+    )
+    recent_result = await db.execute(recent_stmt)
+    if recent_result.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="An identical agreement was sent less than 2 minutes ago. "
+            "Please wait before sending another.",
+        )
+
     # 1. Resolve entity data (driver) for name enrichment and auto-fill
     driver: Driver | None = None
     if (
@@ -1159,6 +1178,12 @@ async def create_agreement(
             agreement_title=agreement_title,
             signing_url=signing_url,
         )
+        email_event = EsignEvent(
+            agreement_id=agreement.id,
+            type=EsignEventType.email_sent,
+            description=f"Signing request emailed to {first_signer.email}",
+        )
+        await email_event.save(db)
 
     # Refresh to load signers and template relationships
     await db.refresh(agreement, attribute_names=["signers", "template"])
@@ -1347,8 +1372,6 @@ async def archive_agreement(
     client: ClientDep,
 ) -> Any:
     """Archive an agreement."""
-    from datetime import UTC, datetime
-
     agreement = await EsignAgreement.find(db, agreement_id)
     if agreement is None or agreement.client_id != client.id:
         raise HTTPException(
@@ -1486,6 +1509,26 @@ async def create_package(
             detail="At least one signer is required",
         )
 
+    # ── Throttle guard: prevent duplicate package sends within 2 minutes ──
+    sorted_signers = sorted(package_in.signers, key=lambda x: x.get("order", 1))
+    first_signer_email = sorted_signers[0].get("email", "") if sorted_signers else ""
+    if first_signer_email:
+        throttle_window = datetime.now(UTC) - timedelta(seconds=120)
+        recent_pkg_stmt = select(EsignPackage.id).where(
+            EsignPackage.client_id == client.id,
+            EsignPackage.entity_id == package_in.entity_id,
+            EsignPackage.entity_type == package_in.entity_type,
+            EsignPackage.signer_email == first_signer_email,
+            EsignPackage.created_at >= throttle_window,
+        )
+        recent_result = await db.execute(recent_pkg_stmt)
+        if recent_result.scalar_one_or_none() is not None:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="An identical signing package was sent less than 2 minutes ago. "
+                "Please wait before sending another.",
+            )
+
     settings = get_settings()
     email_service = get_email_service()
 
@@ -1534,7 +1577,6 @@ async def create_package(
         )
 
     # 4. Determine signer info (primary signer — first signer entry)
-    sorted_signers = sorted(package_in.signers, key=lambda x: x.get("order", 1))
     first_signer_data = sorted_signers[0] if sorted_signers else {}
     signer_name = first_signer_data.get("name", "")
     signer_email = first_signer_data.get("email", "")
@@ -1641,6 +1683,17 @@ async def create_package(
             document_names=template_names,
             signing_url=signing_url,
         )
+        # Log email_sent event for each agreement in the package
+        pkg_agreements_result = await db.execute(
+            select(EsignAgreement).where(EsignAgreement.package_id == package.id)
+        )
+        for pkg_agr in pkg_agreements_result.scalars().all():
+            email_event = EsignEvent(
+                agreement_id=pkg_agr.id,
+                type=EsignEventType.email_sent,
+                description=f"Package signing request emailed to {signer_email}",
+            )
+            await email_event.save(db)
 
     # 8. Reload package with agreements (templates loaded via selectin on agreements)
     await db.refresh(package, attribute_names=["agreements"])
@@ -1797,8 +1850,6 @@ async def archive_package(
     client: ClientDep,
 ) -> Any:
     """Archive a package and all its child agreements."""
-    from datetime import UTC, datetime
-
     result = await db.execute(
         select(EsignPackage).where(
             EsignPackage.id == package_id, EsignPackage.client_id == client.id
