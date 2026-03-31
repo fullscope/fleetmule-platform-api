@@ -67,6 +67,11 @@ async def lifespan(app: FastAPI):
                         message="Dummy data seed conflicted with another worker",
                     )
 
+        # Force SMS service init so webhook auto-registration runs at startup
+        from src.services.sms_service import get_sms_service
+
+        get_sms_service()
+
         # Run compliance scan for all clients in background (non-blocking)
         async def _run_compliance_scan() -> None:
             try:

@@ -336,11 +336,15 @@ class TestAgentPhoneSmsService:
         api_key: str = "ap_testapikey",
         agent_id: str = "agent-uuid-123",
         phone: str = "+15550002222",
+        webhook_url: str = "",
+        webhook_secret: str = "",
     ) -> AgentPhoneSmsService:
         with patch("src.services.sms_service.agentphone_provider.get_settings") as mock_settings:
             mock_settings.return_value.agentphone_sms.api_key = api_key
             mock_settings.return_value.agentphone_sms.agent_id = agent_id
             mock_settings.return_value.agentphone_sms.phone_number = phone
+            mock_settings.return_value.agentphone_sms.webhook_url = webhook_url
+            mock_settings.return_value.agentphone_sms.webhook_secret = webhook_secret
             return AgentPhoneSmsService()
 
     def test_is_configured_true_with_valid_creds(self):
@@ -466,6 +470,14 @@ class TestAgentPhoneSmsService:
 class TestSmsServiceFactory:
     """Tests for get_sms_service() factory function."""
 
+    def _make_agentphone_settings_mock(self, ms):
+        """Configure mock settings with all AgentPhone config fields."""
+        ms.return_value.agentphone_sms.api_key = "ap_key"
+        ms.return_value.agentphone_sms.agent_id = "agent-id"
+        ms.return_value.agentphone_sms.phone_number = "+15550001234"
+        ms.return_value.agentphone_sms.webhook_url = ""
+        ms.return_value.agentphone_sms.webhook_secret = ""
+
     def test_default_provider_is_agentphone(self):
         with patch("src.services.sms_service.settings") as mock_settings:
             mock_settings.sms_default_provider = "agentphone"
@@ -475,9 +487,7 @@ class TestSmsServiceFactory:
             sms_pkg._agentphone_instance = None
             try:
                 with patch("src.services.sms_service.agentphone_provider.get_settings") as ms:
-                    ms.return_value.agentphone_sms.api_key = "ap_key"
-                    ms.return_value.agentphone_sms.agent_id = "agent-id"
-                    ms.return_value.agentphone_sms.phone_number = "+15550001234"
+                    self._make_agentphone_settings_mock(ms)
                     svc = get_sms_service()
                 assert isinstance(svc, AgentPhoneSmsService)
             finally:
@@ -498,9 +508,7 @@ class TestSmsServiceFactory:
             sms_pkg._agentphone_instance = None
             try:
                 with patch("src.services.sms_service.agentphone_provider.get_settings") as ms:
-                    ms.return_value.agentphone_sms.api_key = "ap_key"
-                    ms.return_value.agentphone_sms.agent_id = "agent-id"
-                    ms.return_value.agentphone_sms.phone_number = "+15550001234"
+                    self._make_agentphone_settings_mock(ms)
                     svc = get_sms_service()
                 assert isinstance(svc, AgentPhoneSmsService)
             finally:
@@ -527,3 +535,149 @@ class TestSmsServiceFactory:
             SmsService,
             get_sms_service,
         )
+
+
+# ---------------------------------------------------------------------------
+# TestAgentPhoneWebhookRegistration
+# ---------------------------------------------------------------------------
+
+
+class TestAgentPhoneWebhookRegistration:
+    """Tests for AgentPhoneSmsService._ensure_webhook() auto-registration."""
+
+    def _make_service(
+        self,
+        api_key: str = "ap_testapikey",
+        agent_id: str = "agent-uuid-123",
+        phone: str = "+15550002222",
+        webhook_url: str = "",
+        webhook_secret: str = "",
+    ) -> AgentPhoneSmsService:
+        with patch("src.services.sms_service.agentphone_provider.get_settings") as mock_settings:
+            mock_settings.return_value.agentphone_sms.api_key = api_key
+            mock_settings.return_value.agentphone_sms.agent_id = agent_id
+            mock_settings.return_value.agentphone_sms.phone_number = phone
+            mock_settings.return_value.agentphone_sms.webhook_url = webhook_url
+            mock_settings.return_value.agentphone_sms.webhook_secret = webhook_secret
+            return AgentPhoneSmsService()
+
+    def test_skip_when_no_webhook_url(self):
+        """No webhook_url -> _ensure_webhook is a no-op, webhook_secret stays as config value."""
+        svc = self._make_service(webhook_secret="manual_secret")
+        assert svc.webhook_secret == "manual_secret"
+
+    def test_skip_when_not_configured(self):
+        """Missing API key -> skip registration even if webhook_url is set."""
+        svc = self._make_service(api_key="", webhook_url="https://example.com/webhook")
+        assert svc.webhook_secret == ""
+
+    def test_reuse_existing_webhook_secret(self):
+        """Existing webhook with matching URL -> reuse secret, don't rotate."""
+        mock_webhook = MagicMock()
+        mock_webhook.url = "https://api.example.com/webhooks/agentphone/sms"
+        mock_webhook.secret = "discovered_secret_123"
+
+        mock_client = MagicMock()
+        mock_client.agents.get_webhook.return_value = mock_webhook
+
+        fake_agentphone = MagicMock()
+        fake_agentphone.AgentPhone.return_value = mock_client
+        fake_agentphone.NotFoundError = type("NotFoundError", (Exception,), {})
+
+        with patch.dict("sys.modules", {"agentphone": fake_agentphone}):
+            svc = self._make_service(
+                webhook_url="https://api.example.com/webhooks/agentphone/sms",
+                webhook_secret="old_secret",
+            )
+
+        assert svc.webhook_secret == "discovered_secret_123"
+        mock_client.agents.set_webhook.assert_not_called()
+
+    def test_register_new_webhook_when_none_exists(self):
+        """No existing webhook (None returned) -> set_webhook called, new secret stored."""
+        mock_new_webhook = MagicMock()
+        mock_new_webhook.id = "wh_new_123"
+        mock_new_webhook.secret = "new_auto_secret"
+
+        mock_client = MagicMock()
+        mock_client.agents.get_webhook.return_value = None
+        mock_client.agents.set_webhook.return_value = mock_new_webhook
+
+        fake_agentphone = MagicMock()
+        fake_agentphone.AgentPhone.return_value = mock_client
+        fake_agentphone.NotFoundError = type("NotFoundError", (Exception,), {})
+
+        with patch.dict("sys.modules", {"agentphone": fake_agentphone}):
+            svc = self._make_service(
+                webhook_url="https://api.example.com/webhooks/agentphone/sms",
+            )
+
+        assert svc.webhook_secret == "new_auto_secret"
+        mock_client.agents.set_webhook.assert_called_once_with(
+            "agent-uuid-123",
+            url="https://api.example.com/webhooks/agentphone/sms",
+        )
+
+    def test_register_new_webhook_when_not_found_error(self):
+        """get_webhook raises NotFoundError -> set_webhook called, new secret stored."""
+        mock_new_webhook = MagicMock()
+        mock_new_webhook.id = "wh_new_456"
+        mock_new_webhook.secret = "another_auto_secret"
+
+        mock_client = MagicMock()
+        FakeNotFoundError = type("NotFoundError", (Exception,), {})
+        mock_client.agents.get_webhook.side_effect = FakeNotFoundError("not found")
+        mock_client.agents.set_webhook.return_value = mock_new_webhook
+
+        fake_agentphone = MagicMock()
+        fake_agentphone.AgentPhone.return_value = mock_client
+        fake_agentphone.NotFoundError = FakeNotFoundError
+
+        with patch.dict("sys.modules", {"agentphone": fake_agentphone}):
+            svc = self._make_service(
+                webhook_url="https://api.example.com/webhooks/agentphone/sms",
+            )
+
+        assert svc.webhook_secret == "another_auto_secret"
+
+    def test_graceful_failure_does_not_crash(self):
+        """SDK error -> warning logged, service still usable, keeps config secret."""
+        fake_agentphone = MagicMock()
+        fake_agentphone.AgentPhone.side_effect = RuntimeError("SDK exploded")
+        fake_agentphone.NotFoundError = type("NotFoundError", (Exception,), {})
+
+        # Should NOT raise
+        with patch.dict("sys.modules", {"agentphone": fake_agentphone}):
+            svc = self._make_service(
+                webhook_url="https://api.example.com/webhooks/agentphone/sms",
+                webhook_secret="fallback_secret",
+            )
+
+        # Keeps the config secret as fallback since SDK call failed
+        assert svc.webhook_secret == "fallback_secret"
+
+    def test_url_mismatch_triggers_new_registration(self):
+        """Existing webhook URL differs -> set_webhook called to update."""
+        mock_existing = MagicMock()
+        mock_existing.url = "https://old-url.example.com/sms"
+        mock_existing.secret = "old_secret"
+
+        mock_new_webhook = MagicMock()
+        mock_new_webhook.id = "wh_updated"
+        mock_new_webhook.secret = "updated_secret"
+
+        mock_client = MagicMock()
+        mock_client.agents.get_webhook.return_value = mock_existing
+        mock_client.agents.set_webhook.return_value = mock_new_webhook
+
+        fake_agentphone = MagicMock()
+        fake_agentphone.AgentPhone.return_value = mock_client
+        fake_agentphone.NotFoundError = type("NotFoundError", (Exception,), {})
+
+        with patch.dict("sys.modules", {"agentphone": fake_agentphone}):
+            svc = self._make_service(
+                webhook_url="https://new-url.example.com/sms",
+            )
+
+        assert svc.webhook_secret == "updated_secret"
+        mock_client.agents.set_webhook.assert_called_once()
