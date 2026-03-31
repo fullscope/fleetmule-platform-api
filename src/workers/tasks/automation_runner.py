@@ -11,6 +11,11 @@ from src.workers.celery_app import app
 logger = structlog.get_logger()
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    """Attach UTC tzinfo to naive datetimes; pass-through aware ones."""
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+
+
 @app.task(
     name="src.workers.tasks.automation_runner.execute_automation",
     soft_time_limit=240,
@@ -103,25 +108,94 @@ async def _execute_automation_async(task_id: int, run_id: int):
 
 async def _handle_compliance_scan(db, task, _run):
     """Wrap existing compliance service to run on schedule."""
-    from sqlmodel import func, select
+    from sqlmodel import select
 
     from src.db.models.client import Alert, AlertStatus
     from src.services.compliance_service import generate_client_alerts
 
-    await generate_client_alerts(task.client_id, db)
+    scan_result = await generate_client_alerts(task.client_id, db)
 
-    stmt = select(func.count()).where(
+    # Query active alerts for detailed summary
+    stmt = select(Alert).where(
         Alert.client_id == task.client_id,
         Alert.status == AlertStatus.active,
     )
     result = await db.exec(stmt)
-    alert_count = result.one()
+    active_alerts = result.all()
+    alert_count = len(active_alerts)
+
+    # Build counts by category and severity
+    by_category: dict[str, int] = {}
+    by_severity: dict[str, int] = {}
+    top_items: list[dict] = []
+
+    for alert in active_alerts:
+        cat = (
+            alert.category.value
+            if hasattr(alert.category, "value")
+            else str(alert.category)
+        )
+        sev = (
+            alert.severity.value
+            if hasattr(alert.severity, "value")
+            else str(alert.severity)
+        )
+        by_category[cat] = by_category.get(cat, 0) + 1
+        by_severity[sev] = by_severity.get(sev, 0) + 1
+        top_items.append(
+            {
+                "category": cat,
+                "severity": sev,
+                "title": alert.title,
+                "entity_name": alert.entity_name,
+                "due_date": (
+                    str(alert.due_date.date())
+                    if alert.due_date and hasattr(alert.due_date, "date")
+                    else str(alert.due_date)
+                    if alert.due_date
+                    else None
+                ),
+            }
+        )
+
+    # Sort: critical first, then warning, then info
+    severity_order = {"critical": 0, "warning": 1, "info": 2}
+    top_items.sort(key=lambda x: severity_order.get(x["severity"], 3))
+
+    # Build text report
+    lines = [
+        f"Compliance scan completed. {alert_count} active alert(s) for this carrier.",
+        f"  Generated: {scan_result['generated']} new, {scan_result['updated']} updated, {scan_result['auto_resolved']} auto-resolved.",
+    ]
+    if by_severity:
+        lines.append("\nBy severity:")
+        for sev in ["critical", "warning", "info"]:
+            if sev in by_severity:
+                lines.append(f"  {sev.upper()}: {by_severity[sev]}")
+    if by_category:
+        lines.append("\nBy category:")
+        for cat, count in sorted(by_category.items()):
+            lines.append(f"  {cat}: {count}")
+    if top_items:
+        lines.append("\nTop alerts (up to 10):")
+        for item in top_items[:10]:
+            due = f" (due {item['due_date']})" if item["due_date"] else ""
+            name_part = f" — {item['entity_name']}" if item["entity_name"] else ""
+            lines.append(
+                f"  [{item['severity'].upper()}] {item['title']}{name_part}{due}"
+            )
 
     return {
-        "output_text": (
-            f"Compliance scan completed. {alert_count} active alert(s) for this carrier."
-        ),
-        "output_data": {"active_alerts": alert_count},
+        "output_text": "\n".join(lines),
+        "output_data": {
+            "active_alerts": alert_count,
+            "generated": scan_result["generated"],
+            "updated": scan_result["updated"],
+            "auto_resolved": scan_result["auto_resolved"],
+            "by_category": by_category,
+            "by_severity": by_severity,
+            "items": top_items,
+        },
     }
 
 
@@ -129,6 +203,7 @@ async def _handle_expiration_reminder(db, task, _run):
     """Scan all expiry date fields across drivers, vehicles, and documents."""
     from sqlmodel import select
 
+    from src.db.models.client import Client
     from src.db.models.document import DocumentStatus, EntityDocument, EntityType
     from src.db.models.driver import Driver, Vehicle
 
@@ -152,7 +227,10 @@ async def _handle_expiration_reminder(db, task, _run):
     # --- Drivers: license_expiry ---
     for driver in all_drivers:
         expiry = driver.license_expiry
-        if expiry is None or expiry > cutoff:
+        if expiry is None:
+            continue
+        expiry = _ensure_utc(expiry)
+        if expiry > cutoff:
             continue
         if expiry < now:
             urgency = "expired"
@@ -168,6 +246,7 @@ async def _handle_expiration_reminder(db, task, _run):
                 if hasattr(expiry, "date")
                 else str(expiry),
                 "urgency": urgency,
+                "days_until": (expiry - now).days,
             }
         )
 
@@ -186,7 +265,10 @@ async def _handle_expiration_reminder(db, task, _run):
             ("inspection_expiry", "Annual Inspection"),
         ]:
             expiry = getattr(vehicle, field_name)
-            if expiry is None or expiry > cutoff:
+            if expiry is None:
+                continue
+            expiry = _ensure_utc(expiry)
+            if expiry > cutoff:
                 continue
             if expiry < now:
                 urgency = "expired"
@@ -202,6 +284,7 @@ async def _handle_expiration_reminder(db, task, _run):
                     if hasattr(expiry, "date")
                     else str(expiry),
                     "urgency": urgency,
+                    "days_until": (expiry - now).days,
                 }
             )
 
@@ -210,6 +293,10 @@ async def _handle_expiration_reminder(db, task, _run):
     vehicle_labels = {
         v.id: v.unit_number or v.vin or f"ID {v.id}" for v in all_vehicles
     }
+
+    # Fetch client name for carrier-level document labels
+    client_obj = await db.get(Client, task.client_id)
+    client_name = client_obj.name if client_obj else f"ID {task.client_id}"
 
     # --- Entity documents: expiry_date (only valid/pending_review) ---
     # Exclude rejected/expired docs — they are already known-bad and alerting
@@ -224,7 +311,7 @@ async def _handle_expiration_reminder(db, task, _run):
     )
     result = await db.exec(stmt)
     for doc in result.all():
-        expiry = doc.expiry_date
+        expiry = _ensure_utc(doc.expiry_date)
         if expiry < now:
             urgency = "expired"
             # Auto-transition document status
@@ -237,27 +324,35 @@ async def _handle_expiration_reminder(db, task, _run):
             urgency = "warning"
 
         # Resolve entity name from pre-fetched lookup dicts
-        if doc.entity_type == EntityType.driver.value or doc.entity_type == "driver":
-            entity_label = (
-                f"Driver: {driver_names.get(doc.entity_id, f'ID {doc.entity_id}')}"
-            )
-        elif (
-            doc.entity_type == EntityType.vehicle.value or doc.entity_type == "vehicle"
+        if doc.entity_type in (
+            EntityType.driver.value,
+            EntityType.candidate.value,
+            "driver",
+            "candidate",
         ):
+            name = driver_names.get(doc.entity_id, f"ID {doc.entity_id}")
+            if doc.entity_type in (EntityType.candidate.value, "candidate"):
+                entity_label = f"Candidate: {name}"
+            else:
+                entity_label = f"Driver: {name}"
+        elif doc.entity_type in (EntityType.vehicle.value, "vehicle"):
             entity_label = (
                 f"Vehicle: {vehicle_labels.get(doc.entity_id, f'ID {doc.entity_id}')}"
             )
+        elif doc.entity_type in (EntityType.carrier.value, "carrier"):
+            entity_label = f"Carrier: {client_name}"
         else:
             entity_label = f"{doc.entity_type}: ID {doc.entity_id}"
 
         expiring_items.append(
             {
-                "entity": f"{entity_label} — {doc.document_type}",
+                "entity": entity_label,
                 "field": str(doc.document_type),
                 "expiry": str(expiry.date())
                 if hasattr(expiry, "date")
                 else str(expiry),
                 "urgency": urgency,
+                "days_until": (expiry - now).days,
             }
         )
 
@@ -277,21 +372,21 @@ async def _handle_expiration_reminder(db, task, _run):
         for item in expiring_items:
             if item["urgency"] == "expired":
                 lines.append(
-                    f"  - {item['entity']} — {item['field']} expired {item['expiry']}"
+                    f"  - {item['entity']} — {item['field']} expired {item['expiry']} ({abs(item['days_until'])}d overdue)"
                 )
     if critical_count:
         lines.append(f"\nEXPIRING WITHIN 7 DAYS ({critical_count}):")
         for item in expiring_items:
             if item["urgency"] == "critical":
                 lines.append(
-                    f"  - {item['entity']} — {item['field']} expires {item['expiry']}"
+                    f"  - {item['entity']} — {item['field']} expires {item['expiry']} ({item['days_until']}d)"
                 )
     if warning_count:
         lines.append(f"\nEXPIRING WITHIN {days_ahead} DAYS ({warning_count}):")
         for item in expiring_items:
             if item["urgency"] == "warning":
                 lines.append(
-                    f"  - {item['entity']} — {item['field']} expires {item['expiry']}"
+                    f"  - {item['entity']} — {item['field']} expires {item['expiry']} ({item['days_until']}d)"
                 )
     if not expiring_items:
         lines.append("No expiring items found.")
