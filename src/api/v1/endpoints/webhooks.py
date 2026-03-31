@@ -1,5 +1,3 @@
-import hashlib
-import hmac
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -262,7 +260,8 @@ async def agentphone_sms_webhook(
     """Handle AgentPhone inbound SMS webhooks.
 
     AgentPhone sends a POST request with an HMAC SHA-256 signature in the
-    ``x-agentphone-signature`` header when an inbound message is received.
+    ``x-webhook-signature`` header (format: ``sha256=<hex>``) when an inbound
+    message is received.
 
     Expected JSON payload (``agent.message`` event)::
 
@@ -274,35 +273,50 @@ async def agentphone_sms_webhook(
           "body": "Hello"
         }
 
-    Configure webhook URL in the AgentPhone dashboard or via the provisioning
-    script at ``scripts/setup_agentphone.py``::
+    The webhook secret is sourced from the AgentPhone service instance
+    (auto-discovered via SDK registration when ``webhook_url`` is configured)
+    with a fallback to ``APP_AGENTPHONE_SMS__WEBHOOK_SECRET`` for manual setup.
+
+    Configure webhook URL via ``APP_AGENTPHONE_SMS__WEBHOOK_URL`` (auto-registers
+    on startup) or manually in the AgentPhone dashboard::
 
         <base_url>/api/v1/webhooks/agentphone/sms
     """
-    from src.settings.settings import get_settings
+    # Prefer the auto-discovered secret from the service instance (populated by
+    # _ensure_webhook() at startup); fall back to the static config value for
+    # manual/legacy setups.
+    from src.services.sms_service import get_agentphone_sms_service
 
-    settings = get_settings()
-    webhook_secret = settings.agentphone_sms.webhook_secret
+    svc = get_agentphone_sms_service()
+    webhook_secret = svc.webhook_secret
+    if not webhook_secret:
+        from src.settings.settings import get_settings
 
-    # Verify HMAC SHA-256 signature when a webhook secret is configured.
-    # When no secret is set, log a warning — operators should always
-    # configure APP_AGENTPHONE_SMS__WEBHOOK_SECRET in production.
+        webhook_secret = get_settings().agentphone_sms.webhook_secret
+
     raw_body = await request.body()
 
     if webhook_secret:
-        signature_header = request.headers.get("x-agentphone-signature", "")
-        expected = hmac.new(
-            webhook_secret.encode(),
-            raw_body,
-            hashlib.sha256,
-        ).hexdigest()
-        if not hmac.compare_digest(expected, signature_header):
+        try:
+            from agentphone import WebhookVerificationError, verify_webhook
+        except ImportError as exc:
+            logger.warning("agentphone_sdk_not_installed_for_webhook_verification")
+            raise HTTPException(
+                status_code=500, detail="AgentPhone SDK not installed"
+            ) from exc
+
+        signature = request.headers.get("x-webhook-signature", "")
+        try:
+            verify_webhook(raw_body, signature, webhook_secret)
+        except WebhookVerificationError as exc:
             logger.warning("agentphone_sms_webhook_invalid_signature")
-            raise HTTPException(status_code=403, detail="Invalid webhook signature")
+            raise HTTPException(
+                status_code=403, detail="Invalid webhook signature"
+            ) from exc
     else:
         logger.warning(
             "agentphone_sms_webhook_no_secret",
-            hint="Set APP_AGENTPHONE_SMS__WEBHOOK_SECRET to verify inbound webhooks",
+            hint="Set APP_AGENTPHONE_SMS__WEBHOOK_SECRET or APP_AGENTPHONE_SMS__WEBHOOK_URL to auto-register",
         )
 
     payload = json.loads(raw_body)

@@ -37,6 +37,9 @@ class AgentPhoneSmsService(BaseSmsService):
         self._api_key: str = cfg.api_key
         self._agent_id: str = cfg.agent_id
         self._from_number: str = cfg.phone_number
+        self._webhook_url: str = cfg.webhook_url
+        self.webhook_secret: str = cfg.webhook_secret
+        self._ensure_webhook()
 
     def is_configured(self) -> bool:
         """Return True only when api_key, agent_id, and phone_number are present and non-placeholder."""
@@ -56,6 +59,65 @@ class AgentPhoneSmsService(BaseSmsService):
                 "AgentPhone credentials are not configured. "
                 "Set APP_AGENTPHONE_SMS__API_KEY, APP_AGENTPHONE_SMS__AGENT_ID, "
                 "and APP_AGENTPHONE_SMS__PHONE_NUMBER."
+            )
+
+    def _ensure_webhook(self) -> None:
+        """Auto-register webhook URL via AgentPhone SDK (idempotent).
+
+        Called at init time when ``webhook_url`` is set. On success the
+        returned (or existing) webhook secret is stored in ``self.webhook_secret``
+        so the inbound handler can use it without reading from config again.
+
+        All SDK errors are caught and logged as warnings — the service remains
+        fully usable even when registration fails.
+        """
+        if not self._webhook_url or not self.is_configured():
+            return
+
+        try:
+            from agentphone import AgentPhone, NotFoundError
+        except ImportError:
+            logger.warning(
+                "agentphone_sdk_not_installed",
+                hint="pip install agentphone",
+            )
+            return
+
+        try:
+            client = AgentPhone(api_key=self._api_key)
+
+            # Check whether a webhook is already registered for this agent.
+            existing = None
+            try:
+                existing = client.agents.get_webhook(self._agent_id)
+            except NotFoundError:
+                pass
+
+            if existing and existing.url == self._webhook_url:
+                # URL matches — reuse the existing secret, do not rotate.
+                self.webhook_secret = existing.secret
+                logger.info(
+                    "agentphone_webhook_exists",
+                    agent_id=self._agent_id,
+                    url=self._webhook_url,
+                )
+                return
+
+            # URL differs or no webhook set — register/update.
+            webhook = client.agents.set_webhook(self._agent_id, url=self._webhook_url)
+            self.webhook_secret = webhook.secret
+            logger.info(
+                "agentphone_webhook_registered",
+                agent_id=self._agent_id,
+                url=self._webhook_url,
+                webhook_id=webhook.id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "agentphone_webhook_registration_failed",
+                error=str(exc),
+                agent_id=self._agent_id,
+                url=self._webhook_url,
             )
 
     async def _send(self, to_phone: str | None, body: str) -> None:

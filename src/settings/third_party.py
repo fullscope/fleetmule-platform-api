@@ -103,6 +103,13 @@ class AgentPhoneSmsConfig(BaseModel):
         APP_AGENTPHONE_SMS__AGENT_ID       — AgentPhone agent UUID
         APP_AGENTPHONE_SMS__PHONE_NUMBER   — E.164 phone number attached to the agent
         APP_AGENTPHONE_SMS__WEBHOOK_SECRET — HMAC secret for inbound webhook verification
+                                             (fallback for manual setup; auto-discovered
+                                             when webhook_url is set)
+        APP_AGENTPHONE_SMS__WEBHOOK_URL    — Public URL for AgentPhone to POST inbound
+                                             SMS events. When set, the service auto-registers
+                                             via the SDK on startup and stores the returned
+                                             secret. When empty, registration is skipped
+                                             (dev mode).
 
     Only required when APP_SMS_DEFAULT_PROVIDER=agentphone.
     """
@@ -111,6 +118,7 @@ class AgentPhoneSmsConfig(BaseModel):
     agent_id: str = ""
     phone_number: str = ""
     webhook_secret: str = ""
+    webhook_url: str = ""
 
 
 # ------------------------------------------------------------------

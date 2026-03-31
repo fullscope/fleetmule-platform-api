@@ -54,6 +54,17 @@ class SmsDeliveryError(SmsServiceError):
 class BaseSmsService(ABC):
     """Provider-agnostic SMS service with shared domain helpers."""
 
+    # Default webhook secret — overridden by providers that support
+    # auto-registration (e.g. AgentPhoneSmsService._ensure_webhook()).
+    webhook_secret: str = ""
+
+    # ------------------------------------------------------------------
+    # Hook for providers that support webhook auto-registration
+    # ------------------------------------------------------------------
+
+    def _ensure_webhook(self) -> None:  # noqa: B027
+        """Override in providers that support webhook auto-registration."""
+
     # ------------------------------------------------------------------
     # Abstract interface — each provider must implement these
     # ------------------------------------------------------------------
