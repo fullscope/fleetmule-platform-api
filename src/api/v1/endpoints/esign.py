@@ -13,7 +13,7 @@ from fastapi import (
     status,
 )
 from sqlalchemy.orm import selectinload
-from sqlmodel import SQLModel, select
+from sqlmodel import SQLModel, or_, select
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -957,6 +957,7 @@ async def list_agreements(
     current_user: CurrentUser,
     client: ClientDep,
     archived: bool = False,
+    search: str | None = Query(None),
     limit: int = Query(default=50, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
@@ -974,6 +975,30 @@ async def list_agreements(
         stmt = stmt.where(EsignAgreement.archived_at.is_not(None))
     else:
         stmt = stmt.where(EsignAgreement.archived_at.is_(None))
+    if search:
+        pattern = f"%{search}%"
+        matching_ids = (
+            select(EsignAgreement.id)
+            .outerjoin(
+                EsignTemplate,
+                EsignTemplate.id == EsignAgreement.template_id,
+            )
+            .outerjoin(
+                EsignSigner,
+                EsignSigner.agreement_id == EsignAgreement.id,
+            )
+            .where(
+                EsignAgreement.client_id == client.id,
+                or_(
+                    EsignAgreement.name.ilike(pattern),
+                    EsignTemplate.name.ilike(pattern),
+                    EsignSigner.name.ilike(pattern),
+                    EsignSigner.email.ilike(pattern),
+                ),
+            )
+            .distinct()
+        )
+        stmt = stmt.where(EsignAgreement.id.in_(matching_ids))
     stmt = stmt.offset(offset).limit(limit)
     result = await db.execute(stmt)
     agreements = result.scalars().all()
@@ -1633,6 +1658,7 @@ async def list_packages(
     current_user: CurrentUser,
     client: ClientDep,
     archived: bool = False,
+    search: str | None = Query(None),
     limit: int = Query(default=50, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
@@ -1649,6 +1675,15 @@ async def list_packages(
         stmt = stmt.where(EsignPackage.archived_at.is_not(None))
     else:
         stmt = stmt.where(EsignPackage.archived_at.is_(None))
+    if search:
+        pattern = f"%{search}%"
+        stmt = stmt.where(
+            or_(
+                EsignPackage.name.ilike(pattern),
+                EsignPackage.signer_name.ilike(pattern),
+                EsignPackage.signer_email.ilike(pattern),
+            )
+        )
     stmt = stmt.offset(offset).limit(limit)
     result = await db.execute(stmt)
     packages = result.scalars().all()
