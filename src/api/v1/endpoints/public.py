@@ -1196,6 +1196,62 @@ async def sign_application(
 
     background_tasks.add_task(_trigger_pev_requests)
 
+    # Auto-upload application PDF to driver's Documents tab (fire-and-forget)
+    async def _upload_application_document() -> None:
+        try:
+            from src.db.models.document import EntityType as DocEntityType
+            from src.services.document_upload_service import upload_system_document
+            from src.services.pdf_service import pdf_service
+
+            try:
+                await db.refresh(driver, ["client"])
+                client_name = driver.client.name if driver.client else "your carrier"
+            except Exception:
+                client_name = "your carrier"
+            driver_name = f"{driver.first_name} {driver.last_name}"
+
+            await db.refresh(app_obj, ["driving_experience"])
+            res = app_obj.model_dump(exclude={"ssn_encrypted", "messages_history"})
+            res["client_name"] = client_name
+            if driver.client:
+                res["client_address"] = driver.client.address
+                res["client_phone"] = None
+                res["client_email"] = None
+            if app_obj.ssn_decrypted:
+                res["ssn"] = app_obj.ssn_decrypted
+            res["employment_history"] = [
+                x.model_dump() for x in app_obj.employment_history
+            ]
+            res["address_history"] = [x.model_dump() for x in app_obj.address_history]
+            res["violations"] = [x.model_dump() for x in app_obj.violations]
+            res["accidents"] = [x.model_dump() for x in app_obj.accidents]
+            res["unemployment_periods"] = [
+                x.model_dump() for x in app_obj.unemployment_periods
+            ]
+            res["driving_experience"] = [
+                x.model_dump() for x in app_obj.driving_experience
+            ]
+
+            pdf_bytes = pdf_service.generate_application_pdf(
+                app_data=res, driver_name=driver_name
+            )
+            safe_name = driver_name.replace(" ", "_")
+            await upload_system_document(
+                db,
+                client_id=driver.client_id,
+                entity_type=DocEntityType.candidate,
+                entity_id=driver.id,
+                document_type="Driver application for employment",
+                pdf_bytes=pdf_bytes,
+                filename=f"{safe_name}_application.pdf",
+                skip_if_exists=True,
+                notes="Auto-generated on application submission",
+            )
+        except Exception:
+            logger.exception("application_doc_upload_failed", driver_id=driver.id)
+
+    background_tasks.add_task(_upload_application_document)
+
     return {"status": "success"}
 
 
@@ -2260,6 +2316,9 @@ async def sign_esign_document(
         client_name = client.name if client else "Fleetmule"
 
         # Generate the actual signed document PDF (for form-based templates)
+        # Track the final PDF bytes across branches for downstream use (e.g. PEV auto-upload)
+        signed_pdf_bytes: bytes | None = None
+
         if template and template.renderer_type == RendererType.pdf_overlay:
             document_pdf_bytes = await _generate_signed_document_pdf(
                 template=template,
@@ -2291,6 +2350,7 @@ async def sign_esign_document(
                 size_bytes=len(document_pdf_bytes),
             )
             await doc_artifact.save(db)
+            signed_pdf_bytes = document_pdf_bytes
         elif template and template.content_html:
             document_pdf_bytes = await _generate_signed_document_pdf(
                 template=template,
@@ -2322,6 +2382,7 @@ async def sign_esign_document(
                 size_bytes=len(document_pdf_bytes),
             )
             await doc_artifact.save(db)
+            signed_pdf_bytes = document_pdf_bytes
         elif template and template.s3_key:
             # PDF-type template: merge original PDF + signatures page
             document_pdf_bytes = await _generate_pdf_type_signed_document(
@@ -2353,6 +2414,7 @@ async def sign_esign_document(
                 size_bytes=len(document_pdf_bytes),
             )
             await doc_artifact.save(db)
+            signed_pdf_bytes = document_pdf_bytes
         else:
             # True legacy flow (no template content at all): generate certificate as final_pdf
             pdf_bytes = pdf_service.generate_esign_pdf(
@@ -2385,6 +2447,7 @@ async def sign_esign_document(
                 size_bytes=len(pdf_bytes),
             )
             await artifact.save(db)
+            signed_pdf_bytes = pdf_bytes
 
         # Always generate audit certificate (for both flows)
         audit_pdf_bytes = pdf_service.generate_esign_pdf(
@@ -2415,6 +2478,31 @@ async def sign_esign_document(
             size_bytes=len(audit_pdf_bytes),
         )
         await audit_artifact.save(db)
+
+        # Auto-upload PEV document to driver's documents tab
+        try:
+            from src.db.models.document import EntityType as DocEntityType
+            from src.db.models.pev import PevRequest
+            from src.services.document_upload_service import upload_system_document
+
+            pev_result = await db.execute(
+                select(PevRequest).where(PevRequest.esign_agreement_id == agreement.id)
+            )
+            pev_req = pev_result.scalars().first()
+            if pev_req and signed_pdf_bytes:
+                employer_name = pev_req.employer_name or "employer"
+                await upload_system_document(
+                    db,
+                    client_id=agreement.client_id,
+                    entity_type=DocEntityType.candidate,
+                    entity_id=pev_req.driver_id,
+                    document_type="Pre-employment verification",
+                    pdf_bytes=signed_pdf_bytes,
+                    filename=f"PEV_{employer_name.replace(' ', '_')}.pdf",
+                    notes=f"Auto-generated PEV from {employer_name}",
+                )
+        except Exception:
+            logger.exception("pev_doc_auto_upload_failed", agreement_id=agreement.id)
 
         # Update parent package status if this agreement belongs to one
         if agreement.package_id:

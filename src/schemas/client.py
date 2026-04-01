@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 from src.db.models.client import AuthorityStatus
@@ -49,3 +49,40 @@ class ClientRead(SQLModel):
     client_since_date: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    settings: dict | None = None
+
+
+class RequiredDocumentsSettings(SQLModel):
+    """Per-entity-type required document type lists."""
+
+    driver: list[str] | None = None
+    candidate: list[str] | None = None
+    vehicle: list[str] | None = None
+    carrier: list[str] | None = None
+
+    @field_validator("driver", "candidate", "vehicle", "carrier", mode="before")
+    @classmethod
+    def deduplicate_and_strip(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in v:
+            stripped = item.strip()
+            if stripped and stripped not in seen:
+                seen.add(stripped)
+                result.append(stripped)
+        return result
+
+
+class ClientSettingsRead(SQLModel):
+    """Response schema for client settings."""
+
+    required_documents: RequiredDocumentsSettings | None = None
+
+
+class ClientSettingsUpdate(SQLModel):
+    """Partial update schema for client settings."""
+
+    model_config = ConfigDict(extra="ignore")
+    required_documents: RequiredDocumentsSettings | None = None

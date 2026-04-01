@@ -2,6 +2,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import or_, select
 
 from src.api.deps import (
@@ -14,7 +15,14 @@ from src.api.deps import (
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
 from src.db.models.rbac import PERMISSIONS
-from src.schemas.client import ClientCreate, ClientRead, ClientUpdate
+from src.schemas.client import (
+    ClientCreate,
+    ClientRead,
+    ClientSettingsRead,
+    ClientSettingsUpdate,
+    ClientUpdate,
+    RequiredDocumentsSettings,
+)
 
 router = APIRouter()
 
@@ -157,3 +165,83 @@ async def delete_client(
             status_code=status.HTTP_404_NOT_FOUND, detail="Client not found"
         )
     await client.delete(db)
+
+
+@router.get(
+    "/{client_id}/settings",
+    response_model=ClientSettingsRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.SETTINGS_VIEW))],
+)
+async def get_client_settings(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get client settings."""
+    if client.settings and "required_documents" in client.settings:
+        rd = RequiredDocumentsSettings.model_validate(
+            client.settings["required_documents"]
+        )
+        return ClientSettingsRead(required_documents=rd)
+    return ClientSettingsRead()
+
+
+@router.patch(
+    "/{client_id}/settings",
+    response_model=ClientSettingsRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.SETTINGS_MANAGE))],
+)
+async def update_client_settings(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    settings_in: ClientSettingsUpdate,
+) -> Any:
+    """Update client settings (partial merge)."""
+    current_settings = dict(client.settings or {})
+    update_data = settings_in.model_dump(exclude_unset=True)
+
+    if "required_documents" in update_data:
+        rd_update = update_data["required_documents"]
+        if rd_update is None:
+            # Explicitly set to None -> clear the override
+            current_settings.pop("required_documents", None)
+        else:
+            # Merge: existing required_documents + new values
+            existing_rd = current_settings.get("required_documents", {}) or {}
+            for entity_type, doc_list in rd_update.items():
+                if doc_list is not None:
+                    existing_rd[entity_type] = doc_list
+                # If doc_list is None, don't remove — leave entity type unchanged
+            current_settings["required_documents"] = existing_rd
+
+    client.settings = current_settings if current_settings else None
+    flag_modified(client, "settings")
+    await client.save(db)
+
+    # Build response
+    if client.settings and "required_documents" in client.settings:
+        rd = RequiredDocumentsSettings.model_validate(
+            client.settings["required_documents"]
+        )
+        return ClientSettingsRead(required_documents=rd)
+    return ClientSettingsRead()
+
+
+@router.delete(
+    "/{client_id}/settings/required-documents",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_permission(PERMISSIONS.SETTINGS_MANAGE))],
+)
+async def reset_required_documents(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> None:
+    """Reset required documents to global defaults by clearing the client override."""
+    if client.settings and "required_documents" in client.settings:
+        settings = dict(client.settings)
+        del settings["required_documents"]
+        client.settings = settings if settings else None
+        flag_modified(client, "settings")
+        await client.save(db)

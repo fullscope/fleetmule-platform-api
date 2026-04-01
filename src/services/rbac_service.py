@@ -370,6 +370,8 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.ESIGN_MANAGE,
             PERMISSIONS.AUTOMATIONS_VIEW,
             PERMISSIONS.AUTOMATIONS_MANAGE,
+            PERMISSIONS.SETTINGS_VIEW,
+            PERMISSIONS.SETTINGS_MANAGE,
         ],
     },
     {
@@ -395,6 +397,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.CREDENTIALS_MANAGE,
             PERMISSIONS.DOCUMENTS_UPLOAD,
             PERMISSIONS.ESIGN_MANAGE,
+            PERMISSIONS.SETTINGS_VIEW,
         ],
     },
     {

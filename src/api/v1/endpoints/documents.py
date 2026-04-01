@@ -46,6 +46,34 @@ router = APIRouter()
 
 
 @router.get(
+    "/required-types",
+    response_model=dict[str, list[str]],
+    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+)
+async def get_required_document_types(
+    client: ClientDep,
+) -> Any:
+    """Return the required document types for each entity type.
+
+    Returns client-specific overrides if configured, otherwise
+    falls back to the global defaults.
+    """
+    from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
+
+    if client.settings and "required_documents" in client.settings:
+        custom = client.settings["required_documents"]
+        result = {}
+        for entity_type, default_docs in DEFAULT_REQUIRED_DOCUMENTS.items():
+            if entity_type in custom and custom[entity_type] is not None:
+                result[entity_type] = custom[entity_type]
+            else:
+                result[entity_type] = default_docs
+        return result
+
+    return DEFAULT_REQUIRED_DOCUMENTS
+
+
+@router.get(
     "/",
     response_model=list[EntityDocumentRead],
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
