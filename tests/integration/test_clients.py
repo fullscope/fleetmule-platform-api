@@ -1,6 +1,7 @@
 """
 Integration tests for Client CRUD endpoints.
 """
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -122,9 +123,7 @@ class TestClientsCreateEndpoint:
     """Test POST /api/v1/clients/ create endpoint"""
 
     @pytest.mark.asyncio
-    async def test_create_client_success(
-        self, client: AsyncClient, admin_token: str
-    ):
+    async def test_create_client_success(self, client: AsyncClient, admin_token: str):
         """Test creating a new client successfully"""
         response = await client.post(
             "/api/v1/clients/",
@@ -381,7 +380,12 @@ class TestClientsDeleteEndpoint:
 
     @pytest.mark.asyncio
     async def test_delete_client_success(
-        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str, test_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_token: str,
     ):
         """Test deleting a client"""
         # Create client
@@ -426,3 +430,225 @@ class TestClientsDeleteEndpoint:
         )
 
         assert response.status_code == 404
+
+
+class TestClientSettingsEndpoints:
+    """Test GET/PATCH /api/v1/clients/{client_id}/settings and
+    DELETE /api/v1/clients/{client_id}/settings/required-documents"""
+
+    async def _make_client(
+        self, db: AsyncSession, user: User, *, usdot: str = "9100001"
+    ) -> Client:
+        test_client = Client(
+            name="Settings Test Client",
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        return test_client
+
+    @pytest.mark.asyncio
+    async def test_get_settings_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """GET settings on a client with no settings returns required_documents: null"""
+        test_client = await self._make_client(db, admin_user, usdot="9100001")
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data == {"required_documents": None}
+
+    @pytest.mark.asyncio
+    async def test_update_settings_add_driver_docs(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with driver docs, then GET returns those docs"""
+        test_client = await self._make_client(db, admin_user, usdot="9100002")
+
+        patch_response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"required_documents": {"driver": ["CDL Front", "CDL Back"]}},
+        )
+
+        assert patch_response.status_code == 200
+        patch_data = patch_response.json()
+        assert patch_data["required_documents"]["driver"] == ["CDL Front", "CDL Back"]
+
+        # Verify GET returns the same
+        get_response = await client.get(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert get_response.status_code == 200
+        get_data = get_response.json()
+        assert get_data["required_documents"]["driver"] == ["CDL Front", "CDL Back"]
+
+    @pytest.mark.asyncio
+    async def test_update_settings_partial_merge(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH driver docs then PATCH vehicle docs; both are present (no overwrite)"""
+        test_client = await self._make_client(db, admin_user, usdot="9100003")
+
+        # First PATCH: set driver docs
+        await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"required_documents": {"driver": ["CDL Front", "CDL Back"]}},
+        )
+
+        # Second PATCH: set vehicle docs only
+        response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"required_documents": {"vehicle": ["Vehicle Title"]}},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        # Driver docs should still be present
+        assert data["required_documents"]["driver"] == ["CDL Front", "CDL Back"]
+        # Vehicle docs should now be set
+        assert data["required_documents"]["vehicle"] == ["Vehicle Title"]
+
+    @pytest.mark.asyncio
+    async def test_update_settings_clear_override(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with required_documents: null clears the override"""
+        test_client = await self._make_client(db, admin_user, usdot="9100004")
+
+        # Set some docs first
+        await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"required_documents": {"driver": ["CDL Front"]}},
+        )
+
+        # Now clear
+        clear_response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"required_documents": None},
+        )
+
+        assert clear_response.status_code == 200
+        clear_data = clear_response.json()
+        assert clear_data == {"required_documents": None}
+
+        # Confirm GET also returns null
+        get_response = await client.get(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert get_response.status_code == 200
+        assert get_response.json() == {"required_documents": None}
+
+    @pytest.mark.asyncio
+    async def test_reset_required_documents(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Set some docs, then DELETE resets to null"""
+        test_client = await self._make_client(db, admin_user, usdot="9100005")
+
+        # Set docs
+        await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"required_documents": {"driver": ["CDL Front", "Medical Card"]}},
+        )
+
+        # DELETE to reset
+        delete_response = await client.delete(
+            f"/api/v1/clients/{test_client.id}/settings/required-documents",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert delete_response.status_code == 204
+
+        # Confirm GET returns null now
+        get_response = await client.get(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert get_response.status_code == 200
+        assert get_response.json() == {"required_documents": None}
+
+    @pytest.mark.asyncio
+    async def test_reset_required_documents_idempotent(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE on a client with no settings returns 204 (idempotent)"""
+        test_client = await self._make_client(db, admin_user, usdot="9100006")
+
+        response = await client.delete(
+            f"/api/v1/clients/{test_client.id}/settings/required-documents",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_settings_unauthorized(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """GET/PATCH/DELETE without auth token returns 401"""
+        test_client = await self._make_client(db, admin_user, usdot="9100007")
+
+        get_response = await client.get(
+            f"/api/v1/clients/{test_client.id}/settings",
+        )
+        assert get_response.status_code == 401
+
+        patch_response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            json={"required_documents": {"driver": ["CDL Front"]}},
+        )
+        assert patch_response.status_code == 401
+
+        delete_response = await client.delete(
+            f"/api/v1/clients/{test_client.id}/settings/required-documents",
+        )
+        assert delete_response.status_code == 401

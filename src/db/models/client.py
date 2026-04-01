@@ -60,6 +60,10 @@ class Client(ClientBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     client_since_date: datetime = Field(
         default_factory=lambda: datetime.now(UTC), sa_type=sa.DateTime(timezone=True)
     )
+    settings: dict | None = Field(
+        default=None,
+        sa_column=Column("settings", sa.JSON, nullable=True),
+    )
 
     drivers: list["Driver"] = Relationship(
         back_populates="client",

@@ -318,9 +318,7 @@ class TestLinkDocument:
     ):
         """Linking a document that belongs to a different client returns 403."""
         # Client A — admin is member
-        client_a = await _make_client_with_membership(
-            db, admin_user, usdot="3000004"
-        )
+        client_a = await _make_client_with_membership(db, admin_user, usdot="3000004")
         # Client B — no membership needed; we just create the doc there
         client_b = Client(
             name="Other Client",
@@ -358,9 +356,7 @@ class TestLinkDocument:
         admin_token: str,
     ):
         """Linking to an entity that belongs to a different client returns 404."""
-        client_a = await _make_client_with_membership(
-            db, admin_user, usdot="3000006"
-        )
+        client_a = await _make_client_with_membership(db, admin_user, usdot="3000006")
         client_b = Client(
             name="Entity Owner",
             usdot_number="3000007",
@@ -494,3 +490,89 @@ class TestListDocumentsPermission:
         )
 
         assert resp.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# GET /required-types
+# ---------------------------------------------------------------------------
+
+
+class TestRequiredDocumentTypesEndpoint:
+    """Test GET /api/v1/clients/{client_id}/documents/required-types"""
+
+    @pytest.mark.asyncio
+    async def test_required_types_returns_global_defaults(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Client with no settings returns the global DEFAULT_REQUIRED_DOCUMENTS constant."""
+        from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
+
+        c = await _make_client_with_membership(db, admin_user, usdot="5000001")
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/documents/required-types",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data == DEFAULT_REQUIRED_DOCUMENTS
+
+    @pytest.mark.asyncio
+    async def test_required_types_with_client_override(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Client with a driver override returns custom driver list; other keys fall back to globals."""
+        from sqlalchemy.orm.attributes import flag_modified
+
+        from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
+
+        c = await _make_client_with_membership(db, admin_user, usdot="5000002")
+
+        # Set a custom driver doc list directly on the model
+        c.settings = {
+            "required_documents": {"driver": ["Custom Doc 1", "Custom Doc 2"]}
+        }
+        flag_modified(c, "settings")
+        await c.save(db)
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/documents/required-types",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+
+        # Driver should return the custom list
+        assert data["driver"] == ["Custom Doc 1", "Custom Doc 2"]
+
+        # All other entity types should fall back to global defaults
+        assert data["vehicle"] == DEFAULT_REQUIRED_DOCUMENTS["vehicle"]
+        assert data["carrier"] == DEFAULT_REQUIRED_DOCUMENTS["carrier"]
+        assert data["candidate"] == DEFAULT_REQUIRED_DOCUMENTS["candidate"]
+
+    @pytest.mark.asyncio
+    async def test_required_types_unauthorized(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """No auth token returns 401."""
+        c = await _make_client_with_membership(db, admin_user, usdot="5000003")
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/documents/required-types",
+        )
+
+        assert resp.status_code == 401
