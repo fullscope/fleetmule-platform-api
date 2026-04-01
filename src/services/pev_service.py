@@ -35,7 +35,10 @@ logger = structlog.get_logger()
 class PevService:
     """Orchestrates PEV (Previous Employment Verification) lifecycle."""
 
-    RETRY_DELAY_HOURS = 24  # Time between auto-retries
+    # Delay (in days) between consecutive auto-attempts.
+    # Index = attempts already sent. After 1st send → wait 5 days, after 2nd → wait 10 days.
+    RETRY_SCHEDULE_DAYS = {1: 5, 2: 10}
+    FAILED_RETRY_HOURS = 24  # Retry delay for failed email delivery
 
     # ------------------------------------------------------------------
     # Public API
@@ -273,18 +276,20 @@ class PevService:
             if method == PevAttemptMethod.auto:
                 pev_request.auto_attempts_sent += 1
 
-                if pev_request.auto_attempts_sent < pev_request.max_auto_attempts:
+                delay_days = self.RETRY_SCHEDULE_DAYS.get(
+                    pev_request.auto_attempts_sent
+                )
+                if delay_days:
                     pev_request.next_retry_at = datetime.now(UTC) + timedelta(
-                        hours=self.RETRY_DELAY_HOURS
+                        days=delay_days
                     )
                 else:
-                    # Exhausted all auto-attempts; clear the retry schedule
                     pev_request.next_retry_at = None
         else:
             # Failed delivery — schedule a retry without burning an attempt
             if method == PevAttemptMethod.auto:
                 pev_request.next_retry_at = datetime.now(UTC) + timedelta(
-                    hours=self.RETRY_DELAY_HOURS
+                    hours=self.FAILED_RETRY_HOURS
                 )
 
         await pev_request.save(db)
