@@ -253,6 +253,9 @@ class EsignSignerBase(SQLModel):
         sa_column=Column("filled_fields", sa.JSON, nullable=True),
     )
 
+    # Email address to send a signed document copy to (None = no copy requested)
+    send_copy_email: str | None = Field(default=None, max_length=255)
+
 
 class EsignSigner(EsignSignerBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "esign_signers"
