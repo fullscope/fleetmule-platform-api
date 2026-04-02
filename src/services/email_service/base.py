@@ -480,6 +480,9 @@ class BaseEmailService(ABC):
             html=html,
             from_email=self.get_inbox("default"),
             attachments=[
-                {"filename": f"{safe_name}_{agreement_title.replace(' ', '_')}_signed.pdf", "content": pdf_bytes}
+                {
+                    "filename": f"{safe_name}_{agreement_title.replace(' ', '_')}_signed.pdf",
+                    "content": pdf_bytes,
+                }
             ],
         )
