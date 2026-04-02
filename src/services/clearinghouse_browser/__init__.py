@@ -20,14 +20,16 @@ Usage:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
+try:
     from src.services.clearinghouse_browser.service import (
         ClearinghouseCheckResult,
         ClearinghouseCheckService,
         DriverInfo,
     )
+
+    _HAS_DEPS = True
+except ImportError:
+    _HAS_DEPS = False
 
 
 class _NotInstalledStub:
@@ -37,19 +39,15 @@ class _NotInstalledStub:
         return False
 
 
-_instance: ClearinghouseCheckService | _NotInstalledStub | None = None
+_instance: ClearinghouseCheckService | _NotInstalledStub | None = None  # type: ignore[name-defined]
 
 
-def get_clearinghouse_check() -> ClearinghouseCheckService | _NotInstalledStub:
+def get_clearinghouse_check() -> ClearinghouseCheckService | _NotInstalledStub:  # type: ignore[name-defined]
     global _instance
     if _instance is None:
-        try:
-            from src.services.clearinghouse_browser.service import (
-                ClearinghouseCheckService,
-            )
-
+        if _HAS_DEPS:
             _instance = ClearinghouseCheckService()
-        except ImportError:
+        else:
             _instance = _NotInstalledStub()
     return _instance
 
