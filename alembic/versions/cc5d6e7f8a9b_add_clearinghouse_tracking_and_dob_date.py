@@ -87,6 +87,21 @@ def upgrade() -> None:
         """
     )
 
+    # Convert legacy dash-format values to underscore-format for ClearinghouseStatus enum
+    # e.g. "not-prohibited" → "not_prohibited", "not-found" → "not_found"
+    op.execute(
+        """
+        UPDATE drivers SET clearinghouse_status = REPLACE(clearinghouse_status, '-', '_')
+        WHERE clearinghouse_status LIKE '%-%'
+        """
+    )
+    op.execute(
+        """
+        UPDATE drivers SET clearinghouse_limited_status = REPLACE(clearinghouse_limited_status, '-', '_')
+        WHERE clearinghouse_limited_status LIKE '%-%'
+        """
+    )
+
 
 def downgrade() -> None:
     op.drop_index("ix_drivers_clearinghouse_submission_status", table_name="drivers")
