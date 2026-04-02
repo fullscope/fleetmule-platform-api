@@ -19,40 +19,72 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
+def _column_exists(table: str, column: str) -> bool:
+    """Check if a column already exists (idempotent migration guard)."""
+    conn = op.get_bind()
+    result = conn.execute(
+        sa.text(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = :table AND column_name = :column"
+        ),
+        {"table": table, "column": column},
+    )
+    return result.scalar() is not None
+
+
+def _add_column_if_not_exists(table: str, column: sa.Column) -> None:
+    """Add a column only if it doesn't already exist."""
+    if not _column_exists(table, column.name):
+        op.add_column(table, column)
+
+
 def upgrade() -> None:
     # Convert date_of_birth from TIMESTAMPTZ to DATE on drivers table
+    # (idempotent — safe to run if already DATE)
     op.execute(
         """
-        ALTER TABLE drivers
-        ALTER COLUMN date_of_birth TYPE DATE
-        USING date_of_birth::date
+        DO $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'drivers'
+                  AND column_name = 'date_of_birth'
+                  AND data_type != 'date'
+            ) THEN
+                ALTER TABLE drivers
+                ALTER COLUMN date_of_birth TYPE DATE
+                USING date_of_birth::date;
+            END IF;
+        END $$;
         """
     )
 
     # Clearinghouse full query tracking fields
-    op.add_column("drivers", sa.Column("clearinghouse_submission_status", sa.String(), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_result", sa.String(), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_query_type", sa.String(), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_requested_at", sa.DateTime(timezone=True), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_completed_at", sa.DateTime(timezone=True), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_query_id", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_submission_status", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_result", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_query_type", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_requested_at", sa.DateTime(timezone=True), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_completed_at", sa.DateTime(timezone=True), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_query_id", sa.String(), nullable=True))
 
     # Clearinghouse limited query tracking fields
-    op.add_column("drivers", sa.Column("clearinghouse_limited_status", sa.String(), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_limited_result", sa.String(), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_limited_submission_status", sa.String(), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_limited_completed_at", sa.DateTime(timezone=True), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_limited_query_id", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_limited_status", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_limited_result", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_limited_submission_status", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_limited_completed_at", sa.DateTime(timezone=True), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_limited_query_id", sa.String(), nullable=True))
 
     # Screenshot S3 keys
-    op.add_column("drivers", sa.Column("clearinghouse_screenshot_s3_key", sa.String(), nullable=True))
-    op.add_column("drivers", sa.Column("clearinghouse_limited_screenshot_s3_key", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_screenshot_s3_key", sa.String(), nullable=True))
+    _add_column_if_not_exists("drivers", sa.Column("clearinghouse_limited_screenshot_s3_key", sa.String(), nullable=True))
 
     # Index for consent polling query (runs every 5 minutes)
-    op.create_index(
-        "ix_drivers_clearinghouse_submission_status",
-        "drivers",
-        ["clearinghouse_submission_status"],
+    # Use op.execute to make it idempotent
+    op.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_drivers_clearinghouse_submission_status
+        ON drivers (clearinghouse_submission_status)
+        """
     )
 
 
