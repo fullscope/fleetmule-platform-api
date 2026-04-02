@@ -22,6 +22,7 @@ permissions:
 env:
   AWS_REGION: us-west-2
   ECR_REPOSITORY: fleetmule-platform-api
+  ECR_REPOSITORY_CLEARINGHOUSE: fleetmule-platform-clearinghouse
 
 jobs:
   build-and-push:
@@ -62,18 +63,20 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Ensure ECR repository exists
+      - name: Ensure ECR repositories exist
         run: |
-          aws ecr describe-repositories --repository-names ${{ env.ECR_REPOSITORY }} 2>/dev/null || \
-          aws ecr create-repository \
-            --repository-name ${{ env.ECR_REPOSITORY }} \
-            --image-scanning-configuration scanOnPush=true \
-            --tags Key=Project,Value=fleetmule-platform Key=ManagedBy,Value=github-actions
+          for REPO in "${{ env.ECR_REPOSITORY }}" "${{ env.ECR_REPOSITORY_CLEARINGHOUSE }}"; do
+            aws ecr describe-repositories --repository-names "$REPO" 2>/dev/null || \
+            aws ecr create-repository \
+              --repository-name "$REPO" \
+              --image-scanning-configuration scanOnPush=true \
+              --tags Key=Project,Value=fleetmule-platform Key=ManagedBy,Value=github-actions
+          done
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build and push
+      - name: Build and push API image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -84,6 +87,18 @@ jobs:
             ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.ref_name }}
           cache-from: type=gha,scope=fleetmule-platform-api
           cache-to: type=gha,mode=max,scope=fleetmule-platform-api
+
+      - name: Build and push Clearinghouse image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.clearinghouse
+          push: true
+          tags: |
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_CLEARINGHOUSE }}:${{ github.sha }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_CLEARINGHOUSE }}:${{ github.ref_name }}
+          cache-from: type=gha,scope=fleetmule-platform-clearinghouse
+          cache-to: type=gha,mode=max,scope=fleetmule-platform-clearinghouse
 
   migrate:
     needs: build-and-push
@@ -203,7 +218,7 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Deploy API + Celery services (parallel)
+      - name: Deploy API + Celery + Clearinghouse services (parallel)
         run: |
           set -euo pipefail
 
@@ -212,8 +227,11 @@ jobs:
           API_SERVICE="fleetmule-platform-${DEPLOY_ENV}-api"
           CELERY_SERVICE="fleetmule-api-celery"
           CELERY_TASK_DEF="fleetmule-platform-${DEPLOY_ENV}-celery"
+          CLEARINGHOUSE_SERVICE="fleetmule-api-clearinghouse"
+          CLEARINGHOUSE_TASK_DEF="fleetmule-platform-${DEPLOY_ENV}-clearinghouse"
           REGISTRY=${{ steps.ecr-login.outputs.registry }}
           IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
+          CLEARINGHOUSE_IMAGE="${REGISTRY}/fleetmule-platform-clearinghouse:${{ github.sha }}"
 
           # --- Fetch canonical env var config from SSM (written by Terraform) ---
           aws ssm get-parameter \
@@ -260,7 +278,28 @@ jobs:
             --output text)
           echo "Celery task definition: ${CELERY_TASK_DEF_ARN}"
 
-          # --- Fire both service updates ---
+          # --- Register Clearinghouse task definition ---
+          # Uses its own Docker image (Chromium) from a separate ECR repo.
+          # Single container — no sidecars. CMD from Dockerfile, no command override.
+          aws ecs describe-task-definition \
+            --task-definition $CLEARINGHOUSE_TASK_DEF \
+            --query taskDefinition > clearinghouse-task-def.json
+
+          jq --arg IMAGE "$CLEARINGHOUSE_IMAGE" \
+             --slurpfile CONFIG container-config.json \
+            '.containerDefinitions[0].image = $IMAGE |
+             .containerDefinitions[0].secrets = $CONFIG[0].secrets |
+             .containerDefinitions[0].environment = $CONFIG[0].environment |
+             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+            clearinghouse-task-def.json > new-clearinghouse-task-def.json
+
+          CLEARINGHOUSE_TASK_DEF_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://new-clearinghouse-task-def.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          echo "Clearinghouse task definition: ${CLEARINGHOUSE_TASK_DEF_ARN}"
+
+          # --- Fire all service updates ---
           aws ecs update-service \
             --cluster $CLUSTER \
             --service $API_SERVICE \
@@ -274,8 +313,15 @@ jobs:
             --desired-count 1 \
             --force-new-deployment
 
-          # --- Wait for both in parallel ---
-          echo "Waiting for both services to stabilize..."
+          aws ecs update-service \
+            --cluster $CLUSTER \
+            --service $CLEARINGHOUSE_SERVICE \
+            --task-definition "$CLEARINGHOUSE_TASK_DEF_ARN" \
+            --desired-count 1 \
+            --force-new-deployment
+
+          # --- Wait for all three in parallel ---
+          echo "Waiting for all services to stabilize..."
 
           aws ecs wait services-stable --cluster $CLUSTER --services $API_SERVICE &
           API_PID=$!
@@ -283,13 +329,19 @@ jobs:
           aws ecs wait services-stable --cluster $CLUSTER --services $CELERY_SERVICE &
           CELERY_PID=$!
 
+          aws ecs wait services-stable --cluster $CLUSTER --services $CLEARINGHOUSE_SERVICE &
+          CLEARINGHOUSE_PID=$!
+
           API_OK=0
           CELERY_OK=0
+          CLEARINGHOUSE_OK=0
           wait $API_PID || API_OK=1
           wait $CELERY_PID || CELERY_OK=1
+          wait $CLEARINGHOUSE_PID || CLEARINGHOUSE_OK=1
 
           if [ "$API_OK" -ne 0 ]; then echo "API service failed to stabilize"; fi
           if [ "$CELERY_OK" -ne 0 ]; then echo "Celery service failed to stabilize"; fi
-          if [ "$API_OK" -ne 0 ] || [ "$CELERY_OK" -ne 0 ]; then exit 1; fi
+          if [ "$CLEARINGHOUSE_OK" -ne 0 ]; then echo "Clearinghouse service failed to stabilize"; fi
+          if [ "$API_OK" -ne 0 ] || [ "$CELERY_OK" -ne 0 ] || [ "$CLEARINGHOUSE_OK" -ne 0 ]; then exit 1; fi
 
-          echo "Both services deployed successfully!"
+          echo "All services deployed successfully!"
