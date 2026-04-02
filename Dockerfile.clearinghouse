@@ -26,6 +26,7 @@ WORKDIR /application
 # Install Playwright system deps + Chromium FIRST — this layer rarely changes
 # and is the slowest step (~5 min). By placing it before Python deps, it stays
 # cached even when uv.lock changes.
+# cache-bust: 2026-04-03
 RUN pip install --no-cache-dir playwright && \
   playwright install --with-deps chromium && \
   pip uninstall -y playwright pip
