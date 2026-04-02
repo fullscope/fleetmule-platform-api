@@ -16,7 +16,6 @@ from src.db.models.driver import Driver, LifecycleStage
 from src.db.models.driver_application import DriverApplication, EmploymentHistory
 from src.db.models.user import User
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -729,3 +728,387 @@ class TestSendSmsEndpoint:
         assert "AC123" not in detail
         assert "internal metadata" not in detail
         assert "deliver" in detail.lower()
+
+
+# ---------------------------------------------------------------------------
+# Helpers for clearinghouse check tests
+# ---------------------------------------------------------------------------
+
+
+async def _make_clearinghouse_client(
+    db: AsyncSession, user: User, *, usdot: str
+) -> Client:
+    c = Client(
+        name="Clearinghouse Test Client",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await c.save(db)
+    m = UserClientMembership(
+        user_id=user.id,
+        client_id=c.id,
+        access_scope="full",
+    )
+    await m.save(db)
+    return c
+
+
+async def _make_clearinghouse_candidate(
+    db: AsyncSession,
+    client_id: int,
+    *,
+    license_number: str | None = "CDL123456",
+    license_state: str | None = "TX",
+    date_of_birth: str | None = "1985-06-15",
+) -> Driver:
+    from datetime import date
+
+    dob = date.fromisoformat(date_of_birth) if date_of_birth else None
+    driver = Driver(
+        client_id=client_id,
+        first_name="Clearinghouse",
+        last_name="Driver",
+        lifecycle_stage=LifecycleStage.screening,
+        license_number=license_number,
+        license_state=license_state,
+        date_of_birth=dob,
+    )
+    await driver.save(db)
+    return driver
+
+
+# ---------------------------------------------------------------------------
+# Clearinghouse check endpoints
+# ---------------------------------------------------------------------------
+
+
+class TestClearinghouseCheckEndpoints:
+    """Tests for POST /{candidate_id}/run-clearinghouse-check and
+    GET /{candidate_id}/run-clearinghouse-check/{task_id}/status."""
+
+    # -----------------------------------------------------------------------
+    # A. POST /{candidate_id}/run-clearinghouse-check
+    # -----------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_unauthenticated(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """No auth token results in 401."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100001")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+        )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_missing_license(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Candidate without license_number triggers a 400 error."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100002")
+        candidate = await _make_clearinghouse_candidate(
+            db,
+            c.id,
+            license_number=None,
+            license_state=None,
+            date_of_birth="1985-06-15",
+        )
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 400
+        assert "license" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_missing_dob(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Candidate without date_of_birth triggers a 400 error."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100003")
+        candidate = await _make_clearinghouse_candidate(
+            db,
+            c.id,
+            license_number="CDL999",
+            license_state="TX",
+            date_of_birth=None,
+        )
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 400
+        assert "date of birth" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_service_not_configured(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When the clearinghouse service is not configured the endpoint returns 503."""
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100004")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+
+        import sys
+        import types
+
+        # The clearinghouse_check package depends on Playwright which is not
+        # available in the test environment. We inject a fake module so the
+        # local import inside the endpoint resolves to our mock.
+        mock_ch_module = types.ModuleType("src.services.clearinghouse_browser")
+        mock_service = MagicMock()
+        mock_service.is_configured.return_value = False
+        mock_ch_module.get_clearinghouse_check = MagicMock(return_value=mock_service)
+
+        orig_module = sys.modules.get("src.services.clearinghouse_browser")
+        sys.modules["src.services.clearinghouse_browser"] = mock_ch_module
+        try:
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        finally:
+            if orig_module is None:
+                sys.modules.pop("src.services.clearinghouse_browser", None)
+            else:
+                sys.modules["src.services.clearinghouse_browser"] = orig_module
+
+        assert resp.status_code == 503
+        assert "not configured" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_dispatch_success(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Happy path: mocked Celery dispatch returns 202 with task_id."""
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100005")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+
+        import sys
+        import types
+
+        # Inject a fake clearinghouse_check module to avoid the Playwright
+        # import that happens when the real package is loaded.
+        mock_ch_module = types.ModuleType("src.services.clearinghouse_browser")
+        mock_service = MagicMock()
+        mock_service.is_configured.return_value = True
+        mock_ch_module.get_clearinghouse_check = MagicMock(return_value=mock_service)
+
+        orig_module = sys.modules.get("src.services.clearinghouse_browser")
+        sys.modules["src.services.clearinghouse_browser"] = mock_ch_module
+
+        with patch(
+            "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
+        ) as mock_task:
+            mock_result = MagicMock()
+            mock_result.id = "test-task-uuid-123"
+            mock_task.delay.return_value = mock_result
+
+            try:
+                resp = await client.post(
+                    f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                )
+            finally:
+                if orig_module is None:
+                    sys.modules.pop("src.services.clearinghouse_browser", None)
+                else:
+                    sys.modules["src.services.clearinghouse_browser"] = orig_module
+
+        assert resp.status_code == 202
+        data = resp.json()
+        assert data["task_id"] == "test-task-uuid-123"
+        assert data["status"] == "dispatched"
+
+    # -----------------------------------------------------------------------
+    # B. GET /{candidate_id}/run-clearinghouse-check/{task_id}/status
+    # -----------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_status_unauthenticated(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """No auth token results in 401."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100006")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/some-task-id/status",
+        )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_status_pending(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PENDING Celery task state maps to status='pending' in a 200 response."""
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100007")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        task_id = "pending-task-uuid-456"
+
+        with patch(
+            "celery.result.AsyncResult"
+        ) as mock_async_result:
+            mock_result = MagicMock()
+            mock_result.state = "PENDING"
+            mock_async_result.return_value = mock_result
+
+            resp = await client.get(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["task_id"] == task_id
+        assert data["status"] == "pending"
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_cross_tenant_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A candidate from Client A cannot be accessed by a user of Client B."""
+        # Create Client A with a candidate
+        client_a = await _make_clearinghouse_client(db, admin_user, usdot="CHK200001")
+        candidate = await _make_clearinghouse_candidate(db, client_a.id)
+
+        # Create Client B (admin_user has membership in A but we use a non-existent client ID)
+        fake_client_id = 999999
+
+        resp = await client.post(
+            f"/api/v1/clients/{fake_client_id}/candidates/{candidate.id}/run-clearinghouse-check",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        # ClientDep returns 404 for clients the user doesn't have access to
+        assert resp.status_code in (403, 404)
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_no_client_membership_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        test_user: User,
+        test_token: str,
+    ):
+        """A user without client membership cannot dispatch a clearinghouse check."""
+        # admin_user creates the client (has membership)
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200002")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+
+        # test_user has NO membership to this client
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_status_failure(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """FAILURE Celery task state maps to status='failed' with error detail."""
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200003")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        task_id = "failed-task-uuid-789"
+
+        with patch("celery.result.AsyncResult") as mock_async_result:
+            mock_result = MagicMock()
+            mock_result.state = "FAILURE"
+            mock_result.result = Exception("Playwright crashed")
+            mock_async_result.return_value = mock_result
+
+            resp = await client.get(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["task_id"] == task_id
+        assert data["status"] == "failed"
+        assert data["error"] is not None
+        assert "Playwright crashed" in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_status_success(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """SUCCESS Celery task state maps to status='completed'."""
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200004")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        task_id = "success-task-uuid-101"
+
+        with patch("celery.result.AsyncResult") as mock_async_result:
+            mock_result = MagicMock()
+            mock_result.state = "SUCCESS"
+            mock_async_result.return_value = mock_result
+
+            resp = await client.get(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["task_id"] == task_id
+        assert data["status"] == "completed"

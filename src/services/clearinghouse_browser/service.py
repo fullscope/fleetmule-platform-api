@@ -1,0 +1,821 @@
+"""
+FMCSA Clearinghouse check via Playwright.
+
+Mirrors the 13-step workflow from the TypeScript reference project,
+converted to async Python Playwright. The Clearinghouse has no public
+API for conducting queries, so this browser-based Login.gov OAuth +
+TOTP 2FA flow is the only path.
+
+Steps:
+  1. Open Clearinghouse and click "Log In" → redirect to Login.gov
+  2. Fill email + password on Login.gov
+  3. Submit the login form
+  4. Handle 2FA method selection (pick "Authentication app" if multiple)
+  5. Generate TOTP code, fill, and submit
+  6. Handle Login.gov authorization confirmation page
+  7. Wait for /CTPA redirect, then navigate to /Query/Add
+  8. Employer Information — select employer, click Next
+  9. Driver Information — fill driver details
+ 10. Click "Verify Driver Information"
+ 11. Confirmed driver page — click Next
+ 12. Query Type — select Full/Limited Query path, click Next
+ 13. Final submission page — click the real FMCSA submit action and capture
+      submission/result state
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import pyotp
+import structlog
+from playwright.async_api import Page, async_playwright
+
+from src.db.models.driver import (
+    ClearinghouseQueryType,
+    ClearinghouseResult,
+    ClearinghouseSubmissionStatus,
+)
+from src.settings.settings import get_settings
+
+logger = structlog.get_logger()
+
+FMCSA_CLEARINGHOUSE_URL = "https://clearinghouse.fmcsa.dot.gov"
+QUERY_ADD_URL = f"{FMCSA_CLEARINGHOUSE_URL}/Query/Add"
+LOGIN_GOV_HOST = "secure.login.gov"
+US_STATE_LABELS = {
+    "AL": "Alabama",
+    "AK": "Alaska",
+    "AZ": "Arizona",
+    "AR": "Arkansas",
+    "CA": "California",
+    "CO": "Colorado",
+    "CT": "Connecticut",
+    "DE": "Delaware",
+    "FL": "Florida",
+    "GA": "Georgia",
+    "HI": "Hawaii",
+    "ID": "Idaho",
+    "IL": "Illinois",
+    "IN": "Indiana",
+    "IA": "Iowa",
+    "KS": "Kansas",
+    "KY": "Kentucky",
+    "LA": "Louisiana",
+    "ME": "Maine",
+    "MD": "Maryland",
+    "MA": "Massachusetts",
+    "MI": "Michigan",
+    "MN": "Minnesota",
+    "MS": "Mississippi",
+    "MO": "Missouri",
+    "MT": "Montana",
+    "NE": "Nebraska",
+    "NV": "Nevada",
+    "NH": "New Hampshire",
+    "NJ": "New Jersey",
+    "NM": "New Mexico",
+    "NY": "New York",
+    "NC": "North Carolina",
+    "ND": "North Dakota",
+    "OH": "Ohio",
+    "OK": "Oklahoma",
+    "OR": "Oregon",
+    "PA": "Pennsylvania",
+    "RI": "Rhode Island",
+    "SC": "South Carolina",
+    "SD": "South Dakota",
+    "TN": "Tennessee",
+    "TX": "Texas",
+    "UT": "Utah",
+    "VT": "Vermont",
+    "VA": "Virginia",
+    "WA": "Washington",
+    "WV": "West Virginia",
+    "WI": "Wisconsin",
+    "WY": "Wyoming",
+    "DC": "District of Columbia",
+}
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+@dataclass
+class DriverInfo:
+    """Driver data used by the Clearinghouse check wizard."""
+
+    first_name: str
+    last_name: str
+    dob_month: str
+    dob_day: str
+    dob_year: str
+    cdl_number: str
+    state: str
+    country: str = "United States"
+
+
+@dataclass
+class ClearinghouseCheckResult:
+    success: bool
+    message: str
+    submission_status: str | None = None
+    result: str | None = None
+    screenshot_path: str | None = None
+    error: str | None = None
+    query_id: str | None = None  # UUID from /Query/Result/{uuid} link
+    screenshot_bytes: bytes | None = None  # PNG of the query card element
+
+
+# ---------------------------------------------------------------------------
+# Main service
+# ---------------------------------------------------------------------------
+class ClearinghouseCheckService:
+    """Headless-browser check flow for FMCSA Clearinghouse queries."""
+
+    def __init__(self) -> None:
+        settings = get_settings()
+        ch_creds = settings.fmcsa_clearinghouse
+        self._email: str = ch_creds.email
+        self._password: str = ch_creds.password
+        self._totp_secret: str = ch_creds.totp_secret
+        ch = settings.fmcsa_clearinghouse_service_settings
+        self._headless: bool = ch.headless
+        self._slow_mo: int = ch.slow_mo
+
+    def is_configured(self) -> bool:
+        return bool(self._email and self._password and self._totp_secret)
+
+    async def run_check(
+        self,
+        driver: DriverInfo,
+        *,
+        query_type: ClearinghouseQueryType = ClearinghouseQueryType.full,
+    ) -> ClearinghouseCheckResult:
+        """Execute the Clearinghouse check workflow.
+
+        Args:
+            driver: Driver data for the query wizard.
+            query_type: Which Clearinghouse query path to prepare.
+
+        Returns a result dataclass; never raises — errors are captured in the
+        result so callers can handle them gracefully.
+        """
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(
+                headless=self._headless,
+                slow_mo=self._slow_mo,
+            )
+            context = await browser.new_context()
+            page = await context.new_page()
+
+            try:
+                final_result = await self._execute_workflow(page, driver, query_type)
+
+                return ClearinghouseCheckResult(
+                    success=True,
+                    message=final_result.message,
+                    submission_status=final_result.submission_status,
+                    result=final_result.result,
+                    query_id=final_result.query_id,
+                    screenshot_bytes=final_result.screenshot_bytes,
+                )
+            except Exception as exc:
+                screenshot_path = await self._save_error_screenshot(page)
+                logger.error(
+                    "clearinghouse_check_failed",
+                    error=str(exc),
+                    url=page.url,
+                )
+
+                return ClearinghouseCheckResult(
+                    success=False,
+                    message="Clearinghouse check failed.",
+                    error=str(exc),
+                    screenshot_path=screenshot_path,
+                )
+            finally:
+                await context.close()
+                await browser.close()
+
+    # -----------------------------------------------------------------------
+    # Core workflow
+    # -----------------------------------------------------------------------
+    async def _execute_workflow(
+        self,
+        page: Page,
+        driver: DriverInfo,
+        query_type: ClearinghouseQueryType,
+    ) -> ClearinghouseCheckResult:
+        logger.info(
+            "clearinghouse_check_starting",
+            query_type=query_type,
+        )
+
+        # Step 1: Open Clearinghouse → click "Log In" → Login.gov redirect
+        await self._initiate_login(page)
+
+        # Step 2-3: Fill credentials and submit
+        await self._fill_credentials_and_submit(page)
+
+        # Step 4-5: Handle 2FA (method picker + TOTP code)
+        await self._handle_two_factor_auth(page)
+
+        # Step 6: Handle Login.gov authorization confirmation
+        await self._handle_continue_page(page)
+
+        # Step 7: Wait for /CTPA redirect, then navigate to /Query/Add
+        await self._navigate_to_query_add(page)
+
+        # Step 8: Employer Information — select employer, click Next
+        await self._select_employer(page)
+
+        # Step 9: Driver Information — fill form fields
+        await self._fill_driver_information(page, driver)
+
+        # Step 10: Click "Verify Driver Information"
+        await self._verify_driver(page)
+
+        # Step 11: Confirmed driver page — click Next
+        await self._advance_past_verified_driver(page)
+
+        # Step 12: Query Type — branch on full vs. limited query path
+        await self._select_query_type(page, query_type)
+
+        # Step 13: Click the real FMCSA submit button and capture the outcome.
+        final_result = await self._submit_final_query(page, query_type)
+
+        logger.info("clearinghouse_check_completed")
+        return final_result
+
+    # -----------------------------------------------------------------------
+    # Step 1: Initiate login
+    # -----------------------------------------------------------------------
+    async def _initiate_login(self, page: Page) -> None:
+        logger.info("clearinghouse_step_1", action="initiate_login")
+        await page.goto(FMCSA_CLEARINGHOUSE_URL, wait_until="domcontentloaded")
+
+        login_link = page.locator(
+            'a:has-text("Log In"), a:has-text("Sign In"), button:has-text("Log In")'
+        )
+        try:
+            await login_link.first.wait_for(state="visible", timeout=15_000)
+            await login_link.first.click()
+        except Exception:
+            await page.goto("https://secure.login.gov/", wait_until="domcontentloaded")
+
+        await page.wait_for_url(lambda url: LOGIN_GOV_HOST in url, timeout=30_000)
+        await page.wait_for_load_state("networkidle")
+
+    # -----------------------------------------------------------------------
+    # Step 2-3: Fill credentials and submit
+    # -----------------------------------------------------------------------
+    async def _fill_credentials_and_submit(self, page: Page) -> None:
+        logger.info("clearinghouse_step_2_3", action="fill_credentials")
+
+        # Login.gov uses custom web components — type char-by-char to trigger
+        # their internal event listeners properly.
+        email_input = page.locator("#user_email")
+        await email_input.wait_for(state="visible", timeout=30_000)
+        await email_input.click()
+        await email_input.fill("")
+        await email_input.type(self._email, delay=50)
+
+        password_input = page.locator('input[name="user\\[password\\]"]')
+        await password_input.wait_for(state="visible", timeout=10_000)
+        await password_input.click()
+        await password_input.fill("")
+        await password_input.type(self._password, delay=50)
+
+        # Verify values landed in the inputs
+        if not await email_input.input_value():
+            raise RuntimeError("Email field is empty after fill")
+        if not await password_input.input_value():
+            raise RuntimeError("Password field is empty after fill")
+
+        # Submit
+        submit_btn = page.locator('#new_user button[type="submit"]')
+        await submit_btn.wait_for(state="visible", timeout=10_000)
+        await submit_btn.click()
+
+        await page.wait_for_load_state("domcontentloaded")
+
+    # -----------------------------------------------------------------------
+    # Step 4-5: Two-factor authentication
+    # -----------------------------------------------------------------------
+    async def _handle_two_factor_auth(self, page: Page) -> None:
+        logger.info("clearinghouse_step_4_5", action="two_factor_auth")
+
+        otp_input = page.locator('input.one-time-code-input__input[type="text"]')
+        auth_app_radio = page.locator("#two_factor_options_form_selection_auth_app")
+
+        # Wait for either the OTP input (single method) or the method picker
+        await otp_input.or_(auth_app_radio).first.wait_for(
+            state="visible", timeout=30_000
+        )
+
+        # If we landed on the method picker, select Authentication app first
+        if not await otp_input.is_visible():
+            options_form = page.locator("#new_two_factor_login_options_form")
+            if await options_form.is_visible():
+                if not await auth_app_radio.is_checked():
+                    await page.locator(
+                        'label[for="two_factor_options_form_selection_auth_app"]'
+                    ).click()
+
+                continue_btn = options_form.locator(
+                    'lg-submit-button button[type="submit"]'
+                )
+                await continue_btn.wait_for(state="visible", timeout=10_000)
+                await continue_btn.click()
+                await page.wait_for_load_state("domcontentloaded")
+
+        # Now fill the TOTP code
+        await page.wait_for_load_state("networkidle")
+        await otp_input.wait_for(state="visible", timeout=20_000)
+
+        totp = pyotp.TOTP(self._totp_secret)
+        token = totp.now()
+
+        await otp_input.click()
+        await otp_input.fill("")
+        await otp_input.type(token, delay=50)
+
+        if not await otp_input.input_value():
+            raise RuntimeError("2FA code field is empty after fill")
+
+        otp_submit = page.locator('lg-submit-button button[type="submit"]')
+        await otp_submit.wait_for(state="visible", timeout=10_000)
+        await otp_submit.click()
+        await page.wait_for_load_state("networkidle")
+
+    # -----------------------------------------------------------------------
+    # Step 6: Login.gov authorization confirmation
+    # -----------------------------------------------------------------------
+    async def _handle_continue_page(self, page: Page, timeout_ms: int = 10_000) -> None:
+        url = page.url
+        if (
+            "user_authorization_confirmation" not in url
+            and "sign_up/completed" not in url
+        ):
+            return
+
+        logger.info("clearinghouse_step_6", action="authorization_confirmation")
+        continue_btn = page.locator(
+            'button:has-text("Continue"), '
+            'a:has-text("Continue"), '
+            "button.usa-button--big"
+        )
+        try:
+            await continue_btn.first.wait_for(state="visible", timeout=timeout_ms)
+            await continue_btn.first.click()
+            await page.wait_for_load_state("domcontentloaded")
+        except Exception:
+            pass
+
+    # -----------------------------------------------------------------------
+    # Step 7: Wait for /CTPA redirect, navigate to /Query/Add
+    # -----------------------------------------------------------------------
+    async def _navigate_to_query_add(self, page: Page) -> None:
+        logger.info("clearinghouse_step_7", action="navigate_to_query_add")
+
+        try:
+            await page.wait_for_url(lambda url: "/CTPA" in url, timeout=30_000)
+        except Exception:
+            logger.warning("clearinghouse_ctpa_redirect_missed", url=page.url)
+        await page.wait_for_load_state("domcontentloaded")
+
+        await page.goto(QUERY_ADD_URL, wait_until="domcontentloaded")
+        try:
+            await page.wait_for_load_state("networkidle")
+        except Exception:
+            pass
+
+        # If redirected back to Login.gov, handle and retry
+        if LOGIN_GOV_HOST in page.url:
+            await self._handle_continue_page(page)
+            await page.goto(QUERY_ADD_URL, wait_until="domcontentloaded")
+            try:
+                await page.wait_for_load_state("networkidle")
+            except Exception:
+                pass
+
+    # -----------------------------------------------------------------------
+    # Step 8: Employer Information
+    # -----------------------------------------------------------------------
+    async def _select_employer(self, page: Page) -> None:
+        logger.info("clearinghouse_step_8", action="select_employer")
+
+        employer_select = page.locator("#EmployerId")
+        await employer_select.wait_for(state="visible", timeout=30_000)
+
+        # Pick the first non-placeholder option
+        first_option = page.locator('#EmployerId option[value]:not([value=""])').first
+        await first_option.wait_for(state="attached", timeout=15_000)
+        value = await first_option.get_attribute("value")
+        if not value:
+            raise RuntimeError("No selectable employer in dropdown")
+        await employer_select.select_option(value)
+
+        next_btn = page.locator("#NextButton")
+        await next_btn.wait_for(state="visible", timeout=15_000)
+        await next_btn.click()
+        await page.wait_for_load_state("domcontentloaded")
+
+    # -----------------------------------------------------------------------
+    # Step 9: Driver Information
+    # Selectors from clearinghouse.fmcsa.dot.gov/Query/Add wizard:
+    #   #FirstName, #LastName
+    #   #BirthDate_Month (select), #BirthDate_Day (number), #BirthDate_Year (number)
+    #   #LicenseNumber
+    #   #LicenseCountryCode (select: US/CA/MX)
+    #   #LicenseStateCode   (select: e.g. US-CA)
+    # -----------------------------------------------------------------------
+    async def _fill_driver_information(self, page: Page, d: DriverInfo) -> None:
+        logger.info(
+            "clearinghouse_step_9",
+            action="fill_driver_info",
+            driver=f"{d.first_name} {d.last_name}",
+        )
+
+        await page.locator("#FirstName").wait_for(state="visible", timeout=15_000)
+        await page.fill("#FirstName", d.first_name)
+        await page.fill("#LastName", d.last_name)
+
+        # Option values are plain ints ("1"–"12"), strip any leading zeros
+        await page.select_option("#BirthDate_Month", str(int(d.dob_month)))
+        await page.fill("#BirthDate_Day", str(int(d.dob_day)))
+        await page.fill("#BirthDate_Year", d.dob_year)
+
+        await page.fill("#LicenseNumber", d.cdl_number)
+        await page.select_option("#LicenseCountryCode", label=d.country)
+
+        # State dropdown refreshes after country selection
+        await page.wait_for_timeout(500)
+        await self._select_license_state(page, d.state)
+
+    async def _select_license_state(self, page: Page, state: str) -> None:
+        state_select = page.locator("#LicenseStateCode")
+        raw_state = (state or "").strip()
+        state_upper = raw_state.upper()
+        state_code = state_upper.removeprefix("US-")
+        state_label = US_STATE_LABELS.get(state_code, raw_state)
+        candidates = [raw_state, state_upper, f"US-{state_code}", state_label]
+
+        seen: set[str] = set()
+        unique_candidates = [
+            candidate
+            for candidate in candidates
+            if candidate and not (candidate in seen or seen.add(candidate))
+        ]
+
+        for candidate_value in unique_candidates:
+            try:
+                if candidate_value.startswith("US-"):
+                    await page.select_option("#LicenseStateCode", value=candidate_value)
+                elif len(candidate_value) == 2 and candidate_value.isalpha():
+                    await page.select_option(
+                        "#LicenseStateCode",
+                        value=f"US-{candidate_value}",
+                    )
+                else:
+                    await page.select_option("#LicenseStateCode", label=candidate_value)
+                logger.info(
+                    "clearinghouse_license_state_selected",
+                    requested_state=raw_state,
+                    selected_state=candidate_value,
+                )
+                return
+            except Exception:
+                continue
+
+        options = await state_select.locator("option").evaluate_all(
+            """opts => opts.map(opt => ({
+                value: opt.value,
+                label: (opt.textContent || "").trim()
+            }))"""
+        )
+        raise RuntimeError(
+            "Unable to select Clearinghouse license state "
+            f"for input '{raw_state}'. Available options: {options}"
+        )
+
+    # -----------------------------------------------------------------------
+    # Step 10: Verify Driver Information
+    # -----------------------------------------------------------------------
+    async def _verify_driver(self, page: Page) -> None:
+        logger.info("clearinghouse_step_10", action="verify_driver")
+
+        verify_btn = page.locator("#OtherButton")
+        await verify_btn.wait_for(state="visible", timeout=15_000)
+        await verify_btn.click()
+        await page.wait_for_load_state("domcontentloaded")
+        await self._raise_for_driver_info_mismatch(page)
+
+    async def _raise_for_driver_info_mismatch(self, page: Page) -> None:
+        warning_box = page.locator("#driver-information .warning-box")
+        if not await warning_box.count():
+            return
+
+        if not await warning_box.first.is_visible():
+            return
+
+        warning_text = " ".join(
+            line.strip()
+            for line in (await warning_box.first.inner_text()).splitlines()
+            if line.strip()
+        )
+
+        logger.warning(
+            "clearinghouse_driver_info_mismatch",
+            warning_text=warning_text,
+            url=page.url,
+        )
+        raise RuntimeError(
+            "Driver information does not match any entries in the Clearinghouse database. "
+            "Please verify the driver's name, date of birth, and CDL number/state, then try again."
+        )
+
+    # -----------------------------------------------------------------------
+    # Step 11: Confirmed driver — advance
+    # -----------------------------------------------------------------------
+    async def _advance_past_verified_driver(self, page: Page) -> None:
+        logger.info("clearinghouse_step_11", action="advance_verified_driver")
+
+        next_btn = page.locator("#NextButton")
+        await next_btn.wait_for(state="visible", timeout=15_000)
+        await next_btn.click()
+        await page.wait_for_load_state("domcontentloaded")
+
+    # -----------------------------------------------------------------------
+    # Step 12: Query Type selection
+    # -----------------------------------------------------------------------
+    async def _select_query_type(
+        self,
+        page: Page,
+        query_type: ClearinghouseQueryType,
+    ) -> None:
+        logger.info(
+            "clearinghouse_step_12",
+            action="select_query_type",
+            query_type=query_type,
+        )
+
+        # Radio buttons are CSS-hidden; click labels instead
+        await page.locator(
+            'label[for="QueryType-Full"], label[for="QueryType-Limited"]'
+        ).first.wait_for(state="visible", timeout=15_000)
+        if query_type == ClearinghouseQueryType.full:
+            await page.click('label[for="QueryType-Full"]')
+            await page.locator('label[for="PreEmployment-True"]').wait_for(
+                state="visible", timeout=15_000
+            )
+            await page.click('label[for="PreEmployment-True"]')
+        else:
+            # "Limited" is the default-selected radio, so clicking its label may not
+            # fire a change event.  Click "Full" first to guarantee a state change,
+            # then click "Limited" — this reliably triggers the JS that reveals the
+            # .show-on-select consent section.
+            await page.click('label[for="QueryType-Full"]')
+            await page.click('label[for="QueryType-Limited"]')
+            # The consent checkbox is CSS-hidden inside .show-on-select; click its
+            # label instead of the input, and fall back to force=True if necessary.
+            consent_label = page.locator('label[for="ConsentObtained"]')
+            await consent_label.wait_for(state="visible", timeout=15_000)
+            consent_checkbox = page.locator("#ConsentObtained")
+            if not await consent_checkbox.is_checked():
+                try:
+                    await consent_label.click()
+                except Exception:
+                    await consent_checkbox.check(force=True)
+
+        next_btn = page.locator("#NextButton")
+        await next_btn.wait_for(state="visible", timeout=15_000)
+        await next_btn.click()
+        await page.wait_for_load_state("domcontentloaded")
+
+    # -----------------------------------------------------------------------
+    # Step 13: Final submission page
+    # -----------------------------------------------------------------------
+    async def _submit_final_query(
+        self,
+        page: Page,
+        query_type: ClearinghouseQueryType,
+    ) -> ClearinghouseCheckResult:
+        button_text = (
+            "Send Consent Request"
+            if query_type == ClearinghouseQueryType.full
+            else "Conduct Query"
+        )
+
+        submit_btn = page.locator("#OtherButton")
+        await submit_btn.wait_for(state="visible", timeout=15_000)
+        await submit_btn.click()
+        await page.wait_for_load_state("domcontentloaded")
+        try:
+            await page.wait_for_load_state("networkidle")
+        except Exception:
+            pass
+
+        logger.info(
+            "clearinghouse_step_13_submitted",
+            action="submit_final_query",
+            query_type=query_type,
+            button_selector="#OtherButton",
+            button_text=button_text,
+            url=page.url,
+        )
+
+        if query_type == ClearinghouseQueryType.full:
+            # Full query: navigate to /Query list to get the pending-consent card.
+            # No result yet — driver must still accept consent.
+            query_id = await self._extract_query_id_from_list(page)
+            # Screenshot the pending card (page is already at /Query after extract).
+            card_screenshot = await self._screenshot_first_card(page)
+            return ClearinghouseCheckResult(
+                success=True,
+                message="Full query consent request sent.",
+                submission_status=ClearinghouseSubmissionStatus.consent_requested.value,
+                result=ClearinghouseResult.pending.value,
+                query_id=query_id,
+                screenshot_bytes=card_screenshot,
+            )
+
+        # Limited query: result is shown immediately on the "Query Complete" page.
+        # Extract the result text before navigating away.
+        scraped_result = await self._extract_limited_query_result(page)
+
+        # Navigate to /Query list to get the query UUID, then screenshot the card
+        # (consistent with the full query flow).
+        query_id = await self._extract_query_id_from_list(page)
+        card_screenshot = await self._screenshot_first_card(page)
+
+        if scraped_result is None:
+            return ClearinghouseCheckResult(
+                success=True,
+                message="Limited query submitted.",
+                submission_status=ClearinghouseSubmissionStatus.limited_query_submitted.value,
+                result=ClearinghouseResult.pending.value,
+                query_id=query_id,
+                screenshot_bytes=card_screenshot,
+            )
+
+        return ClearinghouseCheckResult(
+            success=True,
+            message="Limited query completed.",
+            submission_status=ClearinghouseSubmissionStatus.completed.value,
+            result=scraped_result,
+            query_id=query_id,
+            screenshot_bytes=card_screenshot,
+        )
+
+    async def _extract_limited_query_result(self, page: Page) -> str | None:
+        """Scrape the 'Query Complete' page for the normalized result string.
+
+        The FMCSA result page uses headings like:
+            "Result: Driver Not Prohibited"
+            "Result: Driver Prohibited"
+        and body text "driver not found" for unknown drivers.
+        """
+        try:
+            content = await page.locator("#content-body").inner_text()
+        except Exception:
+            return None
+        normalized = " ".join(content.split()).lower()
+
+        if "driver not prohibited" in normalized:
+            return ClearinghouseResult.not_prohibited.value
+        if "driver prohibited" in normalized:
+            return ClearinghouseResult.prohibited.value
+        if "driver not found" in normalized:
+            return ClearinghouseResult.not_found.value
+        return None
+
+    # -----------------------------------------------------------------------
+    # Query list — navigate to /Query and extract the UUID of the most
+    # recently submitted query from the first card in the list.
+    # -----------------------------------------------------------------------
+    async def _extract_query_id_from_list(self, page: Page) -> str | None:
+        """Navigate to /Query, return the UUID from the most recent query card.
+
+        Returns None on any failure — callers treat it as optional.
+        """
+        try:
+            await page.goto(
+                f"{FMCSA_CLEARINGHOUSE_URL}/Query",
+                wait_until="domcontentloaded",
+            )
+            await page.wait_for_load_state("networkidle")
+
+            # The most recently submitted query is always first in the list
+            first_card = page.locator(".card").first
+            await first_card.wait_for(state="visible", timeout=15_000)
+
+            details_link = first_card.locator('a[href*="/Query/Result/"]')
+            if not await details_link.count():
+                return None
+
+            href = await details_link.first.get_attribute("href") or ""
+            query_id = href.split("/Query/Result/")[-1].strip() or None
+
+            logger.info("clearinghouse_query_id_extracted", query_id=query_id)
+            return query_id
+
+        except Exception as exc:
+            logger.warning("clearinghouse_query_id_extract_failed", error=str(exc))
+            return None
+
+    async def _screenshot_first_card(self, page: Page) -> bytes | None:
+        """Screenshot the first query card on the /Query list page.
+
+        The page must already be at /Query when this is called (i.e. after
+        ``_extract_query_id_from_list`` returns).
+        """
+        try:
+            first_card = page.locator(".card").first
+            await first_card.wait_for(state="visible", timeout=10_000)
+            return await first_card.screenshot(type="png")
+        except Exception as exc:
+            logger.warning("clearinghouse_card_screenshot_failed", error=str(exc))
+            return None
+
+    async def screenshot_query_card(self, query_id: str) -> bytes | None:
+        """Login to Clearinghouse and screenshot the card matching ``query_id``.
+
+        Used by the Celery task to capture the updated card after the driver
+        accepts consent (at which point it shows the result instead of pending).
+        Returns PNG bytes, or None on any failure.
+        """
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(
+                headless=self._headless,
+                slow_mo=self._slow_mo,
+            )
+            context = await browser.new_context()
+            page = await context.new_page()
+            try:
+                await self._initiate_login(page)
+                await self._fill_credentials_and_submit(page)
+                await self._handle_two_factor_auth(page)
+                await self._handle_continue_page(page)
+
+                # Wait for clearinghouse redirect after Login.gov authorization.
+                await page.wait_for_url(
+                    lambda url: FMCSA_CLEARINGHOUSE_URL in url,
+                    timeout=30_000,
+                )
+                await page.wait_for_load_state("networkidle")
+
+                await page.goto(
+                    f"{FMCSA_CLEARINGHOUSE_URL}/Query",
+                    wait_until="domcontentloaded",
+                )
+                await page.wait_for_load_state("networkidle")
+
+                # Find the card whose .record-id text contains the query_id.
+                card = page.locator(f'.card:has-text("{query_id}")').first
+                await card.wait_for(state="visible", timeout=15_000)
+                screenshot_bytes = await card.screenshot(type="png")
+                logger.info(
+                    "clearinghouse_query_card_screenshot_taken", query_id=query_id
+                )
+                return screenshot_bytes
+
+            except Exception as exc:
+                logger.error(
+                    "clearinghouse_query_card_screenshot_failed",
+                    query_id=query_id,
+                    error=str(exc),
+                )
+                return None
+            finally:
+                await context.close()
+                await browser.close()
+
+    # -----------------------------------------------------------------------
+    # Utilities
+    # -----------------------------------------------------------------------
+    @staticmethod
+    async def _save_error_screenshot(
+        page: Page,
+        client_id: int | None = None,
+        driver_id: int | None = None,
+    ) -> str | None:
+        """Take an error screenshot and upload to S3 for debugging."""
+        try:
+            screenshot_bytes = await page.screenshot(full_page=True, type="png")
+            from datetime import UTC, datetime
+
+            from src.services.s3_service import get_s3_service
+
+            timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+            if client_id and driver_id:
+                s3_key = f"clients/{client_id}/drivers/{driver_id}/clearinghouse/errors/error_{timestamp}.png"
+            else:
+                s3_key = f"clearinghouse/errors/error_{timestamp}.png"
+            get_s3_service().upload_file(screenshot_bytes, s3_key, "image/png")
+            logger.info("clearinghouse_error_screenshot_uploaded", s3_key=s3_key)
+            return s3_key
+        except Exception:
+            logger.warning("clearinghouse_error_screenshot_failed", exc_info=True)
+            return None
