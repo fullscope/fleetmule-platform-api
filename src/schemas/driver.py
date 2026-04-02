@@ -6,6 +6,10 @@ from sqlmodel import SQLModel
 from src.db.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
+    ClearinghouseQueryType,
+    ClearinghouseResult,
+    ClearinghouseStatus,
+    ClearinghouseSubmissionStatus,
     ContractStatus,
     DriverStatus,
     DriverType,
@@ -27,7 +31,7 @@ class DriverCreate(SQLModel):
     license_state: str | None = None
     license_class: str | None = None
     license_expiry: datetime | None = None
-    date_of_birth: datetime | None = None
+    date_of_birth: date | None = None
     date_of_hire: datetime | None = None
     status: DriverStatus = DriverStatus.active
     driver_type: DriverType = DriverType.company
@@ -59,7 +63,7 @@ class DriverUpdate(SQLModel):
     license_state: str | None = None
     license_class: str | None = None
     license_expiry: datetime | None = None
-    date_of_birth: datetime | None = None
+    date_of_birth: date | None = None
     date_of_hire: datetime | None = None
     status: DriverStatus | None = None
     driver_type: DriverType | None = None
@@ -97,7 +101,7 @@ class DriverRead(SQLModel):
     license_state: str | None = None
     license_class: str | None = None
     license_expiry: datetime | None = None
-    date_of_birth: datetime | None = None
+    date_of_birth: date | None = None
     date_of_hire: datetime | None = None
     status: DriverStatus
     driver_type: DriverType
@@ -156,8 +160,21 @@ class DriverRead(SQLModel):
     mvr_report_url: str | None = None
 
     # FMCSA Clearinghouse
-    clearinghouse_status: str | None = None
+    clearinghouse_status: ClearinghouseStatus | None = None
     clearinghouse_queried_at: datetime | None = None
+    clearinghouse_submission_status: ClearinghouseSubmissionStatus | None = None
+    clearinghouse_result: ClearinghouseResult | None = None
+    clearinghouse_query_type: ClearinghouseQueryType | None = None
+    clearinghouse_requested_at: datetime | None = None
+    clearinghouse_completed_at: datetime | None = None
+    clearinghouse_query_id: str | None = None
+    clearinghouse_limited_status: ClearinghouseStatus | None = None
+    clearinghouse_limited_result: ClearinghouseResult | None = None
+    clearinghouse_limited_submission_status: ClearinghouseSubmissionStatus | None = None
+    clearinghouse_limited_completed_at: datetime | None = None
+    clearinghouse_limited_query_id: str | None = None
+    clearinghouse_screenshot_s3_key: str | None = None
+    clearinghouse_limited_screenshot_s3_key: str | None = None
 
     # CDL review
     cdl_review_status: str | None = None

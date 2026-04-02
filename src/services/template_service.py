@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from io import BytesIO
 
 import mammoth
@@ -425,8 +425,8 @@ class TemplateService:
 # ------------------------------------------------------------------
 
 
-def _format_date(dt: datetime) -> str:
-    """Format a datetime as MM/DD/YYYY."""
+def _format_date(dt: date | datetime) -> str:
+    """Format a date-like value as MM/DD/YYYY."""
     try:
         return dt.strftime("%m/%d/%Y")
     except Exception:
