@@ -32,6 +32,7 @@ jobs:
     outputs:
       image_tag: ${{ github.sha }}
       has_migrations: ${{ steps.check-migrations.outputs.has_migrations }}
+      has_clearinghouse_changes: ${{ steps.check-clearinghouse.outputs.changed }}
 
     steps:
       - uses: actions/checkout@v4
@@ -51,6 +52,21 @@ jobs:
           else
             echo "has_migrations=false" >> $GITHUB_OUTPUT
             echo "No migration changes — will skip migrate job"
+          fi
+
+      - name: Check for clearinghouse changes
+        id: check-clearinghouse
+        run: |
+          BEFORE="${{ github.event.before }}"
+          if [[ "$BEFORE" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "$BEFORE" 2>/dev/null; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "Cannot determine previous state — building clearinghouse image"
+          elif git diff --name-only "$BEFORE" "${{ github.sha }}" | grep -qE '(Dockerfile\.clearinghouse|pyproject\.toml|uv\.lock|src/services/clearinghouse|src/workers/tasks/clearinghouse)'; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "Clearinghouse-related files changed"
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "No clearinghouse changes — skipping clearinghouse image build"
           fi
 
       - name: Configure AWS credentials
@@ -89,6 +105,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=fleetmule-platform-api
 
       - name: Build and push Clearinghouse image
+        if: steps.check-clearinghouse.outputs.changed == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -278,28 +295,33 @@ jobs:
             --output text)
           echo "Celery task definition: ${CELERY_TASK_DEF_ARN}"
 
-          # --- Register Clearinghouse task definition ---
-          # Uses its own Docker image (Chromium) from a separate ECR repo.
-          # Single container — no sidecars. CMD from Dockerfile, no command override.
-          aws ecs describe-task-definition \
-            --task-definition $CLEARINGHOUSE_TASK_DEF \
-            --query taskDefinition > clearinghouse-task-def.json
+          # --- Register Clearinghouse task definition (only if image was rebuilt) ---
+          HAS_CH_CHANGES="${{ needs.build-and-push.outputs.has_clearinghouse_changes }}"
+          if [ "$HAS_CH_CHANGES" == "true" ]; then
+            # Uses its own Docker image (Chromium) from a separate ECR repo.
+            # Single container — no sidecars. CMD from Dockerfile, no command override.
+            aws ecs describe-task-definition \
+              --task-definition $CLEARINGHOUSE_TASK_DEF \
+              --query taskDefinition > clearinghouse-task-def.json
 
-          jq --arg IMAGE "$CLEARINGHOUSE_IMAGE" \
-             --slurpfile CONFIG container-config.json \
-            '.containerDefinitions[0].image = $IMAGE |
-             .containerDefinitions[0].secrets = $CONFIG[0].secrets |
-             .containerDefinitions[0].environment = $CONFIG[0].environment |
-             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
-            clearinghouse-task-def.json > new-clearinghouse-task-def.json
+            jq --arg IMAGE "$CLEARINGHOUSE_IMAGE" \
+               --slurpfile CONFIG container-config.json \
+              '.containerDefinitions[0].image = $IMAGE |
+               .containerDefinitions[0].secrets = $CONFIG[0].secrets |
+               .containerDefinitions[0].environment = $CONFIG[0].environment |
+               del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+              clearinghouse-task-def.json > new-clearinghouse-task-def.json
 
-          CLEARINGHOUSE_TASK_DEF_ARN=$(aws ecs register-task-definition \
-            --cli-input-json file://new-clearinghouse-task-def.json \
-            --query 'taskDefinition.taskDefinitionArn' \
-            --output text)
-          echo "Clearinghouse task definition: ${CLEARINGHOUSE_TASK_DEF_ARN}"
+            CLEARINGHOUSE_TASK_DEF_ARN=$(aws ecs register-task-definition \
+              --cli-input-json file://new-clearinghouse-task-def.json \
+              --query 'taskDefinition.taskDefinitionArn' \
+              --output text)
+            echo "Clearinghouse task definition: ${CLEARINGHOUSE_TASK_DEF_ARN}"
+          else
+            echo "Skipping clearinghouse deploy — no changes"
+          fi
 
-          # --- Fire all service updates ---
+          # --- Fire service updates ---
           aws ecs update-service \
             --cluster $CLUSTER \
             --service $API_SERVICE \
@@ -313,15 +335,17 @@ jobs:
             --desired-count 1 \
             --force-new-deployment
 
-          aws ecs update-service \
-            --cluster $CLUSTER \
-            --service $CLEARINGHOUSE_SERVICE \
-            --task-definition "$CLEARINGHOUSE_TASK_DEF_ARN" \
-            --desired-count 1 \
-            --force-new-deployment
+          if [ "$HAS_CH_CHANGES" == "true" ]; then
+            aws ecs update-service \
+              --cluster $CLUSTER \
+              --service $CLEARINGHOUSE_SERVICE \
+              --task-definition "$CLEARINGHOUSE_TASK_DEF_ARN" \
+              --desired-count 1 \
+              --force-new-deployment
+          fi
 
-          # --- Wait for all three in parallel ---
-          echo "Waiting for all services to stabilize..."
+          # --- Wait for services in parallel ---
+          echo "Waiting for services to stabilize..."
 
           aws ecs wait services-stable --cluster $CLUSTER --services $API_SERVICE &
           API_PID=$!
@@ -329,19 +353,22 @@ jobs:
           aws ecs wait services-stable --cluster $CLUSTER --services $CELERY_SERVICE &
           CELERY_PID=$!
 
-          aws ecs wait services-stable --cluster $CLUSTER --services $CLEARINGHOUSE_SERVICE &
-          CLEARINGHOUSE_PID=$!
-
           API_OK=0
           CELERY_OK=0
-          CLEARINGHOUSE_OK=0
           wait $API_PID || API_OK=1
           wait $CELERY_PID || CELERY_OK=1
-          wait $CLEARINGHOUSE_PID || CLEARINGHOUSE_OK=1
+
+          if [ "$HAS_CH_CHANGES" == "true" ]; then
+            aws ecs wait services-stable --cluster $CLUSTER --services $CLEARINGHOUSE_SERVICE &
+            CLEARINGHOUSE_PID=$!
+            CLEARINGHOUSE_OK=0
+            wait $CLEARINGHOUSE_PID || CLEARINGHOUSE_OK=1
+            if [ "$CLEARINGHOUSE_OK" -ne 0 ]; then echo "Clearinghouse service failed to stabilize"; fi
+          fi
 
           if [ "$API_OK" -ne 0 ]; then echo "API service failed to stabilize"; fi
           if [ "$CELERY_OK" -ne 0 ]; then echo "Celery service failed to stabilize"; fi
-          if [ "$CLEARINGHOUSE_OK" -ne 0 ]; then echo "Clearinghouse service failed to stabilize"; fi
-          if [ "$API_OK" -ne 0 ] || [ "$CELERY_OK" -ne 0 ] || [ "$CLEARINGHOUSE_OK" -ne 0 ]; then exit 1; fi
+          if [ "$API_OK" -ne 0 ] || [ "$CELERY_OK" -ne 0 ]; then exit 1; fi
+          if [ "$HAS_CH_CHANGES" == "true" ] && [ "${CLEARINGHOUSE_OK:-0}" -ne 0 ]; then exit 1; fi
 
           echo "All services deployed successfully!"

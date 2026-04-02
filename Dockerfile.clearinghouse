@@ -8,7 +8,27 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
+# Build deps for pycairo (transitive via xhtml2pdf) + WeasyPrint runtime deps
+RUN apt-get update && apt-get install -y --no-install-recommends \
+  gcc \
+  pkg-config \
+  libcairo2-dev \
+  libffi-dev \
+  libpango-1.0-0 \
+  libpangocairo-1.0-0 \
+  libpangoft2-1.0-0 \
+  libgdk-pixbuf-2.0-0 \
+  libglib2.0-0 \
+  && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /application
+
+# Install Playwright system deps + Chromium FIRST — this layer rarely changes
+# and is the slowest step (~5 min). By placing it before Python deps, it stays
+# cached even when uv.lock changes.
+RUN pip install --no-cache-dir playwright && \
+  playwright install --with-deps chromium && \
+  pip uninstall -y playwright pip
 
 RUN --mount=type=cache,target=/root/.cache/uv \
   --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
@@ -27,9 +47,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
   uv sync --frozen --no-dev --extra db-all --extra clearinghouse
 
 RUN mkdir -p /application/data/logs
-
-# Install Playwright Chromium with all OS dependencies (handles bookworm package names automatically)
-RUN playwright install --with-deps chromium
 
 # Run as non-root user
 RUN useradd --system --create-home --shell /bin/bash celery \
