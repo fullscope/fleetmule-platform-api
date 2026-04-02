@@ -206,9 +206,12 @@ class ThirdPartySettings(BaseSettings):
     @model_validator(mode="after")
     def _backfill_clearinghouse_api_key(self) -> ThirdPartySettings:
         """Backward compatibility: populate fmcsa_clearinghouse.api_key from the
-        legacy APP_FMCSA_CLEARINGHOUSE_API_KEY env var when the nested field is empty."""
+        legacy FMCSA_CLEARINGHOUSE_API_KEY env var when the nested field is empty."""
         if not self.fmcsa_clearinghouse.api_key:
-            legacy = os.environ.get("APP_FMCSA_CLEARINGHOUSE_API_KEY", "")
+            legacy = os.environ.get(
+                "APP_FMCSA_CLEARINGHOUSE_API_KEY",
+                os.environ.get("FMCSA_CLEARINGHOUSE_API_KEY", ""),
+            )
             if legacy:
                 self.fmcsa_clearinghouse.api_key = legacy
         return self
