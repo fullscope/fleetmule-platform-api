@@ -347,30 +347,55 @@ class ClearinghouseCheckService:
         otp_submit = page.locator('lg-submit-button button[type="submit"]')
         await otp_submit.wait_for(state="visible", timeout=10_000)
         await otp_submit.click()
-        await page.wait_for_load_state("networkidle")
+        await page.wait_for_load_state("domcontentloaded")
+        # Login.gov may redirect through several pages after 2FA — give it time
+        await page.wait_for_timeout(2000)
+        try:
+            await page.wait_for_load_state("networkidle")
+        except Exception:
+            pass
+        logger.info("clearinghouse_post_2fa_url", url=page.url)
 
     # -----------------------------------------------------------------------
     # Step 6: Login.gov authorization confirmation
     # -----------------------------------------------------------------------
-    async def _handle_continue_page(self, page: Page, timeout_ms: int = 10_000) -> None:
-        url = page.url
-        if (
-            "user_authorization_confirmation" not in url
-            and "sign_up/completed" not in url
-        ):
-            return
+    async def _handle_continue_page(self, page: Page, timeout_ms: int = 15_000) -> None:
+        logger.info(
+            "clearinghouse_step_6",
+            action="authorization_confirmation",
+            url=page.url,
+        )
 
-        logger.info("clearinghouse_step_6", action="authorization_confirmation")
-        continue_btn = page.locator(
+        # After 2FA, Login.gov may show an authorization/consent page before
+        # redirecting to the Clearinghouse.  The URL varies — it may contain
+        # "user_authorization_confirmation", "sign_up/completed", "openid_connect/authorize",
+        # or something else entirely.  Instead of relying on URL matching,
+        # wait for a recognizable action button to appear on the page.
+        action_btn = page.locator(
+            'button:has-text("Agree and continue"), '
             'button:has-text("Continue"), '
+            'input[type="submit"][value*="Agree"], '
+            'input[type="submit"][value*="Continue"], '
+            'input[type="submit"][value*="Accept"], '
+            'a:has-text("Agree and continue"), '
             'a:has-text("Continue"), '
+            'a:has-text("Accept"), '
             "button.usa-button--big"
         )
         try:
-            await continue_btn.first.wait_for(state="visible", timeout=timeout_ms)
-            await continue_btn.first.click()
+            await action_btn.first.wait_for(state="visible", timeout=timeout_ms)
+            btn_text = await action_btn.first.inner_text()
+            logger.info(
+                "clearinghouse_authorization_button_found",
+                button_text=btn_text.strip(),
+                url=page.url,
+            )
+            await action_btn.first.click()
             await page.wait_for_load_state("domcontentloaded")
+            await page.wait_for_timeout(1000)
         except Exception:
+            # No authorization page — we may have gone straight through
+            logger.info("clearinghouse_no_authorization_page", url=page.url)
             pass
 
     # -----------------------------------------------------------------------
@@ -379,35 +404,174 @@ class ClearinghouseCheckService:
     async def _navigate_to_query_add(self, page: Page) -> None:
         logger.info("clearinghouse_step_7", action="navigate_to_query_add")
 
+        # After Login.gov auth, the site redirects through several URLs.
+        # Wait for any clearinghouse.fmcsa.dot.gov URL (could be /CTPA, /Home, /Dashboard, etc.)
         try:
-            await page.wait_for_url(lambda url: "/CTPA" in url, timeout=30_000)
+            await page.wait_for_url(
+                lambda url: "clearinghouse.fmcsa.dot.gov" in url, timeout=30_000
+            )
         except Exception:
-            logger.warning("clearinghouse_ctpa_redirect_missed", url=page.url)
-        await page.wait_for_load_state("domcontentloaded")
+            logger.warning("clearinghouse_redirect_missed", url=page.url)
 
+        await page.wait_for_load_state("domcontentloaded")
+        logger.info("clearinghouse_post_login_url", url=page.url)
+
+        # Handle possible intermediate pages before navigating to /Query/Add:
+        # - Role selection ("Select your role")
+        # - Terms of Service / User Agreement
+        # - Dashboard/landing page
+        await self._handle_intermediate_pages(page)
+
+        # Navigate to the query form
         await page.goto(QUERY_ADD_URL, wait_until="domcontentloaded")
+        await page.wait_for_timeout(2000)  # Let JS frameworks render
         try:
             await page.wait_for_load_state("networkidle")
         except Exception:
             pass
 
+        logger.info("clearinghouse_query_add_url", url=page.url)
+
         # If redirected back to Login.gov, handle and retry
         if LOGIN_GOV_HOST in page.url:
             await self._handle_continue_page(page)
             await page.goto(QUERY_ADD_URL, wait_until="domcontentloaded")
+            await page.wait_for_timeout(2000)
             try:
                 await page.wait_for_load_state("networkidle")
             except Exception:
                 pass
 
+        # If we were redirected away from /Query/Add (e.g. to /Home or /CTPA),
+        # handle whatever page we landed on and retry
+        if "/Query/Add" not in page.url:
+            logger.warning(
+                "clearinghouse_redirected_from_query_add",
+                actual_url=page.url,
+            )
+            await self._handle_intermediate_pages(page)
+            await page.goto(QUERY_ADD_URL, wait_until="domcontentloaded")
+            await page.wait_for_timeout(2000)
+            try:
+                await page.wait_for_load_state("networkidle")
+            except Exception:
+                pass
+
+    async def _handle_intermediate_pages(self, page: Page) -> None:
+        """Handle pages that may appear between login and the query form.
+
+        The Clearinghouse site may show:
+        - Role selection page (Employer / C-TPA / Medical Review Officer)
+        - Terms of Service / User Agreement acceptance
+        - Dashboard / landing page with navigation required
+        """
+        await page.wait_for_load_state("domcontentloaded")
+        url = page.url
+        logger.info("clearinghouse_checking_intermediate", url=url)
+
+        # Capture page content for debugging
+        try:
+            title = await page.title()
+            logger.info("clearinghouse_page_title", title=title)
+        except Exception:
+            pass
+
+        # Handle Terms of Service / User Agreement pages
+        try:
+            accept_btn = page.locator(
+                'button:has-text("Accept"), '
+                'button:has-text("I Accept"), '
+                'button:has-text("I Agree"), '
+                'a:has-text("Accept"), '
+                'input[type="submit"][value*="Accept"]'
+            )
+            if await accept_btn.first.is_visible():
+                logger.info("clearinghouse_accepting_terms")
+
+                # Check the terms checkbox first if present
+                terms_checkbox = page.locator(
+                    'input[type="checkbox"][id*="agree"], '
+                    'input[type="checkbox"][id*="terms"], '
+                    'input[type="checkbox"][id*="Accept"]'
+                )
+                if await terms_checkbox.first.is_visible():
+                    await terms_checkbox.first.check()
+
+                await accept_btn.first.click()
+                await page.wait_for_load_state("domcontentloaded")
+                await page.wait_for_timeout(1000)
+        except Exception:
+            pass
+
+        # Handle role selection page — pick "Employer" if available
+        try:
+            employer_role = page.locator(
+                'a:has-text("Employer"), '
+                'button:has-text("Employer"), '
+                'label:has-text("Employer"), '
+                '#employer-role, '
+                '[data-role="employer"]'
+            )
+            if await employer_role.first.is_visible():
+                logger.info("clearinghouse_selecting_employer_role")
+                await employer_role.first.click()
+                await page.wait_for_load_state("domcontentloaded")
+                await page.wait_for_timeout(1000)
+        except Exception:
+            pass
+
+        # Handle any "Continue" buttons on intermediate pages
+        try:
+            continue_btn = page.locator(
+                'button:has-text("Continue"), '
+                'a:has-text("Continue"), '
+                'button:has-text("Proceed")'
+            )
+            if await continue_btn.first.is_visible():
+                logger.info("clearinghouse_clicking_continue")
+                await continue_btn.first.click()
+                await page.wait_for_load_state("domcontentloaded")
+                await page.wait_for_timeout(1000)
+        except Exception:
+            pass
+
     # -----------------------------------------------------------------------
     # Step 8: Employer Information
     # -----------------------------------------------------------------------
     async def _select_employer(self, page: Page) -> None:
-        logger.info("clearinghouse_step_8", action="select_employer")
+        logger.info("clearinghouse_step_8", action="select_employer", url=page.url)
+
+        # Take a diagnostic screenshot to see what page we're actually on
+        try:
+            title = await page.title()
+            body_text = await page.locator("body").inner_text()
+            # Log first 500 chars of page body for debugging
+            logger.info(
+                "clearinghouse_employer_page_state",
+                title=title,
+                url=page.url,
+                body_preview=body_text[:500] if body_text else "(empty)",
+            )
+        except Exception as diag_err:
+            logger.warning("clearinghouse_employer_page_diag_failed", error=str(diag_err))
 
         employer_select = page.locator("#EmployerId")
-        await employer_select.wait_for(state="visible", timeout=30_000)
+        try:
+            await employer_select.wait_for(state="visible", timeout=30_000)
+        except Exception as exc:
+            # If EmployerId isn't found, try to diagnose what's on the page
+            logger.error(
+                "clearinghouse_employer_select_not_found",
+                url=page.url,
+                error=str(exc),
+            )
+            # Save a debug screenshot
+            await self._save_error_screenshot(page)
+            raise RuntimeError(
+                f"Employer dropdown (#EmployerId) not found on page. "
+                f"Current URL: {page.url}. "
+                f"The page may have redirected or an intermediate page was not handled."
+            ) from exc
 
         # Pick the first non-placeholder option
         first_option = page.locator('#EmployerId option[value]:not([value=""])').first
@@ -416,6 +580,7 @@ class ClearinghouseCheckService:
         if not value:
             raise RuntimeError("No selectable employer in dropdown")
         await employer_select.select_option(value)
+        logger.info("clearinghouse_employer_selected", value=value)
 
         next_btn = page.locator("#NextButton")
         await next_btn.wait_for(state="visible", timeout=15_000)

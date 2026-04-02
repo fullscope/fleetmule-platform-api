@@ -53,4 +53,4 @@ RUN useradd --system --create-home --shell /bin/bash celery \
   && chown -R celery:celery /application
 USER celery
 
-CMD ["celery", "-A", "src.workers.celery_app", "worker", "--loglevel=info", "--concurrency=1", "--queues=clearinghouse"]
+CMD ["celery", "-A", "src.workers.celery_app", "worker", "--loglevel=info", "--pool=solo", "--queues=clearinghouse"]
