@@ -1,5 +1,5 @@
 import secrets
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -106,6 +106,44 @@ class ContractStatus(CIEnum):
     rejected = "rejected"
 
 
+class ClearinghouseQueryType(CIEnum):
+    full = "full"
+    limited = "limited"
+
+
+class ClearinghouseSubmissionStatus(CIEnum):
+    dispatched = "dispatched"
+    consent_requested = "consent_requested"
+    limited_query_submitted = "limited_query_submitted"
+    completed = "completed"
+    error = "error"
+
+
+class ClearinghouseResult(CIEnum):
+    not_prohibited = "not_prohibited"
+    prohibited = "prohibited"
+    not_found = "not_found"
+    pending = "pending"
+
+
+class ClearinghouseStatus(CIEnum):
+    """High-level summary of clearinghouse query lifecycle.
+
+    Combines result values (not_prohibited, prohibited, not_found) with
+    in-progress states (dispatched, consent_requested, etc.) into a single
+    field for UI display.
+    """
+
+    not_prohibited = "not_prohibited"
+    prohibited = "prohibited"
+    not_found = "not_found"
+    dispatched = "dispatched"
+    consent_requested = "consent_requested"
+    limited_query_submitted = "limited_query_submitted"
+    completed = "completed"
+    error = "error"
+
+
 class DriverBase(SQLModel):
     client_id: int = Field(
         default=None,
@@ -127,9 +165,7 @@ class DriverBase(SQLModel):
     license_expiry: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )
-    date_of_birth: datetime | None = Field(
-        default=None, sa_type=sa.DateTime(timezone=True)
-    )
+    date_of_birth: date | None = Field(default=None, sa_type=sa.Date())
     date_of_hire: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )
@@ -224,9 +260,38 @@ class DriverBase(SQLModel):
     mvr_report_url: str | None = None  # link to provider's report viewer
 
     # FMCSA Clearinghouse
-    clearinghouse_status: str | None = None
+    # `clearinghouse_status` is a high-level summary for UI display, combining
+    # result + in-progress states into a single ClearinghouseStatus enum.
+    clearinghouse_status: ClearinghouseStatus | None = None
     clearinghouse_queried_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    clearinghouse_submission_status: ClearinghouseSubmissionStatus | None = None
+    clearinghouse_result: ClearinghouseResult | None = None
+    clearinghouse_query_type: ClearinghouseQueryType | None = None
+    clearinghouse_requested_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    clearinghouse_completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    clearinghouse_query_id: str | None = (
+        None  # FMCSA Record ID e.g. "QUERY.3S2JST.D99W"
+    )
+
+    # Limited query — tracked independently so both can coexist
+    clearinghouse_limited_status: ClearinghouseStatus | None = None
+    clearinghouse_limited_result: ClearinghouseResult | None = None
+    clearinghouse_limited_submission_status: ClearinghouseSubmissionStatus | None = None
+    clearinghouse_limited_completed_at: datetime | None = Field(
+        default=None, sa_type=sa.DateTime(timezone=True)
+    )
+    clearinghouse_limited_query_id: str | None = None
+
+    # Screenshot S3 keys — updated as query progresses (pending → completed for full)
+    clearinghouse_screenshot_s3_key: str | None = None  # full query card screenshot
+    clearinghouse_limited_screenshot_s3_key: str | None = (
+        None  # limited query result screenshot
     )
 
     # CDL review
@@ -300,11 +365,7 @@ class Driver(DriverBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
             app.license_class = self.license_class
 
             if self.date_of_birth:
-                app.date_of_birth = (
-                    self.date_of_birth.date()
-                    if hasattr(self.date_of_birth, "date")
-                    else self.date_of_birth
-                )
+                app.date_of_birth = self.date_of_birth
 
             if self.license_expiry:
                 app.license_expiration = (
