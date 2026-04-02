@@ -282,8 +282,7 @@ class EsignSignatureCreate(SQLModel):
             raise ValueError(
                 f"signature_data exceeds maximum allowed size of {_SIGNATURE_DATA_MAX_LENGTH} characters"
             )
-        # Allow both drawn signatures (data:image/ URI) and typed signatures (plain text name)
-        if v.startswith("data:") and not v.startswith(_SIGNATURE_DATA_PREFIX):
+        if not v.startswith(_SIGNATURE_DATA_PREFIX):
             raise ValueError(
                 "signature_data must be a valid image data URI starting with 'data:image/'"
             )
