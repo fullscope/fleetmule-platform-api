@@ -6,15 +6,16 @@ Playwright (headless Chromium). No official API exists for conducting
 queries, so this browser-based flow is the only integration path.
 
 Dependencies (playwright, pyotp) are optional — only installed in the
-clearinghouse worker Docker image. Imports are lazy so the API container
-can reference ``get_clearinghouse_check`` / ``is_configured`` without
-crashing on missing packages.
+clearinghouse worker Docker image. When imported from the API container
+(which only dispatches Celery tasks), a lightweight stub is returned
+that always reports ``is_configured() == False``.
 
 Usage:
     from src.services.clearinghouse_browser import get_clearinghouse_check
 
     service = get_clearinghouse_check()
-    result = await service.run_check(driver_info)
+    if service.is_configured():
+        # dispatch celery task ...
 """
 
 from __future__ import annotations
@@ -28,17 +29,28 @@ if TYPE_CHECKING:
         DriverInfo,
     )
 
-_instance: ClearinghouseCheckService | None = None
+
+class _NotInstalledStub:
+    """Lightweight stand-in when playwright/pyotp aren't installed."""
+
+    def is_configured(self) -> bool:
+        return False
 
 
-def get_clearinghouse_check() -> ClearinghouseCheckService:
+_instance: ClearinghouseCheckService | _NotInstalledStub | None = None
+
+
+def get_clearinghouse_check() -> ClearinghouseCheckService | _NotInstalledStub:
     global _instance
     if _instance is None:
-        from src.services.clearinghouse_browser.service import (
-            ClearinghouseCheckService,
-        )
+        try:
+            from src.services.clearinghouse_browser.service import (
+                ClearinghouseCheckService,
+            )
 
-        _instance = ClearinghouseCheckService()
+            _instance = ClearinghouseCheckService()
+        except ImportError:
+            _instance = _NotInstalledStub()
     return _instance
 
 
