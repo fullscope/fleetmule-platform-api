@@ -64,7 +64,7 @@ class CheckrService:
             "email": driver.email,
         }
         if driver.date_of_birth:
-            data["dob"] = driver.date_of_birth.date().isoformat()
+            data["dob"] = driver.date_of_birth.isoformat()
         if driver.license_number:
             data["driver_license_number"] = driver.license_number
         if driver.license_state:
