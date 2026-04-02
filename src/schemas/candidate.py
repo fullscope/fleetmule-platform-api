@@ -4,7 +4,7 @@ from typing import Any, Literal
 from sqlmodel import SQLModel
 
 from src.db.models.candidate import FlagStatus, FlagType
-from src.db.models.driver import LifecycleStage
+from src.db.models.driver import ClearinghouseQueryType, LifecycleStage
 from src.schemas.driver import DriverRead
 
 
@@ -122,7 +122,7 @@ class VerificationResult(SQLModel):
 class ClearinghouseQueryRequest(SQLModel):
     """Request payload for clearinghouse query with query type."""
 
-    query_type: Literal["full", "limited"] = "limited"
+    query_type: ClearinghouseQueryType = ClearinghouseQueryType.limited
 
 
 class SendApplicationResponse(SQLModel):
@@ -133,6 +133,14 @@ class SendApplicationResponse(SQLModel):
 class SendConsentsResponse(SQLModel):
     candidate: DriverRead
     warnings: list[str] = []
+
+
+class ClearinghouseTaskStatusResponse(SQLModel):
+    """Response for polling clearinghouse browser task status."""
+
+    task_id: str
+    status: str
+    error: str | None = None
 
 
 class CandidateDetailRead(DriverRead):

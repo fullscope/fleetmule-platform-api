@@ -36,6 +36,10 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
     },
+    "poll-clearinghouse-consents": {
+        "task": "src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
+        "schedule": 300.0,  # every 5 minutes
+    },
 }
 
 app.conf.include = [
@@ -43,7 +47,15 @@ app.conf.include = [
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.pev_retry",
+    "src.workers.tasks.clearinghouse_consent_poll",
+    "src.workers.tasks.clearinghouse_screenshot",
+    "src.workers.tasks.clearinghouse_browser",
 ]
+
+app.conf.task_routes = {
+    "src.workers.tasks.clearinghouse_browser.*": {"queue": "clearinghouse"},
+    "src.workers.tasks.clearinghouse_screenshot.*": {"queue": "clearinghouse"},
+}
 
 
 @worker_process_init.connect

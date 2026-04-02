@@ -144,7 +144,7 @@ class TazWorksMVRService(BaseMVRService):
         if driver.middle_name:
             data["middleName"] = driver.middle_name
         if driver.date_of_birth:
-            data["dateOfBirth"] = driver.date_of_birth.date().isoformat()
+            data["dateOfBirth"] = driver.date_of_birth.isoformat()
         if driver.email:
             data["email"] = driver.email
         if ssn:

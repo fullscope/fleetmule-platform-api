@@ -1,0 +1,222 @@
+"""
+Celery task: run a Clearinghouse browser check via Playwright.
+
+Dispatched by the API endpoint, runs on the dedicated clearinghouse worker
+(--queues=clearinghouse). Handles the full Playwright lifecycle including
+login, 2FA, query wizard, and result capture.
+"""
+
+from __future__ import annotations
+
+import structlog
+
+from src.workers.async_bridge import run_async
+from src.workers.celery_app import app
+
+logger = structlog.get_logger(__name__)
+
+
+@app.task(
+    name="src.workers.tasks.clearinghouse_browser.run_clearinghouse_check",
+    bind=True,
+    max_retries=1,
+    default_retry_delay=300,
+    soft_time_limit=540,
+    time_limit=600,
+    queue="clearinghouse",
+)
+def run_clearinghouse_check(
+    self,
+    driver_id: int,
+    query_type: str = "full",
+    user_id: str | None = None,
+) -> dict:
+    """Run a Clearinghouse browser check for a driver.
+
+    Returns a dict with the result summary. The driver record is updated
+    in-place by the async handler.
+    """
+    try:
+        return run_async(_run_check(driver_id, query_type, user_id))
+    except Exception as exc:
+        logger.error(
+            "clearinghouse_browser_check_failed",
+            driver_id=driver_id,
+            query_type=query_type,
+            error=str(exc),
+            exc_info=True,
+        )
+        try:
+            self.retry(exc=exc)
+        except self.MaxRetriesExceededError:
+            # Permanent failure — mark driver as error so it's not stuck as "dispatched"
+            run_async(_mark_driver_error(driver_id, query_type, str(exc)))
+            raise
+
+
+async def _run_check(driver_id: int, query_type: str, user_id: str | None) -> dict:
+    from datetime import UTC, datetime
+
+    from src.db.models.candidate import CandidateActivity
+    from src.db.models.driver import (
+        ClearinghouseQueryType,
+        ClearinghouseResult,
+        ClearinghouseStatus,
+        ClearinghouseSubmissionStatus,
+        Driver,
+    )
+    from src.services.clearinghouse_browser import DriverInfo, get_clearinghouse_check
+    from src.services.clearinghouse_screenshot_service import (
+        upload_clearinghouse_screenshot,
+    )
+    from src.workers.async_bridge import get_async_db
+
+    async with get_async_db() as db:
+        driver = await Driver.find(db, driver_id)
+        if not driver:
+            return {"success": False, "error": f"Driver {driver_id} not found"}
+
+        service = get_clearinghouse_check()
+        if not service.is_configured():
+            return {"success": False, "error": "Clearinghouse check not configured"}
+
+        if not driver.license_number or not driver.license_state:
+            return {"success": False, "error": "Missing license number/state"}
+        if not driver.date_of_birth:
+            return {"success": False, "error": "Missing date of birth"}
+
+        qt = ClearinghouseQueryType(query_type)
+
+        driver_info = DriverInfo(
+            first_name=driver.first_name or "",
+            last_name=driver.last_name or "",
+            dob_month=str(driver.date_of_birth.month),
+            dob_day=str(driver.date_of_birth.day),
+            dob_year=str(driver.date_of_birth.year),
+            cdl_number=driver.license_number,
+            country="United States",
+            state=driver.license_state,
+        )
+
+        result = await service.run_check(driver_info, query_type=qt)
+
+        now = datetime.now(UTC)
+        _result_to_status = {
+            ClearinghouseResult.not_prohibited.value: ClearinghouseStatus.not_prohibited,
+            ClearinghouseResult.prohibited.value: ClearinghouseStatus.prohibited,
+            ClearinghouseResult.not_found.value: ClearinghouseStatus.not_found,
+        }
+        summary_status = _result_to_status.get(
+            result.result or "",
+            ClearinghouseStatus(result.submission_status),
+        )
+
+        if qt == ClearinghouseQueryType.limited:
+            driver.clearinghouse_limited_submission_status = result.submission_status
+            driver.clearinghouse_limited_result = result.result
+            driver.clearinghouse_limited_completed_at = (
+                now
+                if result.submission_status
+                == ClearinghouseSubmissionStatus.completed.value
+                else None
+            )
+            if result.query_id:
+                driver.clearinghouse_limited_query_id = result.query_id
+            driver.clearinghouse_limited_status = summary_status
+        else:
+            driver.clearinghouse_submission_status = result.submission_status
+            driver.clearinghouse_result = result.result
+            driver.clearinghouse_query_type = qt
+            driver.clearinghouse_requested_at = now
+            driver.clearinghouse_completed_at = (
+                now
+                if result.submission_status
+                == ClearinghouseSubmissionStatus.completed.value
+                else None
+            )
+            if result.query_id:
+                driver.clearinghouse_query_id = result.query_id
+            driver.clearinghouse_status = summary_status
+
+        driver.clearinghouse_queried_at = now
+        await driver.save(db)
+
+        # Upload screenshot if available
+        if result.screenshot_bytes:
+            try:
+                doc_type = (
+                    "clearinghouse_full_query"
+                    if qt == ClearinghouseQueryType.full
+                    else "clearinghouse_limited_query"
+                )
+                s3_key = await upload_clearinghouse_screenshot(
+                    db=db,
+                    driver=driver,
+                    screenshot_bytes=result.screenshot_bytes,
+                    uploaded_by_id=user_id,
+                    document_type=doc_type,
+                )
+                if qt == ClearinghouseQueryType.full:
+                    driver.clearinghouse_screenshot_s3_key = s3_key
+                else:
+                    driver.clearinghouse_limited_screenshot_s3_key = s3_key
+                await driver.save(db)
+            except Exception as exc:
+                logger.warning(
+                    "clearinghouse_screenshot_upload_failed",
+                    driver_id=driver.id,
+                    error=str(exc),
+                )
+
+        # Log activity
+        activity = CandidateActivity(
+            driver_id=driver.id,
+            type="clearinghouse_queried",
+            description=(f"FMCSA Clearinghouse {query_type} check completed"),
+            metadata_={
+                "query_type": query_type,
+                "method": "clearinghouse_check",
+                "submission_status": result.submission_status,
+                "result": result.result,
+            },
+            actor_id=user_id,
+        )
+        await activity.save(db)
+
+        return {
+            "success": result.success,
+            "message": result.message,
+            "submission_status": result.submission_status,
+            "result": result.result,
+            "query_id": result.query_id,
+        }
+
+
+async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) -> None:
+    """Mark driver clearinghouse status as error after permanent task failure."""
+    from src.db.models.driver import (
+        ClearinghouseQueryType,
+        ClearinghouseSubmissionStatus,
+        Driver,
+    )
+    from src.workers.async_bridge import get_async_db
+
+    async with get_async_db() as db:
+        driver = await Driver.find(db, driver_id)
+        if not driver:
+            return
+
+        qt = ClearinghouseQueryType(query_type)
+        if qt == ClearinghouseQueryType.limited:
+            driver.clearinghouse_limited_submission_status = (
+                ClearinghouseSubmissionStatus.error
+            )
+        else:
+            driver.clearinghouse_submission_status = ClearinghouseSubmissionStatus.error
+        await driver.save(db)
+        logger.warning(
+            "clearinghouse_check_marked_error",
+            driver_id=driver_id,
+            query_type=query_type,
+            error=error_msg,
+        )
