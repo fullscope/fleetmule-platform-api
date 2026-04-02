@@ -1381,10 +1381,12 @@ async def query_clearinghouse_check(
         candidate.clearinghouse_submission_status = (
             ClearinghouseSubmissionStatus.dispatched
         )
+        candidate.clearinghouse_status = ClearinghouseStatus.dispatched
     else:
         candidate.clearinghouse_limited_submission_status = (
             ClearinghouseSubmissionStatus.dispatched
         )
+        candidate.clearinghouse_limited_status = ClearinghouseStatus.dispatched
     candidate.clearinghouse_queried_at = datetime.now(UTC)
     await candidate.save(db)
 
