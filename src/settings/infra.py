@@ -1,7 +1,12 @@
 from typing import Any
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings
+
+
+class FmcsaClearinghouseServiceSettings(BaseModel):
+    headless: bool = True
+    slow_mo: int = 50
 
 
 class RDBSettings(BaseSettings):
@@ -59,4 +64,8 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
 
     FRONTEND_BASE_URL: str = Field(
         "http://localhost:5173", validation_alias="APP_FRONTEND_BASE_URL"
+    )
+
+    fmcsa_clearinghouse_service_settings: FmcsaClearinghouseServiceSettings = Field(
+        default_factory=FmcsaClearinghouseServiceSettings
     )

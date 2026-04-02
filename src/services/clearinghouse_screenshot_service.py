@@ -1,0 +1,60 @@
+"""Shared helper for uploading Clearinghouse screenshots to S3."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import structlog
+
+from src.db.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
+
+logger = structlog.get_logger(__name__)
+
+
+async def upload_clearinghouse_screenshot(
+    db,
+    driver,
+    screenshot_bytes: bytes,
+    uploaded_by_id: str | None,
+    document_type: str = "clearinghouse_result",
+) -> str:
+    """Upload a Clearinghouse screenshot to S3 and record as a document.
+
+    Returns the S3 key so the caller can persist it on the driver record.
+    """
+    from src.services.s3_service import get_s3_service
+
+    now = datetime.now(UTC)
+    timestamp = now.strftime("%Y%m%d_%H%M%S")
+    filename = f"{document_type}_{timestamp}.png"
+    s3_key = f"clients/{driver.client_id}/drivers/{driver.id}/clearinghouse/{filename}"
+    get_s3_service().upload_file(screenshot_bytes, s3_key, "image/png")
+
+    doc = EntityDocument(
+        client_id=driver.client_id,
+        entity_type=EntityType.driver,
+        entity_id=driver.id,
+        document_type=document_type,
+        status=DocumentStatus.valid,
+        reviewed_at=now,
+        reviewed_by_id=uploaded_by_id,
+    )
+    await doc.save(db)
+
+    await EntityDocumentFile(
+        document_id=doc.id,
+        s3_key=s3_key,
+        filename=filename,
+        mime_type="image/png",
+        size_bytes=len(screenshot_bytes),
+        is_primary=True,
+        uploaded_at=now,
+        uploaded_by_id=uploaded_by_id,
+    ).save(db)
+
+    return s3_key
