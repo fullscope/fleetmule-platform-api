@@ -273,6 +273,7 @@ class EsignSignatureCreate(SQLModel):
     signature_data: str
     user_agent: str
     field_values: dict | None = None
+    send_copy_email: str | None = None
 
     @field_validator("signature_data")
     @classmethod
@@ -281,7 +282,8 @@ class EsignSignatureCreate(SQLModel):
             raise ValueError(
                 f"signature_data exceeds maximum allowed size of {_SIGNATURE_DATA_MAX_LENGTH} characters"
             )
-        if not v.startswith(_SIGNATURE_DATA_PREFIX):
+        # Allow both drawn signatures (data:image/ URI) and typed signatures (plain text name)
+        if v.startswith("data:") and not v.startswith(_SIGNATURE_DATA_PREFIX):
             raise ValueError(
                 "signature_data must be a valid image data URI starting with 'data:image/'"
             )
@@ -426,6 +428,7 @@ class EsignPackageRead(SQLModel):
 class EsignPackagePublicRead(SQLModel):
     package_name: str
     signer_name: str
+    signer_email: str = ""
     status: str
     documents: list[EsignPackageDocumentInfo]
     current_document_index: int

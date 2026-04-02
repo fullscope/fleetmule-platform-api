@@ -1818,6 +1818,7 @@ async def get_esign_document(
         "preview_url": preview_url,
         "fields_definition": template.fields_definition,
         "signer_name": signer.name,
+        "signer_email": signer.email,
         "status": signer.status,
         # New form-based fields
         "is_form_based": bool(template.content_html)
@@ -2094,6 +2095,7 @@ async def get_esign_package(
     return EsignPackagePublicRead(
         package_name=package.name,
         signer_name=package.signer_name,
+        signer_email=package.signer_email,
         status=package.status.value,
         documents=documents,
         current_document_index=current_document_index,
@@ -2264,6 +2266,8 @@ async def sign_esign_document(
     signer.signed_at = datetime.now(UTC)
     signer.ip_address = request.client.host if request.client else None
     signer.signature_data = signature_in.signature_data
+    if signature_in.send_copy_email:
+        signer.send_copy_email = signature_in.send_copy_email
     await signer.save(db)
 
     # Record Signed Event
@@ -2527,6 +2531,25 @@ async def sign_esign_document(
                 elif pkg.status == EsignPackageStatus.pending:
                     pkg.status = EsignPackageStatus.in_progress
                     await pkg.save(db)
+
+        # Send signed document copy to signers who requested it
+        if signed_pdf_bytes:
+            for s in all_signers:
+                if s.send_copy_email:
+                    try:
+                        email_service.send_signed_document_copy(
+                            signer_name=s.name,
+                            to_email=s.send_copy_email,
+                            agreement_title=agreement_title,
+                            client_name=client_name,
+                            pdf_bytes=signed_pdf_bytes,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "send_signed_copy_failed",
+                            agreement_id=agreement.id,
+                            signer_id=s.id,
+                        )
 
     else:
         # More signers left -> mark partially signed and email the next one

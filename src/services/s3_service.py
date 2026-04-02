@@ -124,7 +124,7 @@ class S3Service:
             self.s3_client.head_object(Bucket=self.bucket_name, Key=object_name)
             return True
         except self.s3_client.exceptions.ClientError as e:
-            if e.response["Error"]["Code"] == "404":
+            if e.response["Error"]["Code"] in ("404", "403"):
                 return False
             raise
 

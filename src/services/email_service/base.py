@@ -454,3 +454,32 @@ class BaseEmailService(ABC):
                 {"filename": f"{safe_name}_application.pdf", "content": pdf_bytes}
             ],
         )
+
+    def send_signed_document_copy(
+        self,
+        signer_name: str,
+        to_email: str,
+        agreement_title: str,
+        client_name: str,
+        pdf_bytes: bytes,
+    ) -> dict | bool:
+        """Send a copy of the signed eSign document to the signer."""
+        first_name = signer_name.split()[0] if signer_name else "there"
+        safe_name = signer_name.replace(" ", "_")
+        html = (
+            f"<p>Hello {first_name},</p>"
+            f"<p>Your signed document <b>{agreement_title}</b> for <b>{client_name}</b> "
+            f"has been completed. A copy of the signed document is attached to this "
+            f"email for your records.</p>"
+            f"<p>If you have any questions, please contact the sender.</p>"
+            f"<p>Best regards,<br>The FleetMule Team</p>"
+        )
+        return self._send_email_raw(
+            to=to_email,
+            subject=f"Signed Document - {agreement_title}",
+            html=html,
+            from_email=self.get_inbox("default"),
+            attachments=[
+                {"filename": f"{safe_name}_{agreement_title.replace(' ', '_')}_signed.pdf", "content": pdf_bytes}
+            ],
+        )
