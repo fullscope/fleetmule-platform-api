@@ -8,6 +8,19 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
+# Build deps for pycairo (transitive via xhtml2pdf) + WeasyPrint runtime deps
+RUN apt-get update && apt-get install -y --no-install-recommends \
+  gcc \
+  pkg-config \
+  libcairo2-dev \
+  libffi-dev \
+  libpango-1.0-0 \
+  libpangocairo-1.0-0 \
+  libpangoft2-1.0-0 \
+  libgdk-pixbuf-2.0-0 \
+  libglib2.0-0 \
+  && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /application
 
 # Install Playwright system deps + Chromium FIRST — this layer rarely changes
