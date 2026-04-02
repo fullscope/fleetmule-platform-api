@@ -4,6 +4,7 @@ from uuid import UUID
 from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
+from src.db.models.document import EntityType
 from src.db.models.esign import (
     EsignAgreementEntityType,
     EsignAgreementStatus,
@@ -433,3 +434,16 @@ class EsignPackagePublicRead(SQLModel):
     current_document_index: int
     total_documents: int
     completed_documents: int
+
+
+# ---------------------------------------------------------------------------
+# Link-to-entity schemas
+# ---------------------------------------------------------------------------
+
+
+class EsignLinkToEntityRequest(SQLModel):
+    """Request to link a completed agreement's PDF to an entity's documents."""
+
+    entity_type: EntityType
+    entity_id: int
+    document_type: str = "eSign Agreement"

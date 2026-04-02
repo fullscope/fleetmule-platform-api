@@ -44,6 +44,7 @@ from src.schemas.esign import (
     EsignAgreementListRead,
     EsignAgreementRead,
     EsignAgreementUpdate,
+    EsignLinkToEntityRequest,
     EsignPackageAgreementRead,
     EsignPackageCreate,
     EsignPackageListRead,
@@ -1338,6 +1339,136 @@ async def download_agreement(
         )
 
     return {"url": url}
+
+
+@router.post(
+    "/agreements/{agreement_id}/link-to-entity",
+    response_model=dict,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
+async def link_agreement_to_entity(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    agreement_id: int,
+    client: ClientDep,
+    body: EsignLinkToEntityRequest,
+) -> Any:
+    """Link a completed agreement's signed PDF to an entity's documents.
+
+    Creates an EntityDocument + EntityDocumentFile record referencing the
+    agreement's final PDF artifact so it appears in the entity's documents tab.
+    """
+    from src.db.models.client import Client
+    from src.db.models.document import (
+        DocumentStatus,
+        EntityDocument,
+        EntityDocumentFile,
+        EntityType,
+    )
+    from src.db.models.driver import Vehicle
+
+    agreement = await EsignAgreement.find(db, agreement_id)
+    if agreement is None or agreement.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+        )
+
+    if agreement.status != EsignAgreementStatus.completed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Agreement is not completed yet",
+        )
+
+    # Find the final PDF artifact
+    from src.db.models.esign import EsignArtifact
+
+    result = await db.execute(
+        select(EsignArtifact).where(
+            EsignArtifact.agreement_id == agreement.id,
+            EsignArtifact.type == EsignArtifactType.final_pdf,
+        )
+    )
+    artifact = result.scalar_one_or_none()
+    if not artifact:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Signed PDF artifact not found for this agreement",
+        )
+
+    # Validate target entity exists and belongs to this client
+    entity_model_map: dict[EntityType, type] = {
+        EntityType.driver: Driver,
+        EntityType.vehicle: Vehicle,
+        EntityType.candidate: Driver,
+        EntityType.carrier: Client,
+    }
+    model_cls = entity_model_map.get(body.entity_type)
+    if model_cls is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported entity_type: {body.entity_type}",
+        )
+
+    entity = await model_cls.find(db, body.entity_id)
+    if entity is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{body.entity_type.value} with id {body.entity_id} not found",
+        )
+    if body.entity_type == EntityType.carrier:
+        if entity.id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Carrier with id {body.entity_id} not found for this client",
+            )
+    else:
+        if getattr(entity, "client_id", None) != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
+            )
+
+    # Create the EntityDocument record
+    agreement_name = agreement.name or (
+        agreement.template.name if agreement.template else f"Agreement #{agreement.id}"
+    )
+    document = EntityDocument(
+        client_id=client.id,
+        entity_type=body.entity_type,
+        entity_id=body.entity_id,
+        document_type=body.document_type,
+        status=DocumentStatus.valid,
+        notes=f"Linked from eSign agreement: {agreement_name}",
+    )
+    await document.save(db)
+
+    # Create the EntityDocumentFile pointing to the same S3 key
+    file_record = EntityDocumentFile(
+        document_id=document.id,
+        s3_key=artifact.s3_key,
+        filename=artifact.filename or f"agreement-{agreement.uuid}.pdf",
+        mime_type="application/pdf",
+        size_bytes=artifact.size_bytes or 0,
+        is_primary=True,
+        uploaded_by_id=str(current_user.id),
+    )
+    await file_record.save(db)
+
+    logger.info(
+        "esign_agreement_linked_to_entity",
+        agreement_id=agreement.id,
+        document_id=document.id,
+        entity_type=body.entity_type.value,
+        entity_id=body.entity_id,
+    )
+
+    return {
+        "document_id": document.id,
+        "agreement_id": agreement.id,
+        "entity_type": body.entity_type.value,
+        "entity_id": body.entity_id,
+        "message": f"Agreement linked to {body.entity_type.value} #{body.entity_id}",
+    }
 
 
 @router.delete(
