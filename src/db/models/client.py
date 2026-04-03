@@ -160,5 +160,16 @@ class AlertBase(SQLModel):
 
 class Alert(AlertBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "alerts"
+    __table_args__ = (
+        sa.Index(
+            "ix_alerts_dedup",
+            "client_id",
+            "category",
+            "entity_type",
+            "entity_id",
+            unique=True,
+            postgresql_where=sa.text("status = 'active'"),
+        ),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
