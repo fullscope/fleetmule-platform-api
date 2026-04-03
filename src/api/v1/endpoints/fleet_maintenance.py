@@ -16,6 +16,7 @@ from src.api.deps import (
     WorkOrderDep,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.driver import Vehicle
 from src.db.models.fleet_maintenance import (
     DEFAULT_SERVICE_TYPES,
@@ -489,12 +490,13 @@ def _enrich_work_order(wo: WorkOrder, vehicle_unit: str | None = None) -> WorkOr
 
 @client_router.get(
     "/work-orders",
-    response_model=list[WorkOrderRead],
+    response_model=FleetPage[WorkOrderRead],
     dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
 )
 async def list_work_orders(
     client: ClientDep,
     db: AsyncSessionDep,
+    sort: SortParams = Depends(),
     status: WorkOrderStatus | None = None,
     priority: WorkOrderPriority | None = None,
     vehicle_id: int | None = None,
@@ -512,15 +514,25 @@ async def list_work_orders(
             WorkOrder.title.ilike(f"%{search}%")
             | WorkOrder.work_order_number.ilike(f"%{search}%")
         )
-    stmt = stmt.order_by(WorkOrder.created_at.desc())
-    result = await db.execute(stmt)
-    work_orders = result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": WorkOrder.created_at,
+            "status": WorkOrder.status,
+            "priority": WorkOrder.priority,
+        },
+        default_column=WorkOrder.created_at,
+    )
 
-    enriched = []
-    for wo in work_orders:
-        v = await Vehicle.find(db, wo.vehicle_id)
-        enriched.append(_enrich_work_order(wo, v.unit_number if v else None))
-    return enriched
+    async def transform(items: list) -> list:
+        enriched = []
+        for wo in items:
+            v = await Vehicle.find(db, wo.vehicle_id)
+            enriched.append(_enrich_work_order(wo, v.unit_number if v else None))
+        return enriched
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @vehicle_router.get(
@@ -937,12 +949,13 @@ async def get_dvir_template():
 
 @client_router.get(
     "/dvir",
-    response_model=list[DVIRReportRead],
+    response_model=FleetPage[DVIRReportRead],
     dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
 )
 async def list_dvir_reports(
     client: ClientDep,
     db: AsyncSessionDep,
+    sort: SortParams = Depends(),
     vehicle_id: int | None = None,
     status: DVIRStatus | None = None,
 ):
@@ -951,25 +964,34 @@ async def list_dvir_reports(
         stmt = stmt.where(DVIRReport.vehicle_id == vehicle_id)
     if status is not None:
         stmt = stmt.where(DVIRReport.status == status)
-    stmt = stmt.order_by(DVIRReport.created_at.desc())
-    result = await db.execute(stmt)
-    reports = result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": DVIRReport.created_at,
+            "inspection_type": DVIRReport.inspection_type,
+        },
+        default_column=DVIRReport.created_at,
+    )
 
-    enriched = []
-    for r in reports:
-        data = DVIRReportRead.model_validate(r)
-        v = await Vehicle.find(db, r.vehicle_id)
-        data.vehicle_unit_number = v.unit_number if v else None
-        # Count defects
-        cnt_stmt = (
-            select(func.count())
-            .select_from(DVIRDefect)
-            .where(DVIRDefect.dvir_id == r.id)
-        )
-        cnt_result = await db.execute(cnt_stmt)
-        data.defect_count = cnt_result.scalar_one()
-        enriched.append(data)
-    return enriched
+    async def transform(items: list) -> list:
+        enriched = []
+        for r in items:
+            data = DVIRReportRead.model_validate(r)
+            v = await Vehicle.find(db, r.vehicle_id)
+            data.vehicle_unit_number = v.unit_number if v else None
+            # Count defects
+            cnt_stmt = (
+                select(func.count())
+                .select_from(DVIRDefect)
+                .where(DVIRDefect.dvir_id == r.id)
+            )
+            cnt_result = await db.execute(cnt_stmt)
+            data.defect_count = cnt_result.scalar_one()
+            enriched.append(data)
+        return enriched
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @vehicle_router.get(

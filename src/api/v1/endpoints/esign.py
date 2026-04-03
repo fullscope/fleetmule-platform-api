@@ -22,6 +22,7 @@ from src.api.deps import (
     CurrentUser,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models import Driver
 from src.db.models.esign import (
     EsignAgreement,
@@ -586,33 +587,39 @@ async def preview_pdf(
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
-@router.get("/templates", response_model=list[EsignTemplateListRead])
+@router.get("/templates", response_model=FleetPage[EsignTemplateListRead])
 async def list_templates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    limit: int = Query(default=50, le=100),
-    offset: int = Query(default=0, ge=0),
+    sort: SortParams = Depends(),
 ) -> Any:
     """List eSign templates (excludes content_html for performance)."""
-    stmt = (
-        select(EsignTemplate)
-        .where(
-            EsignTemplate.client_id == client.id,
-            EsignTemplate.status == EsignStatus.active,
-        )
-        .offset(offset)
-        .limit(limit)
+    stmt = select(EsignTemplate).where(
+        EsignTemplate.client_id == client.id,
+        EsignTemplate.status == EsignStatus.active,
     )
-    result = await db.execute(stmt)
-    templates = result.scalars().all()
-    return [
-        EsignTemplateListRead(
-            **{k: v for k, v in t.model_dump().items() if k != "content_html"},
-            is_form_based=bool(t.content_html),
-        )
-        for t in templates
-    ]
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EsignTemplate.created_at,
+            "title": EsignTemplate.name,
+        },
+        default_column=EsignTemplate.created_at,
+    )
+
+    async def transform(items: list) -> list:
+        return [
+            EsignTemplateListRead(
+                **{k: v for k, v in t.model_dump().items() if k != "content_html"},
+                is_form_based=bool(t.content_html),
+            )
+            for t in items
+        ]
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.get("/templates/{template_id}", response_model=EsignTemplateRead)
@@ -951,17 +958,16 @@ async def import_global_template(
 
 @router.get(
     "/agreements",
-    response_model=list[EsignAgreementListRead],
+    response_model=FleetPage[EsignAgreementListRead],
     dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def list_agreements(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     archived: bool = False,
     search: str | None = Query(None),
-    limit: int = Query(default=50, le=100),
-    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List eSign agreements for the client."""
     stmt = (
@@ -971,7 +977,6 @@ async def list_agreements(
             selectinload(EsignAgreement.signers),
             selectinload(EsignAgreement.template),
         )
-        .order_by(EsignAgreement.created_at.desc())
     )
     if archived:
         stmt = stmt.where(EsignAgreement.archived_at.is_not(None))
@@ -1001,20 +1006,33 @@ async def list_agreements(
             .distinct()
         )
         stmt = stmt.where(EsignAgreement.id.in_(matching_ids))
-    stmt = stmt.offset(offset).limit(limit)
-    result = await db.execute(stmt)
-    agreements = result.scalars().all()
 
-    response = []
-    for agreement in agreements:
-        data = agreement.model_dump()
-        data["template_name"] = agreement.template.name if agreement.template else None
-        data["signers"] = [
-            EsignSignerSummaryRead.model_validate(s).model_dump()
-            for s in agreement.signers
-        ]
-        response.append(data)
-    return response
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EsignAgreement.created_at,
+            "title": EsignAgreement.name,
+            "status": EsignAgreement.status,
+        },
+        default_column=EsignAgreement.created_at,
+    )
+
+    async def transform(items: list) -> list:
+        response = []
+        for agreement in items:
+            data = agreement.model_dump()
+            data["template_name"] = (
+                agreement.template.name if agreement.template else None
+            )
+            data["signers"] = [
+                EsignSignerSummaryRead.model_validate(s).model_dump()
+                for s in agreement.signers
+            ]
+            response.append(data)
+        return response
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post(
@@ -1703,17 +1721,16 @@ async def create_package(
 
 @router.get(
     "/packages",
-    response_model=list[EsignPackageListRead],
+    response_model=FleetPage[EsignPackageListRead],
     dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def list_packages(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     archived: bool = False,
     search: str | None = Query(None),
-    limit: int = Query(default=50, le=100),
-    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List eSign packages for the client."""
     stmt = (
@@ -1722,7 +1739,6 @@ async def list_packages(
         .options(
             selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
         )
-        .order_by(EsignPackage.created_at.desc())
     )
     if archived:
         stmt = stmt.where(EsignPackage.archived_at.is_not(None))
@@ -1737,11 +1753,22 @@ async def list_packages(
                 EsignPackage.signer_email.ilike(pattern),
             )
         )
-    stmt = stmt.offset(offset).limit(limit)
-    result = await db.execute(stmt)
-    packages = result.scalars().all()
 
-    return [_build_package_read(package) for package in packages]
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EsignPackage.created_at,
+            "title": EsignPackage.name,
+            "status": EsignPackage.status,
+        },
+        default_column=EsignPackage.created_at,
+    )
+
+    async def transform(items: list) -> list:
+        return [_build_package_read(package) for package in items]
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.get(

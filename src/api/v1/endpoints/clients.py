@@ -11,6 +11,7 @@ from src.api.deps import (
     get_admin_user,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
 from src.db.models.rbac import PERMISSIONS
@@ -50,10 +51,11 @@ async def _build_client_read(db: "AsyncSessionDep", client: Client) -> ClientRea
     )
 
 
-@router.get("/", response_model=list[ClientRead])
+@router.get("/", response_model=FleetPage[ClientRead])
 async def list_clients(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    sort: SortParams = Depends(),
     search: str | None = None,
 ) -> Any:
     """
@@ -79,9 +81,20 @@ async def list_clients(
             )
         )
 
-    result = await db.execute(stmt)
-    clients = result.scalars().all()
-    return [await _build_client_read(db, c) for c in clients]
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": Client.created_at,
+            "name": Client.name,
+        },
+        default_column=Client.created_at,
+    )
+
+    async def transform(items: list) -> list:
+        return [await _build_client_read(db, c) for c in items]
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post(

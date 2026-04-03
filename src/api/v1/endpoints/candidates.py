@@ -29,6 +29,7 @@ from src.api.deps import (
     DriverDep,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.candidate import CandidateActivity
 from src.db.models.client import Activity
 from src.db.models.document import EntityDocument, EntityType
@@ -162,17 +163,18 @@ def format_remaining_time(seconds: int) -> str:
         return f"{secs} second{'s' if secs > 1 else ''}"
 
 
-@router.get("/", response_model=list[DriverRead])
+@router.get("/", response_model=FleetPage[DriverRead])
 async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
     search: str | None = None,
     archived_only: bool = False,
 ) -> Any:
-    """List candidates for a client.
+    """List candidates for a client with pagination and sorting.
 
     By default only non-archived candidates in hiring lifecycle stages are returned.
     Pass ``archived_only=true`` to return only archived candidates (all stages).
@@ -210,8 +212,19 @@ async def list_candidates(
             )
         )
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": Driver.created_at,
+            "first_name": Driver.first_name,
+            "last_name": Driver.last_name,
+            "lifecycle_stage": Driver.lifecycle_stage,
+        },
+        default_column=Driver.created_at,
+    )
+
+    return await paginate(db, stmt)
 
 
 @router.post(

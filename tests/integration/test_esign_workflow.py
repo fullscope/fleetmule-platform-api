@@ -1682,7 +1682,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
         assert response.status_code == 200
         data = response.json()
-        names = [a["name"] for a in data]
+        names = [a["name"] for a in data["items"]]
         assert "Active Agreement" in names
         assert "Archived Agreement" not in names
 
@@ -1738,7 +1738,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
         assert response.status_code == 200
         data = response.json()
-        names = [a["name"] for a in data]
+        names = [a["name"] for a in data["items"]]
         assert "Archived Only" in names
         assert "Active Only" not in names
 
@@ -1802,7 +1802,7 @@ class TestArchiveRestoreAgreementEndpoints:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert list_response.status_code == 200
-        archived_ids = [a["id"] for a in list_response.json()]
+        archived_ids = [a["id"] for a in list_response.json()["items"]]
         assert agreement.id in archived_ids
 
     @pytest.mark.asyncio
@@ -1870,7 +1870,7 @@ class TestArchiveRestoreAgreementEndpoints:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert list_active_response.status_code == 200
-        active_ids = [a["id"] for a in list_active_response.json()]
+        active_ids = [a["id"] for a in list_active_response.json()["items"]]
         assert agreement.id in active_ids
 
         list_archived_response = await client.get(
@@ -1878,7 +1878,7 @@ class TestArchiveRestoreAgreementEndpoints:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert list_archived_response.status_code == 200
-        archived_ids = [a["id"] for a in list_archived_response.json()]
+        archived_ids = [a["id"] for a in list_archived_response.json()["items"]]
         assert agreement.id not in archived_ids
 
 

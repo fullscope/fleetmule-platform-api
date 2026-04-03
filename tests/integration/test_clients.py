@@ -22,8 +22,7 @@ class TestClientsListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert isinstance(data, list)
-        assert len(data) == 0
+        assert data["items"] == []
 
     @pytest.mark.asyncio
     async def test_list_clients_with_data(
@@ -54,9 +53,9 @@ class TestClientsListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        assert data[0]["name"] == "Test Company Inc"
-        assert data[0]["usdot_number"] == "1234567"
+        assert len(data["items"]) == 1
+        assert data["items"][0]["name"] == "Test Company Inc"
+        assert data["items"][0]["usdot_number"] == "1234567"
 
     @pytest.mark.asyncio
     async def test_list_clients_search(
@@ -96,8 +95,8 @@ class TestClientsListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        assert data[0]["name"] == "Acme Corporation"
+        assert len(data["items"]) == 1
+        assert data["items"][0]["name"] == "Acme Corporation"
 
         # Search by USDOT
         response = await client.get(
@@ -107,8 +106,8 @@ class TestClientsListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        assert data[0]["usdot_number"] == "2222222"
+        assert len(data["items"]) == 1
+        assert data["items"][0]["usdot_number"] == "2222222"
 
     @pytest.mark.asyncio
     async def test_list_clients_unauthorized(self, client: AsyncClient):

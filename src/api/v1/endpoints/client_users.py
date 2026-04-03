@@ -1,10 +1,11 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
 from src.db.models.client import UserClientMembership
 from src.db.models.user import User, UserRole
@@ -24,11 +25,12 @@ INVITE_ALLOWED_ROLES = {
 }
 
 
-@router.get("/", response_model=list[ClientUserRead])
+@router.get("/", response_model=FleetPage[ClientUserRead])
 async def list_client_users(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     include_admins: bool = False,
 ) -> Any:
     """List users who are members of this client.
@@ -46,8 +48,15 @@ async def list_client_users(
     )
     if not include_admins:
         stmt = stmt.where(User.role.not_in([UserRole.super_admin, UserRole.admin]))
-    result = await db.execute(stmt)
-    return result.scalars().all()
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={"created_at": User.created_at},
+        default_column=User.created_at,
+    )
+
+    return await paginate(db, stmt)
 
 
 @router.post(
