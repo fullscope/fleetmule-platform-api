@@ -34,6 +34,13 @@ async def upload_clearinghouse_screenshot(
     filename = f"{document_type}_{timestamp}.png"
     s3_key = f"clients/{driver.client_id}/drivers/{driver.id}/clearinghouse/{filename}"
     get_s3_service().upload_file(screenshot_bytes, s3_key, "image/png")
+    logger.info(
+        "clearinghouse_screenshot_uploaded",
+        s3_key=s3_key,
+        driver_id=driver.id,
+        document_type=document_type,
+        size_bytes=len(screenshot_bytes),
+    )
 
     doc = EntityDocument(
         client_id=driver.client_id,
@@ -56,5 +63,12 @@ async def upload_clearinghouse_screenshot(
         uploaded_at=now,
         uploaded_by_id=uploaded_by_id,
     ).save(db)
+
+    logger.info(
+        "clearinghouse_document_created",
+        document_id=doc.id,
+        driver_id=driver.id,
+        document_type=document_type,
+    )
 
     return s3_key
