@@ -12,8 +12,20 @@ from src.db.models.document import (
     EntityDocumentFile,
     EntityType,
 )
+from src.db.models.driver import LifecycleStage
 
 logger = structlog.get_logger(__name__)
+
+# Lifecycle stages that are still in the candidate/hiring pipeline.
+# Documents for these drivers use entity_type="candidate" so they
+# appear on the candidate documents tab in the frontend.
+_CANDIDATE_STAGES = {
+    LifecycleStage.lead,
+    LifecycleStage.screening,
+    LifecycleStage.background_check,
+    LifecycleStage.offer,
+    LifecycleStage.onboarding,
+}
 
 
 async def upload_clearinghouse_screenshot(
@@ -42,9 +54,17 @@ async def upload_clearinghouse_screenshot(
         size_bytes=len(screenshot_bytes),
     )
 
+    # Use "candidate" entity_type for drivers still in the hiring pipeline
+    # so the document appears on the frontend candidate documents tab.
+    entity_type = (
+        EntityType.candidate
+        if getattr(driver, "lifecycle_stage", None) in _CANDIDATE_STAGES
+        else EntityType.driver
+    )
+
     doc = EntityDocument(
         client_id=driver.client_id,
-        entity_type=EntityType.driver,
+        entity_type=entity_type,
         entity_id=driver.id,
         document_type=document_type,
         status=DocumentStatus.valid,
