@@ -262,13 +262,21 @@ class DriverBase(SQLModel):
     # FMCSA Clearinghouse
     # `clearinghouse_status` is a high-level summary for UI display, combining
     # result + in-progress states into a single ClearinghouseStatus enum.
-    clearinghouse_status: ClearinghouseStatus | None = None
+    clearinghouse_status: ClearinghouseStatus | None = Field(
+        default=None, sa_type=sa.String()
+    )
     clearinghouse_queried_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )
-    clearinghouse_submission_status: ClearinghouseSubmissionStatus | None = None
-    clearinghouse_result: ClearinghouseResult | None = None
-    clearinghouse_query_type: ClearinghouseQueryType | None = None
+    clearinghouse_submission_status: ClearinghouseSubmissionStatus | None = Field(
+        default=None, sa_type=sa.String()
+    )
+    clearinghouse_result: ClearinghouseResult | None = Field(
+        default=None, sa_type=sa.String()
+    )
+    clearinghouse_query_type: ClearinghouseQueryType | None = Field(
+        default=None, sa_type=sa.String()
+    )
     clearinghouse_requested_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )
@@ -280,9 +288,15 @@ class DriverBase(SQLModel):
     )
 
     # Limited query — tracked independently so both can coexist
-    clearinghouse_limited_status: ClearinghouseStatus | None = None
-    clearinghouse_limited_result: ClearinghouseResult | None = None
-    clearinghouse_limited_submission_status: ClearinghouseSubmissionStatus | None = None
+    clearinghouse_limited_status: ClearinghouseStatus | None = Field(
+        default=None, sa_type=sa.String()
+    )
+    clearinghouse_limited_result: ClearinghouseResult | None = Field(
+        default=None, sa_type=sa.String()
+    )
+    clearinghouse_limited_submission_status: ClearinghouseSubmissionStatus | None = Field(
+        default=None, sa_type=sa.String()
+    )
     clearinghouse_limited_completed_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)
     )

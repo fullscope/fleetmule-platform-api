@@ -1355,10 +1355,14 @@ async def query_clearinghouse_check(
             ),
         )
 
-    from src.services.clearinghouse_browser import get_clearinghouse_check
+    # Check settings directly — the API container dispatches tasks to the
+    # clearinghouse worker (which has playwright/pyotp). We only need to
+    # verify that the credentials are configured, not that the browser
+    # packages are installed locally.
+    from src.settings.settings import get_settings
 
-    service = get_clearinghouse_check()
-    if not service.is_configured():
+    ch_cfg = get_settings().fmcsa_clearinghouse
+    if not (ch_cfg.email and ch_cfg.password and ch_cfg.totp_secret):
         raise HTTPException(
             status_code=503,
             detail="Clearinghouse check is not configured on this server",
@@ -1377,10 +1381,12 @@ async def query_clearinghouse_check(
         candidate.clearinghouse_submission_status = (
             ClearinghouseSubmissionStatus.dispatched
         )
+        candidate.clearinghouse_status = ClearinghouseStatus.dispatched
     else:
         candidate.clearinghouse_limited_submission_status = (
             ClearinghouseSubmissionStatus.dispatched
         )
+        candidate.clearinghouse_limited_status = ClearinghouseStatus.dispatched
     candidate.clearinghouse_queried_at = datetime.now(UTC)
     await candidate.save(db)
 
