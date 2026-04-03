@@ -915,36 +915,27 @@ class TestClearinghouseCheckEndpoints:
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100005")
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
-        import sys
-        import types
-
-        # Inject a fake clearinghouse_check module to avoid the Playwright
-        # import that happens when the real package is loaded.
-        mock_ch_module = types.ModuleType("src.services.clearinghouse_browser")
-        mock_service = MagicMock()
-        mock_service.is_configured.return_value = True
-        mock_ch_module.get_clearinghouse_check = MagicMock(return_value=mock_service)
-
-        orig_module = sys.modules.get("src.services.clearinghouse_browser")
-        sys.modules["src.services.clearinghouse_browser"] = mock_ch_module
-
+        # Mock settings so is_configured check passes (endpoint reads settings
+        # directly — no playwright/pyotp import needed on the API side)
         with patch(
+            "src.settings.settings.get_settings"
+        ) as mock_settings, patch(
             "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
         ) as mock_task:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
             mock_result = MagicMock()
             mock_result.id = "test-task-uuid-123"
             mock_task.delay.return_value = mock_result
 
-            try:
-                resp = await client.post(
-                    f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
-                    headers={"Authorization": f"Bearer {admin_token}"},
-                )
-            finally:
-                if orig_module is None:
-                    sys.modules.pop("src.services.clearinghouse_browser", None)
-                else:
-                    sys.modules["src.services.clearinghouse_browser"] = orig_module
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
 
         assert resp.status_code == 202
         data = resp.json()
