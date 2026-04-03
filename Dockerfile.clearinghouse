@@ -23,13 +23,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /application
 
-# Install Playwright system deps + Chromium FIRST — this layer rarely changes
-# and is the slowest step (~5 min). By placing it before Python deps, it stays
-# cached even when uv.lock changes.
-# cache-bust: 2026-04-03
+# Install Playwright system deps + Chromium into a shared path so the non-root
+# celery user can find them at runtime.  This is the slowest step (~5 min);
+# placing it before Python deps keeps it cached across uv.lock changes.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN pip install --no-cache-dir playwright && \
   playwright install --with-deps chromium && \
-  pip uninstall -y playwright pip
+  pip uninstall -y playwright pip && \
+  chmod -R 755 /opt/ms-playwright
 
 RUN --mount=type=cache,target=/root/.cache/uv \
   --mount=type=bind,source=pyproject.toml,target=pyproject.toml \

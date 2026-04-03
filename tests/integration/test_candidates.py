@@ -98,9 +98,7 @@ class TestAdvanceCandidateStage:
         they remain visible on the driver detail page.
         """
         c = await _make_client_with_membership(db, admin_user, usdot="CA100001")
-        candidate = await _make_candidate(
-            db, c.id, first_name="Jane", last_name="Doe"
-        )
+        candidate = await _make_candidate(db, c.id, first_name="Jane", last_name="Doe")
         doc = await _make_candidate_document(db, c.id, candidate.id, doc_type="CDL")
 
         resp = await client.post(
@@ -133,9 +131,7 @@ class TestAdvanceCandidateStage:
         documents list endpoint when filtering by entity_type='driver'.
         """
         c = await _make_client_with_membership(db, admin_user, usdot="CA100002")
-        candidate = await _make_candidate(
-            db, c.id, first_name="Bob", last_name="Smith"
-        )
+        candidate = await _make_candidate(db, c.id, first_name="Bob", last_name="Smith")
         doc = await _make_candidate_document(
             db, c.id, candidate.id, doc_type="Medical Card"
         )
@@ -212,12 +208,8 @@ class TestAdvanceCandidateStage:
             db, c.id, first_name="Other", last_name="Candidate"
         )
 
-        doc_a = await _make_candidate_document(
-            db, c.id, candidate_a.id, doc_type="CDL"
-        )
-        doc_b = await _make_candidate_document(
-            db, c.id, candidate_b.id, doc_type="CDL"
-        )
+        doc_a = await _make_candidate_document(db, c.id, candidate_a.id, doc_type="CDL")
+        doc_b = await _make_candidate_document(db, c.id, candidate_b.id, doc_type="CDL")
 
         # Advance only candidate_a
         resp = await client.post(
@@ -874,29 +866,20 @@ class TestClearinghouseCheckEndpoints:
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100004")
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
-        import sys
-        import types
+        # Mock settings to return empty credentials so the 503 guard triggers.
+        # The endpoint reads settings directly (not the browser service instance)
+        # so we patch get_settings at the endpoint module level.
+        with patch("src.settings.settings.get_settings") as mock_settings:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = ""
+            mock_ch_cfg.password = ""
+            mock_ch_cfg.totp_secret = ""
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
 
-        # The clearinghouse_check package depends on Playwright which is not
-        # available in the test environment. We inject a fake module so the
-        # local import inside the endpoint resolves to our mock.
-        mock_ch_module = types.ModuleType("src.services.clearinghouse_browser")
-        mock_service = MagicMock()
-        mock_service.is_configured.return_value = False
-        mock_ch_module.get_clearinghouse_check = MagicMock(return_value=mock_service)
-
-        orig_module = sys.modules.get("src.services.clearinghouse_browser")
-        sys.modules["src.services.clearinghouse_browser"] = mock_ch_module
-        try:
             resp = await client.post(
                 f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
-        finally:
-            if orig_module is None:
-                sys.modules.pop("src.services.clearinghouse_browser", None)
-            else:
-                sys.modules["src.services.clearinghouse_browser"] = orig_module
 
         assert resp.status_code == 503
         assert "not configured" in resp.json()["detail"].lower()
@@ -917,11 +900,12 @@ class TestClearinghouseCheckEndpoints:
 
         # Mock settings so is_configured check passes (endpoint reads settings
         # directly — no playwright/pyotp import needed on the API side)
-        with patch(
-            "src.settings.settings.get_settings"
-        ) as mock_settings, patch(
-            "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-        ) as mock_task:
+        with (
+            patch("src.settings.settings.get_settings") as mock_settings,
+            patch(
+                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
+            ) as mock_task,
+        ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
@@ -978,9 +962,7 @@ class TestClearinghouseCheckEndpoints:
         candidate = await _make_clearinghouse_candidate(db, c.id)
         task_id = "pending-task-uuid-456"
 
-        with patch(
-            "celery.result.AsyncResult"
-        ) as mock_async_result:
+        with patch("celery.result.AsyncResult") as mock_async_result:
             mock_result = MagicMock()
             mock_result.state = "PENDING"
             mock_async_result.return_value = mock_result
@@ -1103,3 +1085,198 @@ class TestClearinghouseCheckEndpoints:
         data = resp.json()
         assert data["task_id"] == task_id
         assert data["status"] == "completed"
+
+    # -----------------------------------------------------------------------
+    # C. POST /{candidate_id}/clearinghouse-retry
+    # -----------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_retry_not_retryable(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """409 when driver is not in a retryable state (e.g. never checked)."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300001")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 409
+        assert "cannot be retried" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_retry_missing_license(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """400 when driver has error status but missing required fields."""
+        from src.db.models.driver import ClearinghouseSubmissionStatus
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300002")
+        candidate = await _make_clearinghouse_candidate(
+            db, c.id, license_number=None, license_state=None
+        )
+        candidate.clearinghouse_submission_status = ClearinghouseSubmissionStatus.error
+        await candidate.save(db)
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 400
+        assert "license" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_retry_not_configured(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """503 when credentials are not configured."""
+        from unittest.mock import MagicMock
+
+        from src.db.models.driver import ClearinghouseSubmissionStatus
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300003")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        candidate.clearinghouse_submission_status = ClearinghouseSubmissionStatus.error
+        await candidate.save(db)
+
+        with patch("src.settings.settings.get_settings") as mock_settings:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = ""
+            mock_ch_cfg.password = ""
+            mock_ch_cfg.totp_secret = ""
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 503
+        assert "not configured" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_retry_error_status_dispatches(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Happy path: driver in error state gets a new check dispatched (202)."""
+        from unittest.mock import MagicMock
+
+        from src.db.models.driver import ClearinghouseSubmissionStatus
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300004")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        candidate.clearinghouse_submission_status = ClearinghouseSubmissionStatus.error
+        await candidate.save(db)
+
+        with (
+            patch("src.settings.settings.get_settings") as mock_settings,
+            patch(
+                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
+            ) as mock_task,
+        ):
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            mock_result = MagicMock()
+            mock_result.id = "retry-task-uuid-001"
+            mock_task.delay.return_value = mock_result
+
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 202
+        data = resp.json()
+        assert data["task_id"] == "retry-task-uuid-001"
+        assert data["status"] == "dispatched"
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_retry_stale_dispatches(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Stale driver (dispatched > 7 days ago) can be retried."""
+        from datetime import UTC, datetime, timedelta
+        from unittest.mock import MagicMock
+
+        from src.db.models.driver import (
+            ClearinghouseStatus,
+            ClearinghouseSubmissionStatus,
+        )
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300005")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        candidate.clearinghouse_submission_status = (
+            ClearinghouseSubmissionStatus.dispatched
+        )
+        candidate.clearinghouse_status = ClearinghouseStatus.dispatched
+        candidate.clearinghouse_queried_at = datetime.now(UTC) - timedelta(days=8)
+        await candidate.save(db)
+
+        with (
+            patch("src.settings.settings.get_settings") as mock_settings,
+            patch(
+                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
+            ) as mock_task,
+        ):
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            mock_result = MagicMock()
+            mock_result.id = "retry-stale-uuid-002"
+            mock_task.delay.return_value = mock_result
+
+            resp = await client.post(
+                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 202
+        data = resp.json()
+        assert data["task_id"] == "retry-stale-uuid-002"
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_retry_unauthenticated(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """No auth token results in 401."""
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300006")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+
+        resp = await client.post(
+            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+        )
+
+        assert resp.status_code == 401
