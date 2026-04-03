@@ -3,6 +3,7 @@ Compliance Alerts Engine — scans driver and client data for expiring
 documents, missing compliance items, and regulatory deadlines.
 """
 
+import asyncio
 from datetime import UTC, datetime
 
 import structlog
@@ -21,6 +22,15 @@ from src.db.models.document import DocumentStatus, EntityDocument, EntityType
 from src.db.models.driver import Driver, DriverStatus
 
 logger = structlog.get_logger()
+
+_scan_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_scan_lock(client_id: int) -> asyncio.Lock:
+    """Return a per-client asyncio lock for compliance scans."""
+    if client_id not in _scan_locks:
+        _scan_locks[client_id] = asyncio.Lock()
+    return _scan_locks[client_id]
 
 
 # ---------------------------------------------------------------------------
@@ -49,17 +59,28 @@ async def _upsert_alert(
     stmt = select(Alert).where(
         Alert.client_id == client_id,
         Alert.category == category,
-        Alert.status == AlertStatus.active,
     )
     if entity_type is not None:
         stmt = stmt.where(Alert.entity_type == entity_type)
     if entity_id is not None:
         stmt = stmt.where(Alert.entity_id == entity_id)
 
+    stmt = stmt.order_by(Alert.created_at.desc()).limit(1)
+
     result = await db.exec(stmt)
     existing = result.one_or_none()
 
     if existing:
+        # Respect user's dismissal — do not re-create
+        if existing.status == AlertStatus.dismissed:
+            return existing, False
+
+        # Re-activate resolved alerts if condition recurred
+        if existing.status == AlertStatus.resolved:
+            existing.status = AlertStatus.active
+            existing.resolved_at = None
+            existing.resolved_by = None
+
         existing.severity = severity
         existing.title = title
         existing.message = message
@@ -123,22 +144,24 @@ async def _check_cdl_expiry(
     new, updated = 0, 0
     name = _driver_display_name(driver)
 
+    if driver.status != DriverStatus.active:
+        return new, updated
+
     if driver.license_expiry is None:
         # Missing CDL on active driver → critical
-        if driver.status == DriverStatus.active:
-            _, is_new = await _upsert_alert(
-                db,
-                client_id=client_id,
-                category=AlertCategory.cdl,
-                entity_type="driver",
-                entity_id=driver.id,
-                entity_name=name,
-                severity=AlertSeverity.critical,
-                title="Missing CDL on Active Driver",
-                message=f"{name} is an active driver with no CDL expiration date on file.",
-                metadata_={"driver_id": driver.id, "check": "missing_cdl"},
-            )
-            new, updated = _tally(is_new, new, updated)
+        _, is_new = await _upsert_alert(
+            db,
+            client_id=client_id,
+            category=AlertCategory.cdl,
+            entity_type="driver",
+            entity_id=driver.id,
+            entity_name=name,
+            severity=AlertSeverity.critical,
+            title="Missing CDL on Active Driver",
+            message=f"{name} is an active driver with no CDL expiration date on file.",
+            metadata_={"driver_id": driver.id, "check": "missing_cdl"},
+        )
+        new, updated = _tally(is_new, new, updated)
         return new, updated
 
     now = datetime.now(UTC)
@@ -205,6 +228,8 @@ async def _check_medical_cert(
 
     if med_doc is not None:
         await _expire_document_if_due(db, med_doc)
+        if med_doc.status == DocumentStatus.expired:
+            med_doc = None
 
     if med_doc is None or med_doc.expiry_date is None:
         # Missing medical cert on active driver → warning
@@ -364,6 +389,8 @@ async def _check_client_insurance(db: AsyncSession, client: Client) -> tuple[int
 
     if ins_doc is not None:
         await _expire_document_if_due(db, ins_doc)
+        if ins_doc.status == DocumentStatus.expired:
+            ins_doc = None
 
     if ins_doc is None or ins_doc.expiry_date is None:
         return new, updated
@@ -418,6 +445,8 @@ async def _check_mcs150(db: AsyncSession, client: Client) -> tuple[int, int]:
 
     if mcs_doc is not None:
         await _expire_document_if_due(db, mcs_doc)
+        if mcs_doc.status == DocumentStatus.expired:
+            mcs_doc = None
 
     if mcs_doc is None or mcs_doc.expiry_date is None:
         return new, updated
@@ -471,6 +500,8 @@ async def _check_ucr(db: AsyncSession, client: Client) -> tuple[int, int]:
 
     if ucr_doc is not None:
         await _expire_document_if_due(db, ucr_doc)
+        if ucr_doc.status == DocumentStatus.expired:
+            ucr_doc = None
 
     if ucr_doc is None or ucr_doc.expiry_date is None:
         return new, updated
@@ -524,6 +555,8 @@ async def _check_boc3(db: AsyncSession, client: Client) -> tuple[int, int]:
 
     if boc_doc is not None:
         await _expire_document_if_due(db, boc_doc)
+        if boc_doc.status == DocumentStatus.expired:
+            boc_doc = None
 
     if boc_doc is None or boc_doc.expiry_date is None:
         return new, updated
@@ -805,6 +838,18 @@ async def generate_client_alerts(client_id: int, db: AsyncSession) -> dict[str, 
     Scans driver and client data for a given client and auto-generates
     compliance alerts. Returns counts: {generated, updated, total_active, auto_resolved}.
     """
+    lock = _get_scan_lock(client_id)
+    if lock.locked():
+        logger.info("compliance_scan_skipped_concurrent", client_id=client_id)
+        return {"generated": 0, "updated": 0, "total_active": 0, "auto_resolved": 0}
+
+    async with lock:
+        return await _generate_client_alerts_impl(client_id, db)
+
+
+async def _generate_client_alerts_impl(
+    client_id: int, db: AsyncSession
+) -> dict[str, int]:
     client = await Client.find(db, client_id)
     if client is None:
         logger.warning("compliance_scan_client_not_found", client_id=client_id)

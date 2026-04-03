@@ -16,10 +16,7 @@ from src.db.models.candidate import (
 )
 from src.db.models.client import (
     Activity,
-    Alert,
-    AlertCategory,
     AlertSeverity,
-    AlertStatus,
     Client,
     UserClientMembership,
 )
@@ -727,9 +724,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
     logger.info("seed_vehicle_assignments_created", count=count_assignments)
 
-    # 8. Create Client Activities and Alerts
+    # 8. Create Client Activities
     count_activities = 0
-    count_alerts = 0
 
     for client_name in [c["name"] for c in clients_data]:
         client = created_clients.get(client_name)
@@ -758,46 +754,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             db.add(activity)
             count_activities += 1
 
-        # Alerts
-        alert_configs = [
-            (
-                AlertCategory.cdl,
-                "CDL Expiring in 30 Days",
-                "Driver: John Doe - CDL expires in 30 days",
-                AlertSeverity.warning,
-                "driver",
-            ),
-            (
-                AlertCategory.drug_test,
-                "Drug Test Overdue",
-                "Scheduled drug tests overdue for 2 drivers",
-                AlertSeverity.critical,
-                "driver",
-            ),
-            (
-                AlertCategory.general,
-                "Vehicle inspection due",
-                "Unit T-{}-1000 inspection due tomorrow",
-                AlertSeverity.warning,
-                "vehicle",
-            ),
-        ]
-
-        for category, title, message, severity, entity_type in alert_configs:
-            alert = Alert(
-                client_id=client.id,
-                severity=severity,
-                status=AlertStatus.active,
-                category=category,
-                title=title,
-                message=message,
-                entity_type=entity_type,
-            )
-            db.add(alert)
-            count_alerts += 1
-
     logger.info("seed_activities_created", count=count_activities)
-    logger.info("seed_alerts_created", count=count_alerts)
 
     # 9. Create Driver Applications (for active drivers + candidates)
     count_applications = 0
