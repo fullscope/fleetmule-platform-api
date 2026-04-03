@@ -127,6 +127,16 @@ class ClearinghouseCheckResult:
     screenshot_bytes: bytes | None = None  # PNG of the query card element
 
 
+@dataclass
+class PendingQueryResult:
+    """Result of checking a previously submitted full-query consent via browser."""
+
+    query_id: str
+    resolved: bool  # True if consent accepted and result available
+    result: str | None  # ClearinghouseResult value or None
+    screenshot_bytes: bytes | None
+
+
 # ---------------------------------------------------------------------------
 # Main service
 # ---------------------------------------------------------------------------
@@ -509,7 +519,7 @@ class ClearinghouseCheckService:
                 'a:has-text("Employer"), '
                 'button:has-text("Employer"), '
                 'label:has-text("Employer"), '
-                '#employer-role, '
+                "#employer-role, "
                 '[data-role="employer"]'
             )
             if await employer_role.first.is_visible():
@@ -553,7 +563,9 @@ class ClearinghouseCheckService:
                 body_preview=body_text[:500] if body_text else "(empty)",
             )
         except Exception as diag_err:
-            logger.warning("clearinghouse_employer_page_diag_failed", error=str(diag_err))
+            logger.warning(
+                "clearinghouse_employer_page_diag_failed", error=str(diag_err)
+            )
 
         employer_select = page.locator("#EmployerId")
         try:
@@ -872,8 +884,10 @@ class ClearinghouseCheckService:
             )
             await page.wait_for_load_state("networkidle")
 
-            # The most recently submitted query is always first in the list
-            first_card = page.locator(".card").first
+            # The most recently submitted query is always first in the list.
+            # Cards live inside #card-list; use the specific selector to avoid
+            # matching unrelated .card elements elsewhere on the page.
+            first_card = page.locator("#card-list .card").first
             await first_card.wait_for(state="visible", timeout=15_000)
 
             details_link = first_card.locator('a[href*="/Query/Result/"]')
@@ -897,12 +911,412 @@ class ClearinghouseCheckService:
         ``_extract_query_id_from_list`` returns).
         """
         try:
-            first_card = page.locator(".card").first
+            first_card = page.locator("#card-list .card").first
             await first_card.wait_for(state="visible", timeout=10_000)
             return await first_card.screenshot(type="png")
         except Exception as exc:
             logger.warning("clearinghouse_card_screenshot_failed", error=str(exc))
             return None
+
+    async def check_pending_queries(
+        self, query_ids: list[str]
+    ) -> list[PendingQueryResult]:
+        """Check the status of previously submitted full-query consents.
+
+        Launches a single Playwright session, logs in once, navigates to the
+        /Query list page, and inspects each card.  This is far more efficient
+        than visiting each /Query/Result/{id} individually.
+
+        On the /Query list page each card is a ``<div class="card">`` (or
+        ``<div class="card warning">`` for pending-consent queries).  Key
+        selectors derived from the live FMCSA HTML:
+
+        * Card has ``warning`` CSS class → consent still pending.
+        * ``<h6 class="h-detail-list">Query Result: Driver Not Prohibited</h6>``
+          appears only on resolved cards.
+        * The query UUID appears **only** in the "View Query Details" link::
+
+              <a class="blue-button" href="/Query/Result/{uuid}">View Query Details</a>
+
+          so we locate cards via ``a[href$="/Query/Result/{uuid}"]``.
+
+        * Pagination uses a ``#PageNumber`` ``<select>`` (25 cards per page).
+          We only need to worry about pending cards which sort to the top.
+
+        Args:
+            query_ids: List of Clearinghouse query UUIDs to check.
+
+        Returns:
+            List of PendingQueryResult — one entry per query_id.
+        """
+        results: list[PendingQueryResult] = []
+
+        if not query_ids:
+            return results
+
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(
+                headless=self._headless,
+                slow_mo=self._slow_mo,
+            )
+            context = await browser.new_context()
+            page = await context.new_page()
+
+            try:
+                # Log in once for the whole batch
+                await self._initiate_login(page)
+                await self._fill_credentials_and_submit(page)
+                await self._handle_two_factor_auth(page)
+                await self._handle_continue_page(page)
+
+                # Wait for clearinghouse redirect after Login.gov authorization
+                try:
+                    await page.wait_for_url(
+                        lambda url: FMCSA_CLEARINGHOUSE_URL in url,
+                        timeout=30_000,
+                    )
+                except Exception:
+                    logger.warning(
+                        "clearinghouse_pending_queries_redirect_missed", url=page.url
+                    )
+                await page.wait_for_load_state("domcontentloaded")
+
+                # Navigate to /Query list page
+                await page.goto(
+                    f"{FMCSA_CLEARINGHOUSE_URL}/Query",
+                    wait_until="domcontentloaded",
+                )
+                try:
+                    await page.wait_for_load_state("networkidle")
+                except Exception:
+                    pass
+
+                # Wait for the card list to render
+                await page.locator("#card-list").wait_for(
+                    state="visible", timeout=15_000
+                )
+
+                logger.info(
+                    "clearinghouse_pending_queries_page_loaded",
+                    url=page.url,
+                    count=len(query_ids),
+                )
+
+                for query_id in query_ids:
+                    try:
+                        pending_result = await self._check_single_pending_query(
+                            page, query_id
+                        )
+                        results.append(pending_result)
+                    except Exception as exc:
+                        logger.error(
+                            "clearinghouse_pending_query_check_failed",
+                            query_id=query_id,
+                            error=str(exc),
+                            exc_info=True,
+                        )
+                        results.append(
+                            PendingQueryResult(
+                                query_id=query_id,
+                                resolved=False,
+                                result=None,
+                                screenshot_bytes=None,
+                            )
+                        )
+
+            except Exception as exc:
+                logger.error(
+                    "clearinghouse_pending_queries_session_failed",
+                    error=str(exc),
+                    exc_info=True,
+                )
+                # Return not-resolved entries for any query_ids not yet processed
+                processed_ids = {r.query_id for r in results}
+                for query_id in query_ids:
+                    if query_id not in processed_ids:
+                        results.append(
+                            PendingQueryResult(
+                                query_id=query_id,
+                                resolved=False,
+                                result=None,
+                                screenshot_bytes=None,
+                            )
+                        )
+            finally:
+                await context.close()
+                await browser.close()
+
+        resolved_count = sum(1 for r in results if r.resolved)
+        logger.info(
+            "clearinghouse_pending_queries_complete",
+            total=len(query_ids),
+            resolved=resolved_count,
+            still_pending=len(results) - resolved_count,
+        )
+        return results
+
+    async def _check_single_pending_query(
+        self, page: Page, query_id: str
+    ) -> PendingQueryResult:
+        """Check a single query_id for consent resolution on the /Query list page.
+
+        The page must already be at /Query when this is called.
+
+        Real FMCSA card structure (pending consent)::
+
+            <div class="card warning">
+                <h4>DRIVER NAME (CDL)</h4>
+                <div class="record-id">...</div>
+                <h5>Employer Conducting Query: ...</h5>
+                <ul class="h-detail-list">
+                    <li><label>Query Status:</label> Pending driver consent (...)</li>
+                </ul>
+                ...
+                <div class="action-buttons">
+                    <a class="blue-button" href="/Query/Result/{uuid}">View Query Details</a>
+                    <a class="blue-button modalLink" href="/Query/Delete?queryId={uuid}">Cancel Query</a>
+                </div>
+            </div>
+
+        Completed card (no ``warning`` class, has result heading)::
+
+            <div class="card ">
+                ...
+                <h6 class="h-detail-list">
+                    Query Result: Driver Not Prohibited
+                </h6>
+                <ul class="h-detail-list">
+                    <li><label>Query Status:</label> Completed (...)</li>
+                </ul>
+                ...
+            </div>
+        """
+        logger.info("clearinghouse_checking_pending_query", query_id=query_id)
+
+        # Locate the card by the UUID in the "View Query Details" href.
+        # The UUID only appears in the <a> href, not as visible text.
+        card = page.locator(
+            f'#card-list .card:has(a[href$="/Query/Result/{query_id}"])'
+        ).first
+
+        if not await card.count():
+            # Card not found on current page — might be paginated off.
+            # Try navigating to the detail page as a fallback.
+            logger.info(
+                "clearinghouse_pending_query_card_not_found_on_list",
+                query_id=query_id,
+            )
+            return await self._check_pending_query_via_detail_page(page, query_id)
+
+        await card.wait_for(state="visible", timeout=10_000)
+
+        # Check if the card has the "warning" class → still pending consent
+        card_classes = await card.get_attribute("class") or ""
+        is_warning = "warning" in card_classes
+
+        if is_warning:
+            # Still pending — extract query status text for logging
+            try:
+                status_text = await card.locator(
+                    'ul.h-detail-list li:has(label:text("Query Status:"))'
+                ).first.inner_text()
+            except Exception:
+                status_text = "unknown"
+
+            logger.info(
+                "clearinghouse_pending_query_still_pending",
+                query_id=query_id,
+                status=status_text.strip(),
+            )
+            return PendingQueryResult(
+                query_id=query_id,
+                resolved=False,
+                result=None,
+                screenshot_bytes=None,
+            )
+
+        # Card is NOT warning → consent was accepted, extract result.
+        # Result appears in: <h6 class="h-detail-list">Query Result: Driver Not Prohibited</h6>
+        scraped_result: str | None = None
+        try:
+            result_heading = card.locator("h6.h-detail-list")
+            if await result_heading.count():
+                result_text = await result_heading.first.inner_text()
+                normalized = result_text.strip().lower()
+                if "not prohibited" in normalized:
+                    scraped_result = ClearinghouseResult.not_prohibited.value
+                elif "prohibited" in normalized:
+                    scraped_result = ClearinghouseResult.prohibited.value
+                elif "not found" in normalized:
+                    scraped_result = ClearinghouseResult.not_found.value
+                logger.info(
+                    "clearinghouse_pending_query_result_from_card",
+                    query_id=query_id,
+                    raw_text=result_text.strip(),
+                    parsed_result=scraped_result,
+                )
+        except Exception as exc:
+            logger.warning(
+                "clearinghouse_pending_query_result_extract_failed",
+                query_id=query_id,
+                error=str(exc),
+            )
+
+        # If we couldn't get it from h6, try the detail-list inside the gray box:
+        # <li><label>Query Result:</label> Driver Not Prohibited</li>
+        if scraped_result is None:
+            try:
+                result_li = card.locator('li:has(label:text("Query Result:"))').first
+                if await result_li.count():
+                    li_text = await result_li.inner_text()
+                    normalized = li_text.strip().lower()
+                    if "not prohibited" in normalized:
+                        scraped_result = ClearinghouseResult.not_prohibited.value
+                    elif "prohibited" in normalized:
+                        scraped_result = ClearinghouseResult.prohibited.value
+                    elif "not found" in normalized:
+                        scraped_result = ClearinghouseResult.not_found.value
+            except Exception:
+                pass
+
+        # Screenshot the resolved card
+        screenshot_bytes: bytes | None = None
+        try:
+            screenshot_bytes = await card.screenshot(type="png")
+            logger.info(
+                "clearinghouse_pending_query_card_screenshot_taken",
+                query_id=query_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "clearinghouse_pending_query_card_screenshot_failed",
+                query_id=query_id,
+                error=str(exc),
+            )
+
+        logger.info(
+            "clearinghouse_pending_query_resolved",
+            query_id=query_id,
+            result=scraped_result,
+        )
+
+        return PendingQueryResult(
+            query_id=query_id,
+            resolved=True,
+            result=scraped_result,
+            screenshot_bytes=screenshot_bytes,
+        )
+
+    async def _check_pending_query_via_detail_page(
+        self, page: Page, query_id: str
+    ) -> PendingQueryResult:
+        """Fallback: check a query by navigating to its /Query/Result/{id} detail page.
+
+        Used when the card is not visible on the /Query list page (e.g. paginated
+        off or filtered out).  The detail page for a pending query shows
+        ``Query Status: Pending driver consent`` and has no result heading.
+        A completed query shows ``Query Result: Driver Not Prohibited`` etc.
+        """
+        result_url = f"{FMCSA_CLEARINGHOUSE_URL}/Query/Result/{query_id}"
+        logger.info(
+            "clearinghouse_checking_pending_query_via_detail",
+            query_id=query_id,
+            url=result_url,
+        )
+
+        await page.goto(result_url, wait_until="domcontentloaded")
+        try:
+            await page.wait_for_load_state("networkidle")
+        except Exception:
+            pass
+
+        # On the detail page, the structure is inside #content-body:
+        #   <label>Query Status:</label> Pending driver consent (...)
+        #   OR for completed:
+        #   <h6 class="h-detail-list">Query Result: Driver Not Prohibited</h6>
+        #   <label>Query Status:</label> Completed (...)
+        scraped_result: str | None = None
+        try:
+            content = await page.locator("#content-body").inner_text()
+            normalized = " ".join(content.split()).lower()
+
+            if "driver not prohibited" in normalized:
+                scraped_result = ClearinghouseResult.not_prohibited.value
+            elif "driver prohibited" in normalized:
+                scraped_result = ClearinghouseResult.prohibited.value
+            elif "driver not found" in normalized:
+                scraped_result = ClearinghouseResult.not_found.value
+        except Exception:
+            pass
+
+        if scraped_result is not None:
+            logger.info(
+                "clearinghouse_pending_query_resolved_via_detail",
+                query_id=query_id,
+                result=scraped_result,
+            )
+
+            # Navigate back to /Query to screenshot the card
+            screenshot_bytes: bytes | None = None
+            try:
+                await page.goto(
+                    f"{FMCSA_CLEARINGHOUSE_URL}/Query",
+                    wait_until="domcontentloaded",
+                )
+                await page.wait_for_load_state("networkidle")
+                card = page.locator(
+                    f'#card-list .card:has(a[href$="/Query/Result/{query_id}"])'
+                ).first
+                if await card.count():
+                    await card.wait_for(state="visible", timeout=10_000)
+                    screenshot_bytes = await card.screenshot(type="png")
+            except Exception as exc:
+                logger.warning(
+                    "clearinghouse_pending_query_card_screenshot_failed",
+                    query_id=query_id,
+                    error=str(exc),
+                )
+
+            return PendingQueryResult(
+                query_id=query_id,
+                resolved=True,
+                result=scraped_result,
+                screenshot_bytes=screenshot_bytes,
+            )
+
+        # Not resolved — log the status we found
+        try:
+            status_text = await page.locator(
+                'li:has(label:text("Query Status:"))'
+            ).first.inner_text()
+            logger.info(
+                "clearinghouse_pending_query_still_pending_via_detail",
+                query_id=query_id,
+                status=status_text.strip(),
+            )
+        except Exception:
+            logger.info(
+                "clearinghouse_pending_query_status_unknown",
+                query_id=query_id,
+                page_url=page.url,
+            )
+
+        # Navigate back to /Query for next iteration
+        try:
+            await page.goto(
+                f"{FMCSA_CLEARINGHOUSE_URL}/Query",
+                wait_until="domcontentloaded",
+            )
+            await page.wait_for_load_state("networkidle")
+        except Exception:
+            pass
+
+        return PendingQueryResult(
+            query_id=query_id,
+            resolved=False,
+            result=None,
+            screenshot_bytes=None,
+        )
 
     async def screenshot_query_card(self, query_id: str) -> bytes | None:
         """Login to Clearinghouse and screenshot the card matching ``query_id``.
@@ -937,8 +1351,11 @@ class ClearinghouseCheckService:
                 )
                 await page.wait_for_load_state("networkidle")
 
-                # Find the card whose .record-id text contains the query_id.
-                card = page.locator(f'.card:has-text("{query_id}")').first
+                # Find the card by the UUID in the "View Query Details" href.
+                # The UUID doesn't appear as visible text — only in the <a> href.
+                card = page.locator(
+                    f'#card-list .card:has(a[href$="/Query/Result/{query_id}"])'
+                ).first
                 await card.wait_for(state="visible", timeout=15_000)
                 screenshot_bytes = await card.screenshot(type="png")
                 logger.info(
