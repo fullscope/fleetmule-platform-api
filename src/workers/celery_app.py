@@ -38,7 +38,7 @@ app.conf.beat_schedule = {
     },
     "poll-clearinghouse-consents": {
         "task": "src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
-        "schedule": 300.0,  # every 5 minutes
+        "schedule": 1800.0,  # every 30 minutes
     },
 }
 
@@ -55,6 +55,7 @@ app.conf.include = [
 app.conf.task_routes = {
     "src.workers.tasks.clearinghouse_browser.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_screenshot.*": {"queue": "clearinghouse"},
+    "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
 }
 
 
