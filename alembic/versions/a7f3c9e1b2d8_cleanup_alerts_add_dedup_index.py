@@ -1,7 +1,7 @@
 """cleanup alerts add dedup index
 
 Revision ID: a7f3c9e1b2d8
-Revises: fdf39fcdf152
+Revises: 50a7b918169e
 Create Date: 2026-03-31 00:00:00.000000
 
 """
@@ -12,7 +12,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = 'a7f3c9e1b2d8'
-down_revision: Union[str, None] = 'fdf39fcdf152'
+down_revision: Union[str, None] = '50a7b918169e'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
