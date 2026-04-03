@@ -44,8 +44,8 @@ class TestDriversListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert isinstance(data, list)
-        assert len(data) == 0
+        assert "items" in data
+        assert len(data["items"]) == 0
 
     @pytest.mark.asyncio
     async def test_list_drivers_with_data(
@@ -98,9 +98,9 @@ class TestDriversListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 2
-        assert any(d["first_name"] == "John" for d in data)
-        assert any(d["first_name"] == "Jane" for d in data)
+        assert len(data["items"]) == 2
+        assert any(d["first_name"] == "John" for d in data["items"])
+        assert any(d["first_name"] == "Jane" for d in data["items"])
 
     @pytest.mark.asyncio
     async def test_list_drivers_filters(
@@ -146,7 +146,7 @@ class TestDriversListEndpoint:
         assert response.status_code == 200
         data = response.json()
         # Should return at least the active drivers (filtered by lifecycle_stage)
-        assert len(data) >= 2  # At least 2 active status drivers created
+        assert len(data["items"]) >= 2  # At least 2 active status drivers created
 
 
 class TestDriversCreateEndpoint:
@@ -501,7 +501,7 @@ class TestDriversArchiveFilterEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        names = [d["first_name"] for d in data]
+        names = [d["first_name"] for d in data["items"]]
         assert "Active" in names
         assert "Archived" not in names
 
@@ -526,7 +526,7 @@ class TestDriversArchiveFilterEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        names = [d["first_name"] for d in data]
+        names = [d["first_name"] for d in data["items"]]
         assert "Archived2" in names
         assert "Active2" not in names
 
@@ -551,7 +551,7 @@ class TestDriversArchiveFilterEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        names = [d["first_name"] for d in data]
+        names = [d["first_name"] for d in data["items"]]
         assert "Active3" in names
         assert "Archived3" in names
 

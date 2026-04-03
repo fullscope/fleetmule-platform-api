@@ -103,7 +103,7 @@ class TestListClientUsersEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        emails = {u["email"] for u in data}
+        emails = {u["email"] for u in data["items"]}
         # recruiter and manager are included
         assert "rec@carrier.com" in emails
         assert "mgr@carrier.com" in emails
@@ -140,7 +140,7 @@ class TestListClientUsersEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        emails = {u["email"] for u in data}
+        emails = {u["email"] for u in data["items"]}
         assert "active@carrier.com" in emails
         assert "inactive@carrier.com" not in emails
 
@@ -161,7 +161,7 @@ class TestListClientUsersEndpoint:
         )
 
         assert response.status_code == 200
-        assert response.json() == []
+        assert response.json()["items"] == []
 
     @pytest.mark.asyncio
     async def test_list_client_users_requires_authentication(

@@ -152,7 +152,7 @@ class TestAdvanceCandidateStage:
         )
         assert list_resp.status_code == 200
         docs = list_resp.json()
-        doc_ids = [d["id"] for d in docs]
+        doc_ids = [d["id"] for d in docs["items"]]
         assert doc.id in doc_ids
 
     @pytest.mark.asyncio

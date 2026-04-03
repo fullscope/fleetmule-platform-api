@@ -33,6 +33,7 @@ dependencies = [
     "twilio>=9.10.2",
     "celery[redis]>=5.4.0",
     "redis>=5.0.0",
+    "fastapi-pagination[sqlmodel]>=0.15.0",
 ]
 
 [project.optional-dependencies]

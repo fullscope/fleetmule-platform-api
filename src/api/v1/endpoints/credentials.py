@@ -12,6 +12,7 @@ from src.api.deps import (
     CurrentUser,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.credential import ClientCredential, CredentialStatus
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.credential import (
@@ -27,26 +28,33 @@ logger = structlog.get_logger()
 
 @router.get(
     "/",
-    response_model=list[ClientCredentialRead],
+    response_model=FleetPage[ClientCredentialRead],
     dependencies=[Depends(require_permission(PERMISSIONS.CREDENTIALS_VIEW))],
 )
 async def list_credentials(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     status: CredentialStatus | None = None,
 ) -> Any:
     """List all credentials for this client. Sensitive fields are excluded."""
-    stmt = (
-        select(ClientCredential)
-        .where(ClientCredential.client_id == client.id)
-        .order_by(ClientCredential.created_at.desc())
-    )
+    stmt = select(ClientCredential).where(ClientCredential.client_id == client.id)
     if status is not None:
         stmt = stmt.where(ClientCredential.status == status)
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": ClientCredential.created_at,
+            "portal_name": ClientCredential.portal_name,
+            "status": ClientCredential.status,
+        },
+        default_column=ClientCredential.created_at,
+    )
+
+    return await paginate(db, stmt)
 
 
 @router.post(

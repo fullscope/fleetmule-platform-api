@@ -29,7 +29,7 @@ class TestAdminListUsersRoleFilter:
 
         assert response.status_code == 200
         data = response.json()
-        returned_roles = [u["role"] for u in data]
+        returned_roles = [u["role"] for u in data["items"]]
         assert "super_admin" not in returned_roles
 
     @pytest.mark.asyncio
@@ -49,7 +49,7 @@ class TestAdminListUsersRoleFilter:
 
         assert response.status_code == 200
         data = response.json()
-        returned_roles = [u["role"] for u in data]
+        returned_roles = [u["role"] for u in data["items"]]
         # Both admin and super_admin should appear
         assert "super_admin" in returned_roles
         assert "admin" in returned_roles
@@ -80,7 +80,7 @@ class TestAdminListUsersRoleFilter:
 
         assert response.status_code == 200
         data = response.json()
-        emails = [u["email"] for u in data]
+        emails = [u["email"] for u in data["items"]]
         assert "manager_list@example.com" in emails
 
 

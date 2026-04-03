@@ -11,6 +11,7 @@ from src.api.deps import (
     InsuranceContactDep,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.insurance_contact import InsuranceContact
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.insurance_contact import (
@@ -25,22 +26,26 @@ logger = structlog.get_logger()
 
 @router.get(
     "/",
-    response_model=list[InsuranceContactRead],
+    response_model=FleetPage[InsuranceContactRead],
     dependencies=[Depends(require_permission(PERMISSIONS.SETTINGS_VIEW))],
 )
 async def list_insurance_contacts(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
 ) -> Any:
     """List all insurance contacts for this client."""
-    stmt = (
-        select(InsuranceContact)
-        .where(InsuranceContact.client_id == client.id)
-        .order_by(InsuranceContact.created_at.desc())
+    stmt = select(InsuranceContact).where(InsuranceContact.client_id == client.id)
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={"created_at": InsuranceContact.created_at},
+        default_column=InsuranceContact.created_at,
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+
+    return await paginate(db, stmt)
 
 
 @router.post(

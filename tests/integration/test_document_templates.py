@@ -107,7 +107,7 @@ class TestListTemplates:
 
         assert resp.status_code == 200
         data = resp.json()
-        names = [t["name"] for t in data]
+        names = [t["name"] for t in data["items"]]
         assert "Tmpl-A" in names
         assert "Tmpl-B" in names
 
@@ -135,7 +135,7 @@ class TestListTemplates:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert all(t["category"] == "employment" for t in data)
+        assert all(t["category"] == "employment" for t in data["items"])
 
     @pytest.mark.asyncio
     async def test_list_templates_filter_by_status(
@@ -161,7 +161,7 @@ class TestListTemplates:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert all(t["status"] == "active" for t in data)
+        assert all(t["status"] == "active" for t in data["items"])
 
     @pytest.mark.asyncio
     async def test_list_templates_requires_auth(

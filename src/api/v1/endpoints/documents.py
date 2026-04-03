@@ -14,6 +14,7 @@ from src.api.deps import (
     VehicleDep,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.client import Client
 from src.db.models.document import (
     DocumentStatus,
@@ -75,13 +76,14 @@ async def get_required_document_types(
 
 @router.get(
     "/",
-    response_model=list[EntityDocumentRead],
+    response_model=FleetPage[EntityDocumentRead],
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
 )
 async def list_documents(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     entity_type: str | None = None,
     entity_id: int | None = None,
 ) -> Any:
@@ -97,19 +99,28 @@ async def list_documents(
     if entity_id:
         stmt = stmt.where(EntityDocument.entity_id == entity_id)
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EntityDocument.created_at,
+            "document_type": EntityDocument.document_type,
+        },
+        default_column=EntityDocument.created_at,
+    )
+    return await paginate(db, stmt)
 
 
 @router.get(
     "/unlinked",
-    response_model=list[EntityDocumentRead],
+    response_model=FleetPage[EntityDocumentRead],
     dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
 )
 async def list_unlinked_documents(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
 ) -> Any:
     """List all documents with no linked entity (entity_id IS NULL) for this client."""
     stmt = (
@@ -119,10 +130,17 @@ async def list_unlinked_documents(
             EntityDocument.entity_id.is_(None),  # type: ignore[union-attr]
         )
         .options(selectinload(EntityDocument.files))
-        .order_by(EntityDocument.created_at.desc())  # type: ignore[union-attr]
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EntityDocument.created_at,
+            "document_type": EntityDocument.document_type,
+        },
+        default_column=EntityDocument.created_at,
+    )
+    return await paginate(db, stmt)
 
 
 @router.post(

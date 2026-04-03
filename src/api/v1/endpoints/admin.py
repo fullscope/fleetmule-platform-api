@@ -1,10 +1,11 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlmodel import delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.rbac import Permission, Role, RolePermission
@@ -28,20 +29,36 @@ log = structlog.get_logger()
 router = APIRouter()
 
 
-@router.get("/users", response_model=list[UserAdminRead])
-async def list_users(db: AsyncSessionDep, current_user: AdminUser) -> Any:
+@router.get("/users", response_model=FleetPage[UserAdminRead])
+async def list_users(
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    sort: SortParams = Depends(),
+) -> Any:
     stmt = select(User)
     if current_user.role != UserRole.super_admin:
         stmt = stmt.where(User.role != UserRole.super_admin)
-    result = await db.execute(stmt)
-    users = result.scalars().all()
 
-    ret = []
-    for u in users:
-        u_dict = u.model_dump()
-        u_dict["has_google_login"] = u.google_id is not None
-        ret.append(UserAdminRead(**u_dict))
-    return ret
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": User.created_at,
+            "email": User.email,
+            "first_name": User.first_name,
+        },
+        default_column=User.created_at,
+    )
+
+    async def transform(items: list) -> list:
+        ret = []
+        for u in items:
+            u_dict = u.model_dump()
+            u_dict["has_google_login"] = u.google_id is not None
+            ret.append(UserAdminRead(**u_dict))
+        return ret
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post("/users", response_model=UserAdminRead)

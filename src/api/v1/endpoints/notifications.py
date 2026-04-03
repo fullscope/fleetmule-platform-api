@@ -1,10 +1,11 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlmodel import func, select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.notification import UserNotification
 from src.schemas.notification import (
     BulkReadResponse,
@@ -15,28 +16,27 @@ from src.schemas.notification import (
 router = APIRouter()
 
 
-@router.get("/", response_model=list[NotificationRead])
+@router.get("/", response_model=FleetPage[NotificationRead])
 async def list_notifications(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    sort: SortParams = Depends(),
     is_read: bool | None = Query(default=None),
-    limit: int = Query(default=50, le=100),
-    offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List notifications for the current user."""
-    stmt = (
-        select(UserNotification)
-        .where(UserNotification.user_id == current_user.id)
-        .order_by(UserNotification.created_at.desc())
-        .offset(offset)
-        .limit(limit)
-    )
+    stmt = select(UserNotification).where(UserNotification.user_id == current_user.id)
 
     if is_read is not None:
         stmt = stmt.where(UserNotification.is_read == is_read)
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={"created_at": UserNotification.created_at},
+        default_column=UserNotification.created_at,
+    )
+
+    return await paginate(db, stmt)
 
 
 @router.get("/unread-count", response_model=UnreadCountResponse)

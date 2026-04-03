@@ -12,6 +12,7 @@ from src.api.deps import (
     VehicleDep,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.driver import (
     AssignmentRole,
     AssignmentStatus,
@@ -49,12 +50,13 @@ class UnassignDriver(BaseModel):
 
 @router.get(
     "/",
-    response_model=list[VehicleRead],
+    response_model=FleetPage[VehicleRead],
     dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
 )
 async def list_vehicles(
     client: ClientDep,
     db: AsyncSessionDep,
+    sort: SortParams = Depends(),
     type: VehicleType | None = None,
     status: VehicleStatus | None = None,
     search: str | None = None,
@@ -74,11 +76,19 @@ async def list_vehicles(
             | (Vehicle.vin.ilike(f"%{search}%"))
         )
 
-    stmt = stmt.order_by(Vehicle.created_at.desc())
-    result = await db.execute(stmt)
-    vehicles = result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": Vehicle.created_at,
+            "unit_number": Vehicle.unit_number,
+            "type": Vehicle.type,
+            "status": Vehicle.status,
+        },
+        default_column=Vehicle.created_at,
+    )
 
-    return vehicles
+    return await paginate(db, stmt)
 
 
 @router.post(
