@@ -11,6 +11,7 @@ from src.api.deps import (
     TaskDep,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.rbac import PERMISSIONS
 from src.db.models.task import Task, TaskPriority, TaskStatus
 from src.schemas.task import TaskCreate, TaskRead, TaskUpdate
@@ -20,13 +21,14 @@ router = APIRouter()
 
 @router.get(
     "/",
-    response_model=list[TaskRead],
+    response_model=FleetPage[TaskRead],
     dependencies=[Depends(require_permission(PERMISSIONS.TASKS_VIEW))],
 )
 async def list_tasks(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     status_filter: TaskStatus | None = None,
     priority: TaskPriority | None = None,
     assignee_id: int | None = None,
@@ -50,9 +52,18 @@ async def list_tasks(
     if linked_entity_id is not None:
         stmt = stmt.where(Task.linked_entity_id == linked_entity_id)
 
-    stmt = stmt.order_by(Task.created_at.desc())
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": Task.created_at,
+            "priority": Task.priority,
+            "status": Task.status,
+            "due_date": Task.due_date,
+        },
+        default_column=Task.created_at,
+    )
+    return await paginate(db, stmt)
 
 
 @router.post(

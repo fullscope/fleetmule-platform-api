@@ -11,6 +11,7 @@ from src.api.deps import (
     CurrentUser,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.client import Alert, AlertCategory, AlertSeverity, AlertStatus
 from src.db.models.fmcsa import (
     FmcsaCarrierProfile,
@@ -53,13 +54,14 @@ alerts_router = APIRouter()
 
 @alerts_router.get(
     "/alerts",
-    response_model=list[AlertRead],
+    response_model=FleetPage[AlertRead],
     dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
 )
 async def list_alerts(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     status_filter: AlertStatus | None = None,
     severity: AlertSeverity | None = None,
     category: AlertCategory | None = None,
@@ -74,10 +76,17 @@ async def list_alerts(
     if category is not None:
         stmt = stmt.where(Alert.category == category)
 
-    stmt = stmt.order_by(Alert.created_at.desc())
-
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": Alert.created_at,
+            "severity": Alert.severity,
+            "category": Alert.category,
+        },
+        default_column=Alert.created_at,
+    )
+    return await paginate(db, stmt)
 
 
 @alerts_router.post(

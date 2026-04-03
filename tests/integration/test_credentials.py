@@ -87,7 +87,7 @@ class TestListCredentials:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
-        assert response.json() == []
+        assert response.json()["items"] == []
 
     @pytest.mark.asyncio
     async def test_list_credentials_returns_all_for_client(
@@ -108,8 +108,8 @@ class TestListCredentials:
         )
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 2
-        names = {c["portal_name"] for c in data}
+        assert len(data["items"]) == 2
+        names = {c["portal_name"] for c in data["items"]}
         assert names == {"FMCSA Portal", "Clearinghouse"}
 
     @pytest.mark.asyncio
@@ -135,8 +135,8 @@ class TestListCredentials:
         )
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        item = data[0]
+        assert len(data["items"]) == 1
+        item = data["items"][0]
         assert "password" not in item
         assert "mfa_backup_codes" not in item
 
@@ -166,8 +166,8 @@ class TestListCredentials:
         )
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 2
-        assert all(c["status"] == "verified" for c in data)
+        assert len(data["items"]) == 2
+        assert all(c["status"] == "verified" for c in data["items"])
 
     @pytest.mark.asyncio
     async def test_list_credentials_tenant_isolation(
@@ -193,7 +193,7 @@ class TestListCredentials:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
-        assert response.json() == []
+        assert response.json()["items"] == []
 
     @pytest.mark.asyncio
     async def test_list_credentials_requires_authentication(
