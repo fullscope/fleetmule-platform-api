@@ -14,6 +14,7 @@ from src.api.deps import (
     DocumentTemplateDep,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.document_template import (
     DocumentTemplate,
     DocumentTemplateCategory,
@@ -45,12 +46,13 @@ generate_router = APIRouter()
 
 @template_router.get(
     "/",
-    response_model=list[DocumentTemplateRead],
+    response_model=FleetPage[DocumentTemplateRead],
     dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_VIEW))],
 )
 async def list_templates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    sort: SortParams = Depends(),
     category: DocumentTemplateCategory | None = None,
     status: DocumentTemplateStatus | None = None,
     client_id: int | None = None,
@@ -65,8 +67,14 @@ async def list_templates(
     if client_id is not None:
         stmt = stmt.where(DocumentTemplate.client_id == client_id)
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={"created_at": DocumentTemplate.created_at},
+        default_column=DocumentTemplate.created_at,
+    )
+
+    return await paginate(db, stmt)
 
 
 @template_router.post(

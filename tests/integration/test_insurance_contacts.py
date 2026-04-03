@@ -79,7 +79,7 @@ class TestListInsuranceContacts:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
-        assert response.json() == []
+        assert response.json()["items"] == []
 
     @pytest.mark.asyncio
     async def test_list_contacts_returns_all_for_client(
@@ -100,8 +100,8 @@ class TestListInsuranceContacts:
         )
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 2
-        names = {c["agent_name"] for c in data}
+        assert len(data["items"]) == 2
+        names = {c["agent_name"] for c in data["items"]}
         assert names == {"Alice", "Bob"}
 
     @pytest.mark.asyncio
@@ -128,7 +128,7 @@ class TestListInsuranceContacts:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
-        assert response.json() == []
+        assert response.json()["items"] == []
 
     @pytest.mark.asyncio
     async def test_list_contacts_requires_authentication(

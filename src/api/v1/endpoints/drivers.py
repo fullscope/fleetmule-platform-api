@@ -13,6 +13,7 @@ from src.api.deps import (
     DriverDep,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.client import Activity
 from src.db.models.driver import (
     AssignmentStatus,
@@ -37,17 +38,19 @@ logger = structlog.get_logger()
 router = APIRouter()
 
 
-@router.get("/", response_model=list[DriverRead])
+@router.get("/", response_model=FleetPage[DriverRead])
 async def list_drivers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     search: str | None = None,
     lifecycle_stage: LifecycleStage | None = None,
     include_archived: bool = False,
     archived_only: bool = False,
+    driver_type: str | None = None,
 ) -> Any:
-    """List drivers for this client.
+    """List drivers for this client with pagination and sorting.
 
     By default only non-archived drivers are returned.
     Pass ``archived_only=true`` to return only archived drivers, or
@@ -85,8 +88,22 @@ async def list_drivers(
             )
         )
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    if driver_type:
+        stmt = stmt.where(Driver.driver_type == driver_type)
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": Driver.created_at,
+            "first_name": Driver.first_name,
+            "last_name": Driver.last_name,
+            "lifecycle_stage": Driver.lifecycle_stage,
+        },
+        default_column=Driver.created_at,
+    )
+
+    return await paginate(db, stmt)
 
 
 @router.post(

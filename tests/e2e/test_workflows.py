@@ -106,7 +106,7 @@ class TestClientManagementFlow:
 
         assert list_response.status_code == 200
         clients = list_response.json()
-        assert any(c["id"] == client_id for c in clients)
+        assert any(c["id"] == client_id for c in clients["items"])
 
         # Step 3: Get specific client
         get_response = await client.get(
@@ -199,8 +199,8 @@ class TestDriverManagementFlow:
 
         assert list_response.status_code == 200
         drivers = list_response.json()
-        assert len(drivers) >= 1
-        assert any(d["id"] == driver_id for d in drivers)
+        assert len(drivers["items"]) >= 1
+        assert any(d["id"] == driver_id for d in drivers["items"])
 
         # Step 4: Get specific driver
         get_response = await client.get(

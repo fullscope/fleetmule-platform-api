@@ -126,6 +126,11 @@ app.include_router(
     bot_router, prefix="/api/v1/bot", tags=["bot", "mcp_exclude"]
 )  # TODO: remove — temporary bot integration
 
+# Pagination: auto-injects page/size query params into all Page[T] endpoints
+from fastapi_pagination import add_pagination  # noqa: E402
+
+add_pagination(app)
+
 from fastmcp import FastMCP  # noqa: E402
 
 # ── MCP server: OAuth 2.1 (Claude Desktop) + bot API key (agent-tgbot) ──
