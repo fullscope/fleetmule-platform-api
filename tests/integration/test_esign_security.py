@@ -365,7 +365,8 @@ class TestAgreementListTokenLeak:
         )
 
         assert response.status_code == 200
-        agreements = response.json()
+        page = response.json()
+        agreements = page["items"]
         assert len(agreements) >= 1
 
         for agreement_data in agreements:
@@ -429,7 +430,8 @@ class TestPackageListTokenLeak:
         )
 
         assert response.status_code == 200
-        packages = response.json()
+        page = response.json()
+        packages = page["items"]
         assert len(packages) >= 1
 
         for package_data in packages:

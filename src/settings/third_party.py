@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import os
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings
 
 
@@ -85,13 +84,11 @@ class FmcsaClearinghouseConfig(BaseModel):
     """FMCSA Clearinghouse credentials.
 
     Env vars (APP_ prefix + __ nested delimiter):
-        APP_FMCSA_CLEARINGHOUSE__API_KEY      — REST API key from clearinghouse.fmcsa.dot.gov
         APP_FMCSA_CLEARINGHOUSE__EMAIL        — Login.gov account email (browser automation)
         APP_FMCSA_CLEARINGHOUSE__PASSWORD     — Login.gov account password (browser automation)
         APP_FMCSA_CLEARINGHOUSE__TOTP_SECRET  — TOTP secret for Login.gov 2FA (browser automation)
     """
 
-    api_key: str = ""
     email: str = ""
     password: str = ""
     totp_secret: str = ""
@@ -173,7 +170,7 @@ class ThirdPartySettings(BaseSettings):
 
     # Compliance — FMCSA
     FMCSA_WEBKEY: str = ""
-    # Clearinghouse — REST API + browser automation credentials
+    # Clearinghouse — browser automation credentials
     fmcsa_clearinghouse: FmcsaClearinghouseConfig = Field(
         default_factory=FmcsaClearinghouseConfig
     )
@@ -202,16 +199,3 @@ class ThirdPartySettings(BaseSettings):
     # Telegram
     TELEGRAM_BOT_TOKEN: str = Field("", validation_alias="TELEGRAM_BOT_TOKEN")
     TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")
-
-    @model_validator(mode="after")
-    def _backfill_clearinghouse_api_key(self) -> ThirdPartySettings:
-        """Backward compatibility: populate fmcsa_clearinghouse.api_key from the
-        legacy FMCSA_CLEARINGHOUSE_API_KEY env var when the nested field is empty."""
-        if not self.fmcsa_clearinghouse.api_key:
-            legacy = os.environ.get(
-                "APP_FMCSA_CLEARINGHOUSE_API_KEY",
-                os.environ.get("FMCSA_CLEARINGHOUSE_API_KEY", ""),
-            )
-            if legacy:
-                self.fmcsa_clearinghouse.api_key = legacy
-        return self

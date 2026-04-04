@@ -294,8 +294,8 @@ class DriverBase(SQLModel):
     clearinghouse_limited_result: ClearinghouseResult | None = Field(
         default=None, sa_type=sa.String()
     )
-    clearinghouse_limited_submission_status: ClearinghouseSubmissionStatus | None = Field(
-        default=None, sa_type=sa.String()
+    clearinghouse_limited_submission_status: ClearinghouseSubmissionStatus | None = (
+        Field(default=None, sa_type=sa.String())
     )
     clearinghouse_limited_completed_at: datetime | None = Field(
         default=None, sa_type=sa.DateTime(timezone=True)

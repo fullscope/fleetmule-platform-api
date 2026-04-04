@@ -11,6 +11,7 @@ from src.api.deps import (
     CurrentUser,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.rbac import PERMISSIONS
 from src.db.models.scheduled_task import (
     RunStatus,
@@ -207,22 +208,26 @@ async def list_task_types(
 
 @router.get(
     "/",
-    response_model=list[ScheduledTaskRead],
+    response_model=FleetPage[ScheduledTaskRead],
     dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_VIEW))],
 )
 async def list_scheduled_tasks(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
 ) -> Any:
     """List scheduled tasks for this client."""
-    stmt = (
-        select(ScheduledTask)
-        .where(ScheduledTask.client_id == client.id)
-        .order_by(ScheduledTask.created_at.desc())
+    stmt = select(ScheduledTask).where(ScheduledTask.client_id == client.id)
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={"created_at": ScheduledTask.created_at},
+        default_column=ScheduledTask.created_at,
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+
+    return await paginate(db, stmt)
 
 
 @router.post(

@@ -25,11 +25,44 @@ try:
         ClearinghouseCheckResult,
         ClearinghouseCheckService,
         DriverInfo,
+        PendingQueryResult,
     )
 
     _HAS_DEPS = True
 except ImportError:
     _HAS_DEPS = False
+
+    from dataclasses import dataclass
+
+    @dataclass
+    class DriverInfo:  # type: ignore[no-redef]
+        """Stub — real class requires playwright/pyotp."""
+
+        def __post_init__(self) -> None:
+            raise RuntimeError(
+                "DriverInfo requires playwright/pyotp. "
+                "This code should only run on the clearinghouse worker."
+            )
+
+    @dataclass
+    class ClearinghouseCheckResult:  # type: ignore[no-redef]
+        """Stub — real class requires playwright/pyotp."""
+
+        def __post_init__(self) -> None:
+            raise RuntimeError(
+                "ClearinghouseCheckResult requires playwright/pyotp. "
+                "This code should only run on the clearinghouse worker."
+            )
+
+    @dataclass
+    class PendingQueryResult:  # type: ignore[no-redef]
+        """Stub — real class requires playwright/pyotp."""
+
+        def __post_init__(self) -> None:
+            raise RuntimeError(
+                "PendingQueryResult requires playwright/pyotp. "
+                "This code should only run on the clearinghouse worker."
+            )
 
 
 class _NotInstalledStub:
@@ -56,5 +89,6 @@ __all__ = [
     "ClearinghouseCheckResult",
     "ClearinghouseCheckService",
     "DriverInfo",
+    "PendingQueryResult",
     "get_clearinghouse_check",
 ]
