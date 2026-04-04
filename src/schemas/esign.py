@@ -1,9 +1,10 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, EmailStr, field_validator
 from sqlmodel import SQLModel
 
+from src.db.models.document import EntityType
 from src.db.models.esign import (
     EsignAgreementEntityType,
     EsignAgreementStatus,
@@ -273,6 +274,7 @@ class EsignSignatureCreate(SQLModel):
     signature_data: str
     user_agent: str
     field_values: dict | None = None
+    send_copy_email: EmailStr | None = None
 
     @field_validator("signature_data")
     @classmethod
@@ -426,8 +428,32 @@ class EsignPackageRead(SQLModel):
 class EsignPackagePublicRead(SQLModel):
     package_name: str
     signer_name: str
+    signer_email: str = ""
     status: str
     documents: list[EsignPackageDocumentInfo]
     current_document_index: int
     total_documents: int
     completed_documents: int
+
+
+# ---------------------------------------------------------------------------
+# Link-to-entity schemas
+# ---------------------------------------------------------------------------
+
+
+class EsignLinkToEntityRequest(SQLModel):
+    """Request to link a completed agreement's PDF to an entity's documents."""
+
+    entity_type: EntityType
+    entity_id: int
+    document_type: str = "eSign Agreement"
+
+
+class EsignLinkToEntityResponse(SQLModel):
+    """Response after linking an agreement's PDF to an entity."""
+
+    document_id: int
+    agreement_id: int
+    entity_type: str
+    entity_id: int
+    message: str
