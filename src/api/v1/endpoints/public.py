@@ -2532,6 +2532,7 @@ async def sign_esign_document(
                     pkg.status = EsignPackageStatus.in_progress
                     await pkg.save(db)
 
+        # TODO: This sync email loop blocks the async event loop. Refactor to use async email sending or run_in_executor.
         # Send signed document copy to signers who requested it
         if signed_pdf_bytes:
             for s in all_signers:
