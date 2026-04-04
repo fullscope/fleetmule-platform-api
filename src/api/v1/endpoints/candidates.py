@@ -1,5 +1,5 @@
 import secrets
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -29,6 +29,7 @@ from src.api.deps import (
     DriverDep,
     require_permission,
 )
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.candidate import CandidateActivity
 from src.db.models.client import Activity
 from src.db.models.document import EntityDocument, EntityType
@@ -167,17 +168,18 @@ def format_remaining_time(seconds: int) -> str:
         return f"{secs} second{'s' if secs > 1 else ''}"
 
 
-@router.get("/", response_model=list[DriverRead])
+@router.get("/", response_model=FleetPage[DriverRead])
 async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    sort: SortParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
     search: str | None = None,
     archived_only: bool = False,
 ) -> Any:
-    """List candidates for a client.
+    """List candidates for a client with pagination and sorting.
 
     By default only non-archived candidates in hiring lifecycle stages are returned.
     Pass ``archived_only=true`` to return only archived candidates (all stages).
@@ -215,8 +217,19 @@ async def list_candidates(
             )
         )
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": Driver.created_at,
+            "first_name": Driver.first_name,
+            "last_name": Driver.last_name,
+            "lifecycle_stage": Driver.lifecycle_stage,
+        },
+        default_column=Driver.created_at,
+    )
+
+    return await paginate(db, stmt)
 
 
 @router.post(
@@ -1235,94 +1248,6 @@ async def run_background_check(
 
 
 @router.post(
-    "/{candidate_id}/query-clearinghouse",
-    response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
-)
-async def query_clearinghouse(
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-    candidate: DriverDep,
-    background_tasks: BackgroundTasks,
-    body: ClearinghouseQueryRequest | None = None,
-) -> Any:
-    """Query FMCSA Clearinghouse for driver status."""
-    from src.services.clearinghouse_service import get_clearinghouse_service
-    from src.services.notification_service import notify_screening_complete
-    from src.services.sms_service import get_sms_service
-
-    if not candidate.license_number or not candidate.license_state:
-        raise HTTPException(
-            status_code=400,
-            detail="Driver license number and state are required for Clearinghouse query",
-        )
-
-    query_type = body.query_type if body else "limited"
-
-    ch_service = get_clearinghouse_service()
-    result = await ch_service.query_driver_status(
-        candidate.license_number, candidate.license_state
-    )
-
-    # Map REST API dash-format status to ClearinghouseStatus enum
-    _api_status_map = {
-        "not-prohibited": ClearinghouseStatus.not_prohibited,
-        "prohibited": ClearinghouseStatus.prohibited,
-        "not-found": ClearinghouseStatus.not_found,
-    }
-    candidate.clearinghouse_status = _api_status_map.get(
-        result["status"], ClearinghouseStatus.not_found
-    )
-    candidate.clearinghouse_queried_at = datetime.now(UTC)
-    await candidate.save(db)
-
-    # Audit trail
-    activity = CandidateActivity(
-        driver_id=candidate.id,
-        type="clearinghouse_queried",
-        description=f"FMCSA Clearinghouse {query_type} query by {current_user.first_name} {current_user.last_name} — result: {result['status']}",
-        metadata_={"query_type": query_type, "status": result["status"]},
-        actor_id=str(current_user.id),
-    )
-    await activity.save(db)
-
-    # In-app notification
-    passed = result["status"] == "not-prohibited"
-    await notify_screening_complete(
-        client_id=candidate.client_id,
-        candidate_id=candidate.id,
-        candidate_name=f"{candidate.first_name} {candidate.last_name}",
-        screening_type="Clearinghouse",
-        passed=passed,
-        db=db,
-    )
-
-    # Fire-and-forget SMS based on result (skip SMS for "not-found")
-    sms_service = get_sms_service()
-    if sms_service.is_configured() and candidate.phone:
-        sms_type = None
-        if result["status"] == "prohibited":
-            sms_type = "clearinghouse_failed"
-        elif result["status"] == "not-prohibited":
-            sms_type = "clearinghouse_passed"
-        # "not-found" — no SMS sent
-
-        if sms_type:
-            background_tasks.add_task(
-                sms_service.send_hiring_sms,
-                candidate,
-                sms_type,
-                {
-                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                    "clientName": client.name,
-                },
-            )
-
-    return candidate
-
-
-@router.post(
     "/{candidate_id}/run-clearinghouse-check",
     dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
 )
@@ -1430,6 +1355,164 @@ async def get_clearinghouse_check_status(
         return {"task_id": task_id, "status": "retrying"}
     else:
         return {"task_id": task_id, "status": result.state.lower()}
+
+
+@router.post(
+    "/{candidate_id}/clearinghouse-retry",
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def retry_clearinghouse_check(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: ClearinghouseQueryRequest | None = None,
+) -> Any:
+    """Retry a failed or stale Clearinghouse check.
+
+    Accepts retries when the driver is in a retryable state:
+    - clearinghouse_submission_status or clearinghouse_limited_submission_status is ``error``
+    - status is stale (``dispatched`` or ``consent_requested`` with
+      clearinghouse_queried_at older than 7 days)
+
+    Returns 202 Accepted with a new task_id.
+    """
+    from src.workers.tasks.clearinghouse_browser import run_clearinghouse_check
+
+    now = datetime.now(UTC)
+    stale_threshold = now - timedelta(days=7)
+
+    full_status = candidate.clearinghouse_submission_status
+    limited_status = candidate.clearinghouse_limited_submission_status
+    queried_at = candidate.clearinghouse_queried_at
+
+    # Compare tz-naively to handle both tz-aware (PostgreSQL) and
+    # tz-naive (SQLite in tests) datetime values.
+    stale_cutoff = stale_threshold.replace(tzinfo=None)
+    queried_at_naive = (
+        queried_at.replace(tzinfo=None) if queried_at is not None else None
+    )
+
+    stale = (
+        (
+            full_status
+            in (
+                ClearinghouseSubmissionStatus.dispatched,
+                ClearinghouseSubmissionStatus.consent_requested,
+            )
+            or limited_status == ClearinghouseSubmissionStatus.dispatched
+        )
+        and queried_at_naive is not None
+        and queried_at_naive < stale_cutoff
+    )
+
+    retryable = (
+        full_status == ClearinghouseSubmissionStatus.error
+        or limited_status == ClearinghouseSubmissionStatus.error
+        or stale
+    )
+
+    if not retryable:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Clearinghouse check cannot be retried in its current state. "
+                f"Full query status: {full_status}, "
+                f"Limited query status: {limited_status}. "
+                "Retry is only available when status is 'error' or the check "
+                "has been stale for more than 7 days."
+            ),
+        )
+
+    # Verify required driver fields
+    missing_fields: list[str] = []
+    if not candidate.license_number or not candidate.license_state:
+        missing_fields.append("license number and state")
+    if not candidate.date_of_birth:
+        missing_fields.append("date of birth")
+
+    if missing_fields:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Driver "
+                + " and ".join(missing_fields)
+                + " are required for a Clearinghouse check"
+            ),
+        )
+
+    # Verify credentials are configured
+    from src.settings.settings import get_settings
+
+    ch_cfg = get_settings().fmcsa_clearinghouse
+    if not (ch_cfg.email and ch_cfg.password and ch_cfg.totp_secret):
+        raise HTTPException(
+            status_code=503,
+            detail="Clearinghouse check is not configured on this server",
+        )
+
+    # Determine query type — use body if provided, else fall back to last used type
+    if body and body.query_type:
+        query_type = body.query_type
+    elif candidate.clearinghouse_query_type:
+        query_type = candidate.clearinghouse_query_type
+    else:
+        query_type = ClearinghouseQueryType.limited
+
+    # Reset clearinghouse fields for the appropriate query type
+    if query_type == ClearinghouseQueryType.full:
+        candidate.clearinghouse_submission_status = (
+            ClearinghouseSubmissionStatus.dispatched
+        )
+        candidate.clearinghouse_status = ClearinghouseStatus.dispatched
+        candidate.clearinghouse_result = None
+        candidate.clearinghouse_completed_at = None
+        candidate.clearinghouse_screenshot_s3_key = None
+    else:
+        candidate.clearinghouse_limited_submission_status = (
+            ClearinghouseSubmissionStatus.dispatched
+        )
+        candidate.clearinghouse_limited_status = ClearinghouseStatus.dispatched
+        candidate.clearinghouse_limited_result = None
+        candidate.clearinghouse_limited_completed_at = None
+        candidate.clearinghouse_limited_screenshot_s3_key = None
+
+    candidate.clearinghouse_queried_at = now
+    await candidate.save(db)
+
+    task = run_clearinghouse_check.delay(
+        driver_id=candidate.id,
+        query_type=str(query_type),
+        user_id=str(current_user.id),
+    )
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="clearinghouse_retried",
+        description=(
+            f"Clearinghouse {query_type.value} check retried by "
+            f"{current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={"query_type": str(query_type), "task_id": task.id},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    logger.info(
+        "clearinghouse_check_retried",
+        driver_id=candidate.id,
+        query_type=str(query_type),
+        task_id=task.id,
+        user_id=current_user.id,
+    )
+
+    return JSONResponse(
+        status_code=202,
+        content={
+            "task_id": task.id,
+            "status": ClearinghouseSubmissionStatus.dispatched.value,
+            "message": f"Clearinghouse {query_type.value} check retry dispatched",
+        },
+    )
 
 
 # ──────────────────────────────────────────────

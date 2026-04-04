@@ -304,9 +304,9 @@ class TestScheduledTasksList:
 
         assert response.status_code == 200
         data = response.json()
-        assert isinstance(data, list)
-        assert len(data) >= 1
-        assert data[0]["name"] == "List Test Task"
+        assert "items" in data
+        assert len(data["items"]) >= 1
+        assert data["items"][0]["name"] == "List Test Task"
 
     @pytest.mark.asyncio
     async def test_list_scheduled_tasks_empty_returns_empty_list(
@@ -322,7 +322,7 @@ class TestScheduledTasksList:
         )
 
         assert response.status_code == 200
-        assert response.json() == []
+        assert response.json()["items"] == []
 
     @pytest.mark.asyncio
     async def test_list_scheduled_tasks_unauthenticated_returns_401(

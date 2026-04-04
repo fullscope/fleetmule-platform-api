@@ -76,7 +76,8 @@ class TestTasksListEndpoint:
         )
 
         assert response.status_code == 200
-        assert response.json() == []
+        data = response.json()
+        assert data["items"] == []
 
     @pytest.mark.asyncio
     async def test_list_tasks_as_admin(
@@ -100,9 +101,8 @@ class TestTasksListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert isinstance(data, list)
-        assert len(data) == 2
-        titles = {t["title"] for t in data}
+        assert len(data["items"]) == 2
+        titles = {t["title"] for t in data["items"]}
         assert titles == {"Alpha task", "Beta task"}
 
     @pytest.mark.asyncio
@@ -128,9 +128,9 @@ class TestTasksListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        assert data[0]["title"] == "Todo task"
-        assert data[0]["status"] == "todo"
+        assert len(data["items"]) == 1
+        assert data["items"][0]["title"] == "Todo task"
+        assert data["items"][0]["status"] == "todo"
 
     @pytest.mark.asyncio
     async def test_list_tasks_filter_by_priority(
@@ -155,9 +155,9 @@ class TestTasksListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        assert data[0]["title"] == "Urgent task"
-        assert data[0]["priority"] == "urgent"
+        assert len(data["items"]) == 1
+        assert data["items"][0]["title"] == "Urgent task"
+        assert data["items"][0]["priority"] == "urgent"
 
     @pytest.mark.asyncio
     async def test_list_tasks_filter_by_module(
@@ -182,8 +182,8 @@ class TestTasksListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        assert data[0]["title"] == "Driver task"
+        assert len(data["items"]) == 1
+        assert data["items"][0]["title"] == "Driver task"
 
     @pytest.mark.asyncio
     async def test_list_tasks_unauthorized(
@@ -224,9 +224,9 @@ class TestTasksListEndpoint:
 
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 1
-        assert data[0]["title"] == "Assigned task"
-        assert data[0]["assignee_id"] == test_user.id
+        assert len(data["items"]) == 1
+        assert data["items"][0]["title"] == "Assigned task"
+        assert data["items"][0]["assignee_id"] == test_user.id
 
 
 # ---------------------------------------------------------------------------

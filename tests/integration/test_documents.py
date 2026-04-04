@@ -117,9 +117,9 @@ class TestListUnlinkedDocuments:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert len(data) == 1
-        assert data[0]["id"] == unlinked.id
-        assert data[0]["entity_id"] is None
+        assert len(data["items"]) == 1
+        assert data["items"][0]["id"] == unlinked.id
+        assert data["items"][0]["entity_id"] is None
 
     @pytest.mark.asyncio
     async def test_list_unlinked_includes_nested_files(
@@ -140,8 +140,8 @@ class TestListUnlinkedDocuments:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert len(data) == 1
-        files = data[0]["files"]
+        assert len(data["items"]) == 1
+        files = data["items"][0]["files"]
         assert len(files) == 1
         f = files[0]
         assert f["filename"] == "file.pdf"
@@ -177,8 +177,7 @@ class TestListUnlinkedDocuments:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert isinstance(data, list)
-        assert len(data) == 0
+        assert data["items"] == []
 
     @pytest.mark.asyncio
     async def test_list_unlinked_permission_denied(
