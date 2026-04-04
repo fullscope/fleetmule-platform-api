@@ -702,6 +702,7 @@ async def link_document(
     # documents being filed under the wrong type (which breaks migration and
     # frontend filtering).
     if body.entity_type in (EntityType.driver, EntityType.candidate):
+        # @TODO: refactor: hardcoded set, need to use stable global constraint
         candidate_stages = {
             LifecycleStage.lead,
             LifecycleStage.screening,
