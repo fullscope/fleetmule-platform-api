@@ -46,6 +46,7 @@ async def list_drivers(
     sort: SortParams = Depends(),
     search: str | None = None,
     lifecycle_stage: LifecycleStage | None = None,
+    driver_status: DriverStatus | None = None,
     include_archived: bool = False,
     archived_only: bool = False,
     driver_type: str | None = None,
@@ -76,6 +77,9 @@ async def list_drivers(
                 ]
             )
         )
+
+    if driver_status:
+        stmt = stmt.where(Driver.status == driver_status)
 
     if search:
         pattern = f"%{search}%"
