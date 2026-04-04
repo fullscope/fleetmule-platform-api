@@ -9,13 +9,17 @@ import pytest
 from httpx import AsyncClient
 
 from src.db.models.client import Client
+from src.db.models.driver import Driver
 from src.db.models.esign import (
     EsignAgreement,
     EsignAgreementStatus,
+    EsignArtifact,
+    EsignArtifactType,
     EsignSigner,
     EsignStatus,
     EsignTemplate,
 )
+from src.db.models.pev import PevRequest
 
 
 class TestPublicSigningDocument:
@@ -1740,3 +1744,513 @@ class TestS3UploadFailure:
 
         assert response.status_code == 200
         assert response.json()["status"] == "success"
+
+
+class TestLinkDocumentOnSigning:
+    """Tests for auto-uploading signed PEV document to driver's documents tab."""
+
+    async def _create_signing_fixtures(self, db):
+        """Create common test data: client, driver, template, agreement, signer."""
+        test_client = Client(
+            name="PEV Link Co",
+            usdot_number="7700001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="Jane",
+            last_name="Doe",
+            email="jane@example.com",
+        )
+        await driver.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="PEV Document",
+            category="pev",
+            s3_key="docs/pev.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=driver.id,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Jane Doe",
+            email="jane@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        return test_client, driver, template, agreement, signer
+
+    @pytest.mark.asyncio
+    async def test_pev_document_auto_uploaded_on_completion(
+        self, client: AsyncClient, db
+    ):
+        """When a PEV-linked agreement completes, the signed PDF is uploaded as a candidate document."""
+        test_client, driver, template, agreement, signer = (
+            await self._create_signing_fixtures(db)
+        )
+
+        pev_request = PevRequest(
+            driver_id=driver.id,
+            client_id=test_client.id,
+            esign_agreement_id=agreement.id,
+            employer_name="ACME Trucking",
+            status="sent",
+        )
+        await pev_request.save(db)
+
+        payload = {
+            "signer_name": "Jane Doe",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        mock_upload = MagicMock(return_value=None)
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.services.document_upload_service.upload_system_document",
+                new=mock_upload,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+
+        mock_upload.assert_called_once()
+        call_kwargs = mock_upload.call_args
+        # Positional arg[0] is db session
+        assert call_kwargs.kwargs["client_id"] == test_client.id
+        assert call_kwargs.kwargs["entity_id"] == driver.id
+        assert call_kwargs.kwargs["document_type"] == "Pre-employment verification"
+        assert call_kwargs.kwargs["filename"] == "PEV_ACME_Trucking.pdf"
+        assert "entity_type" in call_kwargs.kwargs
+
+    @pytest.mark.asyncio
+    async def test_no_pev_request_skips_document_upload(
+        self, client: AsyncClient, db
+    ):
+        """When there is no PEV request linked, upload_system_document is not called."""
+        _, _, _, agreement, signer = await self._create_signing_fixtures(db)
+
+        payload = {
+            "signer_name": "Jane Doe",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        mock_upload = MagicMock(return_value=None)
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.services.document_upload_service.upload_system_document",
+                new=mock_upload,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        mock_upload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_pev_upload_failure_does_not_break_signing(
+        self, client: AsyncClient, db
+    ):
+        """If the PEV auto-upload raises an exception, signing still succeeds."""
+        test_client, driver, template, agreement, signer = (
+            await self._create_signing_fixtures(db)
+        )
+
+        pev_request = PevRequest(
+            driver_id=driver.id,
+            client_id=test_client.id,
+            esign_agreement_id=agreement.id,
+            employer_name="Broken Upload Inc",
+            status="sent",
+        )
+        await pev_request.save(db)
+
+        payload = {
+            "signer_name": "Jane Doe",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        mock_upload = MagicMock(side_effect=Exception("S3 exploded"))
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.services.document_upload_service.upload_system_document",
+                new=mock_upload,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "success"
+
+    @pytest.mark.asyncio
+    async def test_pev_upload_uses_candidate_entity_type(
+        self, client: AsyncClient, db
+    ):
+        """PEV document is linked with entity_type=candidate."""
+        from src.db.models.document import EntityType as DocEntityType
+
+        test_client, driver, template, agreement, signer = (
+            await self._create_signing_fixtures(db)
+        )
+
+        pev_request = PevRequest(
+            driver_id=driver.id,
+            client_id=test_client.id,
+            esign_agreement_id=agreement.id,
+            employer_name="Entity Type Co",
+            status="sent",
+        )
+        await pev_request.save(db)
+
+        payload = {
+            "signer_name": "Jane Doe",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        mock_upload = MagicMock(return_value=None)
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.services.document_upload_service.upload_system_document",
+                new=mock_upload,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        call_kwargs = mock_upload.call_args.kwargs
+        assert call_kwargs["entity_type"] == DocEntityType.candidate
+
+
+class TestSendCopyEmailOnSigning:
+    """Tests for sending signed document copy email to signers who requested it."""
+
+    async def _create_signing_fixtures(self, db, send_copy_email=None):
+        """Create common test data with optional send_copy_email on signer."""
+        test_client = Client(
+            name="Email Copy Co",
+            usdot_number="7700002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Email Copy Doc",
+            category="contract",
+            s3_key="docs/email_copy.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Bob Smith",
+            email="bob@example.com",
+            status="pending",
+            order=1,
+            send_copy_email=send_copy_email,
+        )
+        await signer.save(db)
+
+        return test_client, template, agreement, signer
+
+    @pytest.mark.asyncio
+    async def test_send_copy_email_when_signer_requests_it(
+        self, client: AsyncClient, db
+    ):
+        """Signed document copy is emailed when signer provides send_copy_email."""
+        _, _, agreement, signer = await self._create_signing_fixtures(db)
+
+        payload = {
+            "signer_name": "Bob Smith",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "send_copy_email": "bob-personal@example.com",
+        }
+
+        mock_email = MagicMock()
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=mock_email,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        mock_email.send_signed_document_copy.assert_called_once()
+        call_kwargs = mock_email.send_signed_document_copy.call_args.kwargs
+        assert call_kwargs["to_email"] == "bob-personal@example.com"
+        assert call_kwargs["signer_name"] == "Bob Smith"
+        assert call_kwargs["agreement_title"] == "Email Copy Doc"
+
+    @pytest.mark.asyncio
+    async def test_no_copy_email_when_not_requested(self, client: AsyncClient, db):
+        """No signed document email is sent when signer does not provide send_copy_email."""
+        _, _, agreement, signer = await self._create_signing_fixtures(db)
+
+        payload = {
+            "signer_name": "Bob Smith",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        mock_email = MagicMock()
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=mock_email,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        mock_email.send_signed_document_copy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_copy_email_failure_does_not_break_signing(
+        self, client: AsyncClient, db
+    ):
+        """If send_signed_document_copy raises, signing still succeeds."""
+        _, _, agreement, signer = await self._create_signing_fixtures(db)
+
+        payload = {
+            "signer_name": "Bob Smith",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "send_copy_email": "bob@example.com",
+        }
+
+        mock_email = MagicMock()
+        mock_email.send_signed_document_copy.side_effect = Exception("SMTP down")
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=mock_email,
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "success"
+
+    @pytest.mark.asyncio
+    async def test_copy_email_sent_to_multiple_signers(
+        self, client: AsyncClient, db
+    ):
+        """When multiple signers request copies, each gets an email after all sign."""
+        test_client = Client(
+            name="Multi Copy Co",
+            usdot_number="7700003",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Multi Signer Doc",
+            category="contract",
+            s3_key="docs/multi.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer1 = EsignSigner(
+            agreement_id=agreement.id,
+            name="Signer One",
+            email="one@example.com",
+            status="pending",
+            order=1,
+            send_copy_email="one-copy@example.com",
+        )
+        await signer1.save(db)
+
+        signer2 = EsignSigner(
+            agreement_id=agreement.id,
+            name="Signer Two",
+            email="two@example.com",
+            status="pending",
+            order=2,
+            send_copy_email="two-copy@example.com",
+        )
+        await signer2.save(db)
+
+        # Sign first signer
+        payload1 = {
+            "signer_name": "Signer One",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        mock_email = MagicMock()
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=mock_email,
+            ),
+        ):
+            response1 = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer1.token}",
+                json=payload1,
+            )
+
+        assert response1.status_code == 200
+        # Not completed yet — no copy emails sent
+        mock_email.send_signed_document_copy.assert_not_called()
+
+        # Sign second signer (completes the agreement)
+        payload2 = {
+            "signer_name": "Signer Two",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        mock_email2 = MagicMock()
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=mock_email2,
+            ),
+        ):
+            response2 = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}",
+                json=payload2,
+            )
+
+        assert response2.status_code == 200
+        assert mock_email2.send_signed_document_copy.call_count == 2
+
+        # Verify both signers received their copy
+        email_calls = mock_email2.send_signed_document_copy.call_args_list
+        to_emails = {call.kwargs["to_email"] for call in email_calls}
+        assert to_emails == {"one-copy@example.com", "two-copy@example.com"}
+
+    @pytest.mark.asyncio
+    async def test_send_copy_email_stored_on_signer(self, client: AsyncClient, db):
+        """The send_copy_email value from the request is persisted on the signer record."""
+        from sqlmodel import select
+
+        _, _, agreement, signer = await self._create_signing_fixtures(db)
+
+        payload = {
+            "signer_name": "Bob Smith",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "send_copy_email": "bob-stored@example.com",
+        }
+
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+
+        result = await db.execute(
+            select(EsignSigner).where(EsignSigner.id == signer.id)
+        )
+        updated_signer = result.scalars().one()
+        assert updated_signer.send_copy_email == "bob-stored@example.com"

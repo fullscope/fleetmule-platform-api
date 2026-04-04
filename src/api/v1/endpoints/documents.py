@@ -22,7 +22,7 @@ from src.db.models.document import (
     EntityDocumentFile,
     EntityType,
 )
-from src.db.models.driver import Driver, Vehicle
+from src.db.models.driver import Driver, LifecycleStage, Vehicle
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
@@ -696,6 +696,30 @@ async def link_document(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
+            )
+
+    # Validate entity_type matches the driver's lifecycle stage to prevent
+    # documents being filed under the wrong type (which breaks migration and
+    # frontend filtering).
+    if body.entity_type in (EntityType.driver, EntityType.candidate):
+        # @TODO: refactor: hardcoded set, need to use stable global constraint
+        candidate_stages = {
+            LifecycleStage.lead,
+            LifecycleStage.screening,
+            LifecycleStage.background_check,
+            LifecycleStage.offer,
+            LifecycleStage.onboarding,
+        }
+        is_candidate = getattr(entity, "lifecycle_stage", None) in candidate_stages
+        if body.entity_type == EntityType.candidate and not is_candidate:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot link as candidate: driver is not in a hiring pipeline stage",
+            )
+        if body.entity_type == EntityType.driver and is_candidate:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot link as driver: driver is still in the hiring pipeline. Use entity_type 'candidate' instead",
             )
 
     # Update the document
