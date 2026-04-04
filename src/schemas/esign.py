@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, EmailStr, field_validator
 from sqlmodel import SQLModel
 
 from src.db.models.document import EntityType
@@ -274,7 +274,7 @@ class EsignSignatureCreate(SQLModel):
     signature_data: str
     user_agent: str
     field_values: dict | None = None
-    send_copy_email: str | None = None
+    send_copy_email: EmailStr | None = None
 
     @field_validator("signature_data")
     @classmethod
