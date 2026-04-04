@@ -46,6 +46,7 @@ from src.schemas.esign import (
     EsignAgreementRead,
     EsignAgreementUpdate,
     EsignLinkToEntityRequest,
+    EsignLinkToEntityResponse,
     EsignPackageAgreementRead,
     EsignPackageCreate,
     EsignPackageListRead,
@@ -1361,7 +1362,7 @@ async def download_agreement(
 
 @router.post(
     "/agreements/{agreement_id}/link-to-entity",
-    response_model=dict,
+    response_model=EsignLinkToEntityResponse,
     dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
 )
 async def link_agreement_to_entity(

@@ -447,3 +447,13 @@ class EsignLinkToEntityRequest(SQLModel):
     entity_type: EntityType
     entity_id: int
     document_type: str = "eSign Agreement"
+
+
+class EsignLinkToEntityResponse(SQLModel):
+    """Response after linking an agreement's PDF to an entity."""
+
+    document_id: int
+    agreement_id: int
+    entity_type: str
+    entity_id: int
+    message: str
