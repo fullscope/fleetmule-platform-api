@@ -98,6 +98,7 @@ from src.services.sms_service import (
     get_sms_service,
 )
 from src.settings.settings import get_settings
+from src.utils.address import build_client_full_address
 
 settings = get_settings()
 email_service = get_email_service()
@@ -901,7 +902,7 @@ async def export_candidate_application_pdf(
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
     res["client_name"] = app.driver.client.name
     if app.driver.client:
-        res["client_address"] = app.driver.client.address
+        res["client_address"] = build_client_full_address(app.driver.client)
         res["client_phone"] = None
         res["client_email"] = None
     res["ssn_decrypted"] = app.ssn_decrypted

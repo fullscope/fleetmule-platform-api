@@ -60,6 +60,7 @@ from src.schemas.driver_application import (
 from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
 from src.schemas.research import CarrierSuggestion
 from src.services.fmcsa_service import fmcsa_service_instance
+from src.utils.address import build_client_full_address
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -1154,7 +1155,7 @@ async def sign_application(
             res = app_obj.model_dump(exclude={"ssn_encrypted", "messages_history"})
             res["client_name"] = client_name
             if driver.client:
-                res["client_address"] = driver.client.address
+                res["client_address"] = build_client_full_address(driver.client)
                 res["client_phone"] = None
                 res["client_email"] = None
             if app_obj.ssn_decrypted:
@@ -1214,7 +1215,7 @@ async def sign_application(
             res = app_obj.model_dump(exclude={"ssn_encrypted", "messages_history"})
             res["client_name"] = client_name
             if driver.client:
-                res["client_address"] = driver.client.address
+                res["client_address"] = build_client_full_address(driver.client)
                 res["client_phone"] = None
                 res["client_email"] = None
             if app_obj.ssn_decrypted:
@@ -3040,7 +3041,7 @@ async def export_public_application_pdf(
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
     res["client_name"] = driver.client.name if driver.client else ""
     if driver.client:
-        res["client_address"] = driver.client.address
+        res["client_address"] = build_client_full_address(driver.client)
         res["client_phone"] = None
         res["client_email"] = None
     res["ssn_decrypted"] = app.ssn_decrypted
