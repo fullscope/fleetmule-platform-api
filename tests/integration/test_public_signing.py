@@ -1746,6 +1746,351 @@ class TestS3UploadFailure:
         assert response.json()["status"] == "success"
 
 
+class TestSigningAtomicity:
+    """Tests that signing is atomic: commit only happens after S3 upload succeeds.
+
+    NOTE on test-environment constraints: The test DB fixture uses a single shared
+    session with an outer transaction for isolation. Because the endpoint calls
+    db.flush() before the S3 upload, the in-session state reflects the flushed
+    writes even when no commit() was issued. We therefore verify atomicity through
+    observable side effects: the HTTP response code, the absence of a db.commit()
+    call, and the presence/absence of EsignArtifact records (which are only flushed
+    AFTER a successful S3 upload).
+    """
+
+    def _mock_s3_failing(self):
+        """Return a MagicMock where upload_file always returns False."""
+        s3 = MagicMock()
+        s3.object_exists.return_value = False
+        s3.upload_file.return_value = False
+        s3.get_presigned_download_url.return_value = "https://s3.example.com/signed"
+        s3.download_file.return_value = _MINIMAL_PDF
+        return s3
+
+    def _mock_s3_succeeding(self):
+        """Return a MagicMock where upload_file always returns True."""
+        return _mock_s3()
+
+    @pytest.mark.asyncio
+    async def test_s3_failure_does_not_commit_transaction(
+        self, client: AsyncClient, db
+    ):
+        """When S3 upload fails, db.commit() is never called (the transaction is not persisted)."""
+        from unittest.mock import AsyncMock
+
+        test_client = Client(
+            name="Atomicity Fail Co",
+            usdot_number="9910001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Atomicity Fail Doc",
+            content_html="<p>Agreement</p>",
+            fields_definition=_FORM_FIELDS_SINGLE_SIGNER,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Atomic Signer",
+            email="atomic@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        payload = {
+            "signer_name": "Atomic Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "driver_name": "Atomic Signer",
+                "sign_date": "04/05/2026",
+            },
+        }
+
+        # Spy on db.commit to assert it was NOT called when S3 fails
+        original_commit = db.commit
+        commit_spy = AsyncMock(side_effect=original_commit)
+        db.commit = commit_spy
+
+        try:
+            with (
+                patch(
+                    "src.services.s3_service.get_s3_service",
+                    return_value=self._mock_s3_failing(),
+                ),
+                patch(
+                    "src.services.pdf_service.pdf_service",
+                    new=_mock_pdf_service_with_signed_doc(),
+                ),
+                patch(
+                    "src.services.email_service.get_email_service",
+                    return_value=MagicMock(),
+                ),
+            ):
+                response = await client.post(
+                    f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                    json=payload,
+                )
+        finally:
+            db.commit = original_commit
+
+        assert response.status_code == 500
+        assert "Failed to store signed document" in response.json()["detail"]
+
+        # KEY ASSERTION: commit was never called — no data was persisted
+        commit_spy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_s3_failure_no_artifact_created(self, client: AsyncClient, db):
+        """When S3 upload fails, no EsignArtifact record is flushed (upload happens before artifact flush)."""
+        from sqlmodel import select
+
+        test_client = Client(
+            name="Atomicity No Artifact Co",
+            usdot_number="9910002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Atomicity No Artifact Doc",
+            content_html="<p>Agreement</p>",
+            fields_definition=_FORM_FIELDS_SINGLE_SIGNER,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="No Artifact Signer",
+            email="noartifact@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        payload = {
+            "signer_name": "No Artifact Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "driver_name": "No Artifact Signer",
+                "sign_date": "04/05/2026",
+            },
+        }
+
+        with (
+            patch(
+                "src.services.s3_service.get_s3_service",
+                return_value=self._mock_s3_failing(),
+            ),
+            patch(
+                "src.services.pdf_service.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 500
+
+        # S3 upload fails BEFORE the artifact is flushed, so no artifact should exist
+        result = await db.execute(
+            select(EsignArtifact).where(EsignArtifact.agreement_id == agreement.id)
+        )
+        artifacts = result.scalars().all()
+        assert len(artifacts) == 0, (
+            "No EsignArtifact records should exist when S3 upload fails "
+            "(artifact is flushed only after successful upload)"
+        )
+
+    @pytest.mark.asyncio
+    async def test_s3_success_commits_transaction(self, client: AsyncClient, db):
+        """When S3 upload succeeds, db.commit() is called exactly once (all data is persisted atomically)."""
+        from unittest.mock import AsyncMock
+
+        from sqlmodel import select
+
+        test_client = Client(
+            name="Atomicity Success Co",
+            usdot_number="9910003",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Atomicity Success Doc",
+            content_html="<p>Agreement</p>",
+            fields_definition=_FORM_FIELDS_SINGLE_SIGNER,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Success Signer",
+            email="success@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        payload = {
+            "signer_name": "Success Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "driver_name": "Success Signer",
+                "sign_date": "04/05/2026",
+            },
+        }
+
+        original_commit = db.commit
+        commit_spy = AsyncMock(side_effect=original_commit)
+        db.commit = commit_spy
+
+        try:
+            with (
+                patch(
+                    "src.services.s3_service.get_s3_service",
+                    return_value=self._mock_s3_succeeding(),
+                ),
+                patch(
+                    "src.services.pdf_service.pdf_service",
+                    new=_mock_pdf_service_with_signed_doc(),
+                ),
+                patch(
+                    "src.services.email_service.get_email_service",
+                    return_value=MagicMock(),
+                ),
+            ):
+                response = await client.post(
+                    f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                    json=payload,
+                )
+        finally:
+            db.commit = original_commit
+
+        assert response.status_code == 200
+
+        # KEY ASSERTION: commit was called exactly once — all state flushed atomically
+        commit_spy.assert_called_once()
+
+        # The artifact should also be present (flushed before commit)
+        result = await db.execute(
+            select(EsignArtifact).where(EsignArtifact.agreement_id == agreement.id)
+        )
+        artifacts = result.scalars().all()
+        assert len(artifacts) > 0, (
+            "EsignArtifact records should exist after successful signing"
+        )
+
+
+class TestPostSignAlreadySigned:
+    """Tests that POSTing to an already-signed signer's token returns 400."""
+
+    @pytest.mark.asyncio
+    async def test_post_already_signed_signer_returns_400(
+        self, client: AsyncClient, db
+    ):
+        """POST to sign endpoint for an already-signed signer returns 400 with 'Already signed'."""
+        from datetime import UTC, datetime
+
+        test_client = Client(
+            name="Already Signed Co",
+            usdot_number="9910004",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Already Signed Doc",
+            s3_key="docs/already_signed.pdf",
+            fields_definition={},
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="completed",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Done Signer",
+            email="done@example.com",
+            status="signed",
+            signed_at=datetime.now(UTC),
+            order=1,
+        )
+        await signer.save(db)
+
+        payload = {
+            "signer_name": "Done Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+        }
+
+        response = await client.post(
+            f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+            json=payload,
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Already signed"
+
+
 class TestLinkDocumentOnSigning:
     """Tests for auto-uploading signed PEV document to driver's documents tab."""
 
@@ -1801,9 +2146,13 @@ class TestLinkDocumentOnSigning:
         self, client: AsyncClient, db
     ):
         """When a PEV-linked agreement completes, the signed PDF is uploaded as a candidate document."""
-        test_client, driver, template, agreement, signer = (
-            await self._create_signing_fixtures(db)
-        )
+        (
+            test_client,
+            driver,
+            template,
+            agreement,
+            signer,
+        ) = await self._create_signing_fixtures(db)
 
         pev_request = PevRequest(
             driver_id=driver.id,
@@ -1850,9 +2199,7 @@ class TestLinkDocumentOnSigning:
         assert "entity_type" in call_kwargs.kwargs
 
     @pytest.mark.asyncio
-    async def test_no_pev_request_skips_document_upload(
-        self, client: AsyncClient, db
-    ):
+    async def test_no_pev_request_skips_document_upload(self, client: AsyncClient, db):
         """When there is no PEV request linked, upload_system_document is not called."""
         _, _, _, agreement, signer = await self._create_signing_fixtures(db)
 
@@ -1888,9 +2235,13 @@ class TestLinkDocumentOnSigning:
         self, client: AsyncClient, db
     ):
         """If the PEV auto-upload raises an exception, signing still succeeds."""
-        test_client, driver, template, agreement, signer = (
-            await self._create_signing_fixtures(db)
-        )
+        (
+            test_client,
+            driver,
+            template,
+            agreement,
+            signer,
+        ) = await self._create_signing_fixtures(db)
 
         pev_request = PevRequest(
             driver_id=driver.id,
@@ -1929,15 +2280,17 @@ class TestLinkDocumentOnSigning:
         assert response.json()["status"] == "success"
 
     @pytest.mark.asyncio
-    async def test_pev_upload_uses_candidate_entity_type(
-        self, client: AsyncClient, db
-    ):
+    async def test_pev_upload_uses_candidate_entity_type(self, client: AsyncClient, db):
         """PEV document is linked with entity_type=candidate."""
         from src.db.models.document import EntityType as DocEntityType
 
-        test_client, driver, template, agreement, signer = (
-            await self._create_signing_fixtures(db)
-        )
+        (
+            test_client,
+            driver,
+            template,
+            agreement,
+            signer,
+        ) = await self._create_signing_fixtures(db)
 
         pev_request = PevRequest(
             driver_id=driver.id,
@@ -2116,9 +2469,7 @@ class TestSendCopyEmailOnSigning:
         assert response.json()["status"] == "success"
 
     @pytest.mark.asyncio
-    async def test_copy_email_sent_to_multiple_signers(
-        self, client: AsyncClient, db
-    ):
+    async def test_copy_email_sent_to_multiple_signers(self, client: AsyncClient, db):
         """When multiple signers request copies, each gets an email after all sign."""
         test_client = Client(
             name="Multi Copy Co",
