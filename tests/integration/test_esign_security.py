@@ -7,14 +7,19 @@ Covers vulnerabilities addressed in the security audit:
 - Signature data size limit enforcement
 - Signature data format validation
 - Signer name case-insensitive matching
+- Stale role assignment privilege escalation (ruzimboy bug)
+- Global eSign template endpoints require ESIGN_GLOBAL_MANAGE permission
 """
 
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
+from sqlmodel import select
 
+from src.core.security import create_access_token
 from src.db.models.client import Client
 from src.db.models.esign import (
     EsignAgreement,
@@ -23,6 +28,9 @@ from src.db.models.esign import (
     EsignStatus,
     EsignTemplate,
 )
+from src.db.models.rbac import Role, UserRoleAssignment
+from src.db.models.user import User, UserRole
+from src.services.rbac_service import seed_rbac, sync_user_role
 
 _MINIMAL_PDF = (
     b"%PDF-1.4\n"
@@ -482,4 +490,313 @@ class TestPackageListTokenLeak:
         package_data = response.json()
         assert "signer_token" not in package_data, (
             "signer_token must not appear in package detail response"
+        )
+
+
+# ---------------------------------------------------------------------------
+# NON_ADMIN_ROLES used by TestGlobalEsignTemplatesAdminOnly
+# ---------------------------------------------------------------------------
+NON_ADMIN_ROLES = [
+    UserRole.manager,
+    UserRole.recruiter,
+    UserRole.client,
+    UserRole.dispatcher,
+    UserRole.compliance_officer,
+]
+
+
+class TestStaleRoleAssignmentDoesNotEscalate:
+    """
+    Regression test for the ruzimboy privilege-escalation bug.
+
+    Before the sync_user_role rewrite, demoting a user left the stale
+    super_admin row in user_roles, granting ESIGN_GLOBAL_MANAGE to a
+    client-role user. The rewrite enforces single-row-per-user semantics.
+    """
+
+    @pytest.mark.asyncio
+    async def test_demoted_user_loses_admin_via_sync_user_role(
+        self, db, client: AsyncClient
+    ):
+        # Populate roles/permissions tables.
+        await seed_rbac(db)
+
+        # 1. Create user as super_admin.
+        user = User(
+            email="ruzimboy-regression@example.com",
+            first_name="Ruzimboy",
+            last_name="Regression",
+            role=UserRole.super_admin,
+            is_active=True,
+        )
+        await user.save(db)
+
+        # 2. Sync super_admin role.
+        await sync_user_role(db, user.id, "super_admin")
+
+        # 3. Assert exactly one role row: super_admin.
+        stmt = (
+            select(Role.key)
+            .join(UserRoleAssignment, UserRoleAssignment.role_id == Role.id)
+            .where(UserRoleAssignment.user_id == user.id)
+        )
+        roles_after_promote = (await db.execute(stmt)).scalars().all()
+        assert sorted(roles_after_promote) == ["super_admin"], (
+            f"Expected ['super_admin'] after promote, got {sorted(roles_after_promote)}"
+        )
+
+        # 4. Demote: update role enum, then sync to client.
+        user.role = UserRole.client
+        await user.save(db)
+        await sync_user_role(db, user.id, "client")
+
+        # 5. Re-query — must see ONLY client, NOT both.
+        roles_after_demote = (await db.execute(stmt)).scalars().all()
+        assert sorted(roles_after_demote) == ["client"], (
+            f"Expected ['client'] after demote, got {sorted(roles_after_demote)}. "
+            "Stale super_admin row was not cleaned up — ruzimboy bug reproduced."
+        )
+
+        # 6. The demoted user must get 403 on ESIGN_GLOBAL_MANAGE-gated endpoint.
+        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        response = await client.get(
+            "/api/v1/esign/global-templates",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 403, (
+            f"Expected 403 for demoted client user, got {response.status_code}. "
+            "ESIGN_GLOBAL_MANAGE is still reachable via stale role row."
+        )
+
+
+class TestGlobalEsignTemplatesAdminOnly:
+    """
+    Policy lock-in: every ESIGN_GLOBAL_MANAGE-gated endpoint must return 403
+    for all non-admin roles, and 200 for admin/super_admin.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
+    async def test_non_admin_role_cannot_list_global_templates(
+        self, db, client: AsyncClient, role: UserRole
+    ):
+        await seed_rbac(db)
+
+        user = User(
+            email=f"nonadmin-{role.value}@example.com",
+            first_name="NonAdmin",
+            last_name=role.value,
+            role=role,
+            is_active=True,
+        )
+        await user.save(db)
+        await sync_user_role(db, user.id, role.value)
+
+        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        headers = {"Authorization": f"Bearer {token}"}
+
+        response = await client.get("/api/v1/esign/global-templates", headers=headers)
+        assert response.status_code == 403, (
+            f"GET /esign/global-templates returned {response.status_code} for role={role.value}"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
+    async def test_non_admin_role_cannot_get_global_template_by_id(
+        self, db, client: AsyncClient, role: UserRole
+    ):
+        await seed_rbac(db)
+
+        user = User(
+            email=f"nonadmin-get-{role.value}@example.com",
+            first_name="NonAdmin",
+            last_name=role.value,
+            role=role,
+            is_active=True,
+        )
+        await user.save(db)
+        await sync_user_role(db, user.id, role.value)
+
+        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 999999 is non-existent; 403 must fire before the DB lookup.
+        response = await client.get(
+            "/api/v1/esign/global-templates/999999", headers=headers
+        )
+        assert response.status_code == 403, (
+            f"GET /esign/global-templates/999999 returned {response.status_code} for role={role.value}"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
+    async def test_non_admin_role_cannot_create_global_template(
+        self, db, client: AsyncClient, role: UserRole
+    ):
+        await seed_rbac(db)
+
+        user = User(
+            email=f"nonadmin-post-{role.value}@example.com",
+            first_name="NonAdmin",
+            last_name=role.value,
+            role=role,
+            is_active=True,
+        )
+        await user.save(db)
+        await sync_user_role(db, user.id, role.value)
+
+        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        headers = {"Authorization": f"Bearer {token}"}
+
+        response = await client.post(
+            "/api/v1/esign/global-templates",
+            json={"name": "X", "category": "other", "content_html": "<p>x</p>"},
+            headers=headers,
+        )
+        assert response.status_code == 403, (
+            f"POST /esign/global-templates returned {response.status_code} for role={role.value}"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
+    async def test_non_admin_role_cannot_patch_global_template(
+        self, db, client: AsyncClient, role: UserRole
+    ):
+        await seed_rbac(db)
+
+        user = User(
+            email=f"nonadmin-patch-{role.value}@example.com",
+            first_name="NonAdmin",
+            last_name=role.value,
+            role=role,
+            is_active=True,
+        )
+        await user.save(db)
+        await sync_user_role(db, user.id, role.value)
+
+        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        headers = {"Authorization": f"Bearer {token}"}
+
+        response = await client.patch(
+            "/api/v1/esign/global-templates/999999",
+            json={"name": "Y"},
+            headers=headers,
+        )
+        assert response.status_code == 403, (
+            f"PATCH /esign/global-templates/999999 returned {response.status_code} for role={role.value}"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
+    async def test_non_admin_role_cannot_delete_global_template(
+        self, db, client: AsyncClient, role: UserRole
+    ):
+        await seed_rbac(db)
+
+        user = User(
+            email=f"nonadmin-delete-{role.value}@example.com",
+            first_name="NonAdmin",
+            last_name=role.value,
+            role=role,
+            is_active=True,
+        )
+        await user.save(db)
+        await sync_user_role(db, user.id, role.value)
+
+        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        headers = {"Authorization": f"Bearer {token}"}
+
+        response = await client.delete(
+            "/api/v1/esign/global-templates/999999",
+            headers=headers,
+        )
+        assert response.status_code == 403, (
+            f"DELETE /esign/global-templates/999999 returned {response.status_code} for role={role.value}"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
+    async def test_non_admin_role_cannot_upload_global_template(
+        self, db, client: AsyncClient, role: UserRole
+    ):
+        await seed_rbac(db)
+
+        user = User(
+            email=f"nonadmin-upload-{role.value}@example.com",
+            first_name="NonAdmin",
+            last_name=role.value,
+            role=role,
+            is_active=True,
+        )
+        await user.save(db)
+        await sync_user_role(db, user.id, role.value)
+
+        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        headers = {"Authorization": f"Bearer {token}"}
+
+        response = await client.post(
+            "/api/v1/esign/global-templates/upload",
+            files={"file": ("test.pdf", _MINIMAL_PDF, "application/pdf")},
+            data={"name": "Test Upload"},
+            headers=headers,
+        )
+        assert response.status_code == 403, (
+            f"POST /esign/global-templates/upload returned {response.status_code} for role={role.value}"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
+    async def test_non_admin_role_cannot_preview_pdf(
+        self, db, client: AsyncClient, role: UserRole
+    ):
+        await seed_rbac(db)
+
+        user = User(
+            email=f"nonadmin-preview-{role.value}@example.com",
+            first_name="NonAdmin",
+            last_name=role.value,
+            role=role,
+            is_active=True,
+        )
+        await user.save(db)
+        await sync_user_role(db, user.id, role.value)
+
+        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+        headers = {"Authorization": f"Bearer {token}"}
+
+        response = await client.post(
+            "/api/v1/esign/preview-pdf",
+            json={
+                "template_name": "x",
+                "html": "<p>x</p>",
+                "fields_definition": {"sections": []},
+            },
+            headers=headers,
+        )
+        assert response.status_code == 403, (
+            f"POST /esign/preview-pdf returned {response.status_code} for role={role.value}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_admin_can_list_global_templates(
+        self, client: AsyncClient, admin_token: str
+    ):
+        response = await client.get(
+            "/api/v1/esign/global-templates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200, (
+            f"Expected 200 for admin on GET /esign/global-templates, got {response.status_code}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_super_admin_can_list_global_templates(
+        self, client: AsyncClient, super_admin_token: str
+    ):
+        response = await client.get(
+            "/api/v1/esign/global-templates",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 200, (
+            f"Expected 200 for super_admin on GET /esign/global-templates, got {response.status_code}"
         )
