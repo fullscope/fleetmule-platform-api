@@ -327,7 +327,11 @@ async def delete_global_template(
     return {"detail": "Template archived"}
 
 
-@global_router.get("/global-templates", response_model=list[EsignTemplateListRead])
+@global_router.get(
+    "/global-templates",
+    response_model=list[EsignTemplateListRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+)
 async def list_global_templates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
