@@ -44,6 +44,8 @@ async def login(
             detail="Incorrect email or password",
         )
 
+    assert user.id is not None  # persisted user always has a PK
+
     # Ensure RBAC role assignment exists so permission checks work
     await sync_user_role(db, user.id, user.role.value)
 
@@ -71,9 +73,22 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
 
     user = await sync_user_with_db(db, user_info)
 
-    jwt_token = security.create_access_token(subject=user.id)
-
     request.session.clear()
+
+    # Auto-provisioning is disabled. Unknown emails or deactivated accounts
+    # are bounced back to the frontend with an error code so the SPA can
+    # show a friendly message instead of a raw JSON 403.
+    if user is None:
+        return RedirectResponse(
+            url=f"{settings.FRONTEND_BASE_URL}/login?error=access_denied"
+        )
+
+    if not user.is_active:
+        return RedirectResponse(
+            url=f"{settings.FRONTEND_BASE_URL}/login?error=account_inactive"
+        )
+
+    jwt_token = security.create_access_token(subject=user.id)
 
     frontend_url = f"{settings.FRONTEND_BASE_URL}/auth/callback?token={jwt_token}"
     return RedirectResponse(url=frontend_url)
