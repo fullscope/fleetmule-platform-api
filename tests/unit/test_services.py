@@ -217,6 +217,28 @@ class TestEmailService:
         # With mock, should return bool or dict
         assert result is not None or result is True
 
+    def test_ensure_inboxes_skipped_in_mock_mode(self, monkeypatch):
+        """AgentMail provider must not touch the network during init when mocked."""
+        from unittest.mock import MagicMock
+
+        from src.services.email_service.agentmail_provider import (
+            AgentMailEmailService,
+        )
+
+        fake_create = MagicMock(
+            side_effect=AssertionError("AgentMail API was hit despite mock flag")
+        )
+        fake_client = MagicMock()
+        fake_client.inboxes.create = fake_create
+        monkeypatch.setattr(
+            "src.services.email_service.agentmail_provider.AgentMail",
+            MagicMock(return_value=fake_client),
+        )
+
+        service = AgentMailEmailService()
+        assert service._client is None
+        fake_create.assert_not_called()
+
 
 class TestEsignEmailIntegration:
     """Test email integration with esign flow"""

@@ -16,12 +16,24 @@ settings = get_settings()
 
 
 class AgentMailEmailService(BaseEmailService):
+    _client: AgentMail | None
+
     def __init__(self) -> None:
-        self._client = AgentMail(api_key=settings.agentmail.api_key)
+        if settings.DEBUG_MOCK_EMAIL_SERVICE:
+            self._client = None
+            logger.warning("debug_skipped_agentmail_client_init_by_mock")
+        else:
+            self._client = AgentMail(api_key=settings.agentmail.api_key)
         super().__init__(provider_inboxes=settings.agentmail.inboxes)
 
     def _ensure_inboxes(self) -> None:
         """Idempotently create AgentMail inboxes that don't exist yet."""
+        if self._client is None:
+            logger.warning(
+                "debug_skipped_agentmail_ensure_inboxes_by_mock",
+                inboxes=list(self._provider_inboxes.all_inboxes().keys()),
+            )
+            return
         for name, addr in self._provider_inboxes.all_inboxes().items():
             username, domain = addr.split("@")
             try:
@@ -64,6 +76,15 @@ class AgentMailEmailService(BaseEmailService):
         from_email: str,
         attachments: list[dict] | None = None,
     ) -> dict:
+        # _send_raw is only invoked from BaseEmailService._send_email_raw, which
+        # short-circuits when DEBUG_MOCK_EMAIL_SERVICE is set. By that invariant
+        # the client must exist here. Bind to a local so Pyright keeps narrowing
+        # across the try/except block.
+        client = self._client
+        assert client is not None, (
+            "AgentMail client is None — _send_raw must not be called in mock mode"
+        )
+
         # Convert attachments to AgentMail format (base64-encoded content)
         am_attachments = None
         if attachments:
@@ -78,7 +99,7 @@ class AgentMailEmailService(BaseEmailService):
 
         # from_email maps directly to the AgentMail inbox_id
         try:
-            response = self._client.inboxes.messages.send(
+            response = client.inboxes.messages.send(
                 from_email,
                 to=to,
                 subject=subject,
@@ -92,7 +113,7 @@ class AgentMailEmailService(BaseEmailService):
                     inbox=from_email,
                 )
                 self._ensure_inboxes()
-                response = self._client.inboxes.messages.send(
+                response = client.inboxes.messages.send(
                     from_email,
                     to=to,
                     subject=subject,

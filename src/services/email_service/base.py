@@ -30,6 +30,13 @@ class BaseEmailService(ABC):
 
     def __init__(self, provider_inboxes: EmailInboxes) -> None:
         self._provider_inboxes = provider_inboxes
+        if settings.DEBUG_MOCK_EMAIL_SERVICE:
+            logger.warning(
+                "debug_skipped_ensure_inboxes_by_mock",
+                provider=self.__class__.__name__,
+                inboxes=list(provider_inboxes.all_inboxes().keys()),
+            )
+            return
         self._ensure_inboxes()
 
     # ------------------------------------------------------------------
