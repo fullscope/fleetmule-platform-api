@@ -1,7 +1,7 @@
-from src.db.models.client import Client
+from typing import Any
 
 
-def build_client_full_address(client: Client) -> str | None:
+def build_client_full_address(client: Any) -> str | None:
     """Build a full address string from all client address fields.
 
     Returns a string like "123 Main St, Springfield, IL 62701", including

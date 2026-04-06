@@ -45,6 +45,7 @@ async def upload_system_document(
     status: DocumentStatus = DocumentStatus.valid,
     notes: str | None = None,
     skip_if_exists: bool = False,
+    commit: bool = True,
 ) -> EntityDocument | None:
     """Upload a system-generated PDF and create EntityDocument + EntityDocumentFile records.
 
@@ -61,6 +62,9 @@ async def upload_system_document(
         skip_if_exists: When ``True``, check for an existing document with the same
             client_id + entity_type + entity_id + document_type before creating a new one.
             If one is found, log and return ``None`` without creating duplicates.
+        commit: When ``True`` (default), persist records via ``.save(db)`` (commit +
+            refresh).  When ``False``, use ``db.add() + await db.flush()`` so the
+            caller controls the transaction boundary.
 
     Returns:
         The newly created EntityDocument, or ``None`` if skipped due to ``skip_if_exists``.
@@ -110,7 +114,11 @@ async def upload_system_document(
         status=status,
         notes=notes,
     )
-    await document.save(db)
+    if commit:
+        await document.save(db)
+    else:
+        db.add(document)
+        await db.flush()
 
     file_record = EntityDocumentFile(
         document_id=document.id,
@@ -120,7 +128,11 @@ async def upload_system_document(
         size_bytes=len(pdf_bytes),
         is_primary=True,
     )
-    await file_record.save(db)
+    if commit:
+        await file_record.save(db)
+    else:
+        db.add(file_record)
+        await db.flush()
 
     logger.info(
         "system_document_uploaded",

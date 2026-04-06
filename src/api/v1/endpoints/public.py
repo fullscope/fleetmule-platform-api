@@ -2114,6 +2114,9 @@ async def sign_esign_document(
     signature_in: EsignSignatureCreate,
 ) -> Any:
     """Submit signature."""
+    import asyncio
+    from functools import partial
+
     # Imports inside function just to avoid circular dependencies for now
     from src.db.models.client import Client
     from src.services.email_service import get_email_service
@@ -2257,7 +2260,8 @@ async def sign_esign_document(
             **(agreement.field_values or {}),
             **signature_in.field_values,
         }
-        await agreement.save(db)
+        db.add(agreement)
+        await db.flush()
 
         # Record which fields this signer filled (new dict for same reason)
         signer.filled_fields = dict(signature_in.field_values)
@@ -2269,7 +2273,8 @@ async def sign_esign_document(
     signer.signature_data = signature_in.signature_data
     if signature_in.send_copy_email:
         signer.send_copy_email = signature_in.send_copy_email
-    await signer.save(db)
+    db.add(signer)
+    await db.flush()
 
     # Record Signed Event
     event = EsignEvent(
@@ -2279,7 +2284,8 @@ async def sign_esign_document(
         ip_address=request.client.host if request.client else None,
         user_agent=signature_in.user_agent,
     )
-    await event.save(db)
+    db.add(event)
+    await db.flush()
 
     # 4. Check if all signers are done
     result = await db.execute(
@@ -2296,13 +2302,17 @@ async def sign_esign_document(
         # Everyone signed -> Complete agreement
         agreement.status = EsignAgreementStatus.completed
         agreement.completed_at = datetime.now(UTC)
-        await agreement.save(db)
+        db.add(agreement)
+        await db.flush()
 
-        # Check if this agreement is linked to a PEV request and mark it completed
+        # Check if this agreement is linked to a PEV request and mark it completed.
+        # Use a savepoint so that a PEV-hook failure rolls back only its own
+        # changes without invalidating the outer transaction.
         try:
             from src.services.pev_service import pev_service
 
-            await pev_service.handle_pev_completion(db, agreement.id)
+            async with db.begin_nested():
+                await pev_service.handle_pev_completion(db, agreement.id, commit=False)
         except Exception:
             logger.exception("pev_completion_hook_failed", agreement_id=agreement.id)
 
@@ -2313,6 +2323,13 @@ async def sign_esign_document(
             .order_by(EsignSigner.order)
         )
         all_signers = result.scalars().all()
+
+        # Eagerly extract signer data to avoid MissingGreenlet when
+        # accessing ORM attributes after subsequent DB operations.
+        signer_email_copies: list[dict] = [
+            {"id": s.id, "name": s.name, "send_copy_email": s.send_copy_email}
+            for s in all_signers
+        ]
 
         template = await EsignTemplate.find(db, agreement.template_id)
         agreement_title = template.name if template else "Signed Document"
@@ -2354,7 +2371,8 @@ async def sign_esign_document(
                 filename=f"{agreement_title.replace(' ', '_')}_signed.pdf",
                 size_bytes=len(document_pdf_bytes),
             )
-            await doc_artifact.save(db)
+            db.add(doc_artifact)
+            await db.flush()
             signed_pdf_bytes = document_pdf_bytes
         elif template and template.content_html:
             document_pdf_bytes = await _generate_signed_document_pdf(
@@ -2386,7 +2404,8 @@ async def sign_esign_document(
                 filename=f"{agreement_title.replace(' ', '_')}_signed.pdf",
                 size_bytes=len(document_pdf_bytes),
             )
-            await doc_artifact.save(db)
+            db.add(doc_artifact)
+            await db.flush()
             signed_pdf_bytes = document_pdf_bytes
         elif template and template.s3_key:
             # PDF-type template: merge original PDF + signatures page
@@ -2418,7 +2437,8 @@ async def sign_esign_document(
                 filename=f"{agreement_title.replace(' ', '_')}_signed.pdf",
                 size_bytes=len(document_pdf_bytes),
             )
-            await doc_artifact.save(db)
+            db.add(doc_artifact)
+            await db.flush()
             signed_pdf_bytes = document_pdf_bytes
         else:
             # True legacy flow (no template content at all): generate certificate as final_pdf
@@ -2451,7 +2471,8 @@ async def sign_esign_document(
                 filename=f"{agreement_title.replace(' ', '_')}_signed.pdf",
                 size_bytes=len(pdf_bytes),
             )
-            await artifact.save(db)
+            db.add(artifact)
+            await db.flush()
             signed_pdf_bytes = pdf_bytes
 
         # Always generate audit certificate (for both flows)
@@ -2482,9 +2503,12 @@ async def sign_esign_document(
             filename=f"{agreement_title.replace(' ', '_')}_audit.pdf",
             size_bytes=len(audit_pdf_bytes),
         )
-        await audit_artifact.save(db)
+        db.add(audit_artifact)
+        await db.flush()
 
-        # Auto-upload PEV document to driver's documents tab
+        # Auto-upload PEV document to driver's documents tab.
+        # Use a savepoint so that an upload failure rolls back only its own
+        # changes without invalidating the outer transaction.
         try:
             from src.db.models.document import EntityType as DocEntityType
             from src.db.models.pev import PevRequest
@@ -2496,16 +2520,18 @@ async def sign_esign_document(
             pev_req = pev_result.scalars().first()
             if pev_req and signed_pdf_bytes:
                 employer_name = pev_req.employer_name or "employer"
-                await upload_system_document(
-                    db,
-                    client_id=agreement.client_id,
-                    entity_type=DocEntityType.candidate,
-                    entity_id=pev_req.driver_id,
-                    document_type="Pre-employment verification",
-                    pdf_bytes=signed_pdf_bytes,
-                    filename=f"PEV_{employer_name.replace(' ', '_')}.pdf",
-                    notes=f"Auto-generated PEV from {employer_name}",
-                )
+                async with db.begin_nested():
+                    await upload_system_document(
+                        db,
+                        client_id=agreement.client_id,
+                        entity_type=DocEntityType.candidate,
+                        entity_id=pev_req.driver_id,
+                        document_type="Pre-employment verification",
+                        pdf_bytes=signed_pdf_bytes,
+                        filename=f"PEV_{employer_name.replace(' ', '_')}.pdf",
+                        notes=f"Auto-generated PEV from {employer_name}",
+                        commit=False,
+                    )
         except Exception:
             logger.exception("pev_doc_auto_upload_failed", agreement_id=agreement.id)
 
@@ -2528,48 +2554,77 @@ async def sign_esign_document(
                 ):
                     pkg.status = EsignPackageStatus.completed
                     pkg.completed_at = datetime.now(UTC)
-                    await pkg.save(db)
+                    db.add(pkg)
+                    await db.flush()
                 elif pkg.status == EsignPackageStatus.pending:
                     pkg.status = EsignPackageStatus.in_progress
-                    await pkg.save(db)
+                    db.add(pkg)
+                    await db.flush()
 
-        # TODO: This sync email loop blocks the async event loop. Refactor to use async email sending or run_in_executor.
+        # === ATOMIC COMMIT ===
+        await db.commit()
+
         # Send signed document copy to signers who requested it
         if signed_pdf_bytes:
-            for s in all_signers:
-                if s.send_copy_email:
+            for sc in signer_email_copies:
+                if sc["send_copy_email"]:
                     try:
-                        email_service.send_signed_document_copy(
-                            signer_name=s.name,
-                            to_email=s.send_copy_email,
-                            agreement_title=agreement_title,
-                            client_name=client_name,
-                            pdf_bytes=signed_pdf_bytes,
+                        await asyncio.get_running_loop().run_in_executor(
+                            None,
+                            partial(
+                                email_service.send_signed_document_copy,
+                                signer_name=sc["name"],
+                                to_email=sc["send_copy_email"],
+                                agreement_title=agreement_title,
+                                client_name=client_name,
+                                pdf_bytes=signed_pdf_bytes,
+                            ),
                         )
                     except Exception:
                         logger.exception(
                             "send_signed_copy_failed",
                             agreement_id=agreement.id,
-                            signer_id=s.id,
+                            signer_id=sc["id"],
                         )
 
     else:
         # More signers left -> mark partially signed and email the next one
         agreement.status = EsignAgreementStatus.partially_signed
-        await agreement.save(db)
+        db.add(agreement)
+        await db.flush()
 
         next_signer = remaining_signers[0]
         template = await EsignTemplate.find(db, agreement.template_id)
         agreement_title = template.name if template else "Document"
+
+        # Extract values before commit (safety against attribute expiration)
+        next_signer_name = next_signer.name
+        next_signer_email = next_signer.email
         signing_url = (
             f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{next_signer.token}"
         )
-        email_service.send_esign_request(
-            signer_name=next_signer.name,
-            signer_email=next_signer.email,
-            agreement_title=agreement_title,
-            signing_url=signing_url,
-        )
+
+        # === ATOMIC COMMIT ===
+        await db.commit()
+
+        # Send next-signer email (non-blocking). Wrap in try/except so that
+        # an email failure after commit does not return a 500 to the signer.
+        try:
+            await asyncio.get_running_loop().run_in_executor(
+                None,
+                partial(
+                    email_service.send_esign_request,
+                    signer_name=next_signer_name,
+                    signer_email=next_signer_email,
+                    agreement_title=agreement_title,
+                    signing_url=signing_url,
+                ),
+            )
+        except Exception:
+            logger.exception(
+                "send_next_signer_email_failed",
+                agreement_id=agreement.id,
+            )
 
     return {"status": "success"}
 
