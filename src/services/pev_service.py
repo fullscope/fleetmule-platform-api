@@ -411,10 +411,17 @@ class PevService:
         self,
         db: AsyncSession,
         agreement_id: int,
+        *,
+        commit: bool = True,
     ) -> None:
         """Mark the PevRequest completed when the eSign agreement is signed.
 
         This is a no-op if the agreement is not linked to any PEV request.
+
+        When ``commit=False`` the caller is responsible for committing the
+        transaction; this method uses ``db.add() + await db.flush()`` so that
+        the changes are visible within the same transaction without issuing an
+        intermediate COMMIT.
         """
         result = await db.execute(
             select(PevRequest).where(PevRequest.esign_agreement_id == agreement_id)
@@ -426,7 +433,11 @@ class PevService:
         pev_request.status = PevRequestStatus.completed
         pev_request.completed_at = datetime.now(UTC)
         pev_request.next_retry_at = None
-        await pev_request.save(db)
+        if commit:
+            await pev_request.save(db)
+        else:
+            db.add(pev_request)
+            await db.flush()
 
         # Log candidate activity
         activity = CandidateActivity(
@@ -440,7 +451,11 @@ class PevService:
                 "esign_agreement_id": agreement_id,
             },
         )
-        await activity.save(db)
+        if commit:
+            await activity.save(db)
+        else:
+            db.add(activity)
+            await db.flush()
 
         logger.info(
             "pev_completed",
