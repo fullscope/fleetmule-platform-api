@@ -3,6 +3,7 @@ RBAC service — seeds permissions/roles on startup, resolves user permissions.
 """
 
 import structlog
+from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -570,22 +571,41 @@ async def get_user_permissions(db: AsyncSession, user_id: str | int) -> set[str]
 
 async def sync_user_role(db: AsyncSession, user_id: str | int, role_key: str) -> None:
     """
-    Ensures the RBAC ``user_roles`` table has a row linking the user
-    to the role identified by *role_key*.
+    Ensures user_id has EXACTLY ONE system-role assignment in user_roles,
+    matching role_key. Removes any stale assignments left over from prior
+    role changes.
+
+    This is the canonical writer for user_roles. Callers do not need to
+    delete stale rows themselves — single-role-per-user is the invariant.
     """
-    result = await db.execute(select(Role).where(Role.key == role_key))
-    role = result.scalar_one_or_none()
-    if role is None:
+    target_role = (
+        await db.execute(select(Role).where(Role.key == role_key))
+    ).scalar_one_or_none()
+    if target_role is None:
+        logger.warning(
+            "sync_user_role_unknown_role",
+            role_key=role_key,
+            user_id=user_id,
+        )
         return
 
-    result = await db.execute(
-        select(UserRoleAssignment).where(
-            UserRoleAssignment.user_id == int(user_id),
-            UserRoleAssignment.role_id == role.id,
-        )
+    # Delete any role assignments that aren't the target.
+    await db.execute(
+        delete(UserRoleAssignment)
+        .where(UserRoleAssignment.user_id == int(user_id))
+        .where(UserRoleAssignment.role_id != target_role.id)
     )
-    existing = result.scalar_one_or_none()
 
+    # Upsert the target row.
+    existing = (
+        await db.execute(
+            select(UserRoleAssignment).where(
+                UserRoleAssignment.user_id == int(user_id),
+                UserRoleAssignment.role_id == target_role.id,
+            )
+        )
+    ).scalar_one_or_none()
     if existing is None:
-        db.add(UserRoleAssignment(user_id=int(user_id), role_id=role.id))
-        await db.commit()
+        db.add(UserRoleAssignment(user_id=int(user_id), role_id=target_role.id))
+
+    await db.commit()
