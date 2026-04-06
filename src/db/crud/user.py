@@ -1,3 +1,4 @@
+import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -6,13 +7,17 @@ from src.services.rbac_service import sync_user_role
 from src.settings import get_settings
 
 settings = get_settings()
+logger = structlog.get_logger(__name__)
 
 
-async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User:
+async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User | None:
     """
-    Finds a user by email, updates their Google info if they exist,
-    or creates a new user if they don't.
-    Also ensures the user has a corresponding RBAC role assignment.
+    Finds an existing user by email and refreshes their Google profile fields.
+
+    Auto-provisioning is intentionally disabled: if no user exists for the
+    given email, this function returns ``None`` and the caller is responsible
+    for rejecting the login. New users must be created through an explicit
+    admin/invite flow, not via Google OAuth self-signup.
     """
     email = user_info.get("email")
     google_id = user_info.get("sub")
@@ -21,23 +26,26 @@ async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User:
     result = await db.execute(statement)
     user = result.scalar_one_or_none()
 
-    if user:
-        user.google_id = google_id
-        user.first_name = user.first_name or user_info.get("given_name")
-        user.google_picture = user_info.get("picture")
-    else:
-        user = User(
+    if user is None:
+        logger.warning(
+            "google_login_rejected_unknown_email",
             email=email,
             google_id=google_id,
-            first_name=user_info.get("given_name"),
-            google_picture=user_info.get("picture"),
-            is_active=True,
         )
+        return None
 
-    if settings.DEBUG_GRANT_ADMIN_GOOGLE_LOGINS:
-        user.role = UserRole.super_admin
+    user.google_id = google_id
+    if not user.first_name:
+        given_name = user_info.get("given_name")
+        if given_name:
+            user.first_name = given_name
+    user.google_picture = user_info.get("picture")
+
+    # if settings.DEBUG_GRANT_ADMIN_GOOGLE_LOGINS:
+        # user.role = UserRole.super_admin
 
     await user.save(db)
+    assert user.id is not None  # save() always populates the PK
 
     # Ensure RBAC role assignment exists so permission checks work
     await sync_user_role(db, user.id, user.role.value)
