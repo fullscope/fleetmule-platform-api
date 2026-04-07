@@ -12,13 +12,16 @@ from src.services.email_service.base import BaseEmailService
 from src.settings.settings import get_settings
 
 logger = structlog.get_logger()
-settings = get_settings()
 
 
 class AgentMailEmailService(BaseEmailService):
     _client: AgentMail | None
 
     def __init__(self) -> None:
+        # Read settings at instantiation time (not import time) so tests can
+        # toggle DEBUG_MOCK_EMAIL_SERVICE via env vars + cache_clear() before
+        # constructing the service.
+        settings = get_settings()
         if settings.DEBUG_MOCK_EMAIL_SERVICE:
             self._client = None
             logger.warning("debug_skipped_agentmail_client_init_by_mock")
