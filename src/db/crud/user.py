@@ -2,7 +2,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.db.models.user import User, UserRole
+from src.db.models.user import User
 from src.services.rbac_service import sync_user_role
 from src.settings import get_settings
 
