@@ -54,13 +54,6 @@ REGISTRY: dict[str, ModelInfo] = {
         True,
         True,
     ),
-    "google-gla:gemini-2.0-flash": ModelInfo(
-        "google-gla:gemini-2.0-flash",
-        "Gemini 2.0 Flash",
-        "google",
-        True,
-        False,
-    ),
     "openai:gpt-5": ModelInfo(
         "openai:gpt-5",
         "GPT-5",

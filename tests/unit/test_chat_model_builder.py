@@ -4,7 +4,10 @@ Regression coverage for:
   Bug A — _build_pydantic_model constructs the correct provider Model class
            and the result is passed as model= to iter() rather than mutating
            shared AgentsConfig state.
-  Bug B — CHAT_ALLOWED_MODELS default contains 9 entries (3 per provider).
+  Bug B — CHAT_ALLOWED_MODELS default contains 8 entries (3 Anthropic +
+           2 Google + 3 OpenAI). gemini-2.0-flash was removed from the
+           selectable list per product decision; the underlying spec still
+           resolves through pydantic-ai's factory if explicitly requested.
 """
 
 from __future__ import annotations
@@ -59,11 +62,6 @@ class TestBuildPydanticModel:
         model = _build_pydantic_model("openai:gpt-5")
         assert isinstance(model, OpenAIChatModel)
 
-    def test_google_gemini_2_0_flash_returns_google_model(self):
-        """google-gla:gemini-2.0-flash is a newly-added spec and must resolve."""
-        model = _build_pydantic_model("google-gla:gemini-2.0-flash")
-        assert isinstance(model, GoogleModel)
-
     def test_openai_o3_returns_openai_model(self):
         """openai:o3 is a newly-added spec and must resolve."""
         model = _build_pydantic_model("openai:o3")
@@ -101,17 +99,18 @@ class TestBuildPydanticModel:
 
 
 # ---------------------------------------------------------------------------
-# Bug B — CHAT_ALLOWED_MODELS default has 9 entries (3 per provider)
+# Bug B — CHAT_ALLOWED_MODELS default has 8 entries
+# (3 Anthropic + 2 Google + 3 OpenAI; gemini-2.0-flash de-listed)
 # ---------------------------------------------------------------------------
 
 
 class TestChatAllowedModelsDefault:
     """CHAT_ALLOWED_MODELS default list covers all three providers."""
 
-    def test_default_has_nine_entries(self):
-        """The default allowed list must have exactly 9 model specs."""
+    def test_default_has_eight_entries(self):
+        """The default allowed list must have exactly 8 model specs."""
         settings = ChatSettings()
-        assert len(settings.CHAT_ALLOWED_MODELS) == 9
+        assert len(settings.CHAT_ALLOWED_MODELS) == 8
 
     def test_default_covers_three_anthropic_models(self):
         """Three Anthropic models must be present in the default list."""
@@ -121,13 +120,18 @@ class TestChatAllowedModelsDefault:
         ]
         assert len(anthropic) == 3
 
-    def test_default_covers_three_google_models(self):
-        """Three Google models must be present in the default list."""
+    def test_default_covers_two_google_models(self):
+        """Two Google models must be present (gemini-2.0-flash de-listed)."""
         settings = ChatSettings()
         google = [
             s for s in settings.CHAT_ALLOWED_MODELS if s.startswith("google-gla:")
         ]
-        assert len(google) == 3
+        assert len(google) == 2
+
+    def test_gemini_2_0_flash_removed_from_allowed(self):
+        """gemini-2.0-flash must NOT appear in the selectable allowlist."""
+        settings = ChatSettings()
+        assert "google-gla:gemini-2.0-flash" not in settings.CHAT_ALLOWED_MODELS
 
     def test_default_covers_three_openai_models(self):
         """Three OpenAI models must be present in the default list."""

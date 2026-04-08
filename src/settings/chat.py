@@ -21,7 +21,6 @@ class ChatSettings(BaseSettings):
             # Google
             "google-gla:gemini-2.5-pro",
             "google-gla:gemini-2.5-flash",
-            "google-gla:gemini-2.0-flash",
             # OpenAI
             "openai:gpt-5",
             "openai:o3",

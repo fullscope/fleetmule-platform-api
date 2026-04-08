@@ -25,13 +25,19 @@ from fleetmule_agents import MCPSessionStaleError
 from fleetmule_agents.core.bundle import UserAgentBundle
 from fleetmule_agents.core.deps import PlatformDeps
 from fleetmule_agents.core.model_factory import _build_from_spec
+from pydantic_ai import (
+    Agent,
+    FunctionToolResultEvent,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPartDelta,
+)
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
-    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import Model
@@ -99,7 +105,11 @@ class ChatService:
         """
         settings = get_settings()
 
-        # Validate model_spec against the allowed list
+        # Validate model_spec against the allowed list. None means "use the
+        # orchestrator's own default (and its CHAT_*_FALLBACK chain)" — we
+        # deliberately keep this None so that fallback routing still works
+        # if Anthropic is down. See _run() for the persistence-side fix
+        # that records CHAT_DEFAULT_MODEL on the assistant message.
         effective_model: str | None = None
         if model_spec and model_spec in settings.CHAT_ALLOWED_MODELS:
             effective_model = model_spec
@@ -205,38 +215,57 @@ class ChatService:
                         **iter_kwargs,
                     ) as run:
                         async for node in run:
-                            if hasattr(node, "model_response"):
-                                # ModelResponse node — contains parts
-                                for part in node.model_response.parts:
-                                    if isinstance(part, TextPart):
-                                        full_text_parts.append(part.content)
-                                        yield ChatEvent(
-                                            type="delta",
-                                            data={"text": part.content},
-                                        )
-                                    elif isinstance(part, ToolCallPart):
-                                        args_repr = (
-                                            part.args
-                                            if isinstance(part.args, str)
-                                            else json.dumps(part.args)
-                                        )
-                                        yield ChatEvent(
-                                            type="tool_call",
-                                            data={
-                                                "name": part.tool_name,
-                                                "args": args_repr,
-                                            },
-                                        )
-                            elif hasattr(node, "tool_responses"):
-                                for tr in node.tool_responses:
-                                    if isinstance(tr, ToolReturnPart):
-                                        yield ChatEvent(
-                                            type="tool_result",
-                                            data={
-                                                "name": tr.tool_name,
-                                                "result": str(tr.content),
-                                            },
-                                        )
+                            if Agent.is_model_request_node(node):
+                                # Stream tokens from the LLM as they arrive
+                                async with node.stream(run.ctx) as request_stream:
+                                    async for event in request_stream:
+                                        if isinstance(event, PartStartEvent):
+                                            part = event.part
+                                            if isinstance(part, TextPart):
+                                                if part.content:
+                                                    full_text_parts.append(part.content)
+                                                    yield ChatEvent(
+                                                        type="delta",
+                                                        data={"text": part.content},
+                                                    )
+                                            elif isinstance(part, ToolCallPart):
+                                                args_repr = (
+                                                    part.args
+                                                    if isinstance(part.args, str)
+                                                    else json.dumps(part.args)
+                                                )
+                                                yield ChatEvent(
+                                                    type="tool_call",
+                                                    data={
+                                                        "name": part.tool_name,
+                                                        "args": args_repr,
+                                                    },
+                                                )
+                                        elif isinstance(event, PartDeltaEvent):
+                                            if isinstance(event.delta, TextPartDelta):
+                                                chunk = event.delta.content_delta
+                                                if chunk:
+                                                    full_text_parts.append(chunk)
+                                                    yield ChatEvent(
+                                                        type="delta",
+                                                        data={"text": chunk},
+                                                    )
+                                            # ToolCallPartDelta args streaming
+                                            # is intentionally ignored — we
+                                            # already emitted tool_call on
+                                            # PartStartEvent and the frontend
+                                            # does not render incremental args.
+                            elif Agent.is_call_tools_node(node):
+                                async with node.stream(run.ctx) as tool_stream:
+                                    async for event in tool_stream:
+                                        if isinstance(event, FunctionToolResultEvent):
+                                            yield ChatEvent(
+                                                type="tool_result",
+                                                data={
+                                                    "name": event.result.tool_name,
+                                                    "result": str(event.result.content),
+                                                },
+                                            )
 
                         # ── 7. Persist assistant message ───────────
                         final_output = run.result
@@ -248,11 +277,25 @@ class ChatService:
                             getattr(usage, "response_tokens", None) if usage else None
                         )
                         final_text = "".join(full_text_parts)
+                        # Persist the model spec for the message: explicit
+                        # user override if present, otherwise the configured
+                        # CHAT_DEFAULT_MODEL so the frontend can resolve a
+                        # display name + per-token pricing for the popover
+                        # / inline footer. (The orchestrator may have used
+                        # a fallback in error cases — see TODO below.)
+                        # TODO(model-name-from-run): Once we plumb the
+                        # actual model name from pydantic-ai's run.result
+                        # (or the last ModelResponse node), record THAT
+                        # instead of CHAT_DEFAULT_MODEL so fallback routes
+                        # are reflected accurately.
+                        persisted_model = (
+                            effective_model or settings.CHAT_DEFAULT_MODEL
+                        )
                         assistant_msg = ChatMessage(
                             conversation_id=conversation_id,
                             role="assistant",
                             content=final_text,
-                            model_spec=effective_model,
+                            model_spec=persisted_model,
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
                         )
@@ -260,7 +303,7 @@ class ChatService:
 
                         # Update conversation's last-used model
                         await self._update_conversation_model(
-                            db, conversation_id, effective_model
+                            db, conversation_id, persisted_model
                         )
 
                         yield ChatEvent(
