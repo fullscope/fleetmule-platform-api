@@ -525,6 +525,50 @@ class PevService:
             agreement_id=agreement_id,
         )
 
+    async def handle_employment_entry_deletion(
+        self,
+        db: AsyncSession,
+        employment_history_id: int,
+    ) -> None:
+        """Delete the linked PevRequest if it is still pending.
+
+        Called before an EmploymentHistory entry is deleted so that any
+        associated PevRequest that has not yet been acted on is removed.
+        Rows in ``sent``, ``completed``, or ``voided`` status are left
+        untouched; the ``ondelete="SET NULL"`` FK constraint on
+        ``PevRequest.employment_history_id`` will naturally set that column
+        to NULL when the EmploymentHistory row is subsequently deleted.
+
+        PevAttempt rows will cascade away automatically via the
+        ``"all, delete-orphan"`` relationship on ``PevRequest.attempts``.
+        """
+        result = await db.execute(
+            select(PevRequest).where(
+                PevRequest.employment_history_id == employment_history_id
+            )
+        )
+        pev_request = result.scalars().first()
+        if pev_request is None:
+            return
+
+        if pev_request.status != PevRequestStatus.pending:
+            logger.debug(
+                "pev_delete_skipped_non_pending",
+                pev_request_id=pev_request.id,
+                status=pev_request.status,
+                employment_history_id=employment_history_id,
+            )
+            return
+
+        pev_request_id = pev_request.id
+        await db.delete(pev_request)
+        await db.flush()
+        logger.info(
+            "pev_request_deleted_on_entry_removal",
+            pev_request_id=pev_request_id,
+            employment_history_id=employment_history_id,
+        )
+
     async def process_retries(self, db: AsyncSession) -> int:
         """Process all due auto-retries.
 
