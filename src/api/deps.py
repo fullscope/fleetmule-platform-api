@@ -133,10 +133,16 @@ async def get_current_active_user(
 ) -> User:
     """
     Ensures the user is not only authenticated but also active.
+
+    Raises 401 Unauthorized (not 400) so frontend auth interceptors treat
+    deactivation the same as an expired/invalid token — clearing the cached
+    session and redirecting to the login screen on the victim's next request.
     """
     if not current_user.is_active:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Inactive user"
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Inactive user",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     return current_user
 
