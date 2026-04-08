@@ -827,6 +827,24 @@ async def update_application_entry(
     )
     await activity.save(db)
 
+    # Sync PEV request when employer fields on an employment entry change
+    if collection == CollectionName.employment:
+        from src.services.pev_service import pev_service
+
+        try:
+            await pev_service.sync_pev_request_for_entry(
+                db=db,
+                entry=entry,
+                driver_id=candidate.id,
+                client_id=candidate.client_id,
+            )
+        except Exception:
+            logger.exception(
+                "pev_auto_sync_failed",
+                entry_id=entry_id,
+                driver_id=candidate.id,
+            )
+
     await db.refresh(app, ["driving_experience"])
     return _build_application_response(app)
 
@@ -857,6 +875,22 @@ async def delete_application_entry(
     entry = result.scalars().one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
+
+    # Delete the linked pending PevRequest before removing the employment entry
+    if collection == CollectionName.employment:
+        from src.services.pev_service import pev_service
+
+        try:
+            await pev_service.handle_employment_entry_deletion(
+                db=db,
+                employment_history_id=entry.id,
+            )
+        except Exception:
+            logger.exception(
+                "pev_delete_on_entry_removal_failed",
+                entry_id=entry.id,
+                driver_id=candidate.id,
+            )
 
     await db.delete(entry)
     await db.flush()
