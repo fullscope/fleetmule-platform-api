@@ -466,6 +466,38 @@ async def send_all_pev_requests(
     return {"sent": sent, "skipped": skipped, "errors": errors}
 
 
+@router.delete(
+    "/{pev_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def delete_pev_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    pev_id: int,
+) -> None:
+    """Manually delete a PEV request regardless of its current status.
+
+    Cascades to linked PevAttempt rows (handled by the DB cascade).
+    Returns 204 No Content on success.
+    """
+    pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
+
+    await db.delete(pev_req)
+    await db.flush()
+
+    logger.info(
+        "pev_request_manually_deleted",
+        pev_request_id=pev_id,
+        driver_id=driver_id,
+        client_id=client.id,
+        deleted_by=current_user.id,
+        previous_status=pev_req.status.value,
+    )
+
+
 @router.get(
     "/{pev_id}/download",
     response_model=DownloadUrlResponse,
