@@ -111,40 +111,94 @@ async def _sync_pev_with_employment(
             )
         )
         existing_pev_requests = existing_result.scalars().all()
-        covered_entry_ids = {
-            r.employment_history_id
+        pev_by_entry_id = {
+            r.employment_history_id: r
             for r in existing_pev_requests
             if r.employment_history_id is not None
         }
 
         for entry in application.employment_history:
-            if entry.id in covered_entry_ids:
-                continue
-            pev_request = PevRequest(
-                employment_history_id=entry.id,
-                driver_id=driver_id,
-                client_id=client_id,
-                employer_name=entry.employer_name,
-                employer_email=entry.employer_email,
-                status=PevRequestStatus.pending,
-            )
-            try:
-                await pev_request.save(db)
-            except IntegrityError:
-                await db.rollback()
-                logger.debug(
-                    "pev_sync_race_duplicate",
+            existing = pev_by_entry_id.get(entry.id)
+            if existing is None:
+                # No PevRequest yet — create one
+                pev_request = PevRequest(
                     employment_history_id=entry.id,
                     driver_id=driver_id,
+                    client_id=client_id,
+                    employer_name=entry.employer_name,
+                    employer_email=entry.employer_email,
+                    status=PevRequestStatus.pending,
                 )
-                continue
-            logger.info(
-                "pev_sync_created",
-                pev_request_id=pev_request.id,
-                employment_history_id=entry.id,
-                driver_id=driver_id,
-                client_id=client_id,
-            )
+                try:
+                    await pev_request.save(db)
+                except IntegrityError:
+                    await db.rollback()
+                    logger.debug(
+                        "pev_sync_race_duplicate",
+                        employment_history_id=entry.id,
+                        driver_id=driver_id,
+                    )
+                    continue
+                logger.info(
+                    "pev_sync_created",
+                    pev_request_id=pev_request.id,
+                    employment_history_id=entry.id,
+                    driver_id=driver_id,
+                    client_id=client_id,
+                )
+            elif existing.status == PevRequestStatus.pending:
+                # Row exists but may have drifted — repair employer fields
+                changed = False
+                if existing.employer_name != entry.employer_name:
+                    existing.employer_name = entry.employer_name
+                    changed = True
+                if existing.employer_email != entry.employer_email:
+                    existing.employer_email = entry.employer_email
+                    changed = True
+                if changed:
+                    try:
+                        await existing.save(db)
+                    except Exception:
+                        logger.exception(
+                            "pev_sync_repair_failed",
+                            pev_request_id=existing.id,
+                            employment_history_id=entry.id,
+                            driver_id=driver_id,
+                        )
+                        continue
+                    logger.info(
+                        "pev_sync_repaired",
+                        pev_request_id=existing.id,
+                        employment_history_id=entry.id,
+                        driver_id=driver_id,
+                        client_id=client_id,
+                    )
+
+        # Prune orphaned pending PevRequests (employment_history_id is NULL and
+        # status is pending).  These arise when an employment entry was deleted
+        # before this code ran (pre-existing bad data / race windows).
+        # Sent/completed/voided orphans are intentionally left alone.
+        for pev_req in existing_pev_requests:
+            if (
+                pev_req.employment_history_id is None
+                and pev_req.status == PevRequestStatus.pending
+            ):
+                try:
+                    orphan_id = pev_req.id
+                    await db.delete(pev_req)
+                    await db.flush()
+                    logger.info(
+                        "pev_sync_pruned_orphan",
+                        pev_request_id=orphan_id,
+                        driver_id=driver_id,
+                        client_id=client_id,
+                    )
+                except Exception:
+                    logger.exception(
+                        "pev_sync_prune_failed",
+                        pev_request_id=pev_req.id,
+                        driver_id=driver_id,
+                    )
     except Exception:
         logger.exception(
             "pev_sync_failed",
