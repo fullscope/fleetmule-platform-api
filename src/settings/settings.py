@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .agents import AgentSettings
+from .chat import ChatSettings
 from .infra import InfraSettings
 from .security import SecuritySettings
 from .third_party import ThirdPartySettings
@@ -16,7 +17,12 @@ LogLevelType = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
 class Settings(
-    InfraSettings, ThirdPartySettings, AgentSettings, SecuritySettings, BaseSettings
+    InfraSettings,
+    ThirdPartySettings,
+    AgentSettings,
+    ChatSettings,
+    SecuritySettings,
+    BaseSettings,
 ):
     APP_NAME: str = "Application"
     ENV: EnvironmentType = "dev"

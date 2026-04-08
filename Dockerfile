@@ -8,10 +8,14 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
-# Install build dependencies for pycairo (required by xhtml2pdf -> svglib -> rlpycairo -> pycairo)
-# and runtime dependencies for WeasyPrint (Pango/GObject for HTML+CSS→PDF rendering)
+# Install build dependencies:
+# - pycairo build stack (required by xhtml2pdf -> svglib -> rlpycairo -> pycairo)
+# - WeasyPrint runtime (Pango/GObject for HTML+CSS→PDF rendering)
+# - git: required at build time for uv sync to clone the fleetmule-agents
+#   package from its GitHub repository (pinned via [tool.uv.sources]).
 RUN apt-get update && apt-get install -y --no-install-recommends \
   gcc \
+  git \
   pkg-config \
   libcairo2-dev \
   libffi-dev \

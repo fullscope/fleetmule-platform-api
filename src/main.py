@@ -20,6 +20,75 @@ from src.services.rbac_service import seed_rbac
 from src.services.system_templates import sync_system_templates
 from src.settings import get_settings
 
+# Tracks whether fleetmule_agents was configured successfully at startup.
+# Chat endpoints must consult this flag and return 503 if it is False so that
+# the service does not appear healthy while serving a broken chat feature.
+_agents_configured: bool = False
+
+
+def is_agents_configured() -> bool:
+    """Return whether the fleetmule_agents package was configured at startup.
+
+    Chat endpoints use this to return 503 instead of raising RuntimeError
+    from ``_current_config()`` on every request.
+    """
+    return _agents_configured
+
+
+def _configure_agents() -> None:
+    """Configure the fleetmule_agents package from application settings.
+
+    Called once at lifespan startup.  No-op when APP_CHAT_ENABLED is False so
+    the package is never initialised (and its google_api_key requirement never
+    triggers) in deployments that don't use the chat feature.
+
+    Fail-fast semantics: when CHAT_ENABLED=True, a missing GOOGLE_API_KEY is
+    treated as a configuration error. We log the reason and leave
+    ``_agents_configured`` False; chat endpoints will then return 503 instead
+    of failing at first LLM call with an opaque provider error.
+    """
+    global _agents_configured
+
+    s = get_settings()
+    if not s.CHAT_ENABLED:
+        return
+
+    if not s.GOOGLE_API_KEY:
+        logger.error(
+            "agents_configure_failed",
+            reason="GOOGLE_API_KEY is required when CHAT_ENABLED=True",
+        )
+        return
+
+    try:
+        from fleetmule_agents import AgentsConfig, configure  # noqa: PLC0415
+
+        configure(
+            AgentsConfig(
+                orchestrator_model=s.CHAT_DEFAULT_MODEL,
+                orchestrator_model_fallback=s.CHAT_ORCHESTRATOR_MODEL_FALLBACK,
+                domain_model=s.CHAT_DOMAIN_MODEL,
+                domain_model_fallback=s.CHAT_DOMAIN_MODEL_FALLBACK,
+                enforce_model=s.CHAT_ENFORCE_MODEL,
+                enforce_model_fallback=s.CHAT_ENFORCE_MODEL_FALLBACK,
+                vision_model=s.CHAT_VISION_MODEL,
+                audio_model=s.CHAT_AUDIO_MODEL,
+                gemini_thinking_budget=s.CHAT_GEMINI_THINKING_BUDGET,
+                anthropic_thinking_budget=s.CHAT_ANTHROPIC_THINKING_BUDGET,
+                google_api_key=s.GOOGLE_API_KEY,
+                openai_api_key=s.OPENAI_API_KEY or None,
+                anthropic_api_key=s.ANTHROPIC_API_KEY or None,
+                mcp_server_url=s.CHAT_MCP_SERVER_URL,
+                api_base_url=f"http://localhost:{s.API_PORT or 8000}",
+                bot_api_key=s.BOT_API_KEY,
+            )
+        )
+        _agents_configured = True
+        logger.info("agents_configured", chat_enabled=True)
+    except Exception:
+        logger.error("agents_configure_failed", exc_info=True)
+
+
 settings = get_settings()
 
 setup_observability()
@@ -40,6 +109,7 @@ async def lifespan(app: FastAPI):
     # definition time), which is why the sentinel pattern works here.
     async with _mcp_http_app.lifespan(app):
         logger.info("application_startup")
+        _configure_agents()
         await init_db()
 
         # Seed RBAC permissions and roles (idempotent)
@@ -125,6 +195,33 @@ app.include_router(api_router, prefix="/api/v1")
 app.include_router(
     bot_router, prefix="/api/v1/bot", tags=["bot", "mcp_exclude"]
 )  # TODO: remove — temporary bot integration
+
+# ── Chat feature routers ──────────────────────────────────────────────────────
+# Always registered so the routes exist in tests even when CHAT_ENABLED=False.
+# Each endpoint checks the feature flag at request time via the
+# require_chat_enabled dependency defined in src/routes/chat.py, returning 404
+# when the feature is disabled.
+from src.routes.chat import (  # noqa: E402
+    conversation_router,
+    global_chat_router,
+    preferences_router,
+)
+
+app.include_router(
+    conversation_router,
+    prefix="/api/v1/clients/{client_id}/chat/conversations",
+    tags=["chat", "mcp_exclude"],
+)
+app.include_router(
+    global_chat_router,
+    prefix="/api/v1/chat",
+    tags=["chat", "mcp_exclude"],
+)
+app.include_router(
+    preferences_router,
+    prefix="/api/v1/users/me",
+    tags=["chat", "mcp_exclude"],
+)
 
 # Pagination: auto-injects page/size query params into all Page[T] endpoints
 from fastapi_pagination import add_pagination  # noqa: E402

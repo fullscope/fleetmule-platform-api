@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,8 +27,13 @@ class CRUDMixin:
     """
 
     @classmethod
-    async def find(cls: type[T], session: AsyncSession, id: int | str) -> T | None:
-        """Find a record by primary key."""
+    async def find(cls: type[T], session: AsyncSession, id: Any) -> T | None:
+        """Find a record by primary key.
+
+        ``id`` is intentionally typed as ``Any`` to support int, str, and UUID
+        primary keys uniformly. SQLAlchemy's ``session.get`` accepts any
+        scalar that matches the model's PK column type at runtime.
+        """
         return await session.get(cls, id)
 
     @classmethod

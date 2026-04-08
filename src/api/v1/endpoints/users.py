@@ -11,10 +11,11 @@ from src.db.models.rbac import PERMISSIONS
 from src.schemas.user import UserPublic, UserUpdate
 from src.services.rbac_service import get_user_permissions
 
-router = APIRouter()
+router = APIRouter()  # Self-management (write) — UNTAGGED for agents
+context_router = APIRouter()  # Context-only (read) — agent:hiring tagged
 
 
-@router.get("/me", response_model=UserPublic)
+@context_router.get("/me", response_model=UserPublic)
 async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     """
     Get current logged-in user with their permissions.

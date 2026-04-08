@@ -9,8 +9,10 @@ ENV PYTHONUNBUFFERED=1 \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Build deps for pycairo (transitive via xhtml2pdf) + WeasyPrint runtime deps
+# git is required by uv sync to clone the fleetmule-agents package from GitHub.
 RUN apt-get update && apt-get install -y --no-install-recommends \
   gcc \
+  git \
   pkg-config \
   libcairo2-dev \
   libffi-dev \
