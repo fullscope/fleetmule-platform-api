@@ -3,8 +3,9 @@ name = "fleetmule-api"
 version = "2.5.0rc1"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
+    "fleetmule-agents",
     "agentmail>=0.2.21",
     "agentphone[async]>=0.1.0",
     "alembic>=1.18.4",
@@ -55,6 +56,14 @@ dev = [
     "ruff>=0.11.0",
 ]
 
+
+[tool.uv.sources]
+# Production: pin to a tagged release so deployments are reproducible and the
+# Docker build in CI does not need access to a local sibling directory.
+# For local development against unreleased fleetmule-agents changes, swap to
+#     fleetmule-agents = { path = "../fleetmule-agents", editable = true }
+# temporarily — but DO NOT commit that form because CI builds will fail.
+fleetmule-agents = { git = "https://github.com/fleetmule/fleetmule-agents.git", tag = "v0.1.0" }
 
 [tool.ruff]
 line-length = 88

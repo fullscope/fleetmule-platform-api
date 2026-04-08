@@ -146,7 +146,11 @@ __pypackages__/
 
 # Celery stuff
 celerybeat-schedule
+celerybeat-schedule.*
 celerybeat.pid
+
+# Claude Code local tooling
+.claude/
 
 # SageMath parsed files
 *.sage.py

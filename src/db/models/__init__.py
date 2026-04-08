@@ -8,6 +8,7 @@ from .candidate import (
     CandidateChecklist,
     HiringFlag,
 )
+from .chat import ChatConversation, ChatMessage
 from .client import (
     Activity,
     Alert,
@@ -127,10 +128,16 @@ from .scheduled_task import (
 )
 from .task import Task, TaskPriority, TaskStatus
 from .user import User, UserRole
+from .user_chat_preference import UserChatPreference
 
 __all__ = [
     # Enums (base)
     "CIEnum",
+    # Chat
+    "ChatConversation",
+    "ChatMessage",
+    # User Chat Preference
+    "UserChatPreference",
     # User / Auth
     "User",
     "UserRole",

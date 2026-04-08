@@ -1,0 +1,473 @@
+"""Chat endpoints for the web AI assistant.
+
+Routes:
+  POST   /api/v1/clients/{client_id}/chat/conversations
+  GET    /api/v1/clients/{client_id}/chat/conversations
+  GET    /api/v1/clients/{client_id}/chat/conversations/{conversation_id}
+  GET    /api/v1/clients/{client_id}/chat/conversations/{conversation_id}/messages
+  POST   /api/v1/clients/{client_id}/chat/conversations/{conversation_id}/stream
+  DELETE /api/v1/clients/{client_id}/chat/conversations/{conversation_id}
+
+  GET    /api/v1/chat/models           (global — no client_id needed)
+  GET    /api/v1/users/me/chat-preferences
+  PATCH  /api/v1/users/me/chat-preferences
+
+Routes are always registered but feature-gated at request time via the
+``require_chat_enabled`` dependency.  When APP_CHAT_ENABLED=False the
+dependency raises HTTP 404 so the feature is invisible to clients.
+Registering unconditionally is necessary so that the routes exist in the test
+application instance (which is created at import time before test fixtures
+can override settings).
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
+
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+import src.settings as _settings_module
+from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.db.models.chat import ChatConversation, ChatMessage
+from src.db.models.user_chat_preference import UserChatPreference
+from src.services.chat.chat_service import ChatService
+from src.services.chat.models_registry import get_model_info
+
+logger = structlog.get_logger(__name__)
+
+
+# ── Feature-gate dependency ───────────────────────────────────────────────────
+
+
+def require_chat_enabled() -> None:
+    """Raise 404 when APP_CHAT_ENABLED=False.
+
+    Applied as a router-level dependency so every chat endpoint is gated.
+    Uses ``_settings_module.get_settings()`` rather than the module-level
+    ``get_settings`` reference so that test fixtures that monkey-patch
+    ``src.settings.get_settings`` are respected correctly.
+    """
+    if not _settings_module.get_settings().CHAT_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Chat feature is not enabled",
+        )
+
+
+def _require_agents_configured() -> None:
+    """Raise 503 when the fleetmule_agents package failed to configure at
+    startup. Used ONLY by the streaming endpoint — every other chat endpoint
+    is pure CRUD against local tables and does not need the agents package.
+    """
+    # Lazy import to avoid a circular dependency between routes and main.
+    from src.main import is_agents_configured  # noqa: PLC0415
+
+    if not is_agents_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Chat feature is temporarily unavailable",
+        )
+
+
+_chat_gate = [Depends(require_chat_enabled)]
+
+# ── Conversation router (client-scoped) ──────────────────────────────────────
+conversation_router = APIRouter(dependencies=_chat_gate)
+
+# ── Global chat router (not client-scoped) ───────────────────────────────────
+global_chat_router = APIRouter(dependencies=_chat_gate)
+
+# ── User preferences router ───────────────────────────────────────────────────
+preferences_router = APIRouter(dependencies=_chat_gate)
+
+
+# ── Request / response schemas ────────────────────────────────────────────────
+
+
+class ConversationCreate(BaseModel):
+    title: str | None = None
+
+
+class ConversationRead(BaseModel):
+    id: UUID
+    title: str | None
+    model_spec: str | None
+    archived_at: datetime | None
+    created_at: datetime
+    updated_at: datetime | None
+
+
+class MessageRead(BaseModel):
+    id: UUID
+    conversation_id: UUID
+    role: str
+    content: str
+    tool_name: str | None
+    model_spec: str | None
+    input_tokens: int | None
+    output_tokens: int | None
+    created_at: datetime
+
+
+class StreamRequest(BaseModel):
+    # Caps the user turn at 32 000 chars: well within all provider context
+    # windows, prevents empty payloads from burning tokens, and rejects
+    # megabyte-sized payloads before they reach the LLM or the DB column.
+    message: str = Field(min_length=1, max_length=32_000)
+    model_spec: str | None = None
+
+
+class ModelReadItem(BaseModel):
+    spec: str
+    display_name: str
+    provider: str
+    is_default: bool
+    supports_vision: bool
+    supports_thinking: bool
+
+
+class ModelsResponse(BaseModel):
+    models: list[ModelReadItem]
+    default: str
+
+
+class ChatPreferenceRead(BaseModel):
+    preferred_model: str | None
+
+
+class ChatPreferenceUpdate(BaseModel):
+    preferred_model: str
+
+
+# ── Conversation endpoints ────────────────────────────────────────────────────
+
+
+@conversation_router.post("", response_model=ConversationRead, status_code=201)
+async def create_conversation(
+    body: ConversationCreate,
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Create a new conversation thread for the current user."""
+    assert client.id is not None  # always populated for fetched rows
+    assert current_user.id is not None
+    conv = ChatConversation(
+        client_id=client.id,
+        user_id=current_user.id,
+        title=body.title,
+    )
+    await conv.save(db)
+    logger.info("chat_conversation_created", conversation_id=str(conv.id))
+    return ConversationRead(
+        id=conv.id,
+        title=conv.title,
+        model_spec=conv.model_spec,
+        archived_at=conv.archived_at,
+        created_at=conv.created_at,
+        updated_at=conv.updated_at,
+    )
+
+
+@conversation_router.get("", response_model=list[ConversationRead])
+async def list_conversations(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> Any:
+    """List the current user's non-archived conversations for this client."""
+    stmt = (
+        select(ChatConversation)
+        .where(
+            ChatConversation.client_id == client.id,
+            ChatConversation.user_id == current_user.id,
+            ChatConversation.archived_at.is_(None),
+        )
+        .order_by(ChatConversation.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    result = await db.execute(stmt)
+    convs = result.scalars().all()
+    return [
+        ConversationRead(
+            id=c.id,
+            title=c.title,
+            model_spec=c.model_spec,
+            archived_at=c.archived_at,
+            created_at=c.created_at,
+            updated_at=c.updated_at,
+        )
+        for c in convs
+    ]
+
+
+@conversation_router.get("/{conversation_id}", response_model=ConversationRead)
+async def get_conversation(
+    conversation_id: UUID,
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Fetch a single conversation by ID."""
+    conv = await _get_conversation_or_404(
+        db, conversation_id, client.id, current_user.id
+    )
+    return ConversationRead(
+        id=conv.id,
+        title=conv.title,
+        model_spec=conv.model_spec,
+        archived_at=conv.archived_at,
+        created_at=conv.created_at,
+        updated_at=conv.updated_at,
+    )
+
+
+@conversation_router.get(
+    "/{conversation_id}/messages", response_model=list[MessageRead]
+)
+async def list_messages(
+    conversation_id: UUID,
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> Any:
+    """List messages in a conversation, oldest first."""
+    await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
+
+    stmt = (
+        select(ChatMessage)
+        .where(ChatMessage.conversation_id == conversation_id)
+        .order_by(ChatMessage.created_at.asc())
+        .limit(limit)
+        .offset(offset)
+    )
+    result = await db.execute(stmt)
+    msgs = result.scalars().all()
+    return [
+        MessageRead(
+            id=m.id,
+            conversation_id=m.conversation_id,
+            role=m.role,
+            content=m.content,
+            tool_name=m.tool_name,
+            model_spec=m.model_spec,
+            input_tokens=m.input_tokens,
+            output_tokens=m.output_tokens,
+            created_at=m.created_at,
+        )
+        for m in msgs
+    ]
+
+
+@conversation_router.post("/{conversation_id}/stream")
+async def stream_conversation(
+    conversation_id: UUID,
+    body: StreamRequest,
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+) -> StreamingResponse:
+    """SSE streaming endpoint.
+
+    Returns ``text/event-stream`` with lines of the form::
+
+        data: {"type": "delta", "data": {"text": "..."}}\n\n
+        data: {"type": "done",  "data": {"message_id": "...", "usage": {...}}}\n\n
+
+    Set ``Cache-Control: no-cache`` and ``X-Accel-Buffering: no`` so that
+    nginx/CloudFront do not buffer the response.
+    """
+    # Only the streaming endpoint actually calls into fleetmule_agents.
+    # Return 503 (not 404) when the agents package failed to configure at
+    # startup so health checks can distinguish a misconfiguration from a
+    # feature-disabled deployment.
+    _require_agents_configured()
+
+    await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
+
+    # Resolve model_spec: explicit body value → user preference → None (default)
+    model_spec = body.model_spec
+    if not model_spec:
+        pref = await _get_or_create_preference(db, current_user.id)
+        model_spec = pref.preferred_model
+
+    service = ChatService()
+
+    async def event_generator():
+        async for event in service.stream(
+            db=db,
+            client_id=client.id,
+            user=current_user,
+            conversation_id=conversation_id,
+            message=body.message,
+            model_spec=model_spec,
+        ):
+            yield f"data: {event.model_dump_json()}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@conversation_router.delete("/{conversation_id}", status_code=204)
+async def archive_conversation(
+    conversation_id: UUID,
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+) -> None:
+    """Soft-archive a conversation (sets archived_at)."""
+    conv = await _get_conversation_or_404(
+        db, conversation_id, client.id, current_user.id
+    )
+    conv.archived_at = datetime.now(UTC)
+    await conv.save(db)
+    logger.info("chat_conversation_archived", conversation_id=str(conversation_id))
+
+
+# ── Models endpoint ───────────────────────────────────────────────────────────
+
+
+@global_chat_router.get("/models", response_model=ModelsResponse)
+async def list_models(current_user: CurrentUser) -> Any:
+    """Return allowed models with display metadata.
+
+    Intersects APP_CHAT_ALLOWED_MODELS with the static registry.
+    Marks the entry matching APP_CHAT_DEFAULT_MODEL as is_default=True.
+    """
+    settings = _settings_module.get_settings()
+    items = []
+    for spec in settings.CHAT_ALLOWED_MODELS:
+        info = get_model_info(spec)
+        items.append(
+            ModelReadItem(
+                spec=info.spec,
+                display_name=info.display_name,
+                provider=info.provider,
+                is_default=(spec == settings.CHAT_DEFAULT_MODEL),
+                supports_vision=info.supports_vision,
+                supports_thinking=info.supports_thinking,
+            )
+        )
+    return ModelsResponse(models=items, default=settings.CHAT_DEFAULT_MODEL)
+
+
+# ── User preferences endpoints ────────────────────────────────────────────────
+
+
+@preferences_router.get("/chat-preferences", response_model=ChatPreferenceRead)
+async def get_chat_preferences(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Return the current user's chat preferences.
+
+    Auto-creates the row on first access (upsert-on-read pattern).
+    """
+    pref = await _get_or_create_preference(db, current_user.id)
+    return ChatPreferenceRead(preferred_model=pref.preferred_model)
+
+
+@preferences_router.patch("/chat-preferences", response_model=ChatPreferenceRead)
+async def update_chat_preferences(
+    body: ChatPreferenceUpdate,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Update the current user's preferred model.
+
+    Returns 400 if the model is not in APP_CHAT_ALLOWED_MODELS.
+    """
+    settings = _settings_module.get_settings()
+    if body.preferred_model not in settings.CHAT_ALLOWED_MODELS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Model not allowed",
+        )
+    pref = await _get_or_create_preference(db, current_user.id)
+    pref.preferred_model = body.preferred_model
+    await pref.save(db)
+    return ChatPreferenceRead(preferred_model=pref.preferred_model)
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+async def _get_conversation_or_404(
+    db: AsyncSession,
+    conversation_id: UUID,
+    client_id: int | None,
+    user_id: int | None,
+) -> ChatConversation:
+    """Fetch a conversation or raise 404.
+
+    Enforces tenant + user ownership. Accepts ``int | None`` for ergonomic
+    call sites (PK columns are typed as ``int | None`` in this codebase) but
+    a ``None`` argument is treated as "no match" rather than "no filter".
+    """
+    if client_id is None or user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    conv = await ChatConversation.find(db, conversation_id)
+    if conv is None or conv.client_id != client_id or conv.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    return conv
+
+
+async def _get_or_create_preference(
+    db: AsyncSession,
+    user_id: int | None,
+) -> UserChatPreference:
+    """Return or auto-create the user's chat preference row.
+
+    Race-safe: two concurrent first-access requests for the same user_id
+    will both attempt the INSERT; the second one catches IntegrityError,
+    rolls back, and re-fetches the now-committed row.
+    """
+    if user_id is None:
+        # Defensive: callers always pass an authenticated user.id, but the
+        # type system models it as Optional[int].
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+    pref = await UserChatPreference.find(db, user_id)
+    if pref is None:
+        try:
+            pref = UserChatPreference(user_id=user_id)
+            await pref.save(db)
+        except IntegrityError:
+            await db.rollback()
+            pref = await UserChatPreference.find(db, user_id)
+            if pref is None:
+                # Should never happen — the IntegrityError implies a row
+                # was concurrently committed.
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Failed to load chat preferences",
+                ) from None
+    return pref

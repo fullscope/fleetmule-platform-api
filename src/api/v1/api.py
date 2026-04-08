@@ -31,37 +31,76 @@ from src.api.v1.endpoints.esign import global_router as esign_global_router
 
 api_router = APIRouter()
 
+# Agent tags (additive to existing domain tags) classify routes for the
+# Telegram bot's per-domain sub-agents in fleetmule-agent-tgbot. Routes can
+# carry multiple agent:* tags when their tools are useful to more than one
+# sub-agent (e.g. drivers is used by both hiring and driver_ops). The bot's
+# startup smoke test asserts every enabled MCP tool has at least one agent:* tag.
+
 # Auth & Users
 api_router.include_router(auth.router, prefix="/auth", tags=["auth", "mcp_exclude"])
 api_router.include_router(
     telegram_auth.router, prefix="/auth", tags=["auth", "mcp_exclude"]
 )
-api_router.include_router(users.router, prefix="/users", tags=["users"])
+# users.context_router: GET /me — used by the Telegram bot orchestrator's
+# lookup_client_context via the hiring sub-agent. ONLY agent:hiring has
+# visibility; other sub-agents receive client_id from orchestrator context.
+api_router.include_router(
+    users.context_router,
+    prefix="/users",
+    tags=["users", "agent:hiring"],
+)
+# users.router: PATCH /me (self-management) — explicitly mcp_exclude.
+# Sub-agents must not be able to update user profiles or change passwords,
+# so this router is hidden from the MCP surface entirely. The smoke test
+# in fleetmule-agent-tgbot treats mcp_exclude as a bypass.
+api_router.include_router(
+    users.router,
+    prefix="/users",
+    tags=["users", "mcp_exclude"],
+)
 api_router.include_router(admin.router, prefix="/admin", tags=["admin", "mcp_exclude"])
 
 # Core Entities
-api_router.include_router(clients.router, prefix="/clients", tags=["clients"])
+# clients: every sub-agent needs list_clients / get_client
+api_router.include_router(
+    clients.router,
+    prefix="/clients",
+    tags=[
+        "clients",
+        "agent:hiring",
+        "agent:driver_ops",
+        "agent:fleet",
+        "agent:compliance",
+        "agent:docs_esign",
+        "agent:tasks",
+    ],
+)
 
 # Nested under Client
+# drivers: hiring converts candidate→driver; driver_ops owns day-to-day
 api_router.include_router(
     drivers.router,
     prefix="/clients/{client_id}/drivers",
-    tags=["drivers"],
+    tags=["drivers", "agent:hiring", "agent:driver_ops"],
 )
+# candidates: pre-driver, owned by hiring
 api_router.include_router(
     candidates.router,
     prefix="/clients/{client_id}/candidates",
-    tags=["candidates"],
+    tags=["candidates", "agent:hiring"],
 )
+# pev: candidate-scoped concern, owned by hiring
 api_router.include_router(
     pev.router,
     prefix="/clients/{client_id}/candidates/{driver_id}/pev",
-    tags=["pev"],
+    tags=["pev", "agent:hiring"],
 )
+# documents: docs_esign owns workflow; hiring + driver_ops attach/list CDLs, MVRs
 api_router.include_router(
     documents.router,
     prefix="/clients/{client_id}/documents",
-    tags=["documents"],
+    tags=["documents", "agent:docs_esign", "agent:hiring", "agent:driver_ops"],
 )
 api_router.include_router(
     document_templates.generate_router,
@@ -73,40 +112,46 @@ api_router.include_router(
     prefix="/esign",
     tags=["esign", "mcp_exclude"],
 )
+# esign: the e-sign 9-step workflow, owned by docs_esign
 api_router.include_router(
     esign.router,
     prefix="/clients/{client_id}/esign",
-    tags=["esign"],
+    tags=["esign", "agent:docs_esign"],
 )
+# vehicles: fleet owns the fleet; driver_ops handles assignments
 api_router.include_router(
     vehicles.router,
     prefix="/clients/{client_id}/vehicles",
-    tags=["vehicles"],
+    tags=["vehicles", "agent:fleet", "agent:driver_ops"],
 )
+# tasks: self-evident
 api_router.include_router(
     tasks.router,
     prefix="/clients/{client_id}/tasks",
-    tags=["tasks"],
+    tags=["tasks", "agent:tasks"],
 )
 api_router.include_router(
     compliance.alerts_router,
     prefix="/clients/{client_id}/compliance",
     tags=["compliance", "mcp_exclude"],
 )
+# compliance: self-evident
 api_router.include_router(
     compliance.router,
     prefix="/clients/{client_id}/compliance",
-    tags=["compliance"],
+    tags=["compliance", "agent:compliance"],
 )
+# insurance_contacts: insurance is a compliance + fleet concern
 api_router.include_router(
     insurance_contacts.router,
     prefix="/clients/{client_id}/insurance-contacts",
-    tags=["insurance-contacts"],
+    tags=["insurance-contacts", "agent:compliance", "agent:fleet"],
 )
+# credentials: show up in hiring (CDL) and compliance (currency checks)
 api_router.include_router(
     credentials.router,
     prefix="/clients/{client_id}/credentials",
-    tags=["credentials"],
+    tags=["credentials", "agent:compliance", "agent:hiring"],
 )
 api_router.include_router(
     client_users.router,
@@ -123,10 +168,11 @@ api_router.include_router(
     prefix="/clients/{client_id}/bot-dms",
     tags=["bot-dms", "mcp_exclude"],
 )
+# scheduled_tasks: self-evident
 api_router.include_router(
     scheduled_tasks.router,
     prefix="/clients/{client_id}/scheduled-tasks",
-    tags=["scheduled-tasks"],
+    tags=["scheduled-tasks", "agent:tasks"],
 )
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)
@@ -155,11 +201,11 @@ api_router.include_router(
     tags=["document-templates", "mcp_exclude"],
 )
 
-# Notifications (user-scoped, not nested under client)
+# notifications: task-adjacent
 api_router.include_router(
     notifications.router,
     prefix="/notifications",
-    tags=["notifications"],
+    tags=["notifications", "agent:tasks"],
 )
 
 # Public & Webhooks
