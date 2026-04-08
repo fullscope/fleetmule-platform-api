@@ -73,7 +73,22 @@ async def get_current_user(
         structlog.contextvars.bind_contextvars(user_id=user.id, user_email=user.email)
         return user
 
-    # Path 2: bot MCP auth — Telegram user ID + shared secret
+    # Path 2: bot/back-channel MCP auth — shared secret + caller-provided user ID.
+    #
+    # This path handles two surfaces that both originate from trusted backend
+    # code with the shared BOT_API_KEY:
+    #
+    #   (a) The Telegram bot (fleetmule-agent-tgbot): the header carries a
+    #       Telegram user ID (e.g. "6123456789") and we resolve it by
+    #       users.telegram_chat_id.
+    #   (b) The web chat feature: the fleetmule_agents UserAgentBundle always
+    #       injects X-Telegram-User-Id regardless of surface, but for
+    #       surface="web" it passes the user's integer PK (e.g. "1"). We fall
+    #       back to a users.id lookup so MCP tool calls from the chat
+    #       orchestrator authenticate as the actual web user.
+    #
+    # Both lookups are gated by the same BOT_API_KEY HMAC-style shared secret,
+    # so this does not expand the trust boundary — only the lookup key.
     if x_telegram_user_id and x_bot_api_key:
         if x_bot_api_key != settings.BOT_API_KEY:
             logger.warning("bot_auth_invalid_key")
@@ -81,14 +96,18 @@ async def get_current_user(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid bot API key",
             )
+        # (a) Telegram-linked user lookup
         result = await db.execute(
             select(User).where(User.telegram_chat_id == x_telegram_user_id)
         )
         user = result.scalars().first()
+        # (b) Web-chat fallback: header is the user's integer PK
+        if user is None and x_telegram_user_id.isdigit():
+            user = await User.find(db, id=int(x_telegram_user_id))
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="No FleetMule account linked to this Telegram user",
+                detail="No FleetMule account linked to this identifier",
             )
         if not user.is_active:
             raise HTTPException(
