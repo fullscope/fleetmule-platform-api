@@ -61,9 +61,9 @@ def _build_pydantic_model(spec: str) -> Model:
     from ``AgentsConfig`` (not environment variable auto-loading) and provider
     construction is consistent with the rest of the agent layer.
 
-    No thinking budget is applied for per-request overrides — the model is
-    used as-is with the provider's default behaviour.  Thinking can be tuned
-    via the orchestrator profile settings if needed.
+    Thinking budgets are read from ``AgentsConfig`` so that models which require
+    thinking mode (e.g. ``gemini-2.5-pro``) receive a valid non-zero budget
+    instead of the hardcoded 0 that previously caused a 400 from the Google API.
 
     Args:
         spec: A ``"provider:model_name"`` string, e.g.
@@ -78,10 +78,13 @@ def _build_pydantic_model(spec: str) -> Model:
         ValueError: The spec is malformed or uses an unknown provider prefix.
         ModelFactoryError: The required API key for the provider is not set.
     """
+    from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
+
+    cfg = _current_config()
     return _build_from_spec(
         spec,
-        google_thinking_budget=0,
-        anthropic_thinking_budget=0,
+        google_thinking_budget=cfg.gemini_thinking_budget,
+        anthropic_thinking_budget=cfg.anthropic_thinking_budget,
     )
 
 
