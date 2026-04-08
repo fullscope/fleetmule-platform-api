@@ -181,3 +181,97 @@ class TestLogout:
                 headers={"Authorization": f"Bearer {test_token}"},
             )
             assert follow_up.status_code in [401, 403]
+
+
+class TestDeactivatedUserAccess:
+    """
+    Verify that once an admin deactivates a user, the victim's existing JWT
+    token stops working on the very next request (instant revocation).
+
+    The guard lives in `get_current_active_user` in src/api/deps.py and must
+    raise HTTP 401 — not 400 — so the frontend's existing 401 interceptor
+    clears the token and redirects to /login.
+    """
+
+    @pytest.mark.asyncio
+    async def test_active_user_can_access_protected_endpoint(
+        self, client: AsyncClient, test_user: User, test_token: str
+    ):
+        """Sanity: while active, the user can hit /users/me with their token."""
+        response = await client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["id"] == test_user.id
+
+    @pytest.mark.asyncio
+    async def test_deactivated_user_is_rejected_with_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_token: str,
+    ):
+        """
+        Full end-to-end: admin deactivates → victim's next request returns 401
+        with detail 'Inactive user'. This is the contract the frontend relies on
+        to kick the user out of the app immediately.
+        """
+        # 1. Baseline — victim can access their own data
+        pre = await client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert pre.status_code == 200
+
+        # 2. Admin deactivates the user via the soft-delete endpoint
+        deactivate = await client.delete(
+            f"/api/v1/admin/users/{test_user.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert deactivate.status_code == 200
+        assert deactivate.json() == {"message": "User deactivated"}
+
+        # 3. DB row reflects the change
+        await db.refresh(test_user)
+        assert test_user.is_active is False
+
+        # 4. Victim's SAME token now returns 401 "Inactive user" on the next call
+        post = await client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert post.status_code == 401
+        assert post.json()["detail"] == "Inactive user"
+        # WWW-Authenticate header tells the client this is an auth failure
+        assert post.headers.get("www-authenticate") == "Bearer"
+
+    @pytest.mark.asyncio
+    async def test_deactivated_user_via_patch_is_also_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_token: str,
+    ):
+        """
+        The PATCH /admin/users/{id} route with is_active=false must also take
+        effect immediately — same contract as DELETE.
+        """
+        patch = await client.patch(
+            f"/api/v1/admin/users/{test_user.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_active": False},
+        )
+        assert patch.status_code == 200
+        assert patch.json()["is_active"] is False
+
+        response = await client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Inactive user"
