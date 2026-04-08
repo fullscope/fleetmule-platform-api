@@ -14,9 +14,18 @@ class ChatSettings(BaseSettings):
     #   APP_CHAT_ALLOWED_MODELS='["anthropic:claude-sonnet-4-5","google-gla:gemini-2.5-flash"]'
     CHAT_ALLOWED_MODELS: list[str] = Field(
         default=[
+            # Anthropic
+            "anthropic:claude-opus-4-5",
             "anthropic:claude-sonnet-4-5",
-            "google-gla:gemini-2.5-flash",
             "anthropic:claude-haiku-4-5",
+            # Google
+            "google-gla:gemini-2.5-pro",
+            "google-gla:gemini-2.5-flash",
+            "google-gla:gemini-2.0-flash",
+            # OpenAI
+            "openai:gpt-5",
+            "openai:o3",
+            "openai:o4-mini",
         ]
     )
 
