@@ -16,6 +16,7 @@ Responsibilities:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from uuid import UUID
@@ -102,6 +103,25 @@ class ChatService:
         exceptions are caught and converted to an ``error`` event — the caller
         MUST NOT propagate exceptions after the generator has been iterated
         once (the HTTP response is already streaming).
+
+        ── Why a producer/consumer queue? ───────────────────────────────
+        ``_run`` opens nested ``async with`` blocks (UserAgentBundle,
+        ``orchestrator.iter()``, ``node.stream(...)``).  pydantic-ai /
+        anyio implement those as cancel scopes that MUST be aentered and
+        aexited from the SAME asyncio task.  When this generator is
+        consumed by Starlette's ``StreamingResponse``, the disconnect
+        path closes the generator from a different task than the one
+        that started it — anyio detects the cross-task aexit and raises::
+
+            RuntimeError: Attempted to exit cancel scope in a different
+                          task than it was entered in
+
+        Wrapping the producer in a dedicated ``asyncio.Task`` keeps every
+        ``async with`` open AND closed inside that single task.  We
+        bridge events to the HTTP-side generator via an ``asyncio.Queue``
+        and a sentinel.  On consumer-side cancellation we cancel the
+        producer task and ``await`` it so its cleanup happens in its
+        own task — exactly where it was entered.
         """
         settings = get_settings()
 
@@ -114,15 +134,71 @@ class ChatService:
         if model_spec and model_spec in settings.CHAT_ALLOWED_MODELS:
             effective_model = model_spec
 
-        async for event in self._run(
-            db=db,
-            client_id=client_id,
-            user=user,
-            conversation_id=conversation_id,
-            message=message,
-            effective_model=effective_model,
-        ):
-            yield event
+        # Sentinel object signalling end-of-stream from the producer.
+        # ``None`` is fine here because ChatEvent is never None.
+        queue: asyncio.Queue[ChatEvent | None] = asyncio.Queue()
+
+        async def _producer() -> None:
+            """Run ``_run`` to completion, pushing each event to the queue.
+
+            Final ``put(None)`` always runs (even on cancellation /
+            exception) via ``finally`` so the consumer never deadlocks
+            waiting on an empty queue.  We deliberately do NOT have an
+            ``except CancelledError`` branch — letting the cancellation
+            propagate after the ``finally`` runs is the correct behaviour
+            and avoids any need to wrap the sentinel ``put`` in a
+            cancellation-suppressing helper.
+            """
+            try:
+                async for ev in self._run(
+                    db=db,
+                    client_id=client_id,
+                    user=user,
+                    conversation_id=conversation_id,
+                    message=message,
+                    effective_model=effective_model,
+                ):
+                    await queue.put(ev)
+            except Exception:
+                # Any unhandled error here is already logged + reported
+                # by ``_run``'s own try/except.  Drop the sentinel via
+                # the finally so the consumer can complete iteration.
+                logger.exception("chat_producer_unexpected_error")
+            finally:
+                # Always drain the consumer — even on cancellation.
+                # ``put_nowait`` is synchronous and is safe to call from
+                # a finally block during cancellation, where any further
+                # ``await`` would otherwise re-raise CancelledError and
+                # leave the consumer waiting on an empty queue forever.
+                # The queue is unbounded so this never raises QueueFull.
+                queue.put_nowait(None)
+
+        producer_task = asyncio.create_task(
+            _producer(), name=f"chat-producer-{conversation_id}"
+        )
+
+        try:
+            while True:
+                ev = await queue.get()
+                if ev is None:
+                    break
+                yield ev
+        finally:
+            # Consumer is exiting (normal completion, GeneratorExit from
+            # Starlette disconnect, or upstream exception).  Cancel the
+            # producer if it's still running and await it so its async
+            # context managers are aexited inside the producer task —
+            # the same task that aentered them.  This is what avoids
+            # the anyio cross-task cancel scope error.
+            if not producer_task.done():
+                producer_task.cancel()
+            try:
+                await producer_task
+            except (asyncio.CancelledError, Exception):
+                # We've already logged inside _producer / _run; swallow
+                # here because we're in a generator finally and any
+                # raise would mask the consumer's own exit reason.
+                pass
 
     async def _run(
         self,
