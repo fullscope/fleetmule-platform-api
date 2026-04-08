@@ -22,14 +22,16 @@ class ChatConversation(TimestampMixin, CRUDMixin, SQLModel, table=True):
         sa_column=Column(sa.Uuid, primary_key=True, default=uuid4),
     )
 
-    # Tenant FK — integer, references clients.id
-    client_id: int = Field(
+    # Tenant FK — integer, references clients.id.
+    # NULL indicates a global/admin conversation (no client scope).
+    client_id: int | None = Field(
+        default=None,
         sa_column=Column(
             sa.Integer,
             sa.ForeignKey("clients.id", ondelete="CASCADE"),
-            nullable=False,
+            nullable=True,
             index=True,
-        )
+        ),
     )
 
     # User FK — integer, references users.id (users.id is int PK)
