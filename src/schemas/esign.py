@@ -487,6 +487,19 @@ class EsignPackagePublicRead(SQLModel):
     completed_documents: int
 
 
+class EsignSigningLinkResponse(SQLModel):
+    """Signing link components for an existing package.
+
+    Returned by the dedicated `GET /packages/{id}/signing-link` endpoint
+    so authenticated managers can retrieve the signer URL on demand
+    without leaking `signer_token` through generic detail/list reads.
+    """
+
+    package_uuid: UUID
+    signer_token: UUID
+    signing_url: str
+
+
 # ---------------------------------------------------------------------------
 # Link-to-entity schemas
 # ---------------------------------------------------------------------------

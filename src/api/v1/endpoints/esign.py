@@ -60,6 +60,7 @@ from src.schemas.esign import (
     EsignSendPreviewSection,
     EsignSignerRead,
     EsignSignerSummaryRead,
+    EsignSigningLinkResponse,
     EsignTemplateCreate,
     EsignTemplateListRead,
     EsignTemplatePackageCreate,
@@ -71,6 +72,7 @@ from src.schemas.esign import (
     EsignTemplateUpdate,
 )
 from src.services.pdf_service.utils import format_field_label
+from src.settings import settings
 
 logger = structlog.get_logger()
 
@@ -2276,6 +2278,54 @@ async def get_package(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
         )
     return _build_package_read(package)
+
+
+@router.get(
+    "/packages/{package_id}/signing-link",
+    response_model=EsignSigningLinkResponse,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
+async def get_package_signing_link(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+) -> Any:
+    """Return the signing link components for an existing package.
+
+    `signer_token` is intentionally excluded from the package list and
+    detail endpoints to keep the secret out of generic read flows. This
+    dedicated endpoint exists so authorized managers can fetch the link
+    on demand for sharing/copying without us having to leak the token
+    everywhere a package is rendered.
+    """
+    result = await db.execute(
+        select(EsignPackage).where(
+            EsignPackage.id == package_id,
+            EsignPackage.client_id == client.id,
+        )
+    )
+    package = result.scalar_one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+
+    base = settings.FRONTEND_BASE_URL.rstrip("/")
+    signing_url = f"{base}/sign/package/{package.uuid}/{package.signer_token}"
+
+    logger.info(
+        "esign.signing_link.fetched",
+        package_id=package.id,
+        client_id=client.id,
+        user_id=current_user.id,
+    )
+
+    return EsignSigningLinkResponse(
+        package_uuid=package.uuid,
+        signer_token=package.signer_token,
+        signing_url=signing_url,
+    )
 
 
 @router.post(
