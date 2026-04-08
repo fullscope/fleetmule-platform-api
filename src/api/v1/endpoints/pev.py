@@ -173,6 +173,32 @@ async def _sync_pev_with_employment(
                         driver_id=driver_id,
                         client_id=client_id,
                     )
+
+        # Prune orphaned pending PevRequests (employment_history_id is NULL and
+        # status is pending).  These arise when an employment entry was deleted
+        # before this code ran (pre-existing bad data / race windows).
+        # Sent/completed/voided orphans are intentionally left alone.
+        for pev_req in existing_pev_requests:
+            if (
+                pev_req.employment_history_id is None
+                and pev_req.status == PevRequestStatus.pending
+            ):
+                try:
+                    orphan_id = pev_req.id
+                    await db.delete(pev_req)
+                    await db.flush()
+                    logger.info(
+                        "pev_sync_pruned_orphan",
+                        pev_request_id=orphan_id,
+                        driver_id=driver_id,
+                        client_id=client_id,
+                    )
+                except Exception:
+                    logger.exception(
+                        "pev_sync_prune_failed",
+                        pev_request_id=pev_req.id,
+                        driver_id=driver_id,
+                    )
     except Exception:
         logger.exception(
             "pev_sync_failed",

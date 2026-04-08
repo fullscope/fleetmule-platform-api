@@ -876,6 +876,22 @@ async def delete_application_entry(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
+    # Delete the linked pending PevRequest before removing the employment entry
+    if collection == CollectionName.employment:
+        from src.services.pev_service import pev_service
+
+        try:
+            await pev_service.handle_employment_entry_deletion(
+                db=db,
+                employment_history_id=entry.id,
+            )
+        except Exception:
+            logger.exception(
+                "pev_delete_on_entry_removal_failed",
+                entry_id=entry.id,
+                driver_id=candidate.id,
+            )
+
     await db.delete(entry)
     await db.flush()
     await db.refresh(app, [rel_attr])
