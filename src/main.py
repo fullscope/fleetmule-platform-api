@@ -204,6 +204,7 @@ app.include_router(
 from src.routes.chat import (  # noqa: E402
     conversation_router,
     global_chat_router,
+    global_conversation_router,
     preferences_router,
 )
 
@@ -214,6 +215,11 @@ app.include_router(
 )
 app.include_router(
     global_chat_router,
+    prefix="/api/v1/chat",
+    tags=["chat", "mcp_exclude"],
+)
+app.include_router(
+    global_conversation_router,
     prefix="/api/v1/chat",
     tags=["chat", "mcp_exclude"],
 )
