@@ -1,0 +1,141 @@
+"""Unit tests for _build_pydantic_model and CHAT_ALLOWED_MODELS (TKT-036).
+
+Regression coverage for:
+  Bug A — _build_pydantic_model constructs the correct provider Model class
+           and the result is passed as model= to iter() rather than mutating
+           shared AgentsConfig state.
+  Bug B — CHAT_ALLOWED_MODELS default contains 9 entries (3 per provider).
+"""
+
+from __future__ import annotations
+
+import pytest
+from fleetmule_agents import AgentsConfig, configure
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.openai import OpenAIChatModel
+
+from src.services.chat.chat_service import _build_pydantic_model
+from src.settings.chat import ChatSettings
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _configure_agents():
+    """Provide a minimal AgentsConfig so _build_from_spec can find API keys."""
+    configure(
+        AgentsConfig(
+            google_api_key="test-google-key",
+            anthropic_api_key="test-anthropic-key",
+            openai_api_key="test-openai-key",
+            bot_api_key="test-bot-key",
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bug A — _build_pydantic_model returns correct provider class
+# ---------------------------------------------------------------------------
+
+
+class TestBuildPydanticModel:
+    """_build_pydantic_model dispatches to the right pydantic-ai Model class."""
+
+    def test_google_spec_returns_google_model(self):
+        """google-gla:gemini-2.5-flash must produce a GoogleModel instance."""
+        model = _build_pydantic_model("google-gla:gemini-2.5-flash")
+        assert isinstance(model, GoogleModel)
+
+    def test_anthropic_spec_returns_anthropic_model(self):
+        """anthropic:claude-sonnet-4-5 must produce an AnthropicModel instance."""
+        model = _build_pydantic_model("anthropic:claude-sonnet-4-5")
+        assert isinstance(model, AnthropicModel)
+
+    def test_openai_spec_returns_openai_model(self):
+        """openai:gpt-5 must produce an OpenAIChatModel instance."""
+        model = _build_pydantic_model("openai:gpt-5")
+        assert isinstance(model, OpenAIChatModel)
+
+    def test_google_gemini_2_0_flash_returns_google_model(self):
+        """google-gla:gemini-2.0-flash is a newly-added spec and must resolve."""
+        model = _build_pydantic_model("google-gla:gemini-2.0-flash")
+        assert isinstance(model, GoogleModel)
+
+    def test_openai_o3_returns_openai_model(self):
+        """openai:o3 is a newly-added spec and must resolve."""
+        model = _build_pydantic_model("openai:o3")
+        assert isinstance(model, OpenAIChatModel)
+
+    def test_openai_o4_mini_returns_openai_model(self):
+        """openai:o4-mini is a newly-added spec and must resolve."""
+        model = _build_pydantic_model("openai:o4-mini")
+        assert isinstance(model, OpenAIChatModel)
+
+    def test_invalid_spec_raises_value_error(self):
+        """A spec without 'provider:' prefix must raise ValueError."""
+        with pytest.raises(ValueError, match="Invalid model spec"):
+            _build_pydantic_model("not-a-valid-spec")
+
+    def test_unknown_provider_raises_value_error(self):
+        """An unknown provider prefix must raise ValueError."""
+        with pytest.raises(ValueError, match="unknown provider"):
+            _build_pydantic_model("cohere:command-r")
+
+    def test_missing_openai_key_raises_model_factory_error(self):
+        """When openai_api_key is None, requesting an OpenAI model raises."""
+        from fleetmule_agents.core.model_factory import ModelFactoryError
+
+        configure(
+            AgentsConfig(
+                google_api_key="test-google-key",
+                anthropic_api_key="test-anthropic-key",
+                openai_api_key=None,  # deliberately missing
+                bot_api_key="test-bot-key",
+            )
+        )
+        with pytest.raises(ModelFactoryError, match="openai_api_key"):
+            _build_pydantic_model("openai:gpt-5")
+
+
+# ---------------------------------------------------------------------------
+# Bug B — CHAT_ALLOWED_MODELS default has 9 entries (3 per provider)
+# ---------------------------------------------------------------------------
+
+
+class TestChatAllowedModelsDefault:
+    """CHAT_ALLOWED_MODELS default list covers all three providers."""
+
+    def test_default_has_nine_entries(self):
+        """The default allowed list must have exactly 9 model specs."""
+        settings = ChatSettings()
+        assert len(settings.CHAT_ALLOWED_MODELS) == 9
+
+    def test_default_covers_three_anthropic_models(self):
+        """Three Anthropic models must be present in the default list."""
+        settings = ChatSettings()
+        anthropic = [s for s in settings.CHAT_ALLOWED_MODELS if s.startswith("anthropic:")]
+        assert len(anthropic) == 3
+
+    def test_default_covers_three_google_models(self):
+        """Three Google models must be present in the default list."""
+        settings = ChatSettings()
+        google = [s for s in settings.CHAT_ALLOWED_MODELS if s.startswith("google-gla:")]
+        assert len(google) == 3
+
+    def test_default_covers_three_openai_models(self):
+        """Three OpenAI models must be present in the default list."""
+        settings = ChatSettings()
+        openai = [s for s in settings.CHAT_ALLOWED_MODELS if s.startswith("openai:")]
+        assert len(openai) == 3
+
+    def test_all_default_specs_are_in_registry(self):
+        """Every default spec must be present in the models registry."""
+        from src.services.chat.models_registry import REGISTRY
+
+        settings = ChatSettings()
+        for spec in settings.CHAT_ALLOWED_MODELS:
+            assert spec in REGISTRY, f"Spec {spec!r} missing from REGISTRY"
