@@ -1,4 +1,4 @@
-"""Integration tests for PEV employer-name/email sync behaviour.
+"""Integration tests for PEV employer-name/email sync behaviour and DELETE endpoint.
 
 Covers:
   1. Rename propagates — updating employer_name/email on a pending PevRequest via
@@ -29,7 +29,7 @@ from sqlmodel import select
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.driver import Driver, LifecycleStage
 from src.db.models.driver_application import DriverApplication, EmploymentHistory
-from src.db.models.pev import PevRequest, PevRequestStatus
+from src.db.models.pev import PevAttempt, PevRequest, PevRequestStatus
 from src.db.models.user import User
 
 # ---------------------------------------------------------------------------
@@ -840,3 +840,260 @@ class TestPevOrphanPrune:
         refreshed = result.scalars().first()
         assert refreshed is not None
         assert refreshed.status == PevRequestStatus.sent
+
+
+# ---------------------------------------------------------------------------
+# TestPevDeleteEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestPevDeleteEndpoint:
+    """DELETE /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}
+
+    Covers all four statuses, 404 cases, tenant isolation, attempt cascade,
+    and permission enforcement.
+    """
+
+    @pytest.mark.asyncio
+    async def test_delete_pending_pev_returns_204(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE on a pending PEV request returns 204 and removes the row."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(
+            db, driver.id, carrier.id, entry.id, status=PevRequestStatus.pending
+        )
+        pev_id = pev.id
+
+        resp = await client.delete(
+            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 204
+        assert resp.content == b""
+
+        await db.flush()
+        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.scalars().first() is None
+
+    @pytest.mark.asyncio
+    async def test_delete_sent_pev_returns_204(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE on a sent PEV request returns 204 and removes the row."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(
+            db, driver.id, carrier.id, entry.id, status=PevRequestStatus.sent
+        )
+        pev_id = pev.id
+
+        resp = await client.delete(
+            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 204
+
+        await db.flush()
+        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.scalars().first() is None
+
+    @pytest.mark.asyncio
+    async def test_delete_completed_pev_returns_204(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE on a completed PEV request returns 204 and removes the row."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(
+            db, driver.id, carrier.id, entry.id, status=PevRequestStatus.completed
+        )
+        pev_id = pev.id
+
+        resp = await client.delete(
+            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 204
+
+        await db.flush()
+        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.scalars().first() is None
+
+    @pytest.mark.asyncio
+    async def test_delete_voided_pev_returns_204(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE on a voided PEV request returns 204 and removes the row."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(
+            db, driver.id, carrier.id, entry.id, status=PevRequestStatus.voided
+        )
+        pev_id = pev.id
+
+        resp = await client.delete(
+            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 204
+
+        await db.flush()
+        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.scalars().first() is None
+
+    @pytest.mark.asyncio
+    async def test_delete_pev_nonexistent_id_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE with a pev_id that does not exist returns 404."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, _app = await _make_driver_with_application(db, carrier.id)
+
+        resp = await client.delete(
+            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/999999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_delete_pev_wrong_driver_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE with correct pev_id but wrong driver_id returns 404 (tenant isolation)."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver_a, app_a = await _make_driver_with_application(db, carrier.id)
+        driver_b, _app_b = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app_a.id)
+        pev = await _make_pev_request(db, driver_a.id, carrier.id, entry.id)
+
+        # Try to delete driver_a's PEV using driver_b's path
+        resp = await client.delete(
+            f"/api/v1/clients/{carrier.id}/candidates/{driver_b.id}/pev/{pev.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+
+        # The PEV row must still exist
+        await db.flush()
+        result = await db.execute(select(PevRequest).where(PevRequest.id == pev.id))
+        assert result.scalars().first() is not None
+
+    @pytest.mark.asyncio
+    async def test_delete_pev_cascades_attempts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE removes linked PevAttempt rows via ORM cascade (delete-orphan)."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(
+            db, driver.id, carrier.id, entry.id, status=PevRequestStatus.sent
+        )
+        attempt = PevAttempt(
+            pev_request_id=pev.id,
+            email_sent_to="hr@example.com",
+            triggered_by_user_id=admin_user.id,
+            success=True,
+        )
+        await attempt.save(db)
+        attempt_id = attempt.id
+        pev_id = pev.id
+
+        # Expunge pev and attempt so the HTTP handler loads them fresh (allowing
+        # the ORM selectin relationship to load attempts before cascade delete).
+        db.expunge(pev)
+        db.expunge(attempt)
+
+        resp = await client.delete(
+            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 204
+
+        await db.flush()
+        # PEV request gone
+        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.scalars().first() is None
+        # Attempt gone (ORM cascade delete-orphan)
+        attempt_result = await db.execute(
+            select(PevAttempt).where(PevAttempt.id == attempt_id)
+        )
+        assert attempt_result.scalars().first() is None
+
+    @pytest.mark.asyncio
+    async def test_delete_pev_without_hiring_manage_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+        test_token: str,
+    ):
+        """DELETE without HIRING_MANAGE permission returns 403."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        # Give test_user membership so they pass the client scope check
+        membership = UserClientMembership(
+            user_id=test_user.id,
+            client_id=carrier.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        # test_user is a 'manager' — no HIRING_MANAGE permission in RBAC seed
+        resp = await client.delete(
+            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+        # Row must still exist
+        await db.flush()
+        result = await db.execute(select(PevRequest).where(PevRequest.id == pev.id))
+        assert result.scalars().first() is not None
