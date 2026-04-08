@@ -39,7 +39,7 @@ class ChatSettings(BaseSettings):
     CHAT_AUDIO_MODEL: str = "google-gla:gemini-2.5-flash"
 
     # ── Thinking budgets ──────────────────────────────────────────────────
-    CHAT_GEMINI_THINKING_BUDGET: int = 2048
+    CHAT_GEMINI_THINKING_BUDGET: int = 16384
     CHAT_ANTHROPIC_THINKING_BUDGET: int = 0
 
     # ── History limits ────────────────────────────────────────────────────
