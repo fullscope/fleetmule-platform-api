@@ -55,6 +55,8 @@ from .esign import (
     EsignPackageStatus,
     EsignSigner,
     EsignTemplate,
+    EsignTemplatePackage,
+    EsignTemplatePackageItem,
 )
 from .fleet_maintenance import (
     DVIRDefect,
@@ -200,6 +202,8 @@ __all__ = [
     "EsignSigner",
     "EsignEvent",
     "EsignArtifact",
+    "EsignTemplatePackage",
+    "EsignTemplatePackageItem",
     # Notifications
     "UserNotification",
     "NotificationType",

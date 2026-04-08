@@ -224,7 +224,14 @@ class TestEmailService:
         from src.services.email_service.agentmail_provider import (
             AgentMailEmailService,
         )
+        from src.settings.settings import get_settings
 
+        mock_settings = get_settings()
+        monkeypatch.setattr(mock_settings, "DEBUG_MOCK_EMAIL_SERVICE", True)
+        monkeypatch.setattr(
+            "src.services.email_service.agentmail_provider.get_settings",
+            lambda: mock_settings,
+        )
         fake_create = MagicMock(
             side_effect=AssertionError("AgentMail API was hit despite mock flag")
         )

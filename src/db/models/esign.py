@@ -157,6 +157,77 @@ class EsignTemplate(EsignTemplateBase, TimestampMixin, CRUDMixin, SQLModel, tabl
     id: int | None = Field(default=None, primary_key=True)
 
 
+class EsignTemplatePackageBase(SQLModel):
+    client_id: int = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("clients.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        ),
+    )
+    name: str = Field(nullable=False, max_length=255)
+    description: str | None = Field(
+        default=None,
+        sa_column=Column("description", sa.Text, nullable=True),
+    )
+    status: EsignStatus = Field(default=EsignStatus.active)
+
+
+class EsignTemplatePackage(
+    EsignTemplatePackageBase, TimestampMixin, CRUDMixin, SQLModel, table=True
+):
+    __tablename__ = "esign_template_packages"
+
+    id: int | None = Field(default=None, primary_key=True)
+
+    items: list["EsignTemplatePackageItem"] = Relationship(
+        back_populates="package",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan", "lazy": "selectin"},
+    )
+
+
+class EsignTemplatePackageItemBase(SQLModel):
+    package_id: int = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("esign_template_packages.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        ),
+    )
+    template_id: int = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("esign_templates.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        ),
+    )
+    order: int = Field(default=1)
+
+
+class EsignTemplatePackageItem(
+    EsignTemplatePackageItemBase, TimestampMixin, CRUDMixin, SQLModel, table=True
+):
+    __tablename__ = "esign_template_package_items"
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "package_id", "template_id", name="uq_template_package_item"
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+
+    package: Optional["EsignTemplatePackage"] = Relationship(back_populates="items")
+    template: Optional["EsignTemplate"] = Relationship(
+        sa_relationship_kwargs={"lazy": "selectin"},
+    )
+
+
 class EsignAgreementBase(SQLModel):
     client_id: int = Field(
         default=None,

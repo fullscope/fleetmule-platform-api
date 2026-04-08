@@ -17,6 +17,56 @@ from src.db.models.esign import (
 )
 
 # ---------------------------------------------------------------------------
+# Template Package schemas
+# ---------------------------------------------------------------------------
+
+
+class EsignTemplatePackageTemplateRead(SQLModel):
+    """Lightweight template info nested inside a template package response."""
+
+    id: int
+    name: str
+    category: EsignCategory
+    order: int = 1
+
+
+class EsignTemplatePackageCreate(SQLModel):
+    name: str
+    description: str | None = None
+    template_ids: list[int]
+
+
+class EsignTemplatePackageUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
+    description: str | None = None
+    template_ids: list[int] | None = None
+
+
+class EsignTemplatePackageRead(SQLModel):
+    id: int
+    client_id: int
+    name: str
+    description: str | None = None
+    status: EsignStatus
+    templates: list[EsignTemplatePackageTemplateRead] = []
+    created_at: datetime
+    updated_at: datetime | None = None
+
+
+class EsignTemplatePackageListRead(SQLModel):
+    id: int
+    client_id: int
+    name: str
+    description: str | None = None
+    status: EsignStatus
+    template_count: int = 0
+    created_at: datetime
+    updated_at: datetime | None = None
+
+
+# ---------------------------------------------------------------------------
 # Structured field-definition models (for the enriched fields_definition JSON)
 # ---------------------------------------------------------------------------
 
@@ -356,7 +406,8 @@ class EsignSendPreview(SQLModel):
 
 class EsignPackageCreate(SQLModel):
     name: str | None = None
-    template_ids: list[int]
+    template_ids: list[int] | None = None
+    template_package_id: int | None = None  # Alternative to template_ids
     entity_type: EsignAgreementEntityType
     entity_id: int = 0
     signers: list[dict]
