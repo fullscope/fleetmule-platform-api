@@ -1002,6 +1002,39 @@ def _build_template_package_read(
     )
 
 
+async def _load_template_package_for_read(
+    db: AsyncSessionDep,
+    *,
+    package_id: int,
+    client_id: int,
+) -> EsignTemplatePackage | None:
+    """Fetch a template package with `items` and `items.template` eagerly
+    loaded so `_build_template_package_read` can walk the nested relationship
+    without triggering a lazy-load in the async session (which would raise
+    `MissingGreenlet`).
+
+    Uses `populate_existing=True` so loader options apply even when the
+    instance is already in the session's identity map — otherwise
+    `create`/`update` would hand back the stale in-session pkg with its
+    pre-mutation `items` collection and the response would silently lose
+    freshly-added items.
+    """
+    result = await db.execute(
+        select(EsignTemplatePackage)
+        .where(
+            EsignTemplatePackage.id == package_id,
+            EsignTemplatePackage.client_id == client_id,
+        )
+        .options(
+            selectinload(EsignTemplatePackage.items).selectinload(
+                EsignTemplatePackageItem.template
+            )
+        )
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
 def _build_template_package_list_read(
     pkg: EsignTemplatePackage,
 ) -> EsignTemplatePackageListRead:
@@ -1087,9 +1120,14 @@ async def create_template_package(
         )
         db.add(item)
     await db.commit()
-    await db.refresh(pkg, attribute_names=["items"])
 
-    return _build_template_package_read(pkg)
+    # Re-fetch with eager-loaded `items.template` so the response model can
+    # walk into each template without a lazy-load (MissingGreenlet).
+    loaded_pkg = await _load_template_package_for_read(
+        db, package_id=pkg.id, client_id=client.id
+    )
+    assert loaded_pkg is not None  # we just created it
+    return _build_template_package_read(loaded_pkg)
 
 
 @router.get(
@@ -1145,19 +1183,9 @@ async def get_template_package(
     template_package_id: int,
 ) -> Any:
     """Get a template package with its templates."""
-    result = await db.execute(
-        select(EsignTemplatePackage)
-        .where(
-            EsignTemplatePackage.id == template_package_id,
-            EsignTemplatePackage.client_id == client.id,
-        )
-        .options(
-            selectinload(EsignTemplatePackage.items).selectinload(
-                EsignTemplatePackageItem.template
-            )
-        )
+    pkg = await _load_template_package_for_read(
+        db, package_id=template_package_id, client_id=client.id
     )
-    pkg = result.scalar_one_or_none()
     if pkg is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1179,15 +1207,9 @@ async def update_template_package(
     package_in: EsignTemplatePackageUpdate,
 ) -> Any:
     """Update a template package (name, description, and/or templates)."""
-    result = await db.execute(
-        select(EsignTemplatePackage)
-        .where(
-            EsignTemplatePackage.id == template_package_id,
-            EsignTemplatePackage.client_id == client.id,
-        )
-        .options(selectinload(EsignTemplatePackage.items))
+    pkg = await _load_template_package_for_read(
+        db, package_id=template_package_id, client_id=client.id
     )
-    pkg = result.scalar_one_or_none()
     if pkg is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1218,8 +1240,13 @@ async def update_template_package(
             db.add(item)
 
     await db.commit()
-    await db.refresh(pkg, attribute_names=["items"])
-    return _build_template_package_read(pkg)
+    # Re-fetch with nested relationships loaded so the response can serialize
+    # the new items + their templates without a lazy-load.
+    loaded_pkg = await _load_template_package_for_read(
+        db, package_id=pkg.id, client_id=client.id
+    )
+    assert loaded_pkg is not None  # we just updated it
+    return _build_template_package_read(loaded_pkg)
 
 
 @router.delete(
@@ -1234,15 +1261,9 @@ async def archive_template_package(
     template_package_id: int,
 ) -> Any:
     """Archive a template package (soft delete)."""
-    result = await db.execute(
-        select(EsignTemplatePackage)
-        .where(
-            EsignTemplatePackage.id == template_package_id,
-            EsignTemplatePackage.client_id == client.id,
-        )
-        .options(selectinload(EsignTemplatePackage.items))
+    pkg = await _load_template_package_for_read(
+        db, package_id=template_package_id, client_id=client.id
     )
-    pkg = result.scalar_one_or_none()
     if pkg is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1250,7 +1271,11 @@ async def archive_template_package(
         )
     pkg.status = EsignStatus.archived
     await db.commit()
-    await db.refresh(pkg)
+    # Do NOT call db.refresh(pkg) here — bare refresh expires the `items`
+    # relationship, which would force a lazy-load inside
+    # `_build_template_package_read` and raise MissingGreenlet. The only
+    # thing we mutated is `status`, which is already persisted, and the
+    # already-loaded items are still valid in the session.
     return _build_template_package_read(pkg)
 
 
