@@ -13,6 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.orm import selectinload
 from sqlmodel import SQLModel, or_, select
 
@@ -36,6 +37,8 @@ from src.db.models.esign import (
     EsignSigner,
     EsignStatus,
     EsignTemplate,
+    EsignTemplatePackage,
+    EsignTemplatePackageItem,
     RendererType,
 )
 from src.db.models.rbac import PERMISSIONS
@@ -59,6 +62,11 @@ from src.schemas.esign import (
     EsignSignerSummaryRead,
     EsignTemplateCreate,
     EsignTemplateListRead,
+    EsignTemplatePackageCreate,
+    EsignTemplatePackageListRead,
+    EsignTemplatePackageRead,
+    EsignTemplatePackageTemplateRead,
+    EsignTemplatePackageUpdate,
     EsignTemplateRead,
     EsignTemplateUpdate,
 )
@@ -962,6 +970,288 @@ async def import_global_template(
     return new_template
 
 
+# ---------------------------------------------------------------------------
+# Template Packages (reusable groups of templates)
+# ---------------------------------------------------------------------------
+
+
+def _build_template_package_read(
+    pkg: EsignTemplatePackage,
+) -> EsignTemplatePackageRead:
+    templates = [
+        EsignTemplatePackageTemplateRead(
+            id=item.template.id,
+            name=item.template.name,
+            category=item.template.category,
+            order=item.order,
+        )
+        for item in sorted(pkg.items, key=lambda i: i.order)
+        if item.template is not None
+    ]
+    return EsignTemplatePackageRead(
+        id=pkg.id,
+        client_id=pkg.client_id,
+        name=pkg.name,
+        description=pkg.description,
+        status=pkg.status,
+        templates=templates,
+        created_at=pkg.created_at,
+        updated_at=pkg.updated_at,
+    )
+
+
+def _build_template_package_list_read(
+    pkg: EsignTemplatePackage,
+) -> EsignTemplatePackageListRead:
+    return EsignTemplatePackageListRead(
+        id=pkg.id,
+        client_id=pkg.client_id,
+        name=pkg.name,
+        description=pkg.description,
+        status=pkg.status,
+        template_count=len(pkg.items),
+        created_at=pkg.created_at,
+        updated_at=pkg.updated_at,
+    )
+
+
+async def _validate_template_ids_for_client(
+    db: AsyncSessionDep,
+    template_ids: list[int],
+    client_id: int,
+) -> None:
+    """Validate that every id in `template_ids` exists and is either owned by
+    the given client or marked as a global template.
+
+    Rejects empty input, duplicate ids, and missing/foreign ids in a single DB
+    round-trip. Raises HTTPException on any failure.
+    """
+    if not template_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one template_id is required",
+        )
+    if len(set(template_ids)) != len(template_ids):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Duplicate template_ids are not allowed",
+        )
+
+    result = await db.execute(
+        select(EsignTemplate.id).where(
+            EsignTemplate.id.in_(template_ids),
+            or_(
+                EsignTemplate.client_id == client_id,
+                EsignTemplate.is_global.is_(True),
+            ),
+        )
+    )
+    found_ids = {row[0] for row in result.all()}
+    missing = [tid for tid in template_ids if tid not in found_ids]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Template(s) not found: {missing}",
+        )
+
+
+@router.post(
+    "/template-packages",
+    response_model=EsignTemplatePackageRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
+async def create_template_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    package_in: EsignTemplatePackageCreate,
+) -> Any:
+    """Create a reusable template package."""
+    await _validate_template_ids_for_client(db, package_in.template_ids, client.id)
+
+    pkg = EsignTemplatePackage(
+        client_id=client.id,
+        name=package_in.name,
+        description=package_in.description,
+    )
+    await pkg.save(db)
+
+    for order_idx, template_id in enumerate(package_in.template_ids, start=1):
+        item = EsignTemplatePackageItem(
+            package_id=pkg.id,
+            template_id=template_id,
+            order=order_idx,
+        )
+        db.add(item)
+    await db.commit()
+    await db.refresh(pkg, attribute_names=["items"])
+
+    return _build_template_package_read(pkg)
+
+
+@router.get(
+    "/template-packages",
+    response_model=FleetPage[EsignTemplatePackageListRead],
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
+async def list_template_packages(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    sort: SortParams = Depends(),
+    search: str | None = Query(None),
+) -> Any:
+    """List template packages for the client."""
+    stmt = (
+        select(EsignTemplatePackage)
+        .where(
+            EsignTemplatePackage.client_id == client.id,
+            EsignTemplatePackage.status == EsignStatus.active,
+        )
+        .options(selectinload(EsignTemplatePackage.items))
+    )
+    if search:
+        pattern = f"%{search}%"
+        stmt = stmt.where(EsignTemplatePackage.name.ilike(pattern))
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EsignTemplatePackage.created_at,
+            "name": EsignTemplatePackage.name,
+        },
+        default_column=EsignTemplatePackage.created_at,
+    )
+
+    async def transform(items: list) -> list:
+        return [_build_template_package_list_read(pkg) for pkg in items]
+
+    return await paginate(db, stmt, transformer=transform)
+
+
+@router.get(
+    "/template-packages/{template_package_id}",
+    response_model=EsignTemplatePackageRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
+async def get_template_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    template_package_id: int,
+) -> Any:
+    """Get a template package with its templates."""
+    result = await db.execute(
+        select(EsignTemplatePackage)
+        .where(
+            EsignTemplatePackage.id == template_package_id,
+            EsignTemplatePackage.client_id == client.id,
+        )
+        .options(
+            selectinload(EsignTemplatePackage.items).selectinload(
+                EsignTemplatePackageItem.template
+            )
+        )
+    )
+    pkg = result.scalar_one_or_none()
+    if pkg is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Template package not found",
+        )
+    return _build_template_package_read(pkg)
+
+
+@router.patch(
+    "/template-packages/{template_package_id}",
+    response_model=EsignTemplatePackageRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
+async def update_template_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    template_package_id: int,
+    package_in: EsignTemplatePackageUpdate,
+) -> Any:
+    """Update a template package (name, description, and/or templates)."""
+    result = await db.execute(
+        select(EsignTemplatePackage)
+        .where(
+            EsignTemplatePackage.id == template_package_id,
+            EsignTemplatePackage.client_id == client.id,
+        )
+        .options(selectinload(EsignTemplatePackage.items))
+    )
+    pkg = result.scalar_one_or_none()
+    if pkg is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Template package not found",
+        )
+
+    update_data = package_in.model_dump(exclude_unset=True)
+    template_ids = update_data.pop("template_ids", None)
+
+    for key, value in update_data.items():
+        setattr(pkg, key, value)
+
+    if template_ids is not None:
+        await _validate_template_ids_for_client(db, template_ids, client.id)
+        # Replace items in a single statement, then re-insert
+        await db.execute(
+            sa_delete(EsignTemplatePackageItem).where(
+                EsignTemplatePackageItem.package_id == pkg.id
+            )
+        )
+        await db.flush()
+        for order_idx, template_id in enumerate(template_ids, start=1):
+            item = EsignTemplatePackageItem(
+                package_id=pkg.id,
+                template_id=template_id,
+                order=order_idx,
+            )
+            db.add(item)
+
+    await db.commit()
+    await db.refresh(pkg, attribute_names=["items"])
+    return _build_template_package_read(pkg)
+
+
+@router.delete(
+    "/template-packages/{template_package_id}",
+    response_model=EsignTemplatePackageRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
+async def archive_template_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    template_package_id: int,
+) -> Any:
+    """Archive a template package (soft delete)."""
+    result = await db.execute(
+        select(EsignTemplatePackage)
+        .where(
+            EsignTemplatePackage.id == template_package_id,
+            EsignTemplatePackage.client_id == client.id,
+        )
+        .options(selectinload(EsignTemplatePackage.items))
+    )
+    pkg = result.scalar_one_or_none()
+    if pkg is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Template package not found",
+        )
+    pkg.status = EsignStatus.archived
+    await db.commit()
+    await db.refresh(pkg)
+    return _build_template_package_read(pkg)
+
+
 @router.get(
     "/agreements",
     response_model=FleetPage[EsignAgreementListRead],
@@ -1674,10 +1964,41 @@ async def create_package(
     from src.services.email_service import get_email_service
     from src.settings.settings import get_settings
 
-    if not package_in.template_ids:
+    # Reject ambiguous input: caller must pick one input mode, not both.
+    if package_in.template_ids and package_in.template_package_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="At least one template_id is required",
+            detail=("Provide exactly one of `template_ids` or `template_package_id`"),
+        )
+
+    # Resolve the effective template id list. We deliberately store it in a
+    # local variable instead of mutating `package_in` so the inbound DTO stays
+    # unchanged for any downstream introspection / logging.
+    resolved_template_ids: list[int] = list(package_in.template_ids or [])
+    if package_in.template_package_id:
+        result = await db.execute(
+            select(EsignTemplatePackage)
+            .where(
+                EsignTemplatePackage.id == package_in.template_package_id,
+                EsignTemplatePackage.client_id == client.id,
+                EsignTemplatePackage.status == EsignStatus.active,
+            )
+            .options(selectinload(EsignTemplatePackage.items))
+        )
+        tpl_pkg = result.scalar_one_or_none()
+        if tpl_pkg is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Template package not found",
+            )
+        resolved_template_ids = [
+            item.template_id for item in sorted(tpl_pkg.items, key=lambda i: i.order)
+        ]
+
+    if not resolved_template_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either template_ids or template_package_id is required",
         )
 
     if not package_in.signers:
@@ -1711,7 +2032,7 @@ async def create_package(
 
     # 1. Validate ALL templates upfront (fail fast before creating any records)
     validated_templates: list[EsignTemplate] = []
-    for template_id in package_in.template_ids:
+    for template_id in resolved_template_ids:
         template_for_autofill = await EsignTemplate.find(db, template_id)
         if template_for_autofill is None or (
             template_for_autofill.client_id != client.id
@@ -1856,7 +2177,7 @@ async def create_package(
             signer_name=signer_name,
             signer_email=signer_email,
             package_name=package_name,
-            document_count=len(package_in.template_ids),
+            document_count=len(resolved_template_ids),
             document_names=template_names,
             signing_url=signing_url,
         )
