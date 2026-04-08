@@ -18,7 +18,6 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from src.services.chat.chat_service import _build_pydantic_model
 from src.settings.chat import ChatSettings
 
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -117,13 +116,17 @@ class TestChatAllowedModelsDefault:
     def test_default_covers_three_anthropic_models(self):
         """Three Anthropic models must be present in the default list."""
         settings = ChatSettings()
-        anthropic = [s for s in settings.CHAT_ALLOWED_MODELS if s.startswith("anthropic:")]
+        anthropic = [
+            s for s in settings.CHAT_ALLOWED_MODELS if s.startswith("anthropic:")
+        ]
         assert len(anthropic) == 3
 
     def test_default_covers_three_google_models(self):
         """Three Google models must be present in the default list."""
         settings = ChatSettings()
-        google = [s for s in settings.CHAT_ALLOWED_MODELS if s.startswith("google-gla:")]
+        google = [
+            s for s in settings.CHAT_ALLOWED_MODELS if s.startswith("google-gla:")
+        ]
         assert len(google) == 3
 
     def test_default_covers_three_openai_models(self):
