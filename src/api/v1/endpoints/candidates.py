@@ -827,6 +827,24 @@ async def update_application_entry(
     )
     await activity.save(db)
 
+    # Sync PEV request when employer fields on an employment entry change
+    if collection == CollectionName.employment:
+        from src.services.pev_service import pev_service
+
+        try:
+            await pev_service.sync_pev_request_for_entry(
+                db=db,
+                entry=entry,
+                driver_id=candidate.id,
+                client_id=candidate.client_id,
+            )
+        except Exception:
+            logger.exception(
+                "pev_auto_sync_failed",
+                entry_id=entry_id,
+                driver_id=candidate.id,
+            )
+
     await db.refresh(app, ["driving_experience"])
     return _build_application_response(app)
 
