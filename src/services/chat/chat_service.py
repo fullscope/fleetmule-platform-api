@@ -268,14 +268,33 @@ class ChatService:
                                             )
 
                         # ── 7. Persist assistant message ───────────
+                        # pydantic-ai's AgentRunResult exposes usage() as a
+                        # callable method (NOT an attribute) and the Usage
+                        # object uses ``input_tokens`` / ``output_tokens``
+                        # field names (NOT ``request_tokens`` / ``response_tokens``
+                        # — those were the legacy 0.0.x names).  Reading the
+                        # bound method object via getattr returns a non-None
+                        # truthy callable, but it has no token attributes,
+                        # so the previous code silently persisted None for
+                        # every chat message.  The other agent paths
+                        # (``agent_runner.py`` / ``application_agent``)
+                        # already use the correct ``result.usage()`` form.
                         final_output = run.result
-                        usage = getattr(final_output, "usage", None)
-                        input_tokens = (
-                            getattr(usage, "request_tokens", None) if usage else None
-                        )
-                        output_tokens = (
-                            getattr(usage, "response_tokens", None) if usage else None
-                        )
+                        input_tokens: int | None = None
+                        output_tokens: int | None = None
+                        if final_output is not None:
+                            try:
+                                usage_obj = final_output.usage()
+                                input_tokens = getattr(usage_obj, "input_tokens", None)
+                                output_tokens = getattr(
+                                    usage_obj, "output_tokens", None
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "chat_usage_extract_failed",
+                                    conversation_id=str(conversation_id),
+                                    exc_info=True,
+                                )
                         final_text = "".join(full_text_parts)
                         # Persist the model spec for the message: explicit
                         # user override if present, otherwise the configured
@@ -288,9 +307,7 @@ class ChatService:
                         # (or the last ModelResponse node), record THAT
                         # instead of CHAT_DEFAULT_MODEL so fallback routes
                         # are reflected accurately.
-                        persisted_model = (
-                            effective_model or settings.CHAT_DEFAULT_MODEL
-                        )
+                        persisted_model = effective_model or settings.CHAT_DEFAULT_MODEL
                         assistant_msg = ChatMessage(
                             conversation_id=conversation_id,
                             role="assistant",
