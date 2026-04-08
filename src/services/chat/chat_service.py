@@ -84,7 +84,7 @@ class ChatService:
     async def stream(
         self,
         db: AsyncSession,
-        client_id: int,
+        client_id: int | None,
         user: User,
         conversation_id: UUID,
         message: str,
@@ -117,7 +117,7 @@ class ChatService:
     async def _run(
         self,
         db: AsyncSession,
-        client_id: int,
+        client_id: int | None,
         user: User,
         conversation_id: UUID,
         message: str,
