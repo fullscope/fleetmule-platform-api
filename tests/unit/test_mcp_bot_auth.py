@@ -1056,11 +1056,15 @@ class TestReplayCache:
         result = await verifier.verify_token(token)
         assert result is not None
 
-    async def test_second_use_of_same_jti_raises_invalid_token_error(self):
-        """A replayed token (same jti) must raise InvalidTokenError."""
+    async def test_second_use_of_same_jti_is_accepted_and_audited(self):
+        """Reusing the same JWT across multiple HTTP requests in one MCP
+        session is legitimate (the bot's MCPServerStreamableHTTP reuses a
+        single JWT for initialize + list_tools + call_tool). Both calls must
+        succeed. The JTI cache is consulted for audit purposes only; a reuse
+        is logged at ``info`` level but not rejected."""
         from src.mcp.jti_cache import InMemoryJtiCache
 
-        # Share one cache across two verifier calls to simulate replay
+        # Share one cache across two verifier calls to simulate reuse
         shared_cache = InMemoryJtiCache()
         verifier = self._make_verifier(cache=shared_cache)
 
@@ -1075,12 +1079,19 @@ class TestReplayCache:
         first = await verifier.verify_token(token)
         assert first is not None
 
-        # Second use — must be detected as replay
-        with pytest.raises(jwt.InvalidTokenError, match="replay_detected"):
-            await verifier.verify_token(token)
+        # Second use — must ALSO succeed (JTI is audit-only now)
+        second = await verifier.verify_token(token)
+        assert second is not None
+        # Both results carry the same jti claim
+        assert first.claims["jti"] == second.claims["jti"]
 
-    async def test_redis_failure_causes_token_rejection_fail_closed(self):
-        """When the cache raises (Redis down), the token must be rejected."""
+    async def test_redis_failure_does_not_reject_token_fail_open_audit_only(
+        self,
+    ):
+        """When the JTI cache backend is unreachable, the token must still
+        be accepted. The cache is audit-only — authentication is carried by
+        the HS256 signature + expiry check — so a cache outage must not
+        break the bot. A warning is logged so ops can investigate."""
 
         class BrokenCache:
             async def claim(self, jti: str, ttl_seconds: int) -> bool:
@@ -1092,9 +1103,10 @@ class TestReplayCache:
             surface=TEST_SURFACE,
             signing_key=TEST_BOT_API_KEY,
         )
-        # Must return None (fail-closed), not raise, not succeed
+        # Must return a valid AccessToken (fail-open, audit-only).
         result = await verifier.verify_token(token)
-        assert result is None
+        assert result is not None
+        assert result.claims["sub"] == TEST_TELEGRAM_USER_ID
 
     async def test_injected_cache_is_used_not_redis(self):
         """BotTokenVerifier with an injected cache must use that cache,
