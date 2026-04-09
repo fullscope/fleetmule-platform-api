@@ -126,6 +126,13 @@ class StreamRequest(BaseModel):
     # megabyte-sized payloads before they reach the LLM or the DB column.
     message: str = Field(min_length=1, max_length=32_000)
     model_spec: str | None = None
+    """Deprecated — ignored by the server.
+
+    All requests use the fallback chain configured in
+    ``src/settings/chat.py::CHAT_FALLBACK_CHAIN``.  This field is kept on the
+    request body for back-compat so existing clients sending ``model_spec``
+    do not receive a validation error (see ticket 48).
+    """
 
 
 class ModelReadItem(BaseModel):
@@ -316,11 +323,8 @@ async def stream_conversation(
 
     await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
 
-    # Resolve model_spec: explicit body value → user preference → None (default)
-    model_spec = body.model_spec
-    if not model_spec:
-        pref = await _get_or_create_preference(db, current_user.id)
-        model_spec = pref.preferred_model
+    # model_spec is deprecated and ignored by the server (ticket 48).
+    # The fallback chain in CHAT_FALLBACK_CHAIN is always used.
 
     service = ChatService()
 
@@ -331,7 +335,7 @@ async def stream_conversation(
             user=current_user,
             conversation_id=conversation_id,
             message=body.message,
-            model_spec=model_spec,
+            model_spec=None,
         ):
             yield f"data: {event.model_dump_json()}\n\n"
 
@@ -365,7 +369,9 @@ async def archive_conversation(
 # ── Models endpoint ───────────────────────────────────────────────────────────
 
 
-@global_chat_router.get("/models", response_model=ModelsResponse)
+@global_chat_router.get(
+    "/models", response_model=ModelsResponse, include_in_schema=False
+)
 async def list_models(current_user: CurrentUser) -> Any:
     """Return allowed models with display metadata.
 
@@ -546,10 +552,8 @@ async def stream_global_conversation(
 
     await _get_global_conversation_or_404(db, conversation_id, current_user.id)
 
-    model_spec = body.model_spec
-    if not model_spec:
-        pref = await _get_or_create_preference(db, current_user.id)
-        model_spec = pref.preferred_model
+    # model_spec is deprecated and ignored by the server (ticket 48).
+    # The fallback chain in CHAT_FALLBACK_CHAIN is always used.
 
     service = ChatService()
 
@@ -560,7 +564,7 @@ async def stream_global_conversation(
             user=current_user,
             conversation_id=conversation_id,
             message=body.message,
-            model_spec=model_spec,
+            model_spec=None,
         ):
             yield f"data: {event.model_dump_json()}\n\n"
 
@@ -593,7 +597,9 @@ async def archive_global_conversation(
 # ── User preferences endpoints ────────────────────────────────────────────────
 
 
-@preferences_router.get("/chat-preferences", response_model=ChatPreferenceRead)
+@preferences_router.get(
+    "/chat-preferences", response_model=ChatPreferenceRead, include_in_schema=False
+)
 async def get_chat_preferences(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -606,7 +612,9 @@ async def get_chat_preferences(
     return ChatPreferenceRead(preferred_model=pref.preferred_model)
 
 
-@preferences_router.patch("/chat-preferences", response_model=ChatPreferenceRead)
+@preferences_router.patch(
+    "/chat-preferences", response_model=ChatPreferenceRead, include_in_schema=False
+)
 async def update_chat_preferences(
     body: ChatPreferenceUpdate,
     db: AsyncSessionDep,

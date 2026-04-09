@@ -25,7 +25,6 @@ import structlog
 from fleetmule_agents import MCPSessionStaleError
 from fleetmule_agents.core.bundle import UserAgentBundle
 from fleetmule_agents.core.deps import PlatformDeps
-from fleetmule_agents.core.model_factory import _build_single_model
 from pydantic_ai import (
     Agent,
     FunctionToolResultEvent,
@@ -99,6 +98,13 @@ async def _build_user_clients_preamble(db: AsyncSession, user: User) -> str:
 def _build_pydantic_model(spec: str) -> Model:
     """Build a pydantic-ai ``Model`` instance from a provider-prefixed spec string.
 
+    .. deprecated::
+        This function is no longer called by ``ChatService._run()``.  The web
+        chat surface now always uses the multi-leg ``FallbackModel`` returned
+        by ``src.services.chat.model_chain.get_chat_model_chain()`` (ticket 48).
+        This function is kept for reversibility and is still exercised by
+        ``tests/unit/test_chat_model_builder.py``.
+
     Uses the ``fleetmule_agents`` model factory so that API keys are sourced
     from ``AgentsConfig`` (not environment variable auto-loading) and provider
     construction is consistent with the rest of the agent layer.
@@ -121,6 +127,7 @@ def _build_pydantic_model(spec: str) -> Model:
         ModelFactoryError: The required API key for the provider is not set.
     """
     from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
+    from fleetmule_agents.core.model_factory import _build_single_model  # noqa: PLC0415
 
     cfg = _current_config()
     # User-selected spec maps onto the orchestrator profile so that
@@ -168,16 +175,10 @@ class ChatService:
         producer task and ``await`` it so its cleanup happens in its
         own task — exactly where it was entered.
         """
-        settings = get_settings()
-
-        # Validate model_spec against the allowed list. None means "use the
-        # orchestrator's own default (and its CHAT_*_FALLBACK chain)" — we
-        # deliberately keep this None so that fallback routing still works
-        # if Anthropic is down. See _run() for the persistence-side fix
-        # that records CHAT_DEFAULT_MODEL on the assistant message.
-        effective_model: str | None = None
-        if model_spec and model_spec in settings.CHAT_ALLOWED_MODELS:
-            effective_model = model_spec
+        # model_spec is kept on the signature for back-compat but is ignored
+        # by the server (ticket 48). All requests use the fallback chain
+        # configured in CHAT_FALLBACK_CHAIN.
+        _ = model_spec
 
         # Sentinel object signalling end-of-stream from the producer.
         # ``None`` is fine here because ChatEvent is never None.
@@ -201,7 +202,6 @@ class ChatService:
                     user=user,
                     conversation_id=conversation_id,
                     message=message,
-                    effective_model=effective_model,
                 ):
                     await queue.put(ev)
             except Exception:
@@ -252,9 +252,10 @@ class ChatService:
         user: User,
         conversation_id: UUID,
         message: str,
-        effective_model: str | None,
     ) -> AsyncIterator[ChatEvent]:
         """Inner implementation — separated so stream() can wrap cleanly."""
+        from src.services.chat.model_chain import get_chat_model_chain  # noqa: PLC0415
+
         settings = get_settings()
         # Track whether the user message has been persisted so the error
         # path can write a tombstone assistant reply if needed (avoids a
@@ -329,13 +330,18 @@ class ChatService:
                 db=db,
             )
 
-            # Build the per-request pydantic-ai Model instance if the caller
-            # selected a specific model.  Passing model= to iter() overrides
-            # the agent's default on a per-run basis without mutating any
-            # shared state.  _build_pydantic_model() uses AgentsConfig for API
-            # keys so the correct provider credentials are always used.
-            run_model: Model | None = (
-                _build_pydantic_model(effective_model) if effective_model else None
+            # Model picker is hidden — always use the fleetmule-api chat fallback
+            # chain. model_spec is kept on the request body for schema back-compat
+            # but is intentionally ignored here (see ticket 48).
+            run_model = get_chat_model_chain()
+
+            # Log at run start so operators can see which chain is being used.
+            chain_legs = getattr(run_model, "models", [run_model])
+            leg_names = [getattr(m, "model_name", str(m)) for m in chain_legs]
+            logger.info(
+                "chat_run_started",
+                conversation_id=str(conversation_id),
+                chain_legs=leg_names,
             )
 
             full_text_parts: list[str] = []
@@ -346,9 +352,8 @@ class ChatService:
                     iter_kwargs: dict = {
                         "deps": platform_deps,
                         "message_history": pydantic_history,
+                        "model": run_model,
                     }
-                    if run_model is not None:
-                        iter_kwargs["model"] = run_model
 
                     async with b.orchestrator.iter(
                         iter_message,
@@ -436,18 +441,34 @@ class ChatService:
                                     exc_info=True,
                                 )
                         final_text = "".join(full_text_parts)
-                        # Persist the model spec for the message: explicit
-                        # user override if present, otherwise the configured
-                        # CHAT_DEFAULT_MODEL so the frontend can resolve a
-                        # display name + per-token pricing for the popover
-                        # / inline footer. (The orchestrator may have used
-                        # a fallback in error cases — see TODO below.)
-                        # TODO(model-name-from-run): Once we plumb the
-                        # actual model name from pydantic-ai's run.result
-                        # (or the last ModelResponse node), record THAT
-                        # instead of CHAT_DEFAULT_MODEL so fallback routes
-                        # are reflected accurately.
-                        persisted_model = effective_model or settings.CHAT_DEFAULT_MODEL
+                        # Introspect the real answering leg from the run's
+                        # message history.  pydantic-ai populates
+                        # ``ModelResponse.model_name`` with the provider-
+                        # reported model identifier.  We scan backwards for
+                        # the last ``ModelResponse`` in the conversation so
+                        # that tool-call round-trips don't confuse the pick.
+                        # Fallback: first spec in CHAT_FALLBACK_CHAIN (best
+                        # guess that avoids writing CHAT_DEFAULT_MODEL which
+                        # may not match the chain at all — ticket 48).
+                        persisted_model: str | None = None
+                        try:
+                            for msg in reversed(run.all_messages()):
+                                if isinstance(msg, ModelResponse):
+                                    persisted_model = msg.model_name or None
+                                    if persisted_model:
+                                        break
+                        except Exception:
+                            logger.warning(
+                                "chat_model_name_extract_failed",
+                                conversation_id=str(conversation_id),
+                                exc_info=True,
+                            )
+                        if not persisted_model:
+                            persisted_model = (
+                                settings.CHAT_FALLBACK_CHAIN[0]
+                                if settings.CHAT_FALLBACK_CHAIN
+                                else settings.CHAT_DEFAULT_MODEL
+                            )
                         assistant_msg = ChatMessage(
                             conversation_id=conversation_id,
                             role="assistant",
@@ -524,7 +545,7 @@ class ChatService:
                         conversation_id=conversation_id,
                         role="assistant",
                         content="",
-                        model_spec=effective_model,
+                        model_spec=None,
                     )
                     await failed_msg.save(db)
                 except Exception:
