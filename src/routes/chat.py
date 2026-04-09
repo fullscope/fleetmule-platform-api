@@ -439,21 +439,18 @@ async def create_global_conversation(
 async def list_global_conversations(
     db: AsyncSessionDep,
     current_user: AdminUser,
-    user_id: int | None = Query(default=None),
     include_archived: bool = Query(default=False),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
-    """List global conversations (client_id IS NULL).
+    """List current user's global conversations (client_id IS NULL).
 
-    Optionally filter by ``user_id``.  Archived conversations are excluded
-    unless ``include_archived=true`` is passed.
+    Archived conversations are excluded unless ``include_archived=true`` is passed.
     """
     stmt = select(ChatConversation).where(
         ChatConversation.client_id.is_(None),
+        ChatConversation.user_id == current_user.id,
     )
-    if user_id is not None:
-        stmt = stmt.where(ChatConversation.user_id == user_id)
     if not include_archived:
         stmt = stmt.where(ChatConversation.archived_at.is_(None))
     stmt = stmt.order_by(ChatConversation.created_at.desc()).limit(limit).offset(offset)
@@ -482,7 +479,7 @@ async def get_global_conversation(
     current_user: AdminUser,
 ) -> Any:
     """Fetch a single global conversation by ID."""
-    conv = await _get_global_conversation_or_404(db, conversation_id)
+    conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
     return GlobalConversationRead(
         id=conv.id,
         user_id=conv.user_id,
@@ -506,7 +503,7 @@ async def list_global_messages(
     offset: int = Query(default=0, ge=0),
 ) -> Any:
     """List messages in a global conversation, oldest first."""
-    await _get_global_conversation_or_404(db, conversation_id)
+    await _get_global_conversation_or_404(db, conversation_id, current_user.id)
 
     stmt = (
         select(ChatMessage)
@@ -547,7 +544,7 @@ async def stream_global_conversation(
     """
     _require_agents_configured()
 
-    await _get_global_conversation_or_404(db, conversation_id)
+    await _get_global_conversation_or_404(db, conversation_id, current_user.id)
 
     model_spec = body.model_spec
     if not model_spec:
@@ -585,7 +582,7 @@ async def archive_global_conversation(
     current_user: AdminUser,
 ) -> None:
     """Soft-archive a global conversation (sets archived_at)."""
-    conv = await _get_global_conversation_or_404(db, conversation_id)
+    conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
     conv.archived_at = datetime.now(UTC)
     await conv.save(db)
     logger.info(
@@ -663,13 +660,19 @@ async def _get_conversation_or_404(
 async def _get_global_conversation_or_404(
     db: AsyncSession,
     conversation_id: UUID,
+    user_id: int | None,
 ) -> ChatConversation:
-    """Fetch a global (client_id IS NULL) conversation or raise 404.
+    """Fetch a global (client_id IS NULL) conversation owned by user_id or raise 404.
 
-    Verifies that the conversation exists and has no client tenant scope.
+    Enforces user ownership. A ``None`` user_id is treated as "no match".
     """
+    if user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
     conv = await ChatConversation.find(db, conversation_id)
-    if conv is None or conv.client_id is not None:
+    if conv is None or conv.client_id is not None or conv.user_id != user_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
