@@ -1,0 +1,97 @@
+import structlog
+from sqlalchemy import func
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.unifiedchat.models.conversation import ConversationStatus, UcConversation
+
+logger = structlog.get_logger(__name__)
+
+
+class ConversationBuilder:
+    """Find or create a conversation for an incoming message."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        inbox_id: int,
+        contact_id: int,
+        account_id: int | None = None,
+        lock_to_single: bool = False,
+    ):
+        self.db = db
+        self.account_id = account_id
+        self.inbox_id = inbox_id
+        self.contact_id = contact_id
+        self.lock_to_single = lock_to_single
+
+    async def find_or_create(
+        self,
+        status: str = ConversationStatus.pending,
+        identifier: str | None = None,
+        additional_attributes: dict | None = None,
+    ) -> tuple[UcConversation, bool]:
+        """Return (conversation, created) tuple."""
+        existing = await self._find_existing(identifier)
+        if existing:
+            return existing, False
+
+        display_id = await self._next_display_id()
+
+        conversation = UcConversation(
+            account_id=self.account_id,
+            inbox_id=self.inbox_id,
+            contact_id=self.contact_id,
+            display_id=display_id,
+            status=status,
+            identifier=identifier,
+            additional_attributes=additional_attributes or {},
+        )
+        await conversation.save(self.db)
+        logger.info(
+            "conversation_created",
+            conversation_id=conversation.id,
+            display_id=display_id,
+        )
+        return conversation, True
+
+    async def _find_existing(self, identifier: str | None) -> UcConversation | None:
+        # If identifier is provided (e.g. call_sid), look up by that
+        if identifier:
+            result = await self.db.exec(
+                select(UcConversation).where(
+                    UcConversation.inbox_id == self.inbox_id,
+                    UcConversation.identifier == identifier,
+                )
+            )
+            return result.first()
+
+        if self.lock_to_single:
+            result = await self.db.exec(
+                select(UcConversation).where(
+                    UcConversation.inbox_id == self.inbox_id,
+                    UcConversation.contact_id == self.contact_id,
+                )
+            )
+            return result.first()
+
+        # Reuse open/pending conversation for this contact+inbox
+        result = await self.db.exec(
+            select(UcConversation).where(
+                UcConversation.inbox_id == self.inbox_id,
+                UcConversation.contact_id == self.contact_id,
+                UcConversation.status.in_(
+                    [
+                        ConversationStatus.open,
+                        ConversationStatus.pending,
+                    ]
+                ),
+            )
+        )
+        return result.first()
+
+    async def _next_display_id(self) -> int:
+        result = await self.db.exec(
+            select(func.coalesce(func.max(UcConversation.display_id), 0))
+        )
+        return result.one() + 1

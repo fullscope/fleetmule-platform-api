@@ -1,0 +1,8 @@
+from enum import StrEnum
+
+
+class EventType(StrEnum):
+    MESSAGE_CREATED = "unifiedchat.message.created"
+    CONVERSATION_CREATED = "unifiedchat.conversation.created"
+    CONVERSATION_UPDATED = "unifiedchat.conversation.updated"
+    CONVERSATION_STATUS_CHANGED = "unifiedchat.conversation.status_changed"

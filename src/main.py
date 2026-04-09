@@ -196,6 +196,23 @@ app.include_router(
     bot_router, prefix="/api/v1/bot", tags=["bot", "mcp_exclude"]
 )  # TODO: remove — temporary bot integration
 
+# ── UnifiedChat module ────────────────────────────────────────────────────────
+from redis.asyncio import Redis as AsyncRedis  # noqa: E402
+
+from src.db.session import AsyncSessionPool as _uc_session_factory  # noqa: E402
+from src.unifiedchat import register_unifiedchat  # noqa: E402
+from src.workers.celery_app import app as celery_app  # noqa: E402
+
+_uc_redis = AsyncRedis.from_url(settings.REDIS_URL)
+
+register_unifiedchat(
+    app=app,
+    celery_app=celery_app,
+    redis=_uc_redis,
+    db_session_factory=_uc_session_factory,
+    prefix="/unifiedchat",
+)
+
 # ── Chat feature routers ──────────────────────────────────────────────────────
 # Always registered so the routes exist in tests even when CHAT_ENABLED=False.
 # Each endpoint checks the feature flag at request time via the

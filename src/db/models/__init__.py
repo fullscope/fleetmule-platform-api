@@ -130,6 +130,26 @@ from .task import Task, TaskPriority, TaskStatus
 from .user import User, UserRole
 from .user_chat_preference import UserChatPreference
 
+# UnifiedChat models (pluggable inbox module)
+from src.unifiedchat.models import (
+    ChannelEmail,
+    ChannelTelegram,
+    ChannelTwilioSms,
+    ChannelVoice,
+    ContentType,
+    ConversationStatus,
+    UcAutomationRule,
+    UcContact,
+    UcContactInbox,
+    UcConversation,
+    UcConversationParticipant,
+    UcInbox,
+    UcInboxMember,
+    UcMessage,
+    MessageStatus,
+    MessageType,
+)
+
 __all__ = [
     # Enums (base)
     "CIEnum",
@@ -258,4 +278,21 @@ __all__ = [
     "PevAttempt",
     "PevRequestStatus",
     "PevAttemptMethod",
+    # UnifiedChat
+    "UcInbox",
+    "UcInboxMember",
+    "UcContact",
+    "UcContactInbox",
+    "UcConversation",
+    "ConversationStatus",
+    "UcMessage",
+    "ContentType",
+    "MessageStatus",
+    "MessageType",
+    "UcAutomationRule",
+    "ChannelTelegram",
+    "ChannelEmail",
+    "ChannelVoice",
+    "ChannelTwilioSms",
+    "UcConversationParticipant",
 ]

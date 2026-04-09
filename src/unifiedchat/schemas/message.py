@@ -1,0 +1,48 @@
+from datetime import datetime
+
+from pydantic import model_validator
+from sqlmodel import SQLModel
+
+from src.unifiedchat.models.message import ContentType, MessageType
+
+
+class MessageCreate(SQLModel):
+    content: str | None = None
+    content_type: str = ContentType.text
+    message_type: str = MessageType.outgoing
+    private: bool = False
+    content_attributes: dict | None = None
+
+
+class MessageRead(SQLModel):
+    id: int
+    account_id: int | None
+    conversation_id: int
+    inbox_id: int
+    sender_id: int | None
+    contact_id: int | None
+    message_type: str
+    content: str | None
+    content_type: str
+    content_attributes: dict
+    status: str
+    source_id: str | None
+    private: bool
+    created_at: datetime
+    updated_at: datetime | None
+
+    # Unified fields across all channels
+    subject: str | None = None
+    body: str | None = None
+    channel_type: str | None = None
+
+    @model_validator(mode="after")
+    def _populate_unified_fields(self) -> "MessageRead":
+        attrs = self.content_attributes or {}
+        # Subject: from content_attributes (email stores it there)
+        if not self.subject:
+            self.subject = attrs.get("subject")
+        # Body: prefer HTML body for email, fall back to content
+        if not self.body:
+            self.body = attrs.get("body_html") or self.content
+        return self
