@@ -320,7 +320,24 @@ if settings.MCP_BASE_URL:
 # Build the MCP ASGI app and store in the module global that lifespan references.
 # Must be done AFTER all routes are registered (from_fastapi discovers routes at
 # call time) and BEFORE the server starts (lifespan reads this global on startup).
-_mcp_server = FastMCP.from_fastapi(app, name="FleetMule MCP", auth=_mcp_auth)
+#
+# httpx event hook: the OpenAPI proxy inside from_fastapi builds an internal
+# httpx.AsyncClient with an ASGITransport that routes MCP tool calls back into
+# the same FastAPI app.  fastmcp strips the Authorization header by default, so
+# those internal calls arrive without credentials → get_current_user returns
+# 401.  forward_bot_auth_to_internal_call recovers the bot's sub + surface from
+# the MCP AccessToken (or falls back to decoding the raw JWT) and injects the
+# Path 2 shared-secret headers so _resolve_user_by_surface can resolve the user.
+from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call  # noqa: E402
+
+_mcp_server = FastMCP.from_fastapi(
+    app,
+    name="Fleetmule MCP",
+    auth=_mcp_auth,
+    httpx_client_kwargs={
+        "event_hooks": {"request": [forward_bot_auth_to_internal_call]},
+    },
+)
 
 from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
 
