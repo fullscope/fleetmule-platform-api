@@ -1,15 +1,16 @@
 """
-Integration tests for BotAllowedGroup CRUD endpoints and bot-internal check.
+Integration tests for BotAllowedGroup CRUD endpoints.
 
 Endpoints under test:
   GET    /api/v1/clients/{client_id}/bot-groups/
   POST   /api/v1/clients/{client_id}/bot-groups/
   PATCH  /api/v1/clients/{client_id}/bot-groups/{group_id}
   DELETE /api/v1/clients/{client_id}/bot-groups/{group_id}
-  GET    /api/v1/bot/groups/check?telegram_group_id=X
-"""
 
-import os
+The bot-internal GET /api/v1/bot/groups/check endpoint was retired in
+favour of GET /api/v1/admin/bot/groups/check (signed JWT, surface=tgbot).
+Tests for the new endpoint live in tests/integration/test_admin_bot.py.
+"""
 
 import pytest
 from httpx import AsyncClient
@@ -18,19 +19,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.db.models.bot_allowed_group import BotAllowedGroup
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.user import User
-
-# A stable test value for the bot API key – set before the test session starts.
-TEST_BOT_API_KEY = "test-bot-api-key-secret"
-
-
-@pytest.fixture(autouse=True)
-def set_bot_api_key(test_settings):
-    """Ensure BOT_API_KEY is populated in test settings for every test."""
-    original = test_settings.BOT_API_KEY
-    test_settings.BOT_API_KEY = TEST_BOT_API_KEY
-    yield
-    test_settings.BOT_API_KEY = original
-
 
 # ---------------------------------------------------------------------------
 # Helper: create a Client + UserClientMembership for the given user
@@ -436,114 +424,7 @@ class TestBotGroupsDeleteEndpoint:
         assert response.status_code == 404
 
 
-# ===========================================================================
-# GET /api/v1/bot/groups/check?telegram_group_id=X
-# ===========================================================================
-
-
-class TestBotGroupCheckEndpoint:
-    """Test GET /api/v1/bot/groups/check (bot-internal, X-Bot-Api-Key auth)"""
-
-    @pytest.mark.asyncio
-    async def test_check_allowed_group(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-    ):
-        """Active group in DB → {allowed: true, client_id: N}."""
-        fleet_client = await _make_client_with_membership(
-            db, admin_user, usdot="5000001"
-        )
-        await _make_bot_group(
-            db,
-            client_id=fleet_client.id,
-            user_id=admin_user.id,
-            telegram_group_id="-100allowed",
-            is_active=True,
-        )
-
-        response = await client.get(
-            "/api/v1/bot/groups/check",
-            headers={"X-Bot-Api-Key": TEST_BOT_API_KEY},
-            params={"telegram_group_id": "-100allowed"},
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["allowed"] is True
-        assert data["client_id"] == fleet_client.id
-
-    @pytest.mark.asyncio
-    async def test_check_disallowed_group(
-        self,
-        client: AsyncClient,
-    ):
-        """Group not in DB → {allowed: false, client_id: null}."""
-        response = await client.get(
-            "/api/v1/bot/groups/check",
-            headers={"X-Bot-Api-Key": TEST_BOT_API_KEY},
-            params={"telegram_group_id": "-100notexist"},
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["allowed"] is False
-        assert data["client_id"] is None
-
-    @pytest.mark.asyncio
-    async def test_check_inactive_group(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-    ):
-        """Group exists but is_active=False → {allowed: false, client_id: null}."""
-        fleet_client = await _make_client_with_membership(
-            db, admin_user, usdot="5000002"
-        )
-        await _make_bot_group(
-            db,
-            client_id=fleet_client.id,
-            user_id=admin_user.id,
-            telegram_group_id="-100inactive",
-            is_active=False,
-        )
-
-        response = await client.get(
-            "/api/v1/bot/groups/check",
-            headers={"X-Bot-Api-Key": TEST_BOT_API_KEY},
-            params={"telegram_group_id": "-100inactive"},
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["allowed"] is False
-        assert data["client_id"] is None
-
-    @pytest.mark.asyncio
-    async def test_check_no_api_key(
-        self,
-        client: AsyncClient,
-    ):
-        """Missing X-Bot-Api-Key header → 401."""
-        response = await client.get(
-            "/api/v1/bot/groups/check",
-            params={"telegram_group_id": "-100whatever"},
-        )
-
-        assert response.status_code == 401
-
-    @pytest.mark.asyncio
-    async def test_check_wrong_api_key(
-        self,
-        client: AsyncClient,
-    ):
-        """Wrong X-Bot-Api-Key value → 401."""
-        response = await client.get(
-            "/api/v1/bot/groups/check",
-            headers={"X-Bot-Api-Key": "wrong-key"},
-            params={"telegram_group_id": "-100whatever"},
-        )
-
-        assert response.status_code == 401
+# NOTE: The bot-internal GET /api/v1/bot/groups/check endpoint was moved to
+# /api/v1/admin/bot/groups/check behind require_signed_bot_token("tgbot") as
+# part of the MCP auth hardening migration.  Coverage now lives in
+# tests/integration/test_admin_bot.py::TestAdminBotGroupCheckEndpoint.
