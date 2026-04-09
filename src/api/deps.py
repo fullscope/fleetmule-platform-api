@@ -1,5 +1,7 @@
-from collections.abc import Callable
-from typing import Annotated
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from typing import Annotated, Any
 
 import jwt
 import structlog
@@ -19,8 +21,41 @@ from src.db.models.insurance_contact import InsuranceContact
 from src.db.models.task import Task
 from src.db.models.user import User
 from src.db.session import get_db
+from src.mcp.bot_auth_middleware import _verify_mcp_jwt
 from src.services.rbac_service import get_user_permissions
 from src.settings import Settings, get_settings
+
+# ── In-process MCP identity injection ─────────────────────────────────────────
+# Set by InProcessMCPTransport via the hook configured in _configure_agents.
+# When set, get_current_user and get_db return the injected values instead
+# of performing JWT auth / opening a new session.
+#
+# This is the CORRECT replacement for the previous app.dependency_overrides
+# approach, which mutated module-scoped state and bled across concurrent
+# real HTTP requests on the same FastAPI app.
+_inproc_identity: ContextVar[tuple[Any, Any] | None] = ContextVar(
+    "fleetmule_inproc_identity", default=None
+)
+
+
+@asynccontextmanager
+async def set_inproc_identity(user: Any, db: Any) -> AsyncIterator[None]:
+    """Bind (user, db) to the current async context for in-process MCP tool calls.
+
+    Used by ``fleetmule_agents.core.transports.inproc.InProcessMCPTransport``
+    via the ``inproc_context_hook`` config field.  The bound identity is
+    visible only in the coroutine that entered this context manager (and any
+    coroutines it awaits) — it does NOT leak to concurrent real HTTP requests.
+
+    On exit, the previous value is restored (normally None for real HTTP
+    requests, but nested inproc calls are supported if ever needed).
+    """
+    token = _inproc_identity.set((user, db))
+    try:
+        yield
+    finally:
+        _inproc_identity.reset(token)
+
 
 AsyncSessionDep = Annotated[AsyncSession, Depends(get_db)]
 SettingsDep = Annotated[Settings, Depends(get_settings)]
@@ -35,13 +70,50 @@ async def get_current_user(
     db: AsyncSessionDep,
     token: TokenDep,
     settings: SettingsDep,
+    x_fleetmule_user_id: str | None = Header(default=None, alias="X-Fleetmule-User-Id"),
     x_telegram_user_id: str | None = Header(default=None, alias="X-Telegram-User-Id"),
     x_bot_api_key: str | None = Header(default=None, alias="X-Bot-Api-Key"),
+    x_fleetmule_surface: str | None = Header(default=None, alias="X-Fleetmule-Surface"),
 ) -> User:
     """
     Validates the JWT token and returns the current user from the DB.
-    Falls back to Telegram bot auth (X-Telegram-User-Id + X-Bot-Api-Key headers).
+
+    Auth paths (checked in order):
+
+    Path 0 — In-process MCP short-circuit: when ``set_inproc_identity()`` has
+        been entered in the calling chain, return the injected user directly
+        without JWT verification.  This is only reachable from
+        InProcessMCPTransport, which requires a pre-authenticated web-chat
+        User from ChatService._run.
+
+    Path 1 — Standard JWT bearer (web REST).
+
+    Path 2 — Bot/back-channel MCP auth via shared secret + user-id headers.
+        Accepts both the new ``X-Fleetmule-User-Id`` header and the legacy
+        ``X-Telegram-User-Id`` alias (while MCP_LEGACY_BOT_TOKEN_ACCEPTED is
+        True).  Surface resolution:
+            - ``tgbot`` / ``tgbot_legacy``: look up by ``users.telegram_chat_id``.
+            - All other surfaces: look up by ``users.id`` (integer PK).
+        The ``isdigit()`` numeric-id fallback is intentionally removed — a
+        numeric user-id is only valid for surfaces that explicitly use it (e.g.
+        ``web_chat``).
+
+    Path 3 — FastMCP OAuth (Claude Desktop): resolve user from the FastMCP
+        AccessToken ContextVar populated by BotTokenVerifier or the
+        GoogleProvider.  For bot JWTs, ``sub`` carries the external user id and
+        ``surface`` determines the lookup strategy.  For OAuth, ``email``
+        is used as before.
     """
+    # Path 0: In-process MCP short-circuit — when set_inproc_identity() has
+    # been entered in the calling chain, return the injected user directly
+    # without JWT verification.  This is only reachable from
+    # InProcessMCPTransport, which requires a pre-authenticated web-chat
+    # User from ChatService._run.
+    inproc = _inproc_identity.get()
+    if inproc is not None:
+        user, _db = inproc
+        return user
+
     # Path 1: JWT auth flow
     if token:
         credentials_exception = HTTPException(
@@ -75,35 +147,41 @@ async def get_current_user(
 
     # Path 2: bot/back-channel MCP auth — shared secret + caller-provided user ID.
     #
-    # This path handles two surfaces that both originate from trusted backend
-    # code with the shared BOT_API_KEY:
-    #
-    #   (a) The Telegram bot (fleetmule-agent-tgbot): the header carries a
-    #       Telegram user ID (e.g. "6123456789") and we resolve it by
-    #       users.telegram_chat_id.
-    #   (b) The web chat feature: the fleetmule_agents UserAgentBundle always
-    #       injects X-Telegram-User-Id regardless of surface, but for
-    #       surface="web" it passes the user's integer PK (e.g. "1"). We fall
-    #       back to a users.id lookup so MCP tool calls from the chat
-    #       orchestrator authenticate as the actual web user.
-    #
-    # Both lookups are gated by the same BOT_API_KEY HMAC-style shared secret,
-    # so this does not expand the trust boundary — only the lookup key.
-    if x_telegram_user_id and x_bot_api_key:
+    # Prefer the new X-Fleetmule-User-Id header; fall back to the legacy
+    # X-Telegram-User-Id alias when MCP_LEGACY_BOT_TOKEN_ACCEPTED is True.
+    effective_user_id = x_fleetmule_user_id
+    legacy_telegram_header = False
+    if not effective_user_id and x_telegram_user_id:
+        if settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED:
+            effective_user_id = x_telegram_user_id
+            legacy_telegram_header = True
+        else:
+            # Legacy header present but compat is disabled — ignore it; fall
+            # through to Path 3 / unauthenticated error.
+            pass
+
+    if effective_user_id and x_bot_api_key:
         if x_bot_api_key != settings.BOT_API_KEY:
             logger.warning("bot_auth_invalid_key")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid bot API key",
             )
-        # (a) Telegram-linked user lookup
-        result = await db.execute(
-            select(User).where(User.telegram_chat_id == x_telegram_user_id)
-        )
-        user = result.scalars().first()
-        # (b) Web-chat fallback: header is the user's integer PK
-        if user is None and x_telegram_user_id.isdigit():
-            user = await User.find(db, id=int(x_telegram_user_id))
+
+        if legacy_telegram_header:
+            logger.warning(
+                "deprecated_bot_token_used",
+                legacy_bot_token=True,
+                sub=effective_user_id,
+                reason="deprecated_telegram_user_id_header",
+            )
+
+        # Determine surface for user lookup routing.
+        # X-Fleetmule-Surface header is preferred; absent in legacy mode →
+        # default to "tgbot_legacy".
+        surface = x_fleetmule_surface or "tgbot_legacy"
+
+        user = await _resolve_user_by_surface(db, effective_user_id, surface)
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -116,16 +194,31 @@ async def get_current_user(
             )
         structlog.contextvars.bind_contextvars(
             user_id=user.id,
-            telegram_user_id=x_telegram_user_id,
+            surface=surface,
         )
         return user
 
-    # Path 3: MCP OAuth — resolve user from FastMCP access token (ContextVar)
+    # Path 3: MCP OAuth / bot JWT — resolve user from FastMCP AccessToken
+    # ContextVar populated by BotTokenVerifier or the GoogleProvider.
     try:
         from fastmcp.server.dependencies import get_access_token as _mcp_get_token
 
         mcp_token = _mcp_get_token()
         if mcp_token and mcp_token.claims:
+            # Bot JWT path: BotTokenVerifier populated sub + surface claims.
+            sub = mcp_token.claims.get("sub")
+            surface = mcp_token.claims.get("surface")
+            if sub and surface:
+                user = await _resolve_user_by_surface(db, sub, surface)
+                if user and user.is_active:
+                    structlog.contextvars.bind_contextvars(
+                        user_id=user.id,
+                        surface=surface,
+                        auth_method="mcp_bot_jwt",
+                    )
+                    return user
+
+            # OAuth path (Claude Desktop / Google): use email claim.
             email = mcp_token.claims.get("email")
             if email:
                 result = await db.execute(select(User).where(User.email == email))
@@ -145,6 +238,38 @@ async def get_current_user(
         detail="Not authenticated",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+async def _resolve_user_by_surface(
+    db,
+    user_id_str: str,
+    surface: str,
+) -> "User | None":
+    """Resolve a User from an external user-id string based on the calling surface.
+
+    Surface routing:
+    - ``tgbot`` / ``tgbot_legacy``: look up by ``users.telegram_chat_id``.
+    - All other surfaces (e.g. ``web_chat``): look up by ``users.id`` (integer PK).
+
+    The legacy ``isdigit()`` numeric-fallback that silently crossed identity
+    domains is intentionally absent.  A numeric telegram id that collides with
+    a web user.id will NOT resolve to the wrong user.
+    """
+    if surface in ("tgbot", "tgbot_legacy"):
+        result = await db.execute(
+            select(User).where(User.telegram_chat_id == user_id_str)
+        )
+        return result.scalars().first()
+
+    # All other surfaces: user_id_str must be an integer PK.
+    if not user_id_str.isdigit():
+        logger.warning(
+            "mcp_user_resolution_invalid_id",
+            surface=surface,
+            user_id=user_id_str,
+        )
+        return None
+    return await User.find(db, id=int(user_id_str))
 
 
 async def get_current_active_user(
@@ -227,6 +352,53 @@ async def get_admin_user(current_user: CurrentUser) -> User:
 
 
 AdminUser = Annotated[User, Depends(get_admin_user)]
+
+
+def require_signed_bot_token(surface: str) -> Callable:
+    """Returns a FastAPI dependency that enforces a valid MCP JWT with the given surface.
+
+    The JWT must be:
+    - Signed with ``settings.BOT_API_KEY`` (HS256).
+    - Audience ``"fleetmule-mcp"`` and issuer in ``{"fleetmule-agents", "fleetmule-tgbot"}``.
+    - Not expired.
+    - Carrying a ``surface`` claim equal to the ``surface`` argument.
+
+    Raises:
+        401 — missing/invalid/expired JWT.
+        403 — JWT is valid but ``surface`` claim does not match.
+    """
+
+    async def _dep(
+        token: str | None = Depends(oauth2_scheme),
+    ) -> dict:
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Not authenticated",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        # Resolve settings at request time so test fixtures can override BOT_API_KEY.
+        bot_api_key = get_settings().BOT_API_KEY
+        payload = _verify_mcp_jwt(token, bot_api_key)
+        if payload is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if payload.get("surface") != surface:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Wrong surface",
+            )
+        structlog.contextvars.bind_contextvars(
+            mcp_sub=payload.get("sub"),
+            mcp_jti=payload.get("jti"),
+            mcp_surface=payload.get("surface"),
+        )
+        return payload
+
+    return _dep
 
 
 async def get_client(

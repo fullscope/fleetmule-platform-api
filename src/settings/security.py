@@ -1,5 +1,14 @@
-from pydantic import Field, SecretStr
+import os
+
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
+
+_MIN_BOT_API_KEY_LENGTH = 32
+
+# Environments where the BOT_API_KEY length is strictly enforced.
+# In dev/test environments the validator is intentionally skipped so that
+# developers can run the server locally without generating a full-length key.
+_STRICT_ENVS = {"prod", "staging"}
 
 
 class SecuritySettings(BaseSettings):
@@ -17,9 +26,53 @@ class SecuritySettings(BaseSettings):
     MCP_PATH: str = "/mcp-9f7b2c4e1a3d"
     MCP_BASE_URL: str = ""  # Public URL for MCP OAuth callbacks
 
-    # @field_validator("SECRET_KEY")
-    # @classmethod
-    # def check_secret_key_length(cls, v: SecretStr) -> SecretStr:
-    #     if len(v.get_secret_value()) < 32:
-    #         raise ValueError("SECRET_KEY must be at least 32 characters")
-    #     return v
+    # MCP JWT token TTL in seconds (default 5 minutes).
+    MCP_TOKEN_TTL_SECONDS: int = 300
+
+    # Clock-skew leeway added to jwt.decode() for MCP tokens (seconds).
+    # 30 seconds covers typical NTP drift between containers / AZs without
+    # burning an unreasonable fraction of the 5-minute token lifetime.
+    MCP_JWT_LEEWAY_SECONDS: int = 30
+
+    # When True (default for this release), the legacy ``bot:<id>:<hmac>``
+    # token format and the ``X-Telegram-User-Id`` header are still accepted.
+    # Set to False in the next release once all callers have migrated to JWTs.
+    MCP_LEGACY_BOT_TOKEN_ACCEPTED: bool = True
+
+    @model_validator(mode="after")
+    def _validate_bot_api_key(self) -> "SecuritySettings":
+        """Refuse to boot in prod/staging with an empty/short BOT_API_KEY when
+        any MCP/chat surface is active.
+
+        A short or empty key means HS256 will silently agree on both sides of
+        the verification handshake, making token forgery trivial.
+
+        The check fires when ALL of the following are true:
+        - ``APP_ENV`` is ``prod`` or ``staging`` (strict environments), AND
+        - ``CHAT_ENABLED`` is True or ``MCP_BASE_URL`` is set (non-empty), AND
+        - ``len(BOT_API_KEY) < 32``.
+
+        In dev/test the validator is skipped so developers can run the server
+        without needing a production-grade key.  For extra safety in dev see
+        the belt-and-suspenders guard in ``_configure_agents()`` in main.py.
+
+        Generate a secure key with::
+
+            python -c 'import secrets; print(secrets.token_urlsafe(48))'
+        """
+        env = os.environ.get("APP_ENV", "dev").lower()
+        if env not in _STRICT_ENVS:
+            return self
+
+        chat_enabled: bool = getattr(self, "CHAT_ENABLED", False)
+        needs_key = chat_enabled or bool(self.MCP_BASE_URL)
+        if needs_key and len(self.BOT_API_KEY) < _MIN_BOT_API_KEY_LENGTH:
+            current_length = len(self.BOT_API_KEY)
+            raise ValueError(
+                f"BOT_API_KEY must be at least {_MIN_BOT_API_KEY_LENGTH} characters "
+                f"when CHAT_ENABLED=True or MCP_BASE_URL is set. "
+                f"Current length: {current_length}. "
+                f"Generate a secure key with: "
+                f"python -c 'import secrets; print(secrets.token_urlsafe(48))'"
+            )
+        return self
