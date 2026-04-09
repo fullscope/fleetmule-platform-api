@@ -157,7 +157,15 @@ class DriverApplication(CRUDMixin, TimestampMixin, SQLModel, table=True):
 
     id: int | None = Field(default=None, primary_key=True)
     driver_id: int = Field(foreign_key="drivers.id", unique=True, index=True)
-    telegram_chat_id: int | None = Field(default=None, index=True, unique=True)
+    telegram_chat_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.BigInteger,
+            nullable=True,
+            index=True,
+            unique=True,
+        ),
+    )
 
     # Personal Information
     first_name: str | None = Field(default=None, max_length=100)
