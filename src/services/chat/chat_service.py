@@ -25,7 +25,7 @@ import structlog
 from fleetmule_agents import MCPSessionStaleError
 from fleetmule_agents.core.bundle import UserAgentBundle
 from fleetmule_agents.core.deps import PlatformDeps
-from fleetmule_agents.core.model_factory import _build_from_spec
+from fleetmule_agents.core.model_factory import _build_single_model
 from pydantic_ai import (
     Agent,
     FunctionToolResultEvent,
@@ -81,11 +81,11 @@ def _build_pydantic_model(spec: str) -> Model:
     from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
 
     cfg = _current_config()
-    return _build_from_spec(
-        spec,
-        google_thinking_budget=cfg.gemini_thinking_budget,
-        anthropic_thinking_budget=cfg.anthropic_thinking_budget,
-    )
+    # User-selected spec maps onto the orchestrator profile so that
+    # thinking-budget application matches the primary chat model path.
+    # v0.2.0 model_factory renamed _build_from_spec -> _build_single_model
+    # and now requires a profile argument.
+    return _build_single_model(cfg, "orchestrator", spec)
 
 
 class ChatService:
@@ -255,17 +255,16 @@ class ChatService:
             )
 
             # ── 5. Stream via UserAgentBundle ─────────────────────────
-            # UserAgentBundle._build_mcp() reads mcp_server_url + bot_api_key
-            # from AgentsConfig (set at startup by _configure_agents()).
-            # The bundle uses "X-Telegram-User-Id" header for the legacy bot
-            # path; for web users we pass str(user.id) — the MCP server
-            # recognises it via get_current_user() using the JWT on the HTTP
-            # request, so the header here is informational only.
-            # user.id is already an int PK — use it directly as the bundle key.
+            # In-process transport: UserAgentBundle constructs an
+            # InProcessMCPTransport that calls FastMCP tools directly,
+            # injecting `user` and `db` into the FastAPI dependency-override
+            # layer.  No loopback HTTP connection is opened.
             bundle = UserAgentBundle(
                 external_user_id=str(user.id),
                 surface_tools=None,
                 surface="web",
+                user=user,
+                db=db,
             )
 
             # Build the per-request pydantic-ai Model instance if the caller

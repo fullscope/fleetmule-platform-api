@@ -1184,12 +1184,13 @@ wheels = [
 
 [[package]]
 name = "fleetmule-agents"
-version = "0.1.0"
-source = { git = "https://github.com/fleetmule/fleetmule-agents.git?tag=v0.1.0#2ca93f98e95f50aa06541281ca6aaa092fe06278" }
+version = "0.2.0"
+source = { git = "https://github.com/fleetmule/fleetmule-agents.git?tag=v0.2.0#95000c51145249ab4f617348bda886c5219e8768" }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
     { name = "pydantic-ai-slim", extra = ["anthropic", "duckduckgo", "google", "mcp", "openai"] },
+    { name = "pyjwt" },
     { name = "structlog" },
 ]
 
@@ -1272,7 +1273,7 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.129.0" },
     { name = "fastapi-pagination", extras = ["sqlmodel"], specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=2.0" },
-    { name = "fleetmule-agents", git = "https://github.com/fleetmule/fleetmule-agents.git?tag=v0.1.0" },
+    { name = "fleetmule-agents", git = "https://github.com/fleetmule/fleetmule-agents.git?tag=v0.2.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "humanize", specifier = ">=4.15.0" },
     { name = "itsdangerous", specifier = ">=2.2.0" },

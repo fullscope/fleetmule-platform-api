@@ -13,6 +13,18 @@ AsyncSessionPool = async_sessionmaker(
 
 
 async def get_db():
+    # In-process MCP short-circuit: when set_inproc_identity() has been
+    # entered in the calling chain, yield the injected session directly
+    # without opening a new pool connection.  Do NOT close it — the caller
+    # (ChatService) owns the session lifecycle.
+    from src.api.deps import _inproc_identity  # noqa: PLC0415
+
+    inproc = _inproc_identity.get()
+    if inproc is not None:
+        _user, db = inproc
+        yield db
+        return
+
     async with AsyncSessionPool() as async_session:
         yield async_session
 

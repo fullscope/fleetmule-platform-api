@@ -33,6 +33,10 @@ class ToolCallLoggingMiddleware(Middleware):
         token = get_access_token()
         user_email = token.claims.get("email") if token and token.claims else None
         user_sub = token.claims.get("sub") if token and token.claims else None
+        # surface and jti are present on bot JWT tokens; may be absent on OAuth
+        # tokens.  Log as None when missing — do NOT raise.
+        surface = token.claims.get("surface") if token and token.claims else None
+        jti = token.claims.get("jti") if token and token.claims else None
 
         start = time.perf_counter()
         try:
@@ -44,6 +48,8 @@ class ToolCallLoggingMiddleware(Middleware):
                 arguments=safe_args,
                 user_email=user_email,
                 user_sub=user_sub,
+                surface=surface,
+                jti=jti,
                 duration_ms=duration_ms,
                 status="success",
             )
@@ -56,6 +62,8 @@ class ToolCallLoggingMiddleware(Middleware):
                 arguments=safe_args,
                 user_email=user_email,
                 user_sub=user_sub,
+                surface=surface,
+                jti=jti,
                 duration_ms=duration_ms,
                 status="error",
                 error=str(exc),
