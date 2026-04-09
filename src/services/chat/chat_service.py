@@ -46,12 +46,54 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.db.models.chat import ChatConversation, ChatMessage
+from src.db.models.client import Client, UserClientMembership
 from src.db.models.user import User
 from src.settings import get_settings
 
 from .events import ChatEvent
 
 logger = structlog.get_logger(__name__)
+
+
+async def _build_user_clients_preamble(db: AsyncSession, user: User) -> str:
+    """Return a system-context preamble listing the clients this user can access.
+
+    The global web chat endpoint passes ``client_id=None`` to ``ChatService`` —
+    there is no tenant scope bound to the conversation — so without this
+    preamble the orchestrator has no way to know which ``client_id`` to pass
+    when it calls client-scoped MCP tools (e.g. ``list_drivers_api_v1_clients``).
+    The LLM then tends to hallucinate ``client_id=1``, which 404s in any
+    environment where that id happens not to exist, and the chat stream stalls.
+
+    Admins see every client in the database; non-admins see only clients they
+    have a ``UserClientMembership`` row for. Returns an empty string if the
+    user has access to zero clients — in that case the LLM should ask the
+    user or call ``list_clients_api_v1_clients`` itself, and we let the
+    natural error path handle it.
+    """
+    if user.is_admin:
+        result = await db.execute(select(Client.id, Client.name).order_by(Client.id))
+    else:
+        result = await db.execute(
+            select(Client.id, Client.name)
+            .join(
+                UserClientMembership,
+                UserClientMembership.client_id == Client.id,
+            )
+            .where(UserClientMembership.user_id == user.id)
+            .order_by(Client.id)
+        )
+    rows = result.all()
+    if not rows:
+        return ""
+    listing = ", ".join(f"id={r.id} ({r.name})" for r in rows)
+    return (
+        f"[Context — accessible clients for this user: {listing}]\n\n"
+        "When you call a client-scoped tool, you MUST use one of these "
+        "client_ids exactly. Do NOT guess. If the user did not specify a "
+        "client and there are multiple, ask them which one or call "
+        "list_clients_api_v1_clients to confirm.\n\n"
+    )
 
 
 def _build_pydantic_model(spec: str) -> Model:
@@ -244,6 +286,26 @@ class ChatService:
             # ── 3. Build pydantic-ai message history ───────────────────
             pydantic_history = _build_pydantic_history(history_msgs)
 
+            # ── 3.5 Build accessible-clients preamble (global chat only)
+            # When client_id is None (global web chat), the orchestrator has
+            # no tenant scope bound to the conversation, so it tends to
+            # hallucinate client_ids when calling client-scoped tools. Inject
+            # a system-context preamble listing the ids this user can access
+            # so the LLM picks a real one. Client-scoped chats (client_id set)
+            # skip this — the caller already knows the tenant.
+            #
+            # Important: only the message passed to orchestrator.iter() is
+            # augmented; the persisted ChatMessage.content (saved above) is
+            # the raw user input, so history replay on subsequent turns will
+            # not accumulate stacking preambles.
+            if client_id is None:
+                clients_preamble = await _build_user_clients_preamble(db, user)
+                iter_message = (
+                    f"{clients_preamble}{message}" if clients_preamble else message
+                )
+            else:
+                iter_message = message
+
             # ── 4. Build PlatformDeps ──────────────────────────────────
             platform_deps = PlatformDeps(
                 external_user_id=str(user.id),
@@ -289,7 +351,7 @@ class ChatService:
                         iter_kwargs["model"] = run_model
 
                     async with b.orchestrator.iter(
-                        message,
+                        iter_message,
                         **iter_kwargs,
                     ) as run:
                         async for node in run:

@@ -440,8 +440,19 @@ async def get_client(
     """Dependency for ensuring client access."""
     client = await Client.find(db, client_id)
     if client is None:
+        # Rich detail gives the in-proc MCP caller (the agent orchestrator)
+        # an actionable remediation hint: when it picks a bad client_id it
+        # should fall back to the listing tool instead of retrying other
+        # fabricated ids. Browser clients don't parse this string — the
+        # frontend hardcodes its own "Client not found" fallback — so this
+        # change is safe for the web UI.
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Client not found"
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Client with id={client_id} does not exist. "
+                "Call list_clients_api_v1_clients first to discover valid "
+                "client ids."
+            ),
         )
 
     if current_user.is_admin:
