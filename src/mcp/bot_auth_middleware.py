@@ -323,34 +323,53 @@ class BotTokenVerifier(TokenVerifier):
         leeway = self._get_leeway()
         claims = _verify_mcp_jwt(token, self._bot_api_key, leeway_seconds=leeway)
         if claims is not None:
-            # Replay-detection: atomically claim the jti.
+            # JTI tracking is audit-only.
+            #
+            # The bot's ``MCPServerStreamableHTTP`` mints ONE JWT per
+            # ``UserAgentBundle`` and reuses it as a static ``Authorization``
+            # header for every HTTP request in that MCP session (initialize,
+            # list_tools, call_tool, ...).  Treating the ``jti`` as a
+            # one-time-use nonce breaks the second request in every session —
+            # the first HTTP POST succeeds, then every subsequent POST is
+            # rejected as a "replay" even though it's a legitimate
+            # continuation of the same session.
+            #
+            # We still consult the cache so we can emit a structured audit
+            # log when the same JTI is seen more than once (useful for
+            # anomaly detection), but we no longer REJECT on JTI reuse and
+            # we no longer fail-closed when the cache backend is unreachable.
+            # The JWT itself is HS256-signed, scoped to ``aud=fleetmule-mcp``,
+            # carries a short TTL (default 300 s), and travels over TLS —
+            # which is the actual replay-protection envelope.
             jti = claims.get("jti")
             if jti:
                 exp = claims.get("exp", 0)
                 now = int(datetime.now(UTC).timestamp())
                 ttl = max(int(exp - now), 1)
-                cache = self._get_jti_cache()
                 try:
+                    cache = self._get_jti_cache()
                     newly_claimed = await cache.claim(jti, ttl_seconds=ttl)
                 except Exception as exc:
-                    # Redis (or other backend) is unreachable — fail-closed.
-                    # Accepting the token would reintroduce the replay hole.
-                    logger.error(
+                    # Cache backend down — log and continue. Audit visibility
+                    # is degraded but authentication still succeeds.
+                    logger.warning(
                         "mcp_jti_cache_unavailable",
                         error=str(exc),
                         jti=jti,
                         sub=claims.get("sub"),
                         surface=claims.get("surface"),
                     )
-                    return None
-                if not newly_claimed:
-                    logger.warning(
-                        "mcp_jwt_replay_detected",
-                        jti=jti,
-                        sub=claims.get("sub"),
-                        surface=claims.get("surface"),
-                    )
-                    raise jwt.InvalidTokenError("replay_detected")
+                else:
+                    if not newly_claimed:
+                        # Legitimate session-reuse in the MCP streaming
+                        # transport — log at info level so ops have visibility
+                        # without flooding the warning channel.
+                        logger.info(
+                            "mcp_jwt_jti_reused",
+                            jti=jti,
+                            sub=claims.get("sub"),
+                            surface=claims.get("surface"),
+                        )
 
             expires_at = claims.get("exp")
             return AccessToken(
