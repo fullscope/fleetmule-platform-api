@@ -91,10 +91,13 @@ async def get_current_user(
     Auth paths (checked in order):
 
     Path 0 — In-process MCP short-circuit: when ``set_inproc_identity()`` has
-        been entered in the calling chain, return the injected user directly
-        without JWT verification.  This is only reachable from
-        InProcessMCPTransport, which requires a pre-authenticated web-chat
-        User from ChatService._run.
+        been entered in the calling chain, re-fetch the user by id against
+        the **current** (fresh) session — do NOT return the injected User
+        instance directly, because it is bound to ChatService's own session
+        and cannot be attached to the new tool-call session without raising
+        ``InvalidRequestError: Object is already attached to session X
+        (this is Y)``.  The injected User is used only as an id source,
+        identical to how Path 1 (JWT) uses ``sub`` → ``User.find``.
 
     Path 1 — Standard JWT bearer (web REST).
 
@@ -115,13 +118,33 @@ async def get_current_user(
         is used as before.
     """
     # Path 0: In-process MCP short-circuit — when set_inproc_identity() has
-    # been entered in the calling chain, return the injected user directly
-    # without JWT verification.  This is only reachable from
-    # InProcessMCPTransport, which requires a pre-authenticated web-chat
-    # User from ChatService._run.
+    # been entered in the calling chain, re-fetch the user against the
+    # CURRENT (fresh) session using the injected user's id.  We cannot
+    # return the injected User instance directly because it is still bound
+    # to ChatService's original session; SQLAlchemy raises
+    #     InvalidRequestError: Object '<User at 0x...>' is already
+    #     attached to session '12' (this is '13')
+    # as soon as the tool handler tries to do anything that would attach
+    # the user to the new session (e.g. /users/me's last_active_at save).
+    #
+    # This is safe because the injected user was already authenticated at
+    # the boundary of ChatService._run, so using its .id as the lookup key
+    # cannot escalate auth.  We still check is_active here to match Path 1.
     inproc = _inproc_identity.get()
     if inproc is not None:
-        user, _db = inproc
+        injected_user, _injected_db = inproc
+        injected_id = getattr(injected_user, "id", None)
+        if injected_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Inproc identity missing user id",
+            )
+        user = await User.find(db, id=int(injected_id))
+        if user is None or not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Inproc user not found or inactive",
+            )
         return user
 
     # Path 1: JWT auth flow
