@@ -79,14 +79,11 @@ def _configure_agents() -> None:
 
         from src.api.deps import set_inproc_identity  # noqa: PLC0415
 
-        def _leg_list(primary: str, fallback: str | None) -> list[str]:
-            """Build an N-leg model list from a primary + optional fallback.
-
-            AgentsConfig v0.2.0 expects ``*_models: list[str]`` (fallback chain
-            in priority order) instead of the old ``*_model`` /
-            ``*_model_fallback`` pair.  Normalising here keeps the settings
-            surface unchanged while mapping cleanly onto the new API.
-            """
+        # DEPRECATED: _leg_list was used to build 2-leg chains from the old
+        # CHAT_*_MODEL + CHAT_*_MODEL_FALLBACK setting pairs.  It is retained
+        # for back-compat but no longer called — _configure_agents now reads
+        # the CHAT_*_CHAIN N-leg lists directly (ticket 49).
+        def _leg_list(primary: str, fallback: str | None) -> list[str]:  # noqa: RUF100
             legs = [primary]
             if fallback:
                 legs.append(fallback)
@@ -94,17 +91,11 @@ def _configure_agents() -> None:
 
         configure(
             AgentsConfig(
-                orchestrator_models=_leg_list(
-                    s.CHAT_DEFAULT_MODEL, s.CHAT_ORCHESTRATOR_MODEL_FALLBACK
-                ),
-                domain_models=_leg_list(
-                    s.CHAT_DOMAIN_MODEL, s.CHAT_DOMAIN_MODEL_FALLBACK
-                ),
-                enforce_models=_leg_list(
-                    s.CHAT_ENFORCE_MODEL, s.CHAT_ENFORCE_MODEL_FALLBACK
-                ),
-                vision_models=[s.CHAT_VISION_MODEL],
-                audio_models=[s.CHAT_AUDIO_MODEL],
+                orchestrator_models=s.CHAT_ORCHESTRATOR_CHAIN,
+                domain_models=s.CHAT_DOMAIN_CHAIN,
+                enforce_models=s.CHAT_ENFORCE_CHAIN,
+                vision_models=s.CHAT_VISION_CHAIN,
+                audio_models=s.CHAT_AUDIO_CHAIN,
                 gemini_thinking_budget=s.CHAT_GEMINI_THINKING_BUDGET,
                 anthropic_thinking_budget=s.CHAT_ANTHROPIC_THINKING_BUDGET,
                 google_api_key=s.GOOGLE_API_KEY,
@@ -119,7 +110,15 @@ def _configure_agents() -> None:
             )
         )
         _agents_configured = True
-        logger.info("agents_configured", chat_enabled=True)
+        logger.info(
+            "agents_configured",
+            chat_enabled=True,
+            orchestrator_legs=s.CHAT_ORCHESTRATOR_CHAIN,
+            domain_legs=s.CHAT_DOMAIN_CHAIN,
+            enforce_legs=s.CHAT_ENFORCE_CHAIN,
+            vision_legs=s.CHAT_VISION_CHAIN,
+            audio_legs=s.CHAT_AUDIO_CHAIN,
+        )
     except Exception:
         logger.error("agents_configure_failed", exc_info=True)
 
