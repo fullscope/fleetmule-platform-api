@@ -3,11 +3,10 @@
 Endpoints under test:
   GET /api/v1/admin/bot/dm/check?telegram_user_id=X
   GET /api/v1/admin/bot/groups/check?telegram_group_id=X
+  GET /api/v1/admin/bot/user/check?telegram_user_id=X
 
 Authentication: signed MCP JWT with surface="tgbot".
 """
-
-from datetime import UTC, datetime
 
 import pytest
 from httpx import AsyncClient
@@ -377,6 +376,137 @@ class TestAdminBotGroupCheckEndpoint:
         response = await client.get(
             "/api/v1/admin/bot/groups/check",
             params={"telegram_group_id": "-100somegroup"},
+        )
+
+        assert response.status_code == 401
+
+
+# ===========================================================================
+# GET /api/v1/admin/bot/user/check
+# ===========================================================================
+
+
+class TestAdminBotUserCheckEndpoint:
+    """Tests for GET /api/v1/admin/bot/user/check.
+
+    The bot signs its JWT with BOT_API_KEY, but /api/v1/users/me runs
+    get_current_user which decodes with SECRET_KEY and rejects the bot JWT
+    with 401. This endpoint lives under admin_bot which uses
+    require_signed_bot_token (HS256/BOT_API_KEY) so the bot's JWT is accepted.
+    """
+
+    @pytest.mark.asyncio
+    async def test_user_check_linked_active_user_returns_linked_true(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """Active user with matching telegram_chat_id → linked=True, is_active=True."""
+        admin_user.telegram_chat_id = "linked_user_tg_id"
+        admin_user.is_active = True
+        await admin_user.save(db)
+        token = _make_valid_jwt(surface="tgbot")
+
+        response = await client.get(
+            "/api/v1/admin/bot/user/check",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"telegram_user_id": "linked_user_tg_id"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["linked"] is True
+        assert data["is_active"] is True
+        assert data["user_id"] == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_user_check_inactive_user_returns_is_active_false(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """Linked user but is_active=False → linked=True, is_active=False."""
+        admin_user.telegram_chat_id = "inactive_user_tg_id"
+        admin_user.is_active = False
+        await admin_user.save(db)
+        token = _make_valid_jwt(surface="tgbot")
+
+        response = await client.get(
+            "/api/v1/admin/bot/user/check",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"telegram_user_id": "inactive_user_tg_id"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["linked"] is True
+        assert data["is_active"] is False
+        assert data["user_id"] == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_user_check_unknown_user_returns_linked_false(
+        self,
+        client: AsyncClient,
+    ):
+        """No user with matching telegram_chat_id → linked=False."""
+        token = _make_valid_jwt(surface="tgbot")
+
+        response = await client.get(
+            "/api/v1/admin/bot/user/check",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"telegram_user_id": "no_such_user_anywhere"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["linked"] is False
+        assert data["is_active"] is False
+        assert data["user_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_user_check_wrong_surface_returns_403(
+        self,
+        client: AsyncClient,
+    ):
+        """JWT with surface=web_chat → 403."""
+        token = _make_valid_jwt(surface="web_chat")
+
+        response = await client.get(
+            "/api/v1/admin/bot/user/check",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"telegram_user_id": "someone"},
+        )
+
+        assert response.status_code == 403
+        assert response.json()["detail"] == "Wrong surface"
+
+    @pytest.mark.asyncio
+    async def test_user_check_expired_jwt_returns_401(
+        self,
+        client: AsyncClient,
+    ):
+        """Expired JWT → 401."""
+        token = _make_expired_jwt(surface="tgbot")
+
+        response = await client.get(
+            "/api/v1/admin/bot/user/check",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"telegram_user_id": "someone"},
+        )
+
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_user_check_missing_auth_header_returns_401(
+        self,
+        client: AsyncClient,
+    ):
+        """No Authorization header → 401."""
+        response = await client.get(
+            "/api/v1/admin/bot/user/check",
+            params={"telegram_user_id": "someone"},
         )
 
         assert response.status_code == 401

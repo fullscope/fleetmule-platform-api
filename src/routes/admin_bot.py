@@ -79,3 +79,34 @@ async def check_group_allowed(
     if group:
         return {"allowed": True, "client_id": group.client_id}
     return {"allowed": False, "client_id": None}
+
+
+@router.get("/user/check")
+async def check_user_linked(
+    db: AsyncSessionDep,
+    telegram_user_id: str,
+) -> dict:
+    """Check if a Telegram user has a linked, active FleetMule account.
+
+    Used by the bot in place of ``GET /api/v1/users/me`` — that endpoint runs
+    the full ``get_current_user`` dependency which decodes the bearer token
+    with ``SECRET_KEY``, but the bot signs its JWT with ``BOT_API_KEY``. This
+    endpoint lives under ``admin_bot`` which uses ``require_signed_bot_token``
+    (the HS256/BOT_API_KEY path) so the bot's JWT is accepted.
+
+    Returns:
+        ``{"linked": bool, "is_active": bool, "user_id": int | None}``
+    """
+    from src.db.models.user import User
+
+    result = await db.execute(
+        select(User).where(User.telegram_chat_id == telegram_user_id)
+    )
+    user = result.scalars().first()
+    if user is None:
+        return {"linked": False, "is_active": False, "user_id": None}
+    return {
+        "linked": True,
+        "is_active": bool(user.is_active),
+        "user_id": user.id,
+    }
