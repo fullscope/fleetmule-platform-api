@@ -1136,7 +1136,14 @@ class TestPevNullableEmploymentHistory:
         admin_user: User,
         admin_token: str,
     ):
-        """List endpoint returns PEV requests even when employment_history_id is None."""
+        """List endpoint returns PEV requests even when employment_history_id is None.
+
+        Note: pending orphans (NULL employment_history_id + pending status) are
+        intentionally pruned by `_sync_pev_with_employment` — see
+        `test_pev_sync.test_lazy_sync_prunes_orphaned_pending_pev`. Only
+        sent/completed/voided orphans are preserved for audit history, so this
+        test uses `sent` status to verify the survival path.
+        """
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, _app = await _make_driver_with_application(db, carrier.id)
         # Simulate post-deletion state: employment_history_id set to None
@@ -1146,7 +1153,7 @@ class TestPevNullableEmploymentHistory:
             employment_history_id=None,
             employer_name="Deleted Co",
             employer_email="deleted@example.com",
-            status=PevRequestStatus.pending,
+            status=PevRequestStatus.sent,
         )
         await pev.save(db)
 
