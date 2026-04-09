@@ -49,6 +49,16 @@ async def set_inproc_identity(user: Any, db: Any) -> AsyncIterator[None]:
 
     On exit, the previous value is restored (normally None for real HTTP
     requests, but nested inproc calls are supported if ever needed).
+
+    .. note::
+        The ``db`` argument is accepted to preserve the ``fleetmule-agents``
+        contract (``inproc_context_hook(user, db)``) but is intentionally
+        **not used** by ``get_db()`` — every MCP tool call opens its own
+        fresh session from ``AsyncSessionPool``.  Reusing the chat request's
+        session caused ``asyncpg.InterfaceError: cannot perform operation:
+        another operation is in progress`` because asyncpg does not allow
+        concurrent operations on a single connection.  Only the ``user`` leg
+        is consumed (by ``get_current_user`` Path 0).
     """
     token = _inproc_identity.set((user, db))
     try:
