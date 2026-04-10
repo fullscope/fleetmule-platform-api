@@ -6,10 +6,13 @@ import structlog
 from pydantic import TypeAdapter
 from pydantic_ai import Agent, ModelRequest, ModelResponse, RunContext
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.providers.google import GoogleProvider
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.db.models.driver_application import DriverApplication
+from src.settings import get_settings
 
 from ..utils import trim_message_history
 from .deps import ApplicationDeps
@@ -94,8 +97,12 @@ _keep_last_turns = partial(trim_message_history, max_turns=12)
 
 class ApplicationAgent:
     def __init__(self):
+        s = get_settings()
+        if not s.GOOGLE_API_KEY:
+            raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
+        provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
         self.agent = Agent(
-            "google-gla:gemini-3-flash-preview",
+            GoogleModel("gemini-3-flash-preview", provider=provider),
             deps_type=ApplicationDeps,
             output_type=str,
             tools=[
