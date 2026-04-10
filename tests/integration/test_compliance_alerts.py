@@ -407,8 +407,8 @@ class TestCheckCdlExpiry:
 
 
 class TestCheckDocumentExpiry:
-    async def test_no_alert_when_no_document(self, sqlmodel_db: AsyncSession):
-        """No doc uploaded -> no alert (missing-doc alerts disabled)."""
+    async def test_missing_doc_fires_warning_alert(self, sqlmodel_db: AsyncSession):
+        """No non-rejected doc uploaded -> warning alert with 'Missing X' title."""
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880020")
         driver = await _make_driver(db, carrier.id)
@@ -423,8 +423,19 @@ class TestCheckDocumentExpiry:
         )
         await db.flush()
 
-        assert new_count == 0
+        assert new_count == 1
         assert updated_count == 0
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.category == doc_category("Medical Card"),
+            )
+        )
+        alert = result.one()
+        assert alert.severity == AlertSeverity.warning
+        assert alert.title == "Missing Medical Card"
+        assert alert.due_date is None
+        assert alert.metadata_["check"] == "missing_document"
 
     async def test_no_alert_when_expiry_null(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
@@ -582,8 +593,8 @@ class TestCheckDocumentExpiry:
         assert alert.severity == AlertSeverity.critical
         assert "Expired" in alert.title
 
-    async def test_skips_rejected_document(self, sqlmodel_db: AsyncSession):
-        """All docs rejected -> no alert (missing-doc alerts disabled)."""
+    async def test_rejected_only_fires_missing_alert(self, sqlmodel_db: AsyncSession):
+        """All docs rejected -> treated as missing -> warning alert fires."""
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880026")
         driver = await _make_driver(db, carrier.id)
@@ -607,8 +618,16 @@ class TestCheckDocumentExpiry:
         )
         await db.flush()
 
-        assert new_count == 0
+        assert new_count == 1
         assert updated_count == 0
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.category == doc_category("Medical Card"),
+            )
+        )
+        alert = result.one()
+        assert alert.title == "Missing Medical Card"
 
     async def test_vehicle_document_expiry(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
