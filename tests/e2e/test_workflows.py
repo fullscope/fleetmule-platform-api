@@ -237,7 +237,12 @@ class TestPermissionEnforcementFlow:
 
     @pytest.mark.asyncio
     async def test_user_cannot_access_client_without_membership(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str, admin_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_token: str,
     ):
         """Test that users cannot access clients they don't have membership to"""
         # Create a client without adding membership
@@ -260,7 +265,12 @@ class TestPermissionEnforcementFlow:
 
     @pytest.mark.asyncio
     async def test_user_can_access_client_with_membership(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str, admin_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_token: str,
     ):
         """Test that users can access clients they have membership to"""
         # Create a client

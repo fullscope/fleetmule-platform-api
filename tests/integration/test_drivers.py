@@ -1,6 +1,7 @@
 """
 Integration tests for Driver CRUD endpoints under clients.
 """
+
 from datetime import UTC, datetime
 
 import pytest
@@ -386,7 +387,12 @@ class TestDriversDeleteEndpoint:
 
     @pytest.mark.asyncio
     async def test_delete_driver_success(
-        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str, test_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_token: str,
     ):
         """Test deleting a driver"""
         # Create client
@@ -513,7 +519,9 @@ class TestDriversArchiveFilterEndpoint:
         test_client = await self._setup_client_with_membership(
             db, test_user, "AF222222", "Archive Filter Archived Only"
         )
-        await self._create_driver(db, test_client.id, "Active2", "active2_af@example.com")
+        await self._create_driver(
+            db, test_client.id, "Active2", "active2_af@example.com"
+        )
         await self._create_driver(
             db, test_client.id, "Archived2", "archived2_af@example.com", archived=True
         )
@@ -538,7 +546,9 @@ class TestDriversArchiveFilterEndpoint:
         test_client = await self._setup_client_with_membership(
             db, test_user, "AF333333", "Archive Filter Include All"
         )
-        await self._create_driver(db, test_client.id, "Active3", "active3_af@example.com")
+        await self._create_driver(
+            db, test_client.id, "Active3", "active3_af@example.com"
+        )
         await self._create_driver(
             db, test_client.id, "Archived3", "archived3_af@example.com", archived=True
         )

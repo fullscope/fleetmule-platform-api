@@ -7,7 +7,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.db.models.document import EntityDocumentFile
-from src.services.telegram_share_service import TelegramShareResult, TelegramShareService
+from src.services.telegram_share_service import (
+    TelegramShareResult,
+    TelegramShareService,
+)
 
 
 def _make_doc_file(
@@ -159,7 +162,9 @@ class TestTelegramShareServiceSendAll:
             _make_doc_file(id=2, filename="file2.pdf"),
         ]
 
-        with patch.object(service, "send_document", new_callable=AsyncMock, return_value=True):
+        with patch.object(
+            service, "send_document", new_callable=AsyncMock, return_value=True
+        ):
             result = await service.send_all_client_documents(
                 chat_id="123456",
                 documents=doc_files,
@@ -201,7 +206,9 @@ class TestTelegramShareServiceSendAll:
 
         doc_files = [_make_doc_file(id=1, filename="rejected.pdf")]
 
-        with patch.object(service, "send_document", new_callable=AsyncMock, return_value=False):
+        with patch.object(
+            service, "send_document", new_callable=AsyncMock, return_value=False
+        ):
             result = await service.send_all_client_documents(
                 chat_id="123456",
                 documents=doc_files,
@@ -227,7 +234,9 @@ class TestTelegramShareServiceSendAll:
             _make_doc_file(id=2, filename="good.pdf"),
         ]
 
-        with patch.object(service, "send_document", new_callable=AsyncMock, return_value=True):
+        with patch.object(
+            service, "send_document", new_callable=AsyncMock, return_value=True
+        ):
             result = await service.send_all_client_documents(
                 chat_id="123456",
                 documents=doc_files,

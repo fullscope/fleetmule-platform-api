@@ -1,6 +1,7 @@
 """
 Integration tests for RBAC and permissions in API endpoints.
 """
+
 import pytest
 from httpx import AsyncClient
 
@@ -50,9 +51,7 @@ class TestPermissionEnforcement:
         assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_protected_endpoint_requires_token(
-        self, client: AsyncClient
-    ):
+    async def test_protected_endpoint_requires_token(self, client: AsyncClient):
         """Test protected endpoint requires token"""
         response = await client.get("/api/v1/users/me")
 
@@ -112,9 +111,7 @@ class TestRoleBasedAccess:
     """Test role-based access control"""
 
     @pytest.mark.asyncio
-    async def test_manager_role_in_profile(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_manager_role_in_profile(self, client: AsyncClient, test_token: str):
         """Test manager role is returned in profile"""
         response = await client.get(
             "/api/v1/users/me",
@@ -126,9 +123,7 @@ class TestRoleBasedAccess:
         assert data["role"] == "manager"
 
     @pytest.mark.asyncio
-    async def test_admin_role_in_profile(
-        self, client: AsyncClient, admin_token: str
-    ):
+    async def test_admin_role_in_profile(self, client: AsyncClient, admin_token: str):
         """Test admin role is returned in profile"""
         response = await client.get(
             "/api/v1/users/me",
@@ -203,4 +198,3 @@ class TestPermissionDenial:
 
         # Should accept special characters
         assert response.status_code == 200
-

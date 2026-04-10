@@ -1,6 +1,7 @@
 """
 Unit tests for RBAC service and permission handling.
 """
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -80,9 +81,7 @@ class TestUserPermissions:
         assert isinstance(permissions, (list, set))
 
     @pytest.mark.asyncio
-    async def test_user_with_custom_role_assignment(
-        self, db: AsyncSession
-    ):
+    async def test_user_with_custom_role_assignment(self, db: AsyncSession):
         """Test assigning custom permissions to user"""
         await seed_rbac(db)
 
@@ -95,7 +94,9 @@ class TestUserPermissions:
         await user.save(db)
 
         # Get a permission
-        permissions_list = (await db.execute(select(Permission).limit(1))).scalars().first()
+        permissions_list = (
+            (await db.execute(select(Permission).limit(1))).scalars().first()
+        )
 
         if permissions_list:
             # Create custom role

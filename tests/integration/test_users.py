@@ -1,6 +1,7 @@
 """
 Integration tests for user endpoints.
 """
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,7 +14,9 @@ class TestUserEndpoints:
     """Test user-related endpoints"""
 
     @pytest.mark.asyncio
-    async def test_get_current_user(self, client: AsyncClient, test_user: User, test_token: str):
+    async def test_get_current_user(
+        self, client: AsyncClient, test_user: User, test_token: str
+    ):
         """Test getting current user profile"""
         response = await client.get(
             "/api/v1/users/me",
@@ -27,9 +30,7 @@ class TestUserEndpoints:
         assert data["first_name"] == test_user.first_name
 
     @pytest.mark.asyncio
-    async def test_get_current_user_without_token(
-        self, client: AsyncClient
-    ):
+    async def test_get_current_user_without_token(self, client: AsyncClient):
         """Test getting current user without authentication"""
         response = await client.get("/api/v1/users/me")
 
@@ -96,9 +97,7 @@ class TestUserEndpoints:
         assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_update_own_user_without_token(
-        self, client: AsyncClient
-    ):
+    async def test_update_own_user_without_token(self, client: AsyncClient):
         """Test updating own user without authentication"""
         update_data = {
             "first_name": "Updated",
@@ -171,9 +170,7 @@ class TestUserEndpoints:
         assert data["first_name"] == "Updated"
 
     @pytest.mark.asyncio
-    async def test_update_user_empty_update(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_update_user_empty_update(self, client: AsyncClient, test_token: str):
         """Test updating with empty data"""
         update_data = {}
 

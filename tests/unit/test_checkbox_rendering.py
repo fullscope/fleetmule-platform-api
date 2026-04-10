@@ -1,6 +1,7 @@
 """
 Unit tests for checkbox field rendering helpers in the esign endpoint.
 """
+
 import pytest
 
 from src.api.v1.endpoints.esign import _build_sample_values, _normalize_checkbox_value
@@ -73,11 +74,7 @@ class TestBuildSampleValues:
     def test_checkbox_field_renders_as_checked_bracket(self):
         fields_definition = {
             "sections": [
-                {
-                    "fields": [
-                        {"id": "agree", "type": "checkbox", "label": "I agree"}
-                    ]
-                }
+                {"fields": [{"id": "agree", "type": "checkbox", "label": "I agree"}]}
             ]
         }
         result = _build_sample_values(fields_definition)
@@ -86,11 +83,7 @@ class TestBuildSampleValues:
     def test_date_field_renders_as_sample_date(self):
         fields_definition = {
             "sections": [
-                {
-                    "fields": [
-                        {"id": "hire_date", "type": "date", "label": "Hire Date"}
-                    ]
-                }
+                {"fields": [{"id": "hire_date", "type": "date", "label": "Hire Date"}]}
             ]
         }
         result = _build_sample_values(fields_definition)
@@ -117,11 +110,7 @@ class TestBuildSampleValues:
     def test_text_field_renders_as_label(self):
         fields_definition = {
             "sections": [
-                {
-                    "fields": [
-                        {"id": "full_name", "type": "text", "label": "Full Name"}
-                    ]
-                }
+                {"fields": [{"id": "full_name", "type": "text", "label": "Full Name"}]}
             ]
         }
         result = _build_sample_values(fields_definition)
@@ -130,11 +119,7 @@ class TestBuildSampleValues:
     def test_unknown_type_falls_back_to_label(self):
         fields_definition = {
             "sections": [
-                {
-                    "fields": [
-                        {"id": "my_field", "type": "custom", "label": "My Field"}
-                    ]
-                }
+                {"fields": [{"id": "my_field", "type": "custom", "label": "My Field"}]}
             ]
         }
         result = _build_sample_values(fields_definition)

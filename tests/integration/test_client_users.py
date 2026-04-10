@@ -84,7 +84,9 @@ class TestListClientUsersEndpoint:
         carrier = await _make_client_with_membership(db, admin_user, "8100001")
 
         # Add a recruiter member
-        recruiter = await _make_user(db, email="rec@carrier.com", role=UserRole.recruiter)
+        recruiter = await _make_user(
+            db, email="rec@carrier.com", role=UserRole.recruiter
+        )
         await UserClientMembership(
             user_id=recruiter.id, client_id=carrier.id, access_scope="full"
         ).save(db)
@@ -263,7 +265,9 @@ class TestInviteClientUserEndpoint:
         carrier = await _make_client_with_membership(db, admin_user, "8200002")
 
         # Pre-create the user without a membership
-        existing = await _make_user(db, email="existing@carrier.com", role=UserRole.recruiter)
+        existing = await _make_user(
+            db, email="existing@carrier.com", role=UserRole.recruiter
+        )
 
         response = await client.post(
             f"/api/v1/clients/{carrier.id}/users/invite",
@@ -292,7 +296,9 @@ class TestInviteClientUserEndpoint:
         carrier = await _make_client_with_membership(db, admin_user, "8200003")
 
         # Create user with an existing membership
-        existing = await _make_user(db, email="member@carrier.com", role=UserRole.recruiter)
+        existing = await _make_user(
+            db, email="member@carrier.com", role=UserRole.recruiter
+        )
         await UserClientMembership(
             user_id=existing.id, client_id=carrier.id, access_scope="full"
         ).save(db)
@@ -316,7 +322,9 @@ class TestInviteClientUserEndpoint:
         db: AsyncSession,
     ):
         """A recruiter-role user gets 403 when trying to invite."""
-        recruiter = await _make_user(db, email="recruiter@carrier.com", role=UserRole.recruiter)
+        recruiter = await _make_user(
+            db, email="recruiter@carrier.com", role=UserRole.recruiter
+        )
         carrier = await _make_client_with_membership(db, recruiter, "8200004")
         token = _token_for(recruiter)
 
@@ -362,7 +370,9 @@ class TestInviteClientUserEndpoint:
         db: AsyncSession,
     ):
         """A manager-role user is permitted to invite."""
-        manager = await _make_user(db, email="manager@carrier.com", role=UserRole.manager)
+        manager = await _make_user(
+            db, email="manager@carrier.com", role=UserRole.manager
+        )
         carrier = await _make_client_with_membership(db, manager, "8200006")
         token = _token_for(manager)
 

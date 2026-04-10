@@ -1,6 +1,7 @@
 """
 Unit tests for schema validation and data serialization.
 """
+
 import pytest
 from pydantic import ValidationError
 

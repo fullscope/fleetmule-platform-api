@@ -1,6 +1,7 @@
 """
 Tests for error handling and edge cases.
 """
+
 import pytest
 from httpx import AsyncClient
 
@@ -23,7 +24,9 @@ class TestErrorHandling:
         assert response.status_code == 422
 
     @pytest.mark.asyncio
-    async def test_update_with_invalid_email_format(self, client: AsyncClient, test_token: str):
+    async def test_update_with_invalid_email_format(
+        self, client: AsyncClient, test_token: str
+    ):
         """Test validation error with invalid email format"""
         response = await client.patch(
             "/api/v1/users/me",
@@ -35,7 +38,9 @@ class TestErrorHandling:
         assert response.status_code in [200, 400, 422]
 
     @pytest.mark.asyncio
-    async def test_update_with_invalid_field_type(self, client: AsyncClient, test_token: str):
+    async def test_update_with_invalid_field_type(
+        self, client: AsyncClient, test_token: str
+    ):
         """Test validation error with invalid field type"""
         response = await client.patch(
             "/api/v1/users/me",
@@ -127,9 +132,7 @@ class TestEdgeCases:
         assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_null_bytes_in_strings(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_null_bytes_in_strings(self, client: AsyncClient, test_token: str):
         """Test handling null bytes in strings"""
         response = await client.patch(
             "/api/v1/users/me",
@@ -155,9 +158,7 @@ class TestEdgeCases:
         assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_xss_attempt_in_fields(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_xss_attempt_in_fields(self, client: AsyncClient, test_token: str):
         """Test XSS prevention"""
         response = await client.patch(
             "/api/v1/users/me",
@@ -169,9 +170,7 @@ class TestEdgeCases:
         assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_empty_string_fields(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_empty_string_fields(self, client: AsyncClient, test_token: str):
         """Test handling empty string fields"""
         response = await client.patch(
             "/api/v1/users/me",
@@ -183,9 +182,7 @@ class TestEdgeCases:
         assert response.status_code in [200, 400, 422]
 
     @pytest.mark.asyncio
-    async def test_whitespace_only_fields(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_whitespace_only_fields(self, client: AsyncClient, test_token: str):
         """Test handling whitespace-only fields"""
         response = await client.patch(
             "/api/v1/users/me",
@@ -197,9 +194,7 @@ class TestEdgeCases:
         assert response.status_code in [200, 400, 422]
 
     @pytest.mark.asyncio
-    async def test_very_long_email_address(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_very_long_email_address(self, client: AsyncClient, test_token: str):
         """Test handling very long email address"""
         long_email = "a" * 200 + "@" + "b" * 200 + ".com"
         try:
@@ -229,9 +224,7 @@ class TestEdgeCases:
         assert response.status_code in [200, 400, 422]
 
     @pytest.mark.asyncio
-    async def test_consecutive_updates(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_consecutive_updates(self, client: AsyncClient, test_token: str):
         """Test multiple consecutive updates"""
         for i in range(5):
             response = await client.patch(
@@ -242,9 +235,7 @@ class TestEdgeCases:
             assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_update_with_all_fields(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_update_with_all_fields(self, client: AsyncClient, test_token: str):
         """Test updating all modifiable fields at once"""
         response = await client.patch(
             "/api/v1/users/me",
@@ -259,9 +250,7 @@ class TestEdgeCases:
         assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_update_with_null_values(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_update_with_null_values(self, client: AsyncClient, test_token: str):
         """Test updating with null values"""
         response = await client.patch(
             "/api/v1/users/me",
