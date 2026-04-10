@@ -100,6 +100,11 @@ class ScheduledTask(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
     run_count: int = Field(default=0)
 
+    is_system: bool = Field(
+        default=False,
+        sa_column=Column(sa.Boolean, nullable=False, server_default=sa.text("false")),
+    )
+
 
 class ScheduledTaskRun(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "scheduled_task_runs"

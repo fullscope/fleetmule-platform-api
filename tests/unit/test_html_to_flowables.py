@@ -1000,9 +1000,7 @@ class TestPaddingSupport:
     # _parse_padding unit tests
     # ------------------------------------------------------------------
 
-    def test_parse_padding_shorthand_1_value_all_sides(
-        self, styles, available_width
-    ):
+    def test_parse_padding_shorthand_1_value_all_sides(self, styles, available_width):
         """padding: 12px → all sides = 9pt (12 * 0.75)."""
         result = _HTMLToFlowablesParser._parse_padding("padding: 12px")
         assert result is not None
@@ -1070,14 +1068,10 @@ class TestPaddingSupport:
         assert abs(padding["bottom"] - 9.0) < 0.001
         assert abs(padding["left"] - 9.0) < 0.001
 
-    def test_td_with_padding_left_only_stores_only_left(
-        self, styles, available_width
-    ):
+    def test_td_with_padding_left_only_stores_only_left(self, styles, available_width):
         """<td style="padding-left: 20px"> stores only 'left' in padding dict."""
         parser = _make_parser(styles, available_width)
-        parser.feed(
-            '<table><tr><td style="padding-left: 20px">A</td></tr></table>'
-        )
+        parser.feed('<table><tr><td style="padding-left: 20px">A</td></tr></table>')
         cell = parser._table_rows[0][0]
         padding = cell.get("padding")
         assert padding is not None

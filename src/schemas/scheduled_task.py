@@ -52,6 +52,7 @@ class ScheduledTaskRead(SQLModel):
     last_run_at: datetime | None
     next_run_at: datetime | None
     run_count: int
+    is_system: bool
     created_at: datetime | None
     updated_at: datetime | None
 

@@ -312,7 +312,10 @@ class TestGetGlobalConversation:
         _chat_enabled_settings(test_settings)
 
         carrier = Client(
-            name="Test Carrier", usdot_number="GL0000001", driver_count=0, vehicle_count=0
+            name="Test Carrier",
+            usdot_number="GL0000001",
+            driver_count=0,
+            vehicle_count=0,
         )
         await carrier.save(db)
         assert carrier.id is not None
@@ -578,7 +581,9 @@ class TestGlobalConversationOwnershipIsolation:
         assert admin_user.id is not None
         assert super_admin_user.id is not None
         await _make_global_conversation(db, admin_user.id, "Admin private conv")
-        await _make_global_conversation(db, super_admin_user.id, "SuperAdmin private conv")
+        await _make_global_conversation(
+            db, super_admin_user.id, "SuperAdmin private conv"
+        )
 
         # admin lists — must only see admin's conv
         admin_resp = await client.get(

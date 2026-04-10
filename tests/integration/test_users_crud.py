@@ -1,6 +1,7 @@
 """
 Integration tests for User CRUD endpoints.
 """
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,7 +47,9 @@ class TestUsersGetMeEndpoint:
         assert response.status_code in [401, 403]
 
 
-@pytest.mark.skip(reason="User list/create/delete endpoints are at /api/v1/admin/users, not /api/v1/users")
+@pytest.mark.skip(
+    reason="User list/create/delete endpoints are at /api/v1/admin/users, not /api/v1/users"
+)
 class TestUsersListEndpoint:
     """Test GET /api/v1/users endpoint (admin only)"""
 
@@ -91,7 +94,9 @@ class TestUsersListEndpoint:
         assert response.status_code in [403, 404]
 
 
-@pytest.mark.skip(reason="User list/create/delete endpoints are at /api/v1/admin/users, not /api/v1/users")
+@pytest.mark.skip(
+    reason="User list/create/delete endpoints are at /api/v1/admin/users, not /api/v1/users"
+)
 class TestUsersCreateEndpoint:
     """Test POST /api/v1/users endpoint"""
 
@@ -136,7 +141,9 @@ class TestUsersCreateEndpoint:
         assert response.status_code == 403
 
     @pytest.mark.asyncio
-    async def test_create_user_invalid_email(self, client: AsyncClient, admin_token: str):
+    async def test_create_user_invalid_email(
+        self, client: AsyncClient, admin_token: str
+    ):
         """Test creating user with invalid email"""
         response = await client.post(
             "/api/v1/users",
@@ -152,7 +159,9 @@ class TestUsersCreateEndpoint:
         assert response.status_code == 422
 
     @pytest.mark.asyncio
-    async def test_create_user_weak_password(self, client: AsyncClient, admin_token: str):
+    async def test_create_user_weak_password(
+        self, client: AsyncClient, admin_token: str
+    ):
         """Test creating user with weak password"""
         response = await client.post(
             "/api/v1/users",
@@ -169,7 +178,9 @@ class TestUsersCreateEndpoint:
         assert response.status_code == 422
 
 
-@pytest.mark.skip(reason="User list/create/delete endpoints are at /api/v1/admin/users, not /api/v1/users")
+@pytest.mark.skip(
+    reason="User list/create/delete endpoints are at /api/v1/admin/users, not /api/v1/users"
+)
 class TestUsersGetEndpoint:
     """Test GET /api/v1/users/{user_id} endpoint"""
 
@@ -227,9 +238,7 @@ class TestUsersGetEndpoint:
         assert response.status_code == 403
 
     @pytest.mark.asyncio
-    async def test_get_non_existent_user(
-        self, client: AsyncClient, admin_token: str
-    ):
+    async def test_get_non_existent_user(self, client: AsyncClient, admin_token: str):
         """Test getting non-existent user"""
         response = await client.get(
             "/api/v1/users/99999",
@@ -239,7 +248,9 @@ class TestUsersGetEndpoint:
         assert response.status_code == 404
 
 
-@pytest.mark.skip(reason="User update endpoints are at /api/v1/users/me (PATCH), not PUT")
+@pytest.mark.skip(
+    reason="User update endpoints are at /api/v1/users/me (PATCH), not PUT"
+)
 class TestUsersUpdateEndpoint:
     """Test PUT/PATCH /api/v1/users/{user_id} endpoint"""
 
@@ -315,7 +326,9 @@ class TestUsersUpdateEndpoint:
             assert data["role"] == UserRole.manager.value
 
 
-@pytest.mark.skip(reason="User delete endpoints are at /api/v1/admin/users, not /api/v1/users")
+@pytest.mark.skip(
+    reason="User delete endpoints are at /api/v1/admin/users, not /api/v1/users"
+)
 class TestUsersDeleteEndpoint:
     """Test DELETE /api/v1/users/{user_id} endpoint"""
 

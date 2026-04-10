@@ -1,4 +1,5 @@
 """Integration tests for the Tasks CRUD endpoints."""
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -144,8 +145,12 @@ class TestTasksListEndpoint:
         carrier = await _make_carrier(db, "9990004")
         await _add_membership(db, admin_user, carrier)
 
-        await _make_task(db, carrier.id, title="Urgent task", priority=TaskPriority.urgent)
-        await _make_task(db, carrier.id, title="Normal task", priority=TaskPriority.normal)
+        await _make_task(
+            db, carrier.id, title="Urgent task", priority=TaskPriority.urgent
+        )
+        await _make_task(
+            db, carrier.id, title="Normal task", priority=TaskPriority.normal
+        )
 
         response = await client.get(
             f"/api/v1/clients/{carrier.id}/tasks/",
@@ -213,7 +218,9 @@ class TestTasksListEndpoint:
         carrier = await _make_carrier(db, "9990007")
         await _add_membership(db, admin_user, carrier)
 
-        await _make_task(db, carrier.id, title="Assigned task", assignee_id=test_user.id)
+        await _make_task(
+            db, carrier.id, title="Assigned task", assignee_id=test_user.id
+        )
         await _make_task(db, carrier.id, title="Unassigned task")
 
         response = await client.get(
@@ -491,7 +498,9 @@ class TestTasksUpdateEndpoint:
         """Updating status to done sets completed_at and completed_by."""
         carrier = await _make_carrier(db, "9993002")
         await _add_membership(db, admin_user, carrier)
-        task = await _make_task(db, carrier.id, title="In-flight task", status=TaskStatus.todo)
+        task = await _make_task(
+            db, carrier.id, title="In-flight task", status=TaskStatus.todo
+        )
 
         response = await client.put(
             f"/api/v1/clients/{carrier.id}/tasks/{task.id}",

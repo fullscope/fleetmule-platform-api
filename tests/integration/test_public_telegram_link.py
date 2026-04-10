@@ -87,9 +87,7 @@ class TestTelegramLinkBigint:
 
         # Reload the DriverApplication and verify the stored value.
         result = await db.execute(
-            select(DriverApplication).where(
-                DriverApplication.driver_id == driver.id
-            )
+            select(DriverApplication).where(DriverApplication.driver_id == driver.id)
         )
         app = result.scalars().one_or_none()
         assert app is not None, "DriverApplication row not found"

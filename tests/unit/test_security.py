@@ -1,6 +1,7 @@
 """
 Unit tests for security module — password hashing, JWT tokens.
 """
+
 from datetime import timedelta
 
 import pytest
@@ -102,6 +103,7 @@ class TestTokenCreation:
     def test_create_access_token_no_expiry_default(self):
         """Test token created without explicit expiry uses default"""
         import time
+
         subject = "user_default"
         token1 = create_access_token(subject)
         time.sleep(0.01)  # Small delay to ensure different timestamps

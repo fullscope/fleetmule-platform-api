@@ -482,8 +482,8 @@ async def seed_rbac(db: AsyncSession) -> None:
     logger.info("rbac_seed_start")
 
     # Get existing permission keys first
-    result = await db.execute(select(Permission.key))
-    existing_keys = {row[0] for row in result.all()}
+    result = await db.exec(select(Permission.key))
+    existing_keys = set(result.all())
 
     # Only insert missing ones
     for perm_def in PERMISSION_DEFINITIONS:
@@ -501,14 +501,14 @@ async def seed_rbac(db: AsyncSession) -> None:
         )
 
     # Build permission key → id map
-    result = await db.execute(select(Permission))
-    all_permissions = result.scalars().all()
+    result = await db.exec(select(Permission))
+    all_permissions = result.all()
     perm_map: dict[str, int] = {p.key: p.id for p in all_permissions}
 
     # ── Seed roles ──
     for role_def in DEFAULT_ROLES:
-        result = await db.execute(select(Role).where(Role.key == role_def["key"]))
-        role = result.scalar_one_or_none()
+        result = await db.exec(select(Role).where(Role.key == role_def["key"]))
+        role = result.one_or_none()
 
         if role is None:
             role = Role(
@@ -526,18 +526,16 @@ async def seed_rbac(db: AsyncSession) -> None:
                 await db.rollback()
                 logger.info("rbac_role_conflict", key=role_def["key"])
                 # Fetch the role that was created by another worker
-                result = await db.execute(
-                    select(Role).where(Role.key == role_def["key"])
-                )
-                role = result.scalar_one_or_none()
+                result = await db.exec(select(Role).where(Role.key == role_def["key"]))
+                role = result.one_or_none()
                 if not role:
                     continue
 
         # Sync role → permission mappings
-        result = await db.execute(
+        result = await db.exec(
             select(RolePermission).where(RolePermission.role_id == role.id)
         )
-        existing_rps = result.scalars().all()
+        existing_rps = result.all()
         existing_perm_ids = {rp.permission_id for rp in existing_rps}
 
         for perm_key in role_def["permissions"]:
@@ -565,8 +563,8 @@ async def get_user_permissions(db: AsyncSession, user_id: str | int) -> set[str]
         .join(UserRoleAssignment, UserRoleAssignment.role_id == RolePermission.role_id)
         .where(UserRoleAssignment.user_id == int(user_id))
     )
-    result = await db.execute(stmt)
-    return {row[0] for row in result.all()}
+    result = await db.exec(stmt)
+    return set(result.all())
 
 
 async def sync_user_role(db: AsyncSession, user_id: str | int, role_key: str) -> None:
@@ -579,8 +577,8 @@ async def sync_user_role(db: AsyncSession, user_id: str | int, role_key: str) ->
     delete stale rows themselves — single-role-per-user is the invariant.
     """
     target_role = (
-        await db.execute(select(Role).where(Role.key == role_key))
-    ).scalar_one_or_none()
+        await db.exec(select(Role).where(Role.key == role_key))
+    ).one_or_none()
     if target_role is None:
         logger.warning(
             "sync_user_role_unknown_role",
@@ -590,7 +588,7 @@ async def sync_user_role(db: AsyncSession, user_id: str | int, role_key: str) ->
         return
 
     # Delete any role assignments that aren't the target.
-    await db.execute(
+    await db.exec(
         delete(UserRoleAssignment)
         .where(UserRoleAssignment.user_id == int(user_id))
         .where(UserRoleAssignment.role_id != target_role.id)
@@ -598,13 +596,13 @@ async def sync_user_role(db: AsyncSession, user_id: str | int, role_key: str) ->
 
     # Upsert the target row.
     existing = (
-        await db.execute(
+        await db.exec(
             select(UserRoleAssignment).where(
                 UserRoleAssignment.user_id == int(user_id),
                 UserRoleAssignment.role_id == target_role.id,
             )
         )
-    ).scalar_one_or_none()
+    ).one_or_none()
     if existing is None:
         db.add(UserRoleAssignment(user_id=int(user_id), role_id=target_role.id))
 

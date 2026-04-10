@@ -380,6 +380,90 @@ class TestAdminBotGroupCheckEndpoint:
 
         assert response.status_code == 401
 
+    @pytest.mark.asyncio
+    async def test_groups_check_read_all_messages_true_when_set(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """Allowed group whose client has read_all_messages=True → read_all_messages: True."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="9003001"
+        )
+        # Set telegram_bot.read_all_messages on the client directly
+        fleet_client.settings = {"telegram_bot": {"read_all_messages": True}}
+        await fleet_client.save(db)
+
+        await _make_bot_group(
+            db,
+            client_id=fleet_client.id,
+            user_id=admin_user.id,
+            telegram_group_id="-100read_all_true",
+        )
+        token = _make_valid_jwt(surface="tgbot")
+
+        response = await client.get(
+            "/api/v1/admin/bot/groups/check",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"telegram_group_id": "-100read_all_true"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["allowed"] is True
+        assert data["client_id"] == fleet_client.id
+        assert data["read_all_messages"] is True
+
+    @pytest.mark.asyncio
+    async def test_groups_check_read_all_messages_false_when_not_set(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """Allowed group whose client has no telegram_bot settings → read_all_messages: False."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="9003002"
+        )
+        await _make_bot_group(
+            db,
+            client_id=fleet_client.id,
+            user_id=admin_user.id,
+            telegram_group_id="-100read_all_false",
+        )
+        token = _make_valid_jwt(surface="tgbot")
+
+        response = await client.get(
+            "/api/v1/admin/bot/groups/check",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"telegram_group_id": "-100read_all_false"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["allowed"] is True
+        assert data["read_all_messages"] is False
+
+    @pytest.mark.asyncio
+    async def test_groups_check_read_all_messages_false_on_unknown_group(
+        self,
+        client: AsyncClient,
+    ):
+        """Unknown group → allowed=False, read_all_messages always False."""
+        token = _make_valid_jwt(surface="tgbot")
+
+        response = await client.get(
+            "/api/v1/admin/bot/groups/check",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"telegram_group_id": "-100completely_unknown"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["allowed"] is False
+        assert data["read_all_messages"] is False
+
 
 # ===========================================================================
 # GET /api/v1/admin/bot/user/check

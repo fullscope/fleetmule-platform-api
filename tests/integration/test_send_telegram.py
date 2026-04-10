@@ -80,7 +80,9 @@ async def _make_driver(db: AsyncSession, client_id: int) -> Driver:
     return driver
 
 
-async def _make_vehicle(db: AsyncSession, client_id: int, unit_number: str = "T-001") -> Vehicle:
+async def _make_vehicle(
+    db: AsyncSession, client_id: int, unit_number: str = "T-001"
+) -> Vehicle:
     vehicle = Vehicle(
         client_id=client_id,
         unit_number=unit_number,
@@ -118,7 +120,10 @@ class TestSendTelegramEndpoint:
         )
 
         assert resp.status_code == 400
-        assert "telegram_chat_id" in resp.json()["detail"].lower() or "telegram" in resp.json()["detail"].lower()
+        assert (
+            "telegram_chat_id" in resp.json()["detail"].lower()
+            or "telegram" in resp.json()["detail"].lower()
+        )
 
     @pytest.mark.asyncio
     async def test_send_telegram_no_bot_token_returns_400(
@@ -148,7 +153,10 @@ class TestSendTelegramEndpoint:
             )
 
         assert resp.status_code == 400
-        assert "not configured" in resp.json()["detail"].lower() or "telegram" in resp.json()["detail"].lower()
+        assert (
+            "not configured" in resp.json()["detail"].lower()
+            or "telegram" in resp.json()["detail"].lower()
+        )
 
     @pytest.mark.asyncio
     async def test_send_telegram_no_documents_returns_zero_counts(
@@ -167,13 +175,16 @@ class TestSendTelegramEndpoint:
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
 
-        with patch(
-            "src.api.v1.endpoints.documents.get_settings",
-            return_value=mock_settings,
-        ), patch(
-            "src.services.telegram_share_service.TelegramShareService.send_document",
-            new_callable=AsyncMock,
-            return_value=True,
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_settings",
+                return_value=mock_settings,
+            ),
+            patch(
+                "src.services.telegram_share_service.TelegramShareService.send_document",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/clients/{c.id}/documents/send-telegram",
@@ -199,8 +210,22 @@ class TestSendTelegramEndpoint:
         await admin_user.save(db)
 
         c = await _make_client_with_membership(db, admin_user, usdot="9100004")
-        await _make_doc_with_file(db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key="clients/1/carrier/auth.pdf", filename="auth.pdf")
-        await _make_doc_with_file(db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key="clients/1/carrier/ucr.pdf", filename="ucr.pdf")
+        await _make_doc_with_file(
+            db,
+            c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            s3_key="clients/1/carrier/auth.pdf",
+            filename="auth.pdf",
+        )
+        await _make_doc_with_file(
+            db,
+            c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            s3_key="clients/1/carrier/ucr.pdf",
+            filename="ucr.pdf",
+        )
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
@@ -208,16 +233,20 @@ class TestSendTelegramEndpoint:
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=b"fake-pdf-bytes")
 
-        with patch(
-            "src.api.v1.endpoints.documents.get_settings",
-            return_value=mock_settings,
-        ), patch(
-            "src.api.v1.endpoints.documents.get_s3_service",
-            return_value=mock_s3,
-        ), patch(
-            "src.services.telegram_share_service.TelegramShareService.send_document",
-            new_callable=AsyncMock,
-            return_value=True,
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_settings",
+                return_value=mock_settings,
+            ),
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "src.services.telegram_share_service.TelegramShareService.send_document",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/clients/{c.id}/documents/send-telegram",
@@ -243,7 +272,14 @@ class TestSendTelegramEndpoint:
         await admin_user.save(db)
 
         c = await _make_client_with_membership(db, admin_user, usdot="9100005")
-        await _make_doc_with_file(db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key="clients/1/carrier/auth.pdf", filename="auth.pdf")
+        await _make_doc_with_file(
+            db,
+            c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            s3_key="clients/1/carrier/auth.pdf",
+            filename="auth.pdf",
+        )
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
@@ -251,12 +287,15 @@ class TestSendTelegramEndpoint:
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=None)
 
-        with patch(
-            "src.api.v1.endpoints.documents.get_settings",
-            return_value=mock_settings,
-        ), patch(
-            "src.api.v1.endpoints.documents.get_s3_service",
-            return_value=mock_s3,
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_settings",
+                return_value=mock_settings,
+            ),
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/clients/{c.id}/documents/send-telegram",
@@ -282,7 +321,14 @@ class TestSendTelegramEndpoint:
         await admin_user.save(db)
 
         c = await _make_client_with_membership(db, admin_user, usdot="9100006")
-        await _make_doc_with_file(db, c.id, entity_type=EntityType.carrier, entity_id=c.id, s3_key="clients/1/carrier/auth.pdf", filename="auth.pdf")
+        await _make_doc_with_file(
+            db,
+            c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            s3_key="clients/1/carrier/auth.pdf",
+            filename="auth.pdf",
+        )
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
@@ -290,16 +336,20 @@ class TestSendTelegramEndpoint:
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=b"fake-bytes")
 
-        with patch(
-            "src.api.v1.endpoints.documents.get_settings",
-            return_value=mock_settings,
-        ), patch(
-            "src.api.v1.endpoints.documents.get_s3_service",
-            return_value=mock_s3,
-        ), patch(
-            "src.services.telegram_share_service.TelegramShareService.send_document",
-            new_callable=AsyncMock,
-            return_value=False,
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_settings",
+                return_value=mock_settings,
+            ),
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "src.services.telegram_share_service.TelegramShareService.send_document",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/clients/{c.id}/documents/send-telegram",
@@ -423,7 +473,10 @@ class TestSendDriverDocumentsToTelegram:
             )
 
         assert resp.status_code == 400
-        assert "not configured" in resp.json()["detail"].lower() or "telegram" in resp.json()["detail"].lower()
+        assert (
+            "not configured" in resp.json()["detail"].lower()
+            or "telegram" in resp.json()["detail"].lower()
+        )
 
     @pytest.mark.asyncio
     async def test_send_driver_docs_driver_not_found(
@@ -464,13 +517,16 @@ class TestSendDriverDocumentsToTelegram:
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
 
-        with patch(
-            "src.api.v1.endpoints.documents.get_settings",
-            return_value=mock_settings,
-        ), patch(
-            "src.services.telegram_share_service.TelegramShareService.send_document",
-            new_callable=AsyncMock,
-            return_value=True,
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_settings",
+                return_value=mock_settings,
+            ),
+            patch(
+                "src.services.telegram_share_service.TelegramShareService.send_document",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/clients/{c.id}/documents/drivers/{driver.id}/send-telegram",
@@ -521,16 +577,20 @@ class TestSendDriverDocumentsToTelegram:
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=b"fake-pdf-bytes")
 
-        with patch(
-            "src.api.v1.endpoints.documents.get_settings",
-            return_value=mock_settings,
-        ), patch(
-            "src.api.v1.endpoints.documents.get_s3_service",
-            return_value=mock_s3,
-        ), patch(
-            "src.services.telegram_share_service.TelegramShareService.send_document",
-            new_callable=AsyncMock,
-            return_value=True,
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_settings",
+                return_value=mock_settings,
+            ),
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "src.services.telegram_share_service.TelegramShareService.send_document",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/clients/{c.id}/documents/drivers/{driver.id}/send-telegram",
@@ -620,7 +680,10 @@ class TestSendVehicleDocumentsToTelegram:
             )
 
         assert resp.status_code == 400
-        assert "not configured" in resp.json()["detail"].lower() or "telegram" in resp.json()["detail"].lower()
+        assert (
+            "not configured" in resp.json()["detail"].lower()
+            or "telegram" in resp.json()["detail"].lower()
+        )
 
     @pytest.mark.asyncio
     async def test_send_vehicle_docs_vehicle_not_found(
@@ -661,13 +724,16 @@ class TestSendVehicleDocumentsToTelegram:
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
 
-        with patch(
-            "src.api.v1.endpoints.documents.get_settings",
-            return_value=mock_settings,
-        ), patch(
-            "src.services.telegram_share_service.TelegramShareService.send_document",
-            new_callable=AsyncMock,
-            return_value=True,
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_settings",
+                return_value=mock_settings,
+            ),
+            patch(
+                "src.services.telegram_share_service.TelegramShareService.send_document",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/clients/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
@@ -718,16 +784,20 @@ class TestSendVehicleDocumentsToTelegram:
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=b"fake-pdf-bytes")
 
-        with patch(
-            "src.api.v1.endpoints.documents.get_settings",
-            return_value=mock_settings,
-        ), patch(
-            "src.api.v1.endpoints.documents.get_s3_service",
-            return_value=mock_s3,
-        ), patch(
-            "src.services.telegram_share_service.TelegramShareService.send_document",
-            new_callable=AsyncMock,
-            return_value=True,
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_settings",
+                return_value=mock_settings,
+            ),
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "src.services.telegram_share_service.TelegramShareService.send_document",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/clients/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",

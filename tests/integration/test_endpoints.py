@@ -1,6 +1,7 @@
 """
 Integration tests for API endpoints.
 """
+
 import pytest
 from httpx import AsyncClient
 
@@ -76,7 +77,10 @@ class TestCORSHeaders:
         response = await client.get("/", headers={"Origin": "http://localhost:3000"})
 
         # Check for CORS headers
-        assert "access-control-allow-origin" in response.headers or response.status_code == 200
+        assert (
+            "access-control-allow-origin" in response.headers
+            or response.status_code == 200
+        )
 
     @pytest.mark.asyncio
     async def test_preflight_request(self, client: AsyncClient):

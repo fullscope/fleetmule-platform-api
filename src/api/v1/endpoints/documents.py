@@ -1,5 +1,6 @@
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -42,6 +43,8 @@ from src.schemas.document import (
 from src.services.s3_service import get_s3_service
 from src.services.telegram_share_service import TelegramShareService
 from src.settings import get_settings
+
+logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 
@@ -583,6 +586,32 @@ async def download_document_file(
         )
 
     s3_service = get_s3_service()
+
+    # Defensive existence check — the presigned URL generator doesn't verify
+    # the key actually exists in S3, so phantom rows (e.g. seed data that
+    # created EntityDocumentFile rows without uploading real bytes, or rows
+    # whose keys were migrated into a different bucket) silently produce
+    # "valid" presigned URLs that return 404 on fetch.  The Telegram bot's
+    # send_document_to_chat tool catches that 404 as a ModelRetry with the
+    # unhelpful message "URL may have expired" — surface a real 410 Gone
+    # here so callers (including the MCP-driven agent) can reason about it.
+    if not s3_service.object_exists(file_record.s3_key):
+        logger.warning(
+            "document_download_s3_object_missing",
+            document_id=document.id,
+            file_id=file_id,
+            s3_key=file_record.s3_key,
+            bucket=s3_service.bucket_name,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail=(
+                "The underlying file is missing from object storage. "
+                "This file record exists in the database but the S3 object "
+                "is not present — the file may need to be re-uploaded."
+            ),
+        )
+
     download_url = s3_service.get_presigned_download_url(
         file_record.s3_key,
         filename=file_record.filename,

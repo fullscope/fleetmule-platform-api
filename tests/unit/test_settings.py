@@ -1,6 +1,7 @@
 """
 Unit tests for application settings and configuration.
 """
+
 import os
 
 import pytest

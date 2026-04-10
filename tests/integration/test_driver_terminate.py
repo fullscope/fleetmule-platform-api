@@ -215,9 +215,7 @@ class TestDriverTerminateVehicleAssignments:
         carrier = await _make_client(db, admin_user, "9900004")
         driver = await _make_driver(db, carrier.id)
         vehicle = await _make_vehicle(db, carrier.id)
-        assignment = await _make_assignment(
-            db, driver.id, vehicle.id, carrier.id
-        )
+        assignment = await _make_assignment(db, driver.id, vehicle.id, carrier.id)
 
         termination_date = "2026-03-01"
         response = await client.post(
@@ -230,9 +228,7 @@ class TestDriverTerminateVehicleAssignments:
 
         # Verify assignment was ended
         result = await db.execute(
-            select(VehicleAssignment).where(
-                VehicleAssignment.id == assignment.id
-            )
+            select(VehicleAssignment).where(VehicleAssignment.id == assignment.id)
         )
         updated_assignment = result.scalar_one()
         assert updated_assignment.status == AssignmentStatus.ended
@@ -273,9 +269,7 @@ class TestDriverTerminateVehicleAssignments:
 
         # Ended assignment should be untouched
         result = await db.execute(
-            select(VehicleAssignment).where(
-                VehicleAssignment.id == ended_assignment.id
-            )
+            select(VehicleAssignment).where(VehicleAssignment.id == ended_assignment.id)
         )
         still_ended = result.scalar_one()
         assert still_ended.status == AssignmentStatus.ended

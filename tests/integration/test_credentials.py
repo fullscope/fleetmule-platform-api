@@ -556,9 +556,7 @@ class TestUpdateCredential:
     ):
         """Changing the password sets last_rotated_at to now."""
         carrier = await _create_client_with_membership(db, admin_user, "9400003")
-        credential = await _create_credential(
-            db, carrier.id, password="old_password"
-        )
+        credential = await _create_credential(db, carrier.id, password="old_password")
         assert credential.last_rotated_at is None
 
         response = await client.patch(

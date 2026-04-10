@@ -345,6 +345,11 @@ async def update_scheduled_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Scheduled task not found",
         )
+    if task.is_system:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="System automations cannot be modified",
+        )
 
     update_data = task_in.model_dump(exclude_unset=True)
     for field, value in update_data.items():
@@ -377,6 +382,11 @@ async def delete_scheduled_task(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Scheduled task not found",
+        )
+    if task.is_system:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="System automations cannot be deleted",
         )
     await task.delete(db)
 
@@ -455,7 +465,7 @@ async def list_scheduled_task_runs(
         select(ScheduledTaskRun)
         .where(ScheduledTaskRun.scheduled_task_id == scheduled_task_id)
         .order_by(ScheduledTaskRun.created_at.desc())
-        .limit(50)
+        .limit(10)
     )
     result = await db.execute(stmt)
     return result.scalars().all()
