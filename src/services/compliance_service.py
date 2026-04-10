@@ -381,7 +381,7 @@ async def _should_auto_resolve(
         result = await db.exec(stmt)
         doc = result.one_or_none()
         if doc is None:
-            return False  # no valid doc — keep alert
+            return True  # no valid doc with expiry — scan wouldn't create this alert
         days = (_ensure_utc(doc.expiry_date) - now).days
         return days >= 90
 
