@@ -3,7 +3,7 @@ from datetime import date, datetime
 from pydantic import BaseModel
 from sqlmodel import SQLModel
 
-from src.db.models.client import AlertCategory, AlertSeverity, AlertStatus
+from src.db.models.client import AlertSeverity, AlertStatus
 
 
 class AlertRead(SQLModel):
@@ -11,7 +11,7 @@ class AlertRead(SQLModel):
     client_id: int
     severity: AlertSeverity
     status: AlertStatus
-    category: AlertCategory
+    category: str
     title: str
     message: str
     entity_type: str | None = None

@@ -4,6 +4,11 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models.client import Client, UserClientMembership
+from src.db.models.scheduled_task import (
+    ScheduledTask,
+    ScheduledTaskStatus,
+    ScheduledTaskType,
+)
 from src.db.models.user import User
 
 # Base URL pattern: /api/v1/clients/{client_id}/scheduled-tasks
@@ -870,3 +875,174 @@ class TestScheduledTaskMetadata:
         )
 
         assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# System automations
+# ---------------------------------------------------------------------------
+
+
+async def _make_system_task(db: AsyncSession, carrier: Client) -> ScheduledTask:
+    """Create a system compliance_scan task for testing."""
+    from datetime import UTC, datetime
+
+    task = ScheduledTask(
+        client_id=carrier.id,
+        name="Daily Compliance Scan",
+        description="System: scans CDL and document expirations daily.",
+        task_type=ScheduledTaskType.compliance_scan,
+        interval_minutes=1440,
+        status=ScheduledTaskStatus.active,
+        delivery_channels=[],
+        next_run_at=datetime.now(UTC),
+        created_by=None,
+        is_system=True,
+    )
+    await task.save(db)
+    return task
+
+
+class TestSystemAutomationGuards:
+    """System automations cannot be modified or deleted."""
+
+    @pytest.mark.asyncio
+    async def test_delete_system_task_returns_403(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """DELETE /scheduled-tasks/{id} — system tasks cannot be deleted."""
+        carrier = await _make_carrier(db, "1238001")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(db, carrier)
+
+        response = await client.delete(
+            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 403
+        assert "cannot be deleted" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_update_system_task_returns_403(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH /scheduled-tasks/{id} — system tasks cannot be modified."""
+        carrier = await _make_carrier(db, "1238002")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(db, carrier)
+
+        response = await client.patch(
+            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "paused"},
+        )
+
+        assert response.status_code == 403
+        assert "cannot be modified" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_trigger_system_task_returns_201(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """POST /scheduled-tasks/{id}/trigger — system tasks CAN be triggered."""
+        carrier = await _make_carrier(db, "1238003")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(db, carrier)
+
+        response = await client.post(
+            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}/trigger",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+
+    @pytest.mark.asyncio
+    async def test_response_includes_is_system_field(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """GET /scheduled-tasks/{id} — response includes is_system field."""
+        carrier = await _make_carrier(db, "1238004")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(db, carrier)
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_system"] is True
+
+    @pytest.mark.asyncio
+    async def test_user_created_task_is_system_false(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """POST /scheduled-tasks — user-created tasks have is_system=false."""
+        carrier = await _make_carrier(db, "1238005")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "My Custom Scan",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+                "delivery_channels": ["in_app"],
+            },
+        )
+
+        assert response.status_code == 201
+        assert response.json()["is_system"] is False
+
+
+class TestEnsureComplianceScanTask:
+    """Tests for ensure_compliance_scan_task idempotency."""
+
+    @pytest.mark.asyncio
+    async def test_creates_system_task_for_new_client(self, db: AsyncSession):
+        """ensure_compliance_scan_task creates a task when none exists."""
+        from src.services.compliance_service import ensure_compliance_scan_task
+
+        carrier = await _make_carrier(db, "1239001")
+        await ensure_compliance_scan_task(db, carrier.id)
+
+        from sqlmodel import select
+
+        stmt = select(ScheduledTask).where(
+            ScheduledTask.client_id == carrier.id,
+            ScheduledTask.is_system.is_(True),
+        )
+        result = await db.execute(stmt)
+        task = result.scalars().one_or_none()
+
+        assert task is not None
+        assert task.task_type == ScheduledTaskType.compliance_scan
+        assert task.is_system is True
+        assert task.delivery_channels == []
+        assert task.interval_minutes == 1440
+
+    @pytest.mark.asyncio
+    async def test_idempotent_no_duplicate(self, db: AsyncSession):
+        """Calling ensure_compliance_scan_task twice creates only one task."""
+        from src.services.compliance_service import ensure_compliance_scan_task
+
+        carrier = await _make_carrier(db, "1239002")
+        await ensure_compliance_scan_task(db, carrier.id)
+        await ensure_compliance_scan_task(db, carrier.id)
+
+        from sqlmodel import func, select
+
+        stmt = (
+            select(func.count())
+            .select_from(ScheduledTask)
+            .where(
+                ScheduledTask.client_id == carrier.id,
+                ScheduledTask.is_system.is_(True),
+                ScheduledTask.task_type == ScheduledTaskType.compliance_scan,
+            )
+        )
+        result = await db.execute(stmt)
+        count = result.scalar_one()
+        assert count == 1

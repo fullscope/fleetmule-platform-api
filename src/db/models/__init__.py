@@ -10,13 +10,14 @@ from .candidate import (
 )
 from .chat import ChatConversation, ChatMessage
 from .client import (
+    CDL_CATEGORY,
     Activity,
     Alert,
-    AlertCategory,
     AlertSeverity,
     AlertStatus,
     Client,
     UserClientMembership,
+    doc_category,
 )
 from .credential import (
     ClientCredential,
@@ -146,9 +147,10 @@ __all__ = [
     "UserClientMembership",
     "Activity",
     "Alert",
-    "AlertCategory",
     "AlertSeverity",
     "AlertStatus",
+    "CDL_CATEGORY",
+    "doc_category",
     # Driver
     "Driver",
     "Vehicle",

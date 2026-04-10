@@ -12,7 +12,7 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.client import Alert, AlertCategory, AlertSeverity, AlertStatus
+from src.db.models.client import Alert, AlertSeverity, AlertStatus
 from src.db.models.fmcsa import (
     FmcsaCarrierProfile,
     FmcsaCrash,
@@ -49,7 +49,7 @@ router = APIRouter()
 alerts_router = APIRouter()
 
 
-# ---------- Alerts (excluded from MCP — feature is broken) ----------
+# ---------- Alerts ----------
 
 
 @alerts_router.get(
@@ -64,7 +64,7 @@ async def list_alerts(
     sort: SortParams = Depends(),
     status_filter: AlertStatus | None = None,
     severity: AlertSeverity | None = None,
-    category: AlertCategory | None = None,
+    category: str | None = None,
 ) -> Any:
     """List alerts for a client, with optional filters."""
     stmt = select(Alert).where(Alert.client_id == client.id)

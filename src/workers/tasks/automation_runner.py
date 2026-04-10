@@ -107,15 +107,40 @@ async def _execute_automation_async(task_id: int, run_id: int):
 
 
 async def _handle_compliance_scan(db, task, _run):
-    """Wrap existing compliance service to run on schedule."""
-    from sqlmodel import select
+    """Handle compliance_scan for both system and custom tasks.
 
-    from src.db.models.client import Alert, AlertStatus
+    System tasks: run the actual scan to generate/update Alert records.
+    Custom tasks: read existing alerts and build a delivery report.
+    """
+    if task.is_system:
+        return await _compliance_scan_system(db, task)
+    return await _compliance_scan_report(db, task)
+
+
+async def _compliance_scan_system(db, task):
+    """System task: run the compliance scan engine."""
     from src.services.compliance_service import generate_client_alerts
 
     scan_result = await generate_client_alerts(task.client_id, db)
 
-    # Query active alerts for detailed summary
+    return {
+        "output_text": (
+            f"Compliance scan complete. "
+            f"Generated: {scan_result['generated']}, "
+            f"Updated: {scan_result['updated']}, "
+            f"Resolved: {scan_result['auto_resolved']}, "
+            f"Active: {scan_result['total_active']}."
+        ),
+        "output_data": scan_result,
+    }
+
+
+async def _compliance_scan_report(db, task):
+    """Custom task: read existing alerts and build a report for delivery."""
+    from sqlmodel import select
+
+    from src.db.models.client import Alert, AlertStatus
+
     stmt = select(Alert).where(
         Alert.client_id == task.client_id,
         Alert.status == AlertStatus.active,
@@ -124,7 +149,6 @@ async def _handle_compliance_scan(db, task, _run):
     active_alerts = result.all()
     alert_count = len(active_alerts)
 
-    # Build counts by category and severity
     by_category: dict[str, int] = {}
     by_severity: dict[str, int] = {}
     top_items: list[dict] = []
@@ -158,14 +182,11 @@ async def _handle_compliance_scan(db, task, _run):
             }
         )
 
-    # Sort: critical first, then warning, then info
     severity_order = {"critical": 0, "warning": 1, "info": 2}
     top_items.sort(key=lambda x: severity_order.get(x["severity"], 3))
 
-    # Build text report
     lines = [
-        f"Compliance scan completed. {alert_count} active alert(s) for this carrier.",
-        f"  Generated: {scan_result['generated']} new, {scan_result['updated']} updated, {scan_result['auto_resolved']} auto-resolved.",
+        f"Compliance scan report. {alert_count} active alert(s) for this carrier.",
     ]
     if by_severity:
         lines.append("\nBy severity:")
@@ -189,9 +210,6 @@ async def _handle_compliance_scan(db, task, _run):
         "output_text": "\n".join(lines),
         "output_data": {
             "active_alerts": alert_count,
-            "generated": scan_result["generated"],
-            "updated": scan_result["updated"],
-            "auto_resolved": scan_result["auto_resolved"],
             "by_category": by_category,
             "by_severity": by_severity,
             "items": top_items,
