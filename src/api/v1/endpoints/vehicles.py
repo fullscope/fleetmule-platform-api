@@ -60,10 +60,14 @@ async def list_vehicles(
     type: VehicleType | None = None,
     status: VehicleStatus | None = None,
     search: str | None = None,
+    archived_only: bool = False,
 ):
-    stmt = select(Vehicle).where(
-        Vehicle.client_id == client.id, Vehicle.archived_at.is_(None)
-    )
+    stmt = select(Vehicle).where(Vehicle.client_id == client.id)
+
+    if archived_only:
+        stmt = stmt.where(Vehicle.archived_at.is_not(None))
+    else:
+        stmt = stmt.where(Vehicle.archived_at.is_(None))
 
     if type:
         stmt = stmt.where(Vehicle.type == type)
