@@ -201,9 +201,10 @@ async def _check_document_expiry(
     entity_name: str,
     document_type: str,
 ) -> tuple[int, int]:
-    """Check a single required document for expiry.
-    Fires an alert only if expiry_date is set and within the threshold window.
-    Skips documents with null expiry_date.
+    """Check a single required document for presence and expiry.
+    - If no non-rejected document exists -> fires a 'Missing {doc_type}' warning.
+    - If a document exists but has no expiry_date -> no alert.
+    - If a document exists with expiry_date within 90 days -> fires an expiry alert.
     Returns (new_count, updated_count).
     """
     new, updated = 0, 0
@@ -225,7 +226,24 @@ async def _check_document_expiry(
     doc = result.one_or_none()
 
     if doc is None:
-        return new, updated
+        # No non-rejected document on file — fire missing-doc alert
+        _, is_new = await _upsert_alert(
+            db,
+            client_id=client_id,
+            category=category,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            entity_name=entity_name,
+            severity=AlertSeverity.warning,
+            title=f"Missing {document_type}",
+            message=f"{entity_name} has no valid {document_type} on file.",
+            due_date=None,
+            metadata_={
+                "document_type": document_type,
+                "check": "missing_document",
+            },
+        )
+        return _tally(is_new, new, updated)
 
     # Mark as expired if past due
     await _expire_document_if_due(db, doc)
@@ -360,7 +378,23 @@ async def _should_auto_resolve(
                 return True
         # carrier alerts: always active (entity_id == client_id)
 
-        # Check current document state
+        # Step 1: check if ANY non-rejected doc exists (covers missing-doc alerts)
+        any_doc_stmt = (
+            select(EntityDocument)
+            .where(
+                EntityDocument.client_id == client.id,
+                EntityDocument.entity_type == alert.entity_type,
+                EntityDocument.entity_id == alert.entity_id,
+                EntityDocument.document_type == doc_type,
+                EntityDocument.status != DocumentStatus.rejected,
+            )
+            .limit(1)
+        )
+        any_doc_result = await db.exec(any_doc_stmt)
+        if any_doc_result.one_or_none() is None:
+            return False  # still missing — keep the missing-doc alert alive
+
+        # Step 2: check latest non-rejected doc with an expiry date
         stmt = (
             select(EntityDocument)
             .where(
@@ -377,7 +411,7 @@ async def _should_auto_resolve(
         result = await db.exec(stmt)
         doc = result.one_or_none()
         if doc is None:
-            return True  # no valid doc with expiry — scan wouldn't create this alert
+            return True  # doc exists but no expiry — no concern, resolve
         days = (_ensure_utc(doc.expiry_date) - now).days
         return days >= 90
 
