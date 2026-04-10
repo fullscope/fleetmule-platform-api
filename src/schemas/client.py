@@ -75,10 +75,17 @@ class RequiredDocumentsSettings(SQLModel):
         return result
 
 
+class TelegramBotSettings(SQLModel):
+    """Per-client Telegram bot behavior settings."""
+
+    read_all_messages: bool = False
+
+
 class ClientSettingsRead(SQLModel):
     """Response schema for client settings."""
 
     required_documents: RequiredDocumentsSettings | None = None
+    telegram_bot: TelegramBotSettings | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -86,3 +93,4 @@ class ClientSettingsUpdate(SQLModel):
 
     model_config = ConfigDict(extra="ignore")
     required_documents: RequiredDocumentsSettings | None = None
+    telegram_bot: TelegramBotSettings | None = None
