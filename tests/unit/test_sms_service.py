@@ -61,7 +61,9 @@ class TestPhoneFormatting:
         assert BaseSmsService.format_phone_number("447911123456") == "+447911123456"
 
     def test_strips_whitespace(self):
-        assert BaseSmsService.format_phone_number("  +1 415 555 1234  ") == "+14155551234"
+        assert (
+            BaseSmsService.format_phone_number("  +1 415 555 1234  ") == "+14155551234"
+        )
 
     def test_short_number_gets_plus_prefix(self):
         # < 10 digits — just prepend +
@@ -93,7 +95,9 @@ class TestHiringSmsTemplates:
         assert "received" in msg.lower()
 
     def test_application_link(self):
-        msg = self._tmpl("application_link", {"applicationLink": "https://apply.example.com"})
+        msg = self._tmpl(
+            "application_link", {"applicationLink": "https://apply.example.com"}
+        )
         assert "https://apply.example.com" in msg
 
     def test_screening_started(self):
@@ -230,7 +234,9 @@ class TestTwilioSmsService:
         token: str = "authtoken",
         phone: str = "+15550001111",
     ) -> TwilioSmsService:
-        with patch("src.services.sms_service.twilio_provider.get_settings") as mock_settings:
+        with patch(
+            "src.services.sms_service.twilio_provider.get_settings"
+        ) as mock_settings:
             mock_settings.return_value.TWILIO_ACCOUNT_SID = sid
             mock_settings.return_value.TWILIO_AUTH_TOKEN = token
             mock_settings.return_value.TWILIO_PHONE_NUMBER = phone
@@ -339,7 +345,9 @@ class TestAgentPhoneSmsService:
         webhook_url: str = "",
         webhook_secret: str = "",
     ) -> AgentPhoneSmsService:
-        with patch("src.services.sms_service.agentphone_provider.get_settings") as mock_settings:
+        with patch(
+            "src.services.sms_service.agentphone_provider.get_settings"
+        ) as mock_settings:
             mock_settings.return_value.agentphone_sms.api_key = api_key
             mock_settings.return_value.agentphone_sms.agent_id = agent_id
             mock_settings.return_value.agentphone_sms.phone_number = phone
@@ -391,7 +399,9 @@ class TestAgentPhoneSmsService:
         mock_ctor.return_value.__aenter__ = AsyncMock(return_value=mock_client)
         mock_ctor.return_value.__aexit__ = AsyncMock(return_value=False)
 
-        return patch("src.services.sms_service.agentphone_provider.httpx.AsyncClient", mock_ctor)
+        return patch(
+            "src.services.sms_service.agentphone_provider.httpx.AsyncClient", mock_ctor
+        )
 
     @pytest.mark.asyncio
     async def test_send_maps_401_to_auth_error(self):
@@ -445,7 +455,9 @@ class TestAgentPhoneSmsService:
 
         svc = self._make_service()
 
-        with self._mock_httpx(post_side_effect=httpx.ConnectError("network unreachable")):
+        with self._mock_httpx(
+            post_side_effect=httpx.ConnectError("network unreachable")
+        ):
             with pytest.raises(SmsDeliveryError):
                 await svc._send("+15550002222", "test body")
 
@@ -486,7 +498,9 @@ class TestSmsServiceFactory:
             original = sms_pkg._agentphone_instance
             sms_pkg._agentphone_instance = None
             try:
-                with patch("src.services.sms_service.agentphone_provider.get_settings") as ms:
+                with patch(
+                    "src.services.sms_service.agentphone_provider.get_settings"
+                ) as ms:
                     self._make_agentphone_settings_mock(ms)
                     svc = get_sms_service()
                 assert isinstance(svc, AgentPhoneSmsService)
@@ -504,10 +518,13 @@ class TestSmsServiceFactory:
             mock_settings.sms_default_provider = "agentphone"
             # Reset singleton so a fresh one is created
             import src.services.sms_service as sms_pkg
+
             original = sms_pkg._agentphone_instance
             sms_pkg._agentphone_instance = None
             try:
-                with patch("src.services.sms_service.agentphone_provider.get_settings") as ms:
+                with patch(
+                    "src.services.sms_service.agentphone_provider.get_settings"
+                ) as ms:
                     self._make_agentphone_settings_mock(ms)
                     svc = get_sms_service()
                 assert isinstance(svc, AgentPhoneSmsService)
@@ -553,7 +570,9 @@ class TestAgentPhoneWebhookRegistration:
         webhook_url: str = "",
         webhook_secret: str = "",
     ) -> AgentPhoneSmsService:
-        with patch("src.services.sms_service.agentphone_provider.get_settings") as mock_settings:
+        with patch(
+            "src.services.sms_service.agentphone_provider.get_settings"
+        ) as mock_settings:
             mock_settings.return_value.agentphone_sms.api_key = api_key
             mock_settings.return_value.agentphone_sms.agent_id = agent_id
             mock_settings.return_value.agentphone_sms.phone_number = phone

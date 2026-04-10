@@ -1,6 +1,7 @@
 """
 Unit tests for database session and connection handling.
 """
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -40,9 +41,7 @@ class TestDatabaseSession:
         await user.save(db)
 
         # Read back
-        result = await db.execute(
-            select(User).where(User.email == "read@example.com")
-        )
+        result = await db.execute(select(User).where(User.email == "read@example.com"))
         fetched_user = result.scalars().first()
 
         assert fetched_user is not None
@@ -83,9 +82,7 @@ class TestDatabaseSession:
         await db.commit()
 
         # Verify deleted
-        result = await db.execute(
-            select(User).where(User.id == user_id)
-        )
+        result = await db.execute(select(User).where(User.id == user_id))
         deleted_user = result.scalars().first()
 
         assert deleted_user is None
@@ -166,9 +163,7 @@ class TestDatabaseSession:
             await user.save(db)
 
         # Query active users
-        result = await db.execute(
-            select(User).where(User.is_active == True)
-        )
+        result = await db.execute(select(User).where(User.is_active == True))
         active_users = result.scalars().all()
 
         assert len(active_users) >= 2

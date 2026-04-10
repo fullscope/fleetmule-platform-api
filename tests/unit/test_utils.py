@@ -1,6 +1,7 @@
 """
 Unit tests for utility functions and helpers.
 """
+
 from types import SimpleNamespace
 
 import pytest
@@ -100,6 +101,7 @@ class TestUtilityModules:
         """Test that logging module can be imported"""
         try:
             from src.utils import logging as logging_module
+
             assert logging_module is not None
         except ImportError:
             pytest.skip("Logging module not available")

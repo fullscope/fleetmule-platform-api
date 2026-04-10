@@ -2,6 +2,7 @@
 Unit tests for async database operations.
 Tests SQLModel async operations and session management.
 """
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 

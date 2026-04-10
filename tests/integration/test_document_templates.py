@@ -146,9 +146,7 @@ class TestListTemplates:
         admin_token: str,
     ):
         """Status filter narrows the result set."""
-        await _make_template(
-            db, name="Active-T", status=DocumentTemplateStatus.active
-        )
+        await _make_template(db, name="Active-T", status=DocumentTemplateStatus.active)
         await _make_template(
             db, name="Archived-T", status=DocumentTemplateStatus.archived
         )
@@ -224,7 +222,13 @@ class TestUploadTemplate:
             resp = await client.post(
                 "/api/v1/document-templates/",
                 headers={"Authorization": f"Bearer {admin_token}"},
-                files={"file": ("agreement.docx", fake_docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+                files={
+                    "file": (
+                        "agreement.docx",
+                        fake_docx,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
                 data={"name": "My Agreement", "category": "employment"},
             )
 
@@ -267,7 +271,13 @@ class TestUploadTemplate:
         resp = await client.post(
             "/api/v1/document-templates/",
             headers={"Authorization": f"Bearer {test_token}"},
-            files={"file": ("t.docx", b"fake", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            files={
+                "file": (
+                    "t.docx",
+                    b"fake",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
             data={"name": "T", "category": "other"},
         )
         assert resp.status_code == 403

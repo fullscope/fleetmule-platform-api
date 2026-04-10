@@ -61,7 +61,9 @@ class TestBasicCategoryMap:
 
     def test_sub_categories_8_through_11_present(self):
         for i in range(8, 12):
-            assert str(i) in BASIC_CATEGORY_MAP, f"ID {i} should be in BASIC_CATEGORY_MAP"
+            assert str(i) in BASIC_CATEGORY_MAP, (
+                f"ID {i} should be in BASIC_CATEGORY_MAP"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -171,7 +173,9 @@ class TestDecodeCrashCondition:
         assert decode_crash_condition("light_condition_id", 9) == "Unknown"
 
     def test_weather_condition_no_adverse(self):
-        assert decode_crash_condition("weather_condition_id", 1) == "No Adverse Conditions"
+        assert (
+            decode_crash_condition("weather_condition_id", 1) == "No Adverse Conditions"
+        )
 
     def test_weather_condition_rain(self):
         assert decode_crash_condition("weather_condition_id", 2) == "Rain"
@@ -534,7 +538,10 @@ class TestParseBasicsArray:
 
         svc = FMCSAService()
         # Simulate what _request returns for a list
-        raw_list = [{"basic": {"basicsType": {"basicsCode": "X"}}}, {"basic": {"basicsType": {"basicsCode": "Y"}}}]
+        raw_list = [
+            {"basic": {"basicsType": {"basicsCode": "X"}}},
+            {"basic": {"basicsType": {"basicsCode": "Y"}}},
+        ]
         # Directly call the wrapping logic
         if isinstance(raw_list, list) and len(raw_list) > 0:
             result = {"basicsArray": raw_list}

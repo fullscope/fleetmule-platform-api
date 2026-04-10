@@ -267,7 +267,9 @@ class TestSyncInspections:
         """sync_inspections should insert new inspection records into the DB."""
         from src.db.models.client import Client
 
-        client = Client(name="Test Carrier", usdot_number="1234567", driver_count=5, vehicle_count=5)
+        client = Client(
+            name="Test Carrier", usdot_number="1234567", driver_count=5, vehicle_count=5
+        )
         await client.save(db)
 
         sms_data = [
@@ -302,6 +304,7 @@ class TestSyncInspections:
         assert result["records_upserted"] == 1
 
         from sqlmodel import select
+
         res = await db.execute(
             select(FmcsaInspection).where(FmcsaInspection.report_number == "INSP001")
         )
@@ -318,7 +321,12 @@ class TestSyncInspections:
         should win and the VIF inspection_id should be preserved."""
         from src.db.models.client import Client
 
-        client = Client(name="Merge Carrier", usdot_number="9999991", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Merge Carrier",
+            usdot_number="9999991",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await client.save(db)
 
         sms_data = [
@@ -357,6 +365,7 @@ class TestSyncInspections:
         assert result["records_upserted"] == 1
 
         from sqlmodel import select
+
         res = await db.execute(
             select(FmcsaInspection).where(FmcsaInspection.report_number == "MERGE001")
         )
@@ -372,7 +381,12 @@ class TestSyncInspections:
         """Calling sync_inspections a second time should update existing rows."""
         from src.db.models.client import Client
 
-        client = Client(name="Update Carrier", usdot_number="7777771", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Update Carrier",
+            usdot_number="7777771",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await client.save(db)
 
         first_data = [
@@ -411,6 +425,7 @@ class TestSyncInspections:
             await svc.sync_inspections(client_id=client.id, usdot="7777771", db=db)
 
         from sqlmodel import select
+
         res = await db.execute(
             select(FmcsaInspection).where(FmcsaInspection.report_number == "UPD001")
         )
@@ -424,7 +439,9 @@ class TestSyncInspections:
         """Records with no parseable insp_date should be skipped gracefully."""
         from src.db.models.client import Client
 
-        client = Client(name="Skip Carrier", usdot_number="5555551", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Skip Carrier", usdot_number="5555551", driver_count=1, vehicle_count=1
+        )
         await client.save(db)
 
         bad_data = [
@@ -459,7 +476,9 @@ class TestSyncInspections:
 
         from src.db.models.client import Client
 
-        client = Client(name="Log Carrier", usdot_number="3333331", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Log Carrier", usdot_number="3333331", driver_count=1, vehicle_count=1
+        )
         await client.save(db)
 
         svc = FMCSASocrataService()
@@ -490,7 +509,9 @@ class TestSyncViolations:
         """sync_violations should fetch and store violation records."""
         from src.db.models.client import Client
 
-        client = Client(name="Viol Carrier", usdot_number="2222221", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Viol Carrier", usdot_number="2222221", driver_count=1, vehicle_count=1
+        )
         await client.save(db)
 
         insp = FmcsaInspection(
@@ -529,6 +550,7 @@ class TestSyncViolations:
         assert result["violations_found"] == 2
 
         from sqlmodel import select
+
         res = await db.execute(
             select(FmcsaViolation).where(FmcsaViolation.inspection_id == insp.id)
         )
@@ -544,7 +566,12 @@ class TestSyncViolations:
         """A second sync_violations call should delete old records and insert fresh ones."""
         from src.db.models.client import Client
 
-        client = Client(name="Replace Carrier", usdot_number="4444441", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Replace Carrier",
+            usdot_number="4444441",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await client.save(db)
 
         insp = FmcsaInspection(
@@ -557,11 +584,29 @@ class TestSyncViolations:
         await insp.save(db)
 
         first_violations = [
-            {"inspection_id": "FMCSA-REPL", "part_no": "393", "part_no_section": "9A", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
+            {
+                "inspection_id": "FMCSA-REPL",
+                "part_no": "393",
+                "part_no_section": "9A",
+                "out_of_service_indicator": "N",
+                "insp_violation_category_id": "5",
+            },
         ]
         second_violations = [
-            {"inspection_id": "FMCSA-REPL", "part_no": "396", "part_no_section": "17D", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
-            {"inspection_id": "FMCSA-REPL", "part_no": "396", "part_no_section": "3A1", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
+            {
+                "inspection_id": "FMCSA-REPL",
+                "part_no": "396",
+                "part_no_section": "17D",
+                "out_of_service_indicator": "N",
+                "insp_violation_category_id": "5",
+            },
+            {
+                "inspection_id": "FMCSA-REPL",
+                "part_no": "396",
+                "part_no_section": "3A1",
+                "out_of_service_indicator": "N",
+                "insp_violation_category_id": "5",
+            },
         ]
 
         svc = FMCSASocrataService()
@@ -577,6 +622,7 @@ class TestSyncViolations:
         assert result["violations_found"] == 2
 
         from sqlmodel import select
+
         res = await db.execute(
             select(FmcsaViolation).where(FmcsaViolation.inspection_id == insp.id)
         )
@@ -591,7 +637,9 @@ class TestSyncViolations:
         """Inspections without fmcsa_inspection_id should not trigger API calls."""
         from src.db.models.client import Client
 
-        client = Client(name="NoID Carrier", usdot_number="6666661", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="NoID Carrier", usdot_number="6666661", driver_count=1, vehicle_count=1
+        )
         await client.save(db)
 
         insp = FmcsaInspection(
@@ -617,7 +665,9 @@ class TestSyncViolations:
         """Driver CFR parts should map to ViolationType.driver."""
         from src.db.models.client import Client
 
-        client = Client(name="Type Carrier", usdot_number="8888881", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Type Carrier", usdot_number="8888881", driver_count=1, vehicle_count=1
+        )
         await client.save(db)
 
         insp = FmcsaInspection(
@@ -630,8 +680,20 @@ class TestSyncViolations:
         await insp.save(db)
 
         viol_data = [
-            {"inspection_id": "FMCSA-TYPE", "part_no": "391", "part_no_section": "11B3", "out_of_service_indicator": "N", "insp_violation_category_id": "3"},
-            {"inspection_id": "FMCSA-TYPE", "part_no": "393", "part_no_section": "9A", "out_of_service_indicator": "N", "insp_violation_category_id": "5"},
+            {
+                "inspection_id": "FMCSA-TYPE",
+                "part_no": "391",
+                "part_no_section": "11B3",
+                "out_of_service_indicator": "N",
+                "insp_violation_category_id": "3",
+            },
+            {
+                "inspection_id": "FMCSA-TYPE",
+                "part_no": "393",
+                "part_no_section": "9A",
+                "out_of_service_indicator": "N",
+                "insp_violation_category_id": "5",
+            },
         ]
 
         svc = FMCSASocrataService()
@@ -641,6 +703,7 @@ class TestSyncViolations:
             await svc.sync_violations(client_id=client.id, db=db)
 
         from sqlmodel import select
+
         res = await db.execute(
             select(FmcsaViolation).where(FmcsaViolation.inspection_id == insp.id)
         )
@@ -662,7 +725,12 @@ class TestSyncCrashes:
         """sync_crashes should insert new crash records."""
         from src.db.models.client import Client
 
-        client = Client(name="Crash Carrier", usdot_number="1111112", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Crash Carrier",
+            usdot_number="1111112",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await client.save(db)
 
         crash_data = [
@@ -689,6 +757,7 @@ class TestSyncCrashes:
         assert result["records_upserted"] == 1
 
         from sqlmodel import select
+
         res = await db.execute(
             select(FmcsaCrash).where(FmcsaCrash.report_number == "CRASH001")
         )
@@ -706,7 +775,12 @@ class TestSyncCrashes:
         """sync_crashes should update an existing crash on second sync."""
         from src.db.models.client import Client
 
-        client = Client(name="CrashUpdate Carrier", usdot_number="2222212", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="CrashUpdate Carrier",
+            usdot_number="2222212",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await client.save(db)
 
         first_data = [
@@ -741,6 +815,7 @@ class TestSyncCrashes:
             await svc.sync_crashes(client_id=client.id, usdot="2222212", db=db)
 
         from sqlmodel import select
+
         res = await db.execute(
             select(FmcsaCrash).where(FmcsaCrash.report_number == "CRSHUPD001")
         )
@@ -754,7 +829,12 @@ class TestSyncCrashes:
         """Crash records without a parseable date are skipped."""
         from src.db.models.client import Client
 
-        client = Client(name="NoDate Carrier", usdot_number="3333312", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="NoDate Carrier",
+            usdot_number="3333312",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await client.save(db)
 
         bad_data = [
@@ -782,7 +862,9 @@ class TestSyncCrashes:
         """Crash records without a report_number are skipped."""
         from src.db.models.client import Client
 
-        client = Client(name="NoRN Carrier", usdot_number="4444412", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="NoRN Carrier", usdot_number="4444412", driver_count=1, vehicle_count=1
+        )
         await client.save(db)
 
         bad_data = [
@@ -817,22 +899,26 @@ class TestSyncAll:
         """sync_all should call all three sub-syncs and combine results."""
         from src.db.models.client import Client
 
-        client = Client(name="All Carrier", usdot_number="5555512", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="All Carrier", usdot_number="5555512", driver_count=1, vehicle_count=1
+        )
         await client.save(db)
 
         svc = FMCSASocrataService()
 
-        with patch.object(svc, "sync_inspections", new_callable=AsyncMock) as mock_insp, \
-             patch.object(svc, "sync_violations", new_callable=AsyncMock) as mock_viol, \
-             patch.object(svc, "sync_crashes", new_callable=AsyncMock) as mock_crash:
-
+        with (
+            patch.object(svc, "sync_inspections", new_callable=AsyncMock) as mock_insp,
+            patch.object(svc, "sync_violations", new_callable=AsyncMock) as mock_viol,
+            patch.object(svc, "sync_crashes", new_callable=AsyncMock) as mock_crash,
+        ):
             mock_insp.return_value = {"records_found": 5, "records_upserted": 5}
-            mock_viol.return_value = {"inspections_processed": 5, "violations_found": 12}
+            mock_viol.return_value = {
+                "inspections_processed": 5,
+                "violations_found": 12,
+            }
             mock_crash.return_value = {"records_found": 2, "records_upserted": 2}
 
-            result = await svc.sync_all(
-                client_id=client.id, usdot="5555512", db=db
-            )
+            result = await svc.sync_all(client_id=client.id, usdot="5555512", db=db)
 
         assert result["inspections"]["records_found"] == 5
         assert result["violations"]["violations_found"] == 12
@@ -847,22 +933,26 @@ class TestSyncAll:
         """If sync_inspections fails, sync_violations and sync_crashes still run."""
         from src.db.models.client import Client
 
-        client = Client(name="Partial Carrier", usdot_number="6666612", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Partial Carrier",
+            usdot_number="6666612",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await client.save(db)
 
         svc = FMCSASocrataService()
 
-        with patch.object(svc, "sync_inspections", new_callable=AsyncMock) as mock_insp, \
-             patch.object(svc, "sync_violations", new_callable=AsyncMock) as mock_viol, \
-             patch.object(svc, "sync_crashes", new_callable=AsyncMock) as mock_crash:
-
+        with (
+            patch.object(svc, "sync_inspections", new_callable=AsyncMock) as mock_insp,
+            patch.object(svc, "sync_violations", new_callable=AsyncMock) as mock_viol,
+            patch.object(svc, "sync_crashes", new_callable=AsyncMock) as mock_crash,
+        ):
             mock_insp.side_effect = RuntimeError("API down")
             mock_viol.return_value = {"inspections_processed": 0, "violations_found": 0}
             mock_crash.return_value = {"records_found": 1, "records_upserted": 1}
 
-            result = await svc.sync_all(
-                client_id=client.id, usdot="6666612", db=db
-            )
+            result = await svc.sync_all(client_id=client.id, usdot="6666612", db=db)
 
         assert "error" in result["inspections"]
         assert result["violations"]["violations_found"] == 0
@@ -880,7 +970,12 @@ class TestGetSyncStatus:
         """get_sync_status should return serialized FmcsaSyncLog entries."""
         from src.db.models.client import Client
 
-        client = Client(name="Status Carrier", usdot_number="7777712", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Status Carrier",
+            usdot_number="7777712",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await client.save(db)
 
         log = FmcsaSyncLog(
@@ -909,7 +1004,12 @@ class TestGetSyncStatus:
         """get_sync_status returns empty list when no logs exist."""
         from src.db.models.client import Client
 
-        client = Client(name="Empty Carrier", usdot_number="8888812", driver_count=1, vehicle_count=1)
+        client = Client(
+            name="Empty Carrier",
+            usdot_number="8888812",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await client.save(db)
 
         svc = FMCSASocrataService()

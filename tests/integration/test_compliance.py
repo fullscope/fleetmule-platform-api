@@ -7,6 +7,7 @@ Integration tests for compliance endpoints:
 - GET /sync-status
 - POST /sync
 """
+
 from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -563,12 +564,8 @@ class TestGetViolationsEndpoint:
         carrier = await _make_client_with_dot(db)
         await _add_membership(db, admin_user, carrier)
 
-        insp1 = await _make_inspection(
-            db, carrier.id, report_number="RPT-1"
-        )
-        insp2 = await _make_inspection(
-            db, carrier.id, report_number="RPT-2"
-        )
+        insp1 = await _make_inspection(db, carrier.id, report_number="RPT-1")
+        insp2 = await _make_inspection(db, carrier.id, report_number="RPT-2")
         v1 = await _make_violation(db, insp1.id, violation_code="393.9A")
         await _make_violation(db, insp2.id, violation_code="395.8")
 
@@ -952,7 +949,7 @@ class TestInspectionEnrichmentNewFields:
         assert item["shipper_name"] == "AMAZON"
         assert item["insp_facility"] == "Roadside"  # decoded from "R"
         assert item["post_acc_ind"] is False  # "N" -> False
-        assert item["traffic_enf"] is True   # "Y" -> True
+        assert item["traffic_enf"] is True  # "Y" -> True
 
         # Timing
         assert item["insp_start_time"] == "1015"
