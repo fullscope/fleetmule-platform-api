@@ -216,9 +216,7 @@ async def _check_document_expiry(
             EntityDocument.entity_type == entity_type,
             EntityDocument.entity_id == entity_id,
             EntityDocument.document_type == document_type,
-            EntityDocument.status.in_(
-                [DocumentStatus.valid, DocumentStatus.pending_review]
-            ),
+            EntityDocument.status != DocumentStatus.rejected,
         )
         .order_by(EntityDocument.expiry_date.desc())
         .limit(1)
@@ -370,9 +368,7 @@ async def _should_auto_resolve(
                 EntityDocument.entity_type == alert.entity_type,
                 EntityDocument.entity_id == alert.entity_id,
                 EntityDocument.document_type == doc_type,
-                EntityDocument.status.in_(
-                    [DocumentStatus.valid, DocumentStatus.pending_review]
-                ),
+                EntityDocument.status != DocumentStatus.rejected,
                 EntityDocument.expiry_date.isnot(None),
             )
             .order_by(EntityDocument.expiry_date.desc())
