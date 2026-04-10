@@ -97,7 +97,9 @@ _SEED_PLACEHOLDER_PDF: bytes = (
 )
 
 
-def _upload_seed_placeholder(s3_key: str, content_type: str = "application/pdf") -> bool:
+def _upload_seed_placeholder(
+    s3_key: str, content_type: str = "application/pdf"
+) -> bool:
     """Upload a tiny placeholder PDF to ``s3_key`` so seed download paths work.
 
     Blocking boto3 call — the seeder runs once at startup behind the
@@ -1039,8 +1041,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
             # Add a file record for each document
             driver_s3_key = (
-                f"seed/drivers/{driver.id}/"
-                f"{doc_type.lower().replace(' ', '_')}.pdf"
+                f"seed/drivers/{driver.id}/{doc_type.lower().replace(' ', '_')}.pdf"
             )
             doc_file = EntityDocumentFile(
                 document_id=doc.id,
@@ -1087,8 +1088,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             await db.flush()
 
             vehicle_s3_key = (
-                f"seed/vehicles/{vehicle.id}/"
-                f"{doc_type.lower().replace(' ', '_')}.pdf"
+                f"seed/vehicles/{vehicle.id}/{doc_type.lower().replace(' ', '_')}.pdf"
             )
             doc_file = EntityDocumentFile(
                 document_id=doc.id,
@@ -1127,8 +1127,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 continue
 
             template_s3_key = (
-                f"seed/templates/{client.id}/"
-                f"{tpl_name.lower().replace(' ', '_')}.pdf"
+                f"seed/templates/{client.id}/{tpl_name.lower().replace(' ', '_')}.pdf"
             )
             template = EsignTemplate(
                 client_id=client.id,
@@ -1283,9 +1282,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 count_events += 1
 
                 # Add artifact (final PDF)
-                artifact_s3_key = (
-                    f"seed/esign/{agreement.id}/signed_agreement.pdf"
-                )
+                artifact_s3_key = f"seed/esign/{agreement.id}/signed_agreement.pdf"
                 artifact = EsignArtifact(
                     agreement_id=agreement.id,
                     type=EsignArtifactType.final_pdf,
