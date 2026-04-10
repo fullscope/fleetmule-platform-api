@@ -226,7 +226,9 @@ async def _check_document_expiry(
     doc = result.one_or_none()
 
     if doc is None:
-        # Log what doc types actually exist for this entity (diagnostic)
+        # Missing-doc alerts disabled until document_type vocabulary is
+        # normalised across upload sources (UI, bulk-intake, API).
+        # Diagnostic log kept so we can map required→stored type strings.
         diag_stmt = (
             select(EntityDocument.document_type)
             .where(
@@ -239,33 +241,16 @@ async def _check_document_expiry(
         )
         diag_result = await db.exec(diag_stmt)
         existing_types = list(diag_result.all())
-        logger.warning(
-            "missing_doc_alert_diagnostic",
-            required_type=document_type,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_name=entity_name,
-            existing_doc_types=existing_types,
-        )
-
-        # No non-rejected document on file — fire missing-doc alert
-        _, is_new = await _upsert_alert(
-            db,
-            client_id=client_id,
-            category=category,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            entity_name=entity_name,
-            severity=AlertSeverity.warning,
-            title=f"Missing {document_type}",
-            message=f"{entity_name} has no valid {document_type} on file.",
-            due_date=None,
-            metadata_={
-                "document_type": document_type,
-                "check": "missing_document",
-            },
-        )
-        return _tally(is_new, new, updated)
+        if existing_types:
+            logger.info(
+                "missing_doc_type_mismatch",
+                required_type=document_type,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                entity_name=entity_name,
+                existing_doc_types=existing_types,
+            )
+        return new, updated
 
     # Mark as expired if past due
     await _expire_document_if_due(db, doc)
@@ -391,6 +376,10 @@ async def _should_auto_resolve(
     if alert.category and alert.category.startswith(DOC_CATEGORY_PREFIX):
         doc_type = alert.category[len(DOC_CATEGORY_PREFIX) :]
 
+        # Resolve all missing-doc alerts (feature disabled pending type normalisation)
+        if alert.metadata_ and alert.metadata_.get("check") == "missing_document":
+            return True
+
         # Check entity is still active
         if alert.entity_type == "driver":
             if alert.entity_id is None or alert.entity_id not in active_driver_ids:
@@ -400,7 +389,7 @@ async def _should_auto_resolve(
                 return True
         # carrier alerts: always active (entity_id == client_id)
 
-        # Step 1: check if ANY non-rejected doc exists (covers missing-doc alerts)
+        # Step 1: check if ANY non-rejected doc exists
         any_doc_stmt = (
             select(EntityDocument)
             .where(
