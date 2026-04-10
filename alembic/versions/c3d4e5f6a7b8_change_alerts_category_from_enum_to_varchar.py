@@ -76,7 +76,8 @@ def upgrade() -> None:
     op.execute(
         sa.text(
             "UPDATE alerts SET status = 'resolved', "
-            "resolved_by = 'migration:alerts_category_rewrite' "
+            "resolved_by = 'migration:alerts_category_rewrite', "
+            "resolved_at = NOW() "
             "WHERE category IN ('drug_test', 'general') AND status = 'active'"
         )
     )
