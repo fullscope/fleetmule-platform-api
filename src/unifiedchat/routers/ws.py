@@ -74,7 +74,7 @@ async def inbox_ws(websocket: WebSocket):
         if not token:
             await websocket.close(code=4001, reason="Missing token")
             return
-    except (asyncio.TimeoutError, json.JSONDecodeError, KeyError):
+    except (TimeoutError, json.JSONDecodeError, KeyError):
         await websocket.close(code=4001, reason="Auth timeout or invalid payload")
         return
 

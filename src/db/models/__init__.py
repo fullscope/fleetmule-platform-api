@@ -1,3 +1,22 @@
+# UnifiedChat models (pluggable inbox module)
+from src.unifiedchat.models import (
+    ChannelEmail,
+    ChannelPhone,
+    ChannelTelegram,
+    ContentType,
+    ConversationStatus,
+    MessageStatus,
+    MessageType,
+    UcAutomationRule,
+    UcContact,
+    UcContactInbox,
+    UcConversation,
+    UcConversationParticipant,
+    UcInbox,
+    UcInboxMember,
+    UcMessage,
+)
+
 from .application import (
     ApplicationSignature,
 )
@@ -130,25 +149,6 @@ from .scheduled_task import (
 from .task import Task, TaskPriority, TaskStatus
 from .user import User, UserRole
 from .user_chat_preference import UserChatPreference
-
-# UnifiedChat models (pluggable inbox module)
-from src.unifiedchat.models import (
-    ChannelEmail,
-    ChannelTelegram,
-    ChannelPhone,
-    ContentType,
-    ConversationStatus,
-    UcAutomationRule,
-    UcContact,
-    UcContactInbox,
-    UcConversation,
-    UcConversationParticipant,
-    UcInbox,
-    UcInboxMember,
-    UcMessage,
-    MessageStatus,
-    MessageType,
-)
 
 __all__ = [
     # Enums (base)

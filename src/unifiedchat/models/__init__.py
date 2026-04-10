@@ -1,7 +1,7 @@
 from .automation_rule import UcAutomationRule
 from .channels.email import ChannelEmail
-from .channels.telegram import ChannelTelegram
 from .channels.phone import ChannelPhone
+from .channels.telegram import ChannelTelegram
 from .contact import UcContact
 from .contact_inbox import UcContactInbox
 from .conversation import ConversationStatus, UcConversation

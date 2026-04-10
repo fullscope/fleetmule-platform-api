@@ -2,7 +2,6 @@ import structlog
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.message import UcMessage
 
 logger = structlog.get_logger(__name__)
