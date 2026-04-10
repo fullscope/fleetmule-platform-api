@@ -23,6 +23,7 @@ from src.schemas.client import (
     ClientSettingsUpdate,
     ClientUpdate,
     RequiredDocumentsSettings,
+    TelegramBotSettings,
 )
 
 router = APIRouter()
@@ -202,12 +203,18 @@ async def get_client_settings(
     client: ClientDep,
 ) -> Any:
     """Get client settings."""
-    if client.settings and "required_documents" in client.settings:
-        rd = RequiredDocumentsSettings.model_validate(
-            client.settings["required_documents"]
-        )
-        return ClientSettingsRead(required_documents=rd)
-    return ClientSettingsRead()
+    raw = client.settings or {}
+    rd = (
+        RequiredDocumentsSettings.model_validate(raw["required_documents"])
+        if "required_documents" in raw
+        else None
+    )
+    tb = (
+        TelegramBotSettings.model_validate(raw["telegram_bot"])
+        if "telegram_bot" in raw
+        else None
+    )
+    return ClientSettingsRead(required_documents=rd, telegram_bot=tb)
 
 
 @router.patch(
@@ -239,17 +246,30 @@ async def update_client_settings(
                 # If doc_list is None, don't remove — leave entity type unchanged
             current_settings["required_documents"] = existing_rd
 
+    if "telegram_bot" in update_data:
+        tb_update = update_data["telegram_bot"]
+        if tb_update is None:
+            current_settings.pop("telegram_bot", None)
+        else:
+            current_settings["telegram_bot"] = tb_update
+
     client.settings = current_settings if current_settings else None
     flag_modified(client, "settings")
     await client.save(db)
 
     # Build response
-    if client.settings and "required_documents" in client.settings:
-        rd = RequiredDocumentsSettings.model_validate(
-            client.settings["required_documents"]
-        )
-        return ClientSettingsRead(required_documents=rd)
-    return ClientSettingsRead()
+    raw = client.settings or {}
+    rd = (
+        RequiredDocumentsSettings.model_validate(raw["required_documents"])
+        if "required_documents" in raw
+        else None
+    )
+    tb = (
+        TelegramBotSettings.model_validate(raw["telegram_bot"])
+        if "telegram_bot" in raw
+        else None
+    )
+    return ClientSettingsRead(required_documents=rd, telegram_bot=tb)
 
 
 @router.delete(

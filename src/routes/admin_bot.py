@@ -77,8 +77,19 @@ async def check_group_allowed(
     group = result.scalars().first()
 
     if group:
-        return {"allowed": True, "client_id": group.client_id}
-    return {"allowed": False, "client_id": None}
+        from src.db.models.client import Client
+
+        client_obj = await Client.find(db, group.client_id)
+        read_all = False
+        if client_obj and client_obj.settings:
+            tb = client_obj.settings.get("telegram_bot") or {}
+            read_all = bool(tb.get("read_all_messages", False))
+        return {
+            "allowed": True,
+            "client_id": group.client_id,
+            "read_all_messages": read_all,
+        }
+    return {"allowed": False, "client_id": None, "read_all_messages": False}
 
 
 @router.get("/user/check")

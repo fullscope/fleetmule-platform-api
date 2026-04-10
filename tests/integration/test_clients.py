@@ -471,7 +471,7 @@ class TestClientSettingsEndpoints:
 
         assert response.status_code == 200
         data = response.json()
-        assert data == {"required_documents": None}
+        assert data == {"required_documents": None, "telegram_bot": None}
 
     @pytest.mark.asyncio
     async def test_update_settings_add_driver_docs(
@@ -563,7 +563,7 @@ class TestClientSettingsEndpoints:
 
         assert clear_response.status_code == 200
         clear_data = clear_response.json()
-        assert clear_data == {"required_documents": None}
+        assert clear_data == {"required_documents": None, "telegram_bot": None}
 
         # Confirm GET also returns null
         get_response = await client.get(
@@ -571,7 +571,7 @@ class TestClientSettingsEndpoints:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_response.status_code == 200
-        assert get_response.json() == {"required_documents": None}
+        assert get_response.json() == {"required_documents": None, "telegram_bot": None}
 
     @pytest.mark.asyncio
     async def test_reset_required_documents(
@@ -605,7 +605,7 @@ class TestClientSettingsEndpoints:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_response.status_code == 200
-        assert get_response.json() == {"required_documents": None}
+        assert get_response.json() == {"required_documents": None, "telegram_bot": None}
 
     @pytest.mark.asyncio
     async def test_reset_required_documents_idempotent(
@@ -651,3 +651,149 @@ class TestClientSettingsEndpoints:
             f"/api/v1/clients/{test_client.id}/settings/required-documents",
         )
         assert delete_response.status_code == 401
+
+
+class TestClientTelegramBotSettings:
+    """Test telegram_bot sub-object within GET/PATCH /api/v1/clients/{client_id}/settings"""
+
+    async def _make_client(
+        self, db: AsyncSession, user: User, *, usdot: str = "9200001"
+    ) -> Client:
+        test_client = Client(
+            name="TgBot Settings Client",
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        return test_client
+
+    @pytest.mark.asyncio
+    async def test_telegram_bot_settings_default_none(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """GET settings on a fresh client returns telegram_bot: null (default)."""
+        test_client = await self._make_client(db, admin_user, usdot="9200001")
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["telegram_bot"] is None
+
+    @pytest.mark.asyncio
+    async def test_set_telegram_bot_read_all_messages(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH telegram_bot: {read_all_messages: true}, then GET returns it."""
+        test_client = await self._make_client(db, admin_user, usdot="9200002")
+
+        patch_response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_bot": {"read_all_messages": True}},
+        )
+
+        assert patch_response.status_code == 200
+        patch_data = patch_response.json()
+        assert patch_data["telegram_bot"] is not None
+        assert patch_data["telegram_bot"]["read_all_messages"] is True
+
+        # Verify GET returns the same value
+        get_response = await client.get(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert get_response.status_code == 200
+        get_data = get_response.json()
+        assert get_data["telegram_bot"] is not None
+        assert get_data["telegram_bot"]["read_all_messages"] is True
+
+    @pytest.mark.asyncio
+    async def test_clear_telegram_bot_settings(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH to set telegram_bot, then PATCH telegram_bot: null clears it."""
+        test_client = await self._make_client(db, admin_user, usdot="9200003")
+
+        # Set telegram_bot first
+        await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_bot": {"read_all_messages": True}},
+        )
+
+        # Now clear it
+        clear_response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_bot": None},
+        )
+
+        assert clear_response.status_code == 200
+        clear_data = clear_response.json()
+        assert clear_data["telegram_bot"] is None
+
+        # Confirm GET also returns null
+        get_response = await client.get(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert get_response.status_code == 200
+        assert get_response.json()["telegram_bot"] is None
+
+    @pytest.mark.asyncio
+    async def test_telegram_bot_does_not_clobber_required_documents(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH required_documents, then PATCH telegram_bot — both are preserved."""
+        test_client = await self._make_client(db, admin_user, usdot="9200004")
+
+        # First set required_documents
+        await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"required_documents": {"driver": ["CDL Front", "Medical Card"]}},
+        )
+
+        # Then set telegram_bot in a separate PATCH
+        response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_bot": {"read_all_messages": True}},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        # required_documents must still be intact
+        assert data["required_documents"] is not None
+        assert data["required_documents"]["driver"] == ["CDL Front", "Medical Card"]
+        # telegram_bot must be set
+        assert data["telegram_bot"] is not None
+        assert data["telegram_bot"]["read_all_messages"] is True
