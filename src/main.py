@@ -162,7 +162,7 @@ async def lifespan(app: FastAPI):
 
                 await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
 
-            if settings.ENV == "dev" or settings.DEBUG_SEED_DEV_DUMMY_DATA:
+            if settings.DEBUG_SEED_DEV_DUMMY_DATA:
                 from sqlalchemy.exc import IntegrityError
 
                 from src.services.data_seeder import seed_dev_data
