@@ -19,7 +19,9 @@ router = APIRouter()
 _CHANNELS = [e.value for e in EventType]
 
 
-async def _resolve_ws_user(websocket: WebSocket, token: str) -> tuple[User | None, list[int] | None]:
+async def _resolve_ws_user(
+    websocket: WebSocket, token: str
+) -> tuple[User | None, list[int] | None]:
     """
     Validate JWT and resolve the user + their accessible account_ids.
 

@@ -87,8 +87,6 @@ async def _process_twilio_sms_async(payload: dict):
             db=db, channel=channel, inbox=inbox, dispatcher=dispatcher
         )
         await service.process(payload)
-        logger.info(
-            "twilio_sms_task_completed", sid=payload.get("MessageSid")
-        )
+        logger.info("twilio_sms_task_completed", sid=payload.get("MessageSid"))
 
         await redis.aclose()

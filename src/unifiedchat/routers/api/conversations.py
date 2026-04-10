@@ -160,7 +160,10 @@ async def list_conversations(
     conv_ids = [c.id for c in conversations]
     inbox_ids = list({c.inbox_id for c in conversations})
     unread_map, last_msg_map, channel_type_map = await _gather_conversation_meta(
-        db, current_user.id, conv_ids, inbox_ids,
+        db,
+        current_user.id,
+        conv_ids,
+        inbox_ids,
     )
 
     items = []
@@ -206,7 +209,10 @@ async def get_conversation(
         )
 
     unread_map, last_msg_map, channel_type_map = await _gather_conversation_meta(
-        db, current_user.id, [conversation.id], [conversation.inbox_id],
+        db,
+        current_user.id,
+        [conversation.id],
+        [conversation.inbox_id],
     )
     data = ConversationRead.model_validate(conversation)
     data.unread_count = unread_map.get(conversation.id, 0)
@@ -276,7 +282,10 @@ async def update_conversation(
     )
 
     unread_map, last_msg_map, channel_type_map = await _gather_conversation_meta(
-        db, current_user.id, [conversation.id], [conversation.inbox_id],
+        db,
+        current_user.id,
+        [conversation.id],
+        [conversation.inbox_id],
     )
     result = ConversationRead.model_validate(conversation)
     result.unread_count = unread_map.get(conversation.id, 0)

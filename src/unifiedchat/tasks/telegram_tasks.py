@@ -7,9 +7,7 @@ logger = structlog.get_logger(__name__)
 
 def process_telegram_event(payload: dict):
     """Celery task: process a Telegram webhook event."""
-    asyncio.get_event_loop().run_until_complete(
-        _process_telegram_event_async(payload)
-    )
+    asyncio.get_event_loop().run_until_complete(_process_telegram_event_async(payload))
 
 
 async def _process_telegram_event_async(payload: dict):
@@ -65,11 +63,7 @@ async def _process_telegram_event_async(payload: dict):
 
         # Auto-create channel if not found
         if not channel:
-            chat_title = (
-                chat.get("title")
-                or chat.get("first_name", "")
-                or ""
-            )
+            chat_title = chat.get("title") or chat.get("first_name", "") or ""
             channel = ChannelTelegram(
                 chat_id=chat_id,
                 chat_title=chat_title or None,

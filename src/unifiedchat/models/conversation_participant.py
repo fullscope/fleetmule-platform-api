@@ -16,7 +16,9 @@ class UcConversationParticipant(TimestampMixin, CRUDMixin, SQLModel, table=True)
 
     __tablename__ = "uc_conversation_participants"
     __table_args__ = (
-        UniqueConstraint("user_id", "conversation_id", name="uq_uc_participant_user_conversation"),
+        UniqueConstraint(
+            "user_id", "conversation_id", name="uq_uc_participant_user_conversation"
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)

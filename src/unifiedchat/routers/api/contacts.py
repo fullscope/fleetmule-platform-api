@@ -125,7 +125,5 @@ async def update_contact(
     for key, value in data.items():
         setattr(contact, key, value)
     await contact.save(db)
-    logger.info(
-        "contact_updated", contact_id=contact.id, fields=list(data.keys())
-    )
+    logger.info("contact_updated", contact_id=contact.id, fields=list(data.keys()))
     return contact

@@ -90,9 +90,7 @@ async def _process_voice_call_async(payload: dict):
             to_number=to_number,
             conference_sid=payload.get("ConferenceSid"),
         )
-        logger.info(
-            "voice_call_task_completed", call_sid=payload.get("CallSid")
-        )
+        logger.info("voice_call_task_completed", call_sid=payload.get("CallSid"))
 
         await redis.aclose()
 
@@ -125,8 +123,6 @@ async def _process_voice_status_async(payload: dict):
 
         service = StatusUpdateService(db=db, dispatcher=dispatcher)
         await service.process(payload)
-        logger.info(
-            "voice_status_task_completed", call_sid=payload.get("CallSid")
-        )
+        logger.info("voice_status_task_completed", call_sid=payload.get("CallSid"))
 
         await redis.aclose()

@@ -73,9 +73,15 @@ class MessageBuilder:
         if not conversation:
             return
 
-        if message_type == MessageType.incoming and conversation.status != ConversationStatus.pending:
+        if (
+            message_type == MessageType.incoming
+            and conversation.status != ConversationStatus.pending
+        ):
             conversation.status = ConversationStatus.pending
             await conversation.save(self.db)
-        elif message_type == MessageType.outgoing and conversation.status == ConversationStatus.pending:
+        elif (
+            message_type == MessageType.outgoing
+            and conversation.status == ConversationStatus.pending
+        ):
             conversation.status = ConversationStatus.open
             await conversation.save(self.db)
