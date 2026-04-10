@@ -170,9 +170,19 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             )
 
             # Create pydantic_ai agent
+            from pydantic_ai.models.google import GoogleModel  # noqa: PLC0415
+            from pydantic_ai.providers.google import GoogleProvider  # noqa: PLC0415
+
+            from src.settings import get_settings  # noqa: PLC0415
+
+            s = get_settings()
+            if not s.GOOGLE_API_KEY:
+                raise RuntimeError(
+                    "APP_GOOGLE_API_KEY must be set to use Google AI agents"
+                )
+            provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
             agent = Agent(
-                # TODO: refactor
-                "google-gla:gemini-3.1-pro-preview",
+                GoogleModel("gemini-3.1-pro-preview", provider=provider),
                 deps_type=CronAgentDeps,
                 output_type=str,
                 tools=tool_fns,
