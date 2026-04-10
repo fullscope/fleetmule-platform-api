@@ -166,6 +166,7 @@ class ChatSettings(BaseSettings):
     CHAT_PER_MODEL_RETRIES: int = Field(default=3, ge=1, le=10)
     CHAT_RETRY_BACKOFF_MS: float = Field(default=200.0, ge=0.0, le=5000.0)
 
-    # ── API keys (Anthropic + OpenAI — Google already in AgentSettings) ──
+    # ── LLM provider API keys ──────────────────────────────────────────
+    GOOGLE_API_KEY: str | None = None
     ANTHROPIC_API_KEY: str | None = None
     OPENAI_API_KEY: str | None = None
