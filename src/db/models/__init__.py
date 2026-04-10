@@ -1,3 +1,22 @@
+# UnifiedChat models (pluggable inbox module)
+from src.unifiedchat.models import (
+    ChannelEmail,
+    ChannelPhone,
+    ChannelTelegram,
+    ContentType,
+    ConversationStatus,
+    MessageStatus,
+    MessageType,
+    UcAutomationRule,
+    UcContact,
+    UcContactInbox,
+    UcConversation,
+    UcConversationParticipant,
+    UcInbox,
+    UcInboxMember,
+    UcMessage,
+)
+
 from .application import (
     ApplicationSignature,
 )
@@ -260,4 +279,20 @@ __all__ = [
     "PevAttempt",
     "PevRequestStatus",
     "PevAttemptMethod",
+    # UnifiedChat
+    "UcInbox",
+    "UcInboxMember",
+    "UcContact",
+    "UcContactInbox",
+    "UcConversation",
+    "ConversationStatus",
+    "UcMessage",
+    "ContentType",
+    "MessageStatus",
+    "MessageType",
+    "UcAutomationRule",
+    "ChannelTelegram",
+    "ChannelEmail",
+    "ChannelPhone",
+    "UcConversationParticipant",
 ]

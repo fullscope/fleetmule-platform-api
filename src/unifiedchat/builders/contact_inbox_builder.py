@@ -1,0 +1,120 @@
+import structlog
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.unifiedchat.models.contact import UcContact
+from src.unifiedchat.models.contact_inbox import UcContactInbox
+
+logger = structlog.get_logger(__name__)
+
+
+class ContactInboxBuilder:
+    """Find or create a Contact and ContactInbox for an incoming message.
+
+    Lookup priority:
+    1. Find by identifier (channel-specific ID)
+    2. Find by email (case-insensitive)
+    3. Find by phone_number
+    4. Create new contact if not found
+    """
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        inbox_id: int,
+        source_id: str,
+        account_id: int | None = None,
+    ):
+        self.db = db
+        self.account_id = account_id
+        self.inbox_id = inbox_id
+        self.source_id = source_id
+
+    async def find_or_create(
+        self,
+        name: str | None = None,
+        email: str | None = None,
+        phone_number: str | None = None,
+        identifier: str | None = None,
+        avatar_url: str | None = None,
+        additional_attributes: dict | None = None,
+    ) -> tuple[UcContact, UcContactInbox]:
+        """Return (contact, contact_inbox), creating if necessary."""
+        # Try existing contact_inbox first
+        result = await self.db.exec(
+            select(UcContactInbox).where(
+                UcContactInbox.inbox_id == self.inbox_id,
+                UcContactInbox.source_id == self.source_id,
+            )
+        )
+        contact_inbox = result.first()
+        if contact_inbox:
+            contact = await UcContact.find(self.db, contact_inbox.contact_id)
+            if contact:
+                return contact, contact_inbox
+
+        # Find existing contact by identifier / email / phone
+        contact = await self._find_existing_contact(identifier, email, phone_number)
+
+        if not contact:
+            contact = UcContact(
+                account_id=self.account_id,
+                name=name,
+                email=email,
+                phone_number=phone_number,
+                identifier=identifier,
+                avatar_url=avatar_url,
+                additional_attributes=additional_attributes or {},
+            )
+            await contact.save(self.db)
+            logger.info("contact_created", contact_id=contact.id)
+
+        # Create contact_inbox link
+        contact_inbox = UcContactInbox(
+            contact_id=contact.id,
+            inbox_id=self.inbox_id,
+            source_id=self.source_id,
+        )
+        await contact_inbox.save(self.db)
+        logger.info(
+            "contact_inbox_created",
+            contact_id=contact.id,
+            inbox_id=self.inbox_id,
+        )
+
+        return contact, contact_inbox
+
+    async def _find_existing_contact(
+        self,
+        identifier: str | None,
+        email: str | None,
+        phone_number: str | None,
+    ) -> UcContact | None:
+        if identifier:
+            result = await self.db.exec(
+                select(UcContact).where(
+                    UcContact.identifier == identifier,
+                )
+            )
+            if contact := result.first():
+                return contact
+
+        if email:
+            result = await self.db.exec(
+                select(UcContact).where(
+                    UcContact.email == email,
+                )
+            )
+            if contact := result.first():
+                return contact
+
+        if phone_number:
+            result = await self.db.exec(
+                select(UcContact).where(
+                    UcContact.phone_number == phone_number,
+                )
+            )
+            if contact := result.first():
+                return contact
+
+        return None

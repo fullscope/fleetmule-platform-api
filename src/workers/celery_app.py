@@ -1,7 +1,7 @@
 import ssl
 
 from celery import Celery
-from celery.signals import worker_process_init  # noqa: F401 — used by decorator
+from celery.signals import worker_init, worker_process_init
 
 from src.settings import settings
 
@@ -57,6 +57,18 @@ app.conf.task_routes = {
     "src.workers.tasks.clearinghouse_screenshot.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
 }
+
+
+@worker_init.connect
+def init_worker(**_kwargs):
+    """Register unifiedchat tasks in the main process before the consumer starts.
+
+    This must run via signal (not at module level) to avoid circular imports
+    through src.unifiedchat → src.db.models → src.unifiedchat.models.
+    """
+    from src.unifiedchat.tasks import register_tasks
+
+    register_tasks(app)
 
 
 @worker_process_init.connect

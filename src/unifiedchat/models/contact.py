@@ -1,0 +1,43 @@
+from typing import TYPE_CHECKING
+
+import sqlalchemy as sa
+from sqlalchemy import Column
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlmodel import Field, Relationship, SQLModel
+
+from src.db.models.base import CRUDMixin, TimestampMixin
+
+if TYPE_CHECKING:
+    from .contact_inbox import UcContactInbox
+    from .conversation import UcConversation
+
+
+class UcContact(TimestampMixin, CRUDMixin, SQLModel, table=True):
+    __tablename__ = "uc_contacts"
+
+    id: int | None = Field(default=None, primary_key=True)
+    account_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("clients.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    name: str | None = Field(default=None, max_length=255)
+    email: str | None = Field(default=None, max_length=255, index=True)
+    phone_number: str | None = Field(default=None, max_length=50, index=True)
+    identifier: str | None = Field(default=None, max_length=255, index=True)
+    avatar_url: str | None = Field(default=None, sa_type=sa.Text)
+    additional_attributes: dict = Field(
+        default_factory=dict,
+        sa_column=Column(JSONB, nullable=False, server_default="{}"),
+    )
+    custom_attributes: dict = Field(
+        default_factory=dict,
+        sa_column=Column(JSONB, nullable=False, server_default="{}"),
+    )
+
+    contact_inboxes: list["UcContactInbox"] = Relationship(back_populates="contact")
+    conversations: list["UcConversation"] = Relationship(back_populates="contact")
