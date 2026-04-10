@@ -1,7 +1,7 @@
 """add unified chat tables
 
 Revision ID: 682a917e2938
-Revises: cc7d8e9f0a1b
+Revises: f7a8b9c0d1e2
 Create Date: 2026-04-08 15:21:42.030752
 
 """
@@ -14,7 +14,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = '682a917e2938'
-down_revision: Union[str, None] = 'cc7d8e9f0a1b'
+down_revision: Union[str, None] = 'f7a8b9c0d1e2'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
