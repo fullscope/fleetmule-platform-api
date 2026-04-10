@@ -67,6 +67,65 @@ from src.services.rbac_service import seed_rbac, sync_user_role
 
 logger = structlog.get_logger()
 
+# Minimal valid PDF (≈370 bytes) used as a placeholder for every seed
+# EntityDocumentFile.  Without this the seeder produced phantom rows — a
+# DB record with an s3_key that never resolved — which made the document
+# download endpoint return a "successful" presigned URL that then 404'd
+# against S3.  The Telegram bot surfaced that 404 as an opaque "URLs
+# expired" error and the agent hallucinated that seed files "may not be
+# physically stored in the S3 bucket."  They weren't — because nothing
+# ever put them there.  Now they are.
+_SEED_PLACEHOLDER_PDF: bytes = (
+    b"%PDF-1.4\n"
+    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+    b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+    b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+    b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\n"
+    b"endobj\n"
+    b"5 0 obj\n<< /Length 63 >>\nstream\n"
+    b"BT /F1 12 Tf 72 720 Td (FleetMule seed placeholder document) Tj ET\n"
+    b"endstream\nendobj\n"
+    b"xref\n0 6\n"
+    b"0000000000 65535 f \n"
+    b"0000000009 00000 n \n"
+    b"0000000058 00000 n \n"
+    b"0000000115 00000 n \n"
+    b"0000000233 00000 n \n"
+    b"0000000298 00000 n \n"
+    b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n411\n%%EOF\n"
+)
+
+
+def _upload_seed_placeholder(s3_key: str, content_type: str = "application/pdf") -> bool:
+    """Upload a tiny placeholder PDF to ``s3_key`` so seed download paths work.
+
+    Blocking boto3 call — the seeder runs once at startup behind the
+    ``DEBUG_SEED_DEV_DUMMY_DATA`` flag, so blocking the event loop for a
+    few hundred tiny PUTs during dev bootstrap is acceptable.  Failures
+    are swallowed and logged (never raised) because:
+
+    - Local dev often has no S3 / MinIO wired up at all, in which case
+      the seeder should still produce DB rows; the download endpoint's
+      new 410 Gone path handles missing keys gracefully.
+    - A flaky single upload shouldn't tear down the entire seed pass.
+
+    Returns True on success, False otherwise (caller ignores the result).
+    """
+    try:
+        from src.services.s3_service import get_s3_service  # noqa: PLC0415
+
+        s3 = get_s3_service()
+        return s3.upload_file(_SEED_PLACEHOLDER_PDF, s3_key, content_type)
+    except Exception as exc:
+        logger.warning(
+            "seed_placeholder_upload_failed",
+            s3_key=s3_key,
+            error=str(exc),
+        )
+        return False
+
+
 # Name generation pools for realistic seed data
 FIRST_NAMES = [
     "James",
@@ -979,16 +1038,21 @@ async def seed_dev_data(db: AsyncSession) -> None:
             await db.flush()
 
             # Add a file record for each document
+            driver_s3_key = (
+                f"seed/drivers/{driver.id}/"
+                f"{doc_type.lower().replace(' ', '_')}.pdf"
+            )
             doc_file = EntityDocumentFile(
                 document_id=doc.id,
-                s3_key=f"seed/drivers/{driver.id}/{doc_type.lower().replace(' ', '_')}.pdf",
+                s3_key=driver_s3_key,
                 filename=f"{doc_type.lower().replace(' ', '_')}_{driver.id}.pdf",
                 mime_type="application/pdf",
-                size_bytes=50000 + (driver.id * 100),
+                size_bytes=len(_SEED_PLACEHOLDER_PDF),
                 page_count=1 if doc_type != "MVR Report" else 3,
                 is_primary=True,
             )
             db.add(doc_file)
+            _upload_seed_placeholder(driver_s3_key)
             count_documents += 1
 
     # Vehicle documents
@@ -1022,16 +1086,21 @@ async def seed_dev_data(db: AsyncSession) -> None:
             db.add(doc)
             await db.flush()
 
+            vehicle_s3_key = (
+                f"seed/vehicles/{vehicle.id}/"
+                f"{doc_type.lower().replace(' ', '_')}.pdf"
+            )
             doc_file = EntityDocumentFile(
                 document_id=doc.id,
-                s3_key=f"seed/vehicles/{vehicle.id}/{doc_type.lower().replace(' ', '_')}.pdf",
+                s3_key=vehicle_s3_key,
                 filename=f"{doc_type.lower().replace(' ', '_')}_{vehicle.unit_number}.pdf",
                 mime_type="application/pdf",
-                size_bytes=30000 + (vehicle.id * 50),
+                size_bytes=len(_SEED_PLACEHOLDER_PDF),
                 page_count=1,
                 is_primary=True,
             )
             db.add(doc_file)
+            _upload_seed_placeholder(vehicle_s3_key)
             count_documents += 1
 
     logger.info("seed_entity_documents_created", count=count_documents)
@@ -1057,12 +1126,16 @@ async def seed_dev_data(db: AsyncSession) -> None:
             if existing_tpl_res.one_or_none():
                 continue
 
+            template_s3_key = (
+                f"seed/templates/{client.id}/"
+                f"{tpl_name.lower().replace(' ', '_')}.pdf"
+            )
             template = EsignTemplate(
                 client_id=client.id,
                 name=full_name,
                 description=tpl_desc,
                 category=tpl_category,
-                s3_key=f"seed/templates/{client.id}/{tpl_name.lower().replace(' ', '_')}.pdf",
+                s3_key=template_s3_key,
                 status=EsignStatus.active,
                 fields_definition={
                     "fields": [
@@ -1087,6 +1160,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             )
             db.add(template)
             await db.flush()
+            _upload_seed_placeholder(template_s3_key)
             created_templates[(client.id, tpl_category)] = template
             count_esign_templates += 1
 
@@ -1209,14 +1283,18 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 count_events += 1
 
                 # Add artifact (final PDF)
+                artifact_s3_key = (
+                    f"seed/esign/{agreement.id}/signed_agreement.pdf"
+                )
                 artifact = EsignArtifact(
                     agreement_id=agreement.id,
                     type=EsignArtifactType.final_pdf,
-                    s3_key=f"seed/esign/{agreement.id}/signed_agreement.pdf",
+                    s3_key=artifact_s3_key,
                     filename=f"signed_agreement_{agreement.id}.pdf",
-                    size_bytes=75000,
+                    size_bytes=len(_SEED_PLACEHOLDER_PDF),
                 )
                 db.add(artifact)
+                _upload_seed_placeholder(artifact_s3_key)
                 count_artifacts += 1
 
     logger.info("seed_esign_agreements_created", count=count_agreements)
