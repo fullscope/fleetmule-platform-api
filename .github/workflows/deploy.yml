@@ -31,28 +31,12 @@ jobs:
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
     outputs:
       image_tag: ${{ github.sha }}
-      has_migrations: ${{ steps.check-migrations.outputs.has_migrations }}
       has_clearinghouse_changes: ${{ steps.check-clearinghouse.outputs.changed }}
 
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 10
-
-      - name: Check for migration changes
-        id: check-migrations
-        run: |
-          BEFORE="${{ github.event.before }}"
-          if [[ "$BEFORE" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "$BEFORE" 2>/dev/null; then
-            echo "has_migrations=true" >> $GITHUB_OUTPUT
-            echo "Cannot determine previous state — running migrations for safety"
-          elif git diff --name-only "$BEFORE" "${{ github.sha }}" -- 'alembic/versions/' | grep -q '.py$'; then
-            echo "has_migrations=true" >> $GITHUB_OUTPUT
-            echo "Migration files changed"
-          else
-            echo "has_migrations=false" >> $GITHUB_OUTPUT
-            echo "No migration changes — will skip migrate job"
-          fi
+          fetch-depth: 2
 
       - name: Check for clearinghouse changes
         id: check-clearinghouse
@@ -119,7 +103,6 @@ jobs:
 
   migrate:
     needs: build-and-push
-    if: needs.build-and-push.outputs.has_migrations == 'true'
     runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
 
@@ -217,9 +200,8 @@ jobs:
   deploy:
     needs: [build-and-push, migrate]
     if: >-
-      always() &&
       needs.build-and-push.result == 'success' &&
-      (needs.migrate.result == 'success' || needs.migrate.result == 'skipped')
+      needs.migrate.result == 'success'
     runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
     timeout-minutes: 20
