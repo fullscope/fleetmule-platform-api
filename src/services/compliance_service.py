@@ -226,6 +226,28 @@ async def _check_document_expiry(
     doc = result.one_or_none()
 
     if doc is None:
+        # Log what doc types actually exist for this entity (diagnostic)
+        diag_stmt = (
+            select(EntityDocument.document_type)
+            .where(
+                EntityDocument.client_id == client_id,
+                EntityDocument.entity_type == entity_type,
+                EntityDocument.entity_id == entity_id,
+                EntityDocument.status != DocumentStatus.rejected,
+            )
+            .distinct()
+        )
+        diag_result = await db.exec(diag_stmt)
+        existing_types = list(diag_result.all())
+        logger.warning(
+            "missing_doc_alert_diagnostic",
+            required_type=document_type,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            entity_name=entity_name,
+            existing_doc_types=existing_types,
+        )
+
         # No non-rejected document on file — fire missing-doc alert
         _, is_new = await _upsert_alert(
             db,
