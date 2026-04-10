@@ -131,6 +131,16 @@ async def create_message(
             "event": EventType.MESSAGE_CREATED.value,
         },
     )
+
+    await dispatcher.dispatch(
+        EventType.INBOX_UPDATED,
+        {
+            "account_id": conversation.account_id,
+            "inbox_id": conversation.inbox_id,
+            "event": EventType.INBOX_UPDATED.value,
+        },
+    )
+
     logger.info(
         "message_created",
         message_id=message.id,

@@ -1,14 +1,12 @@
+import uuid
+
 import structlog
 from fastapi import APIRouter, Depends, Form, Response
-from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from twilio.twiml.voice_response import VoiceResponse
 
 from src.unifiedchat.config import settings
-from src.unifiedchat.dependencies import get_uc_celery, get_uc_db, get_uc_dispatcher
-from src.unifiedchat.models.channels.voice import ChannelVoice
-from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.services.voice.inbound_call_builder import InboundCallBuilder
+from src.unifiedchat.dependencies import get_uc_celery, get_uc_db
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -20,38 +18,32 @@ async def call_twiml(
     CallSid: str = Form(...),
     From: str = Form(...),
     To: str = Form(...),
-    db: AsyncSession = Depends(get_uc_db),
-    dispatcher=Depends(get_uc_dispatcher),
+    celery=Depends(get_uc_celery),
 ):
-    """Handle inbound voice call — return TwiML to connect caller to conference."""
-    result = await db.exec(
-        select(ChannelVoice).where(ChannelVoice.phone_number == phone)
-    )
-    channel = result.first()
-    if not channel:
-        logger.warning("voice_webhook_unknown_phone", phone=phone)
-        resp = VoiceResponse()
-        resp.say("Sorry, this number is not configured.")
-        resp.hangup()
-        return Response(content=str(resp), media_type="application/xml")
+    """Handle inbound voice call — queue processing task and return TwiML."""
+    conference_sid = str(uuid.uuid4())
 
-    inbox = await UcInbox.find(db, channel.inbox_id)
-
-    builder = InboundCallBuilder(
-        db=db, channel=channel, inbox=inbox, dispatcher=dispatcher
-    )
     logger.info(
         "inbound_voice_call_received",
         phone=phone,
         call_sid=CallSid,
         from_number=From,
     )
-    conversation, conference_sid = await builder.process(CallSid, From, To)
+
+    celery.send_task(
+        "unifiedchat.process_voice_call",
+        args=[
+            {
+                "CallSid": CallSid,
+                "From": From,
+                "To": phone,
+                "ConferenceSid": conference_sid,
+            }
+        ],
+    )
 
     # Build TwiML to put caller into a conference room
     resp = VoiceResponse()
-    if inbox.greeting_enabled and inbox.greeting_message:
-        resp.say(inbox.greeting_message)
     dial = resp.dial()
     dial.conference(
         conference_sid,

@@ -59,6 +59,8 @@ class TelegramIncomingMessageService:
 
         # Step 4: dispatch events
         payload = {
+            "account_id": conversation.account_id,
+            "inbox_id": self.inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
             "event": EventType.MESSAGE_CREATED.value,
@@ -68,6 +70,15 @@ class TelegramIncomingMessageService:
         if created:
             payload["event"] = EventType.CONVERSATION_CREATED.value
             await self.dispatcher.dispatch(EventType.CONVERSATION_CREATED, payload)
+
+        await self.dispatcher.dispatch(
+            EventType.INBOX_UPDATED,
+            {
+                "account_id": conversation.account_id,
+                "inbox_id": self.inbox.id,
+                "event": EventType.INBOX_UPDATED.value,
+            },
+        )
 
     async def _set_contact(self, sender: dict, telegram_user_id: str):
         name_parts = [

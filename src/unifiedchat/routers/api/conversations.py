@@ -259,6 +259,15 @@ async def update_conversation(
             },
         )
 
+    await dispatcher.dispatch(
+        EventType.INBOX_UPDATED,
+        {
+            "account_id": conversation.account_id,
+            "inbox_id": conversation.inbox_id,
+            "event": EventType.INBOX_UPDATED.value,
+        },
+    )
+
     logger.info(
         "conversation_updated",
         conversation_id=conversation.id,

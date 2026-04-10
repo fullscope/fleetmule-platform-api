@@ -19,3 +19,5 @@ def register_listeners(dispatcher: EventDispatcher):
 
     dispatcher.register(EventType.CONVERSATION_STATUS_CHANGED, on_realtime_event)
     dispatcher.register(EventType.CONVERSATION_UPDATED, on_realtime_event)
+    dispatcher.register(EventType.INBOX_UPDATED, on_realtime_event)
+    dispatcher.register(EventType.CALL_STATUS_UPDATED, on_realtime_event)

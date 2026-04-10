@@ -9,8 +9,9 @@ class ChannelTelegram(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "uc_channel_telegram"
 
     id: int | None = Field(default=None, primary_key=True)
-    bot_token: str = Field(max_length=255)
-    bot_name: str | None = Field(default=None, max_length=255)
+    chat_id: str = Field(max_length=255, sa_column_kwargs={"unique": True})
+    chat_title: str | None = Field(default=None, max_length=255)
+    chat_type: str | None = Field(default=None, max_length=50)
     inbox_id: int = Field(
         sa_column=Column(
             sa.Integer,

@@ -4,7 +4,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.unifiedchat.builders.conversation_builder import ConversationBuilder
 from src.unifiedchat.builders.message_builder import MessageBuilder
 from src.unifiedchat.config import settings
-from src.unifiedchat.models.channels.voice import ChannelVoice
+from src.unifiedchat.models.channels.phone import ChannelPhone
 from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import ContentType, MessageType
 from src.unifiedchat.services.voice.provider.twilio_adapter import TwilioAdapter
@@ -18,7 +18,7 @@ class OutboundCallBuilder:
     def __init__(
         self,
         db: AsyncSession,
-        channel: ChannelVoice,
+        channel: ChannelPhone,
         inbox: UcInbox,
     ):
         self.db = db
@@ -47,15 +47,9 @@ class OutboundCallBuilder:
             db=self.db,
             inbox_id=self.inbox.id,
             contact_id=contact_id,
+            lock_to_single=self.inbox.lock_to_single_conversation,
         )
-        conversation, _ = await conv_builder.find_or_create(
-            identifier=call.sid,
-            additional_attributes={
-                "call_sid": call.sid,
-                "call_direction": "outbound",
-                "call_status": "initiated",
-            },
-        )
+        conversation, _ = await conv_builder.find_or_create()
 
         msg_builder = MessageBuilder(
             db=self.db,
@@ -71,6 +65,7 @@ class OutboundCallBuilder:
             content_attributes={
                 "data": {
                     "call_sid": call.sid,
+                    "call_direction": "outbound",
                     "status": "initiated",
                     "from": phone,
                     "to": to_phone,

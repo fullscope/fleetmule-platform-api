@@ -134,8 +134,7 @@ from .user_chat_preference import UserChatPreference
 from src.unifiedchat.models import (
     ChannelEmail,
     ChannelTelegram,
-    ChannelTwilioSms,
-    ChannelVoice,
+    ChannelPhone,
     ContentType,
     ConversationStatus,
     UcAutomationRule,
@@ -292,7 +291,6 @@ __all__ = [
     "UcAutomationRule",
     "ChannelTelegram",
     "ChannelEmail",
-    "ChannelVoice",
-    "ChannelTwilioSms",
+    "ChannelPhone",
     "UcConversationParticipant",
 ]

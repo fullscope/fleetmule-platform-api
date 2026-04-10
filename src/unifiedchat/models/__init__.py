@@ -1,8 +1,7 @@
 from .automation_rule import UcAutomationRule
 from .channels.email import ChannelEmail
 from .channels.telegram import ChannelTelegram
-from .channels.twilio_sms import ChannelTwilioSms
-from .channels.voice import ChannelVoice
+from .channels.phone import ChannelPhone
 from .contact import UcContact
 from .contact_inbox import UcContactInbox
 from .conversation import ConversationStatus, UcConversation
@@ -24,7 +23,6 @@ __all__ = [
     "MessageType",
     "ChannelEmail",
     "ChannelTelegram",
-    "ChannelTwilioSms",
-    "ChannelVoice",
+    "ChannelPhone",
     "UcConversationParticipant",
 ]

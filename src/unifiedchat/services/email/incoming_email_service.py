@@ -78,6 +78,8 @@ class IncomingEmailService:
 
         # Step 4: dispatch events
         event_payload = {
+            "account_id": conversation.account_id,
+            "inbox_id": self.inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
             "event": EventType.MESSAGE_CREATED.value,
@@ -89,6 +91,15 @@ class IncomingEmailService:
             await self.dispatcher.dispatch(
                 EventType.CONVERSATION_CREATED, event_payload
             )
+
+        await self.dispatcher.dispatch(
+            EventType.INBOX_UPDATED,
+            {
+                "account_id": conversation.account_id,
+                "inbox_id": self.inbox.id,
+                "event": EventType.INBOX_UPDATED.value,
+            },
+        )
 
     async def _set_contact(self, email: str):
         builder = ContactInboxBuilder(

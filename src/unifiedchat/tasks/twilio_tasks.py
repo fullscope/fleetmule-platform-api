@@ -11,11 +11,19 @@ def process_twilio_sms(payload: dict):
 
 
 async def _process_twilio_sms_async(payload: dict):
+    to_number = payload.get("To", "")
+
     logger.info(
         "twilio_sms_task_started",
         from_number=payload.get("From"),
+        to_number=to_number,
         sid=payload.get("MessageSid"),
     )
+
+    if not to_number:
+        logger.error("twilio_sms_task_no_to_number")
+        return
+
     from redis.asyncio import Redis
     from sqlmodel import select
 
@@ -23,27 +31,51 @@ async def _process_twilio_sms_async(payload: dict):
     from src.settings import settings
     from src.unifiedchat.events.dispatcher import EventDispatcher
     from src.unifiedchat.events.listeners import register_listeners
-    from src.unifiedchat.models.channels.twilio_sms import ChannelTwilioSms
+    from src.unifiedchat.models.channels.phone import ChannelPhone
     from src.unifiedchat.models.inbox import UcInbox
     from src.unifiedchat.services.twilio.incoming_message_service import (
         TwilioIncomingMessageService,
     )
 
-    to_number = payload.get("To", "")
-
     async with AsyncSessionPool() as db:
+        # Find channel by to_number
         result = await db.exec(
-            select(ChannelTwilioSms).where(ChannelTwilioSms.phone_number == to_number)
+            select(ChannelPhone).where(ChannelPhone.phone_number == to_number)
         )
         channel = result.first()
-        if not channel:
-            logger.error("twilio_task_channel_not_found", to_number=to_number)
-            return
 
-        inbox = await UcInbox.find(db, channel.inbox_id)
+        if channel:
+            inbox = await UcInbox.find(db, channel.inbox_id)
+        else:
+            inbox = None
+
+        # Auto-create inbox if not found
         if not inbox:
-            logger.error("twilio_task_inbox_not_found", inbox_id=channel.inbox_id)
-            return
+            inbox_result = await db.exec(
+                select(UcInbox).where(UcInbox.channel_type == "phone")
+            )
+            inbox = inbox_result.first()
+            if not inbox:
+                inbox = UcInbox(
+                    name="Phone",
+                    channel_type="phone",
+                    lock_to_single_conversation=True,
+                )
+                await inbox.save(db)
+                logger.info("phone_inbox_auto_created", inbox_id=inbox.id)
+
+        # Auto-create channel if not found
+        if not channel:
+            channel = ChannelPhone(
+                phone_number=to_number,
+                inbox_id=inbox.id,
+            )
+            await channel.save(db)
+            logger.info(
+                "phone_channel_auto_created",
+                channel_id=channel.id,
+                phone_number=to_number,
+            )
 
         redis = Redis.from_url(settings.REDIS_URL)
         dispatcher = EventDispatcher(

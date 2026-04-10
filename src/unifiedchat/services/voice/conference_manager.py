@@ -3,6 +3,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.unifiedchat.models.conversation import UcConversation
+from src.unifiedchat.models.message import UcMessage
 
 logger = structlog.get_logger(__name__)
 
@@ -24,15 +25,18 @@ class ConferenceManager:
         )
 
         if event == "conference-end":
+            # Find the voice_call message that has this conference_sid
             result = await self.db.exec(
-                select(UcConversation).where(
-                    UcConversation.additional_attributes["conference_sid"].as_string()
+                select(UcMessage).where(
+                    UcMessage.content_attributes["data"]["conference_sid"].as_string()
                     == conference_sid,
                 )
             )
-            conversation = result.first()
-            if conversation:
-                attrs = dict(conversation.additional_attributes)
-                attrs["conference_ended"] = True
-                conversation.additional_attributes = attrs
-                await conversation.save(self.db)
+            message = result.first()
+            if message:
+                msg_attrs = dict(message.content_attributes or {})
+                data = dict(msg_attrs.get("data", {}))
+                data["conference_ended"] = True
+                msg_attrs["data"] = data
+                message.content_attributes = msg_attrs
+                await message.save(self.db)

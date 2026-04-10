@@ -4,7 +4,7 @@ from twilio.rest import Client
 
 from src.unifiedchat.builders.message_builder import MessageBuilder
 from src.unifiedchat.config import settings
-from src.unifiedchat.models.channels.twilio_sms import ChannelTwilioSms
+from src.unifiedchat.models.channels.phone import ChannelPhone
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import MessageType
@@ -18,7 +18,7 @@ class SendSmsService:
     def __init__(
         self,
         db: AsyncSession,
-        channel: ChannelTwilioSms,
+        channel: ChannelPhone,
         inbox: UcInbox,
         conversation: UcConversation,
     ):

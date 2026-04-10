@@ -5,8 +5,8 @@ from sqlmodel import Field, SQLModel
 from src.db.models.base import CRUDMixin, TimestampMixin
 
 
-class ChannelTwilioSms(TimestampMixin, CRUDMixin, SQLModel, table=True):
-    __tablename__ = "uc_channel_twilio_sms"
+class ChannelPhone(TimestampMixin, CRUDMixin, SQLModel, table=True):
+    __tablename__ = "uc_channel_phone"
 
     id: int | None = Field(default=None, primary_key=True)
     phone_number: str = Field(max_length=50)

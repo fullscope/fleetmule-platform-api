@@ -6,7 +6,7 @@ from src.unifiedchat.builders.conversation_builder import ConversationBuilder
 from src.unifiedchat.builders.message_builder import MessageBuilder
 from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
-from src.unifiedchat.models.channels.twilio_sms import ChannelTwilioSms
+from src.unifiedchat.models.channels.phone import ChannelPhone
 from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import ContentType
 
@@ -19,7 +19,7 @@ class TwilioIncomingMessageService:
     def __init__(
         self,
         db: AsyncSession,
-        channel: ChannelTwilioSms,
+        channel: ChannelPhone,
         inbox: UcInbox,
         dispatcher: EventDispatcher,
     ):
@@ -73,6 +73,8 @@ class TwilioIncomingMessageService:
 
         # Step 4: dispatch events
         event_payload = {
+            "account_id": conversation.account_id,
+            "inbox_id": self.inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
             "event": EventType.MESSAGE_CREATED.value,
@@ -84,6 +86,15 @@ class TwilioIncomingMessageService:
             await self.dispatcher.dispatch(
                 EventType.CONVERSATION_CREATED, event_payload
             )
+
+        await self.dispatcher.dispatch(
+            EventType.INBOX_UPDATED,
+            {
+                "account_id": conversation.account_id,
+                "inbox_id": self.inbox.id,
+                "event": EventType.INBOX_UPDATED.value,
+            },
+        )
 
     async def _set_contact(self, phone_number: str):
         builder = ContactInboxBuilder(

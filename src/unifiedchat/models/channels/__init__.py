@@ -1,11 +1,9 @@
 from .email import ChannelEmail
+from .phone import ChannelPhone
 from .telegram import ChannelTelegram
-from .twilio_sms import ChannelTwilioSms
-from .voice import ChannelVoice
 
 __all__ = [
     "ChannelEmail",
+    "ChannelPhone",
     "ChannelTelegram",
-    "ChannelTwilioSms",
-    "ChannelVoice",
 ]
