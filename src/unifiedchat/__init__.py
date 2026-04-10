@@ -45,4 +45,23 @@ def register_unifiedchat(
     app.state.unifiedchat_celery = celery_app
     app.state.unifiedchat_dispatcher = dispatcher
 
+    # 5. Auto-register AgentMail webhook for inbound emails
+    from .config import settings as uc_settings
+
+    webhook_url = uc_settings.agentmail_webhook_url
+    if not webhook_url:
+        # Derive from the main app settings base URL
+        from src.settings.settings import get_settings
+
+        app_settings = get_settings()
+        base = app_settings.FRONTEND_BASE_URL.rstrip("/").replace(
+            "localhost:5173", f"localhost:{app_settings.API_PORT or 8000}"
+        )
+        webhook_url = f"{base}{prefix}/webhooks/agentmail"
+
+    if webhook_url:
+        from .services.email.agentmail_client import register_agentmail_webhook
+
+        register_agentmail_webhook(webhook_url)
+
     logger.info("unifiedchat_registered", prefix=prefix)
