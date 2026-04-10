@@ -390,6 +390,50 @@ async def _should_auto_resolve(
 
 
 # ---------------------------------------------------------------------------
+# System automation seeding
+# ---------------------------------------------------------------------------
+
+
+async def ensure_compliance_scan_task(db: AsyncSession, client_id: int) -> None:
+    """Ensure a system compliance_scan ScheduledTask exists for the client.
+    Idempotent — skips if one already exists.
+    """
+    from src.db.models.scheduled_task import (
+        ScheduledTask,
+        ScheduledTaskStatus,
+        ScheduledTaskType,
+    )
+
+    stmt = (
+        select(ScheduledTask)
+        .where(
+            ScheduledTask.client_id == client_id,
+            ScheduledTask.task_type == ScheduledTaskType.compliance_scan,
+            ScheduledTask.is_system.is_(True),
+        )
+        .limit(1)
+    )
+    result = await db.execute(stmt)
+    if result.scalars().one_or_none() is not None:
+        return
+
+    task = ScheduledTask(
+        client_id=client_id,
+        name="Daily Compliance Scan",
+        description="System: scans CDL and document expirations daily.",
+        task_type=ScheduledTaskType.compliance_scan,
+        interval_minutes=1440,
+        status=ScheduledTaskStatus.active,
+        delivery_channels=[],
+        next_run_at=datetime.now(UTC),
+        created_by=None,
+        is_system=True,
+    )
+    db.add(task)
+    await db.commit()
+
+
+# ---------------------------------------------------------------------------
 # Main entry points
 # ---------------------------------------------------------------------------
 
