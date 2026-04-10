@@ -465,7 +465,7 @@ async def list_scheduled_task_runs(
         select(ScheduledTaskRun)
         .where(ScheduledTaskRun.scheduled_task_id == scheduled_task_id)
         .order_by(ScheduledTaskRun.created_at.desc())
-        .limit(50)
+        .limit(10)
     )
     result = await db.execute(stmt)
     return result.scalars().all()
