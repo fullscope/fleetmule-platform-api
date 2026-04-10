@@ -1,4 +1,3 @@
-import asyncio
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -181,18 +180,6 @@ async def lifespan(app: FastAPI):
         from src.services.sms_service import get_sms_service
 
         get_sms_service()
-
-        # Run compliance scan for all clients in background (non-blocking)
-        async def _run_compliance_scan() -> None:
-            try:
-                from src.services.compliance_service import generate_all_client_alerts
-
-                async with AsyncSessionPool() as db:
-                    await generate_all_client_alerts(db)
-            except Exception:
-                logger.error("compliance_startup_scan_error", exc_info=True)
-
-        asyncio.create_task(_run_compliance_scan())
 
         yield
 

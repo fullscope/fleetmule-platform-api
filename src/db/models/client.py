@@ -23,15 +23,14 @@ class AlertSeverity(CIEnum):
     critical = "critical"
 
 
-class AlertCategory(CIEnum):
-    cdl = "cdl"
-    medical = "medical"
-    insurance = "insurance"
-    mcs150 = "mcs150"
-    ucr = "ucr"
-    boc3 = "boc3"
-    drug_test = "drug_test"
-    general = "general"
+# Alert category constants — plain strings instead of enum for extensibility
+CDL_CATEGORY = "cdl"
+DOC_CATEGORY_PREFIX = "doc:"
+
+
+def doc_category(document_type: str) -> str:
+    """Return the alert category string for a document type, e.g. 'doc:Medical Card'."""
+    return f"{DOC_CATEGORY_PREFIX}{document_type}"
 
 
 class AlertStatus(CIEnum):
@@ -145,7 +144,7 @@ class AlertBase(SQLModel):
     )
     severity: AlertSeverity = Field(default=AlertSeverity.warning)
     status: AlertStatus = Field(default=AlertStatus.active)
-    category: AlertCategory = Field(nullable=False)
+    category: str = Field(nullable=False, max_length=100)
     title: str = Field(nullable=False, max_length=500)
     message: str = Field(nullable=False)
     entity_type: str | None = Field(default=None, max_length=50)

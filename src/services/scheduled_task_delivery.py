@@ -19,7 +19,9 @@ async def deliver_output(
     skip_channels: set[str] | None = None,
 ) -> None:
     """Deliver task run output to all configured channels."""
-    channels = task.delivery_channels or ["in_app"]
+    channels = (
+        task.delivery_channels if task.delivery_channels is not None else ["in_app"]
+    )
     delivered: list[str] = []
     skip = skip_channels or set()
 

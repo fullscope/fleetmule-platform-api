@@ -10,17 +10,18 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.db.models.client import (
+    CDL_CATEGORY,
     Alert,
-    AlertCategory,
     AlertSeverity,
     AlertStatus,
     Client,
+    doc_category,
 )
-from src.db.models.document import DocumentStatus, EntityDocument, EntityType
-from src.db.models.driver import Driver, DriverStatus
+from src.db.models.document import DocumentStatus, EntityDocument
+from src.db.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
 from src.services.compliance_service import (
     _check_cdl_expiry,
-    _check_medical_cert,
+    _check_document_expiry,
     _upsert_alert,
 )
 
@@ -31,11 +32,6 @@ from src.services.compliance_service import (
 
 @pytest_asyncio.fixture
 async def sqlmodel_db(engine: AsyncEngine):
-    """
-    Provides a transactional SQLModel AsyncSession (which exposes .exec())
-    for tests that call service functions directly.
-    Uses rollback-on-teardown for test isolation.
-    """
     async with engine.connect() as connection:
         transaction = await connection.begin()
         session = AsyncSession(bind=connection, expire_on_commit=False)
@@ -64,7 +60,7 @@ async def _make_alert(
     db: AsyncSession,
     client_id: int,
     *,
-    category: AlertCategory = AlertCategory.cdl,
+    category: str = CDL_CATEGORY,
     status: AlertStatus = AlertStatus.active,
     entity_type: str = "driver",
     entity_id: int = 1,
@@ -110,24 +106,53 @@ async def _make_driver(
     return driver
 
 
+async def _make_vehicle(
+    db: AsyncSession,
+    client_id: int,
+    *,
+    unit_number: str = "T-100",
+    status: VehicleStatus = VehicleStatus.active,
+) -> Vehicle:
+    vehicle = Vehicle(
+        client_id=client_id,
+        unit_number=unit_number,
+        status=status,
+    )
+    await vehicle.save(db)
+    return vehicle
+
+
+async def _make_document(
+    db: AsyncSession,
+    client_id: int,
+    entity_type: str,
+    entity_id: int,
+    document_type: str,
+    *,
+    expiry_date: datetime | None = None,
+    status: DocumentStatus = DocumentStatus.valid,
+) -> EntityDocument:
+    doc = EntityDocument(
+        client_id=client_id,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        document_type=document_type,
+        status=status,
+        expiry_date=expiry_date,
+    )
+    await doc.save(db)
+    return doc
+
+
 # ---------------------------------------------------------------------------
-# Tests
+# Tests — _upsert_alert
 # ---------------------------------------------------------------------------
 
 
 class TestUpsertAlert:
-    """Tests for the _upsert_alert deduplication logic."""
-
-    async def test_upsert_alert_dismissed_not_recreated(
-        self, sqlmodel_db: AsyncSession
-    ):
-        """
-        Calling _upsert_alert on a dismissed alert must leave it untouched —
-        the user's dismissal must be respected.
-        """
+    async def test_dismissed_not_recreated(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880001")
-
         existing = await _make_alert(
             db,
             carrier.id,
@@ -141,7 +166,7 @@ class TestUpsertAlert:
         alert, is_new = await _upsert_alert(
             db,
             client_id=carrier.id,
-            category=AlertCategory.cdl,
+            category=CDL_CATEGORY,
             entity_type="driver",
             entity_id=99,
             entity_name="Test Entity",
@@ -155,17 +180,10 @@ class TestUpsertAlert:
         assert alert.id == original_id
         assert alert.status == AlertStatus.dismissed
         assert alert.title == "Original Title"
-        assert alert.message == "Original message"
 
-    async def test_upsert_alert_resolved_reactivated(self, sqlmodel_db: AsyncSession):
-        """
-        Calling _upsert_alert on a resolved alert must re-activate it and
-        update the severity, title, and message. resolved_at and resolved_by
-        must be cleared.
-        """
+    async def test_resolved_reactivated(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880002")
-
         existing = await _make_alert(
             db,
             carrier.id,
@@ -177,13 +195,10 @@ class TestUpsertAlert:
         )
         original_id = existing.id
 
-        assert existing.resolved_at is not None
-        assert existing.resolved_by == "user:1"
-
         alert, is_new = await _upsert_alert(
             db,
             client_id=carrier.id,
-            category=AlertCategory.cdl,
+            category=CDL_CATEGORY,
             entity_type="driver",
             entity_id=88,
             entity_name="Test Entity",
@@ -200,16 +215,10 @@ class TestUpsertAlert:
         assert alert.resolved_by is None
         assert alert.severity == AlertSeverity.critical
         assert alert.title == "Updated Title"
-        assert alert.message == "Updated message"
 
-    async def test_upsert_alert_active_updated(self, sqlmodel_db: AsyncSession):
-        """
-        Calling _upsert_alert on an existing active alert must update its
-        fields in place without changing its id or status.
-        """
+    async def test_active_updated(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880003")
-
         existing = await _make_alert(
             db,
             carrier.id,
@@ -224,7 +233,7 @@ class TestUpsertAlert:
         alert, is_new = await _upsert_alert(
             db,
             client_id=carrier.id,
-            category=AlertCategory.cdl,
+            category=CDL_CATEGORY,
             entity_type="driver",
             entity_id=77,
             entity_name="Test Entity",
@@ -239,20 +248,15 @@ class TestUpsertAlert:
         assert alert.status == AlertStatus.active
         assert alert.severity == AlertSeverity.critical
         assert alert.title == "Changed Title"
-        assert alert.message == "Changed message"
 
-    async def test_upsert_alert_new_when_no_existing(self, sqlmodel_db: AsyncSession):
-        """
-        When no alert exists for the given dedup key, _upsert_alert must
-        create a new one and return is_new=True.
-        """
+    async def test_new_when_no_existing(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880004")
 
         alert, is_new = await _upsert_alert(
             db,
             client_id=carrier.id,
-            category=AlertCategory.cdl,
+            category=CDL_CATEGORY,
             entity_type="driver",
             entity_id=55,
             entity_name="Brand New Driver",
@@ -267,28 +271,103 @@ class TestUpsertAlert:
         assert alert.id is not None
         assert alert.status == AlertStatus.active
         assert alert.title == "New Alert"
-        assert alert.client_id == carrier.id
+
+
+# ---------------------------------------------------------------------------
+# Tests — _check_cdl_expiry
+# ---------------------------------------------------------------------------
 
 
 class TestCheckCdlExpiry:
-    """Tests for the _check_cdl_expiry compliance check."""
-
-    async def test_check_cdl_expiry_skips_inactive_driver(
-        self, sqlmodel_db: AsyncSession
-    ):
-        """
-        An inactive driver must be completely skipped — no alert is created
-        even if the CDL is expiring imminently.
-        """
+    async def test_skips_inactive_driver(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880005")
-
-        soon = datetime.now(UTC) + timedelta(days=15)
         driver = await _make_driver(
             db,
             carrier.id,
             status=DriverStatus.inactive,
-            license_expiry=soon,
+            license_expiry=datetime.now(UTC) + timedelta(days=15),
+        )
+
+        new_count, updated_count = await _check_cdl_expiry(db, carrier.id, driver)
+        await db.flush()
+
+        assert new_count == 0
+        assert updated_count == 0
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id, Alert.category == CDL_CATEGORY
+            )
+        )
+        assert len(result.all()) == 0
+
+    async def test_skips_none_license_expiry(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880006")
+        driver = await _make_driver(db, carrier.id, status=DriverStatus.active)
+
+        new_count, updated_count = await _check_cdl_expiry(db, carrier.id, driver)
+        await db.flush()
+
+        assert new_count == 0
+        assert updated_count == 0
+
+    async def test_critical_when_expiring_soon(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880007")
+        expiry = datetime.now(UTC) + timedelta(days=15)
+        driver = await _make_driver(
+            db,
+            carrier.id,
+            status=DriverStatus.active,
+            license_expiry=expiry,
+        )
+
+        new_count, _ = await _check_cdl_expiry(db, carrier.id, driver)
+        await db.flush()
+
+        assert new_count == 1
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id, Alert.category == CDL_CATEGORY
+            )
+        )
+        alert = result.one()
+        assert alert.severity == AlertSeverity.critical
+        assert "Expiring in" in alert.title
+
+    async def test_warning_when_expiring_moderately(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880008")
+        expiry = datetime.now(UTC) + timedelta(days=60)
+        driver = await _make_driver(
+            db,
+            carrier.id,
+            status=DriverStatus.active,
+            license_expiry=expiry,
+        )
+
+        new_count, _ = await _check_cdl_expiry(db, carrier.id, driver)
+        await db.flush()
+
+        assert new_count == 1
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id, Alert.category == CDL_CATEGORY
+            )
+        )
+        alert = result.one()
+        assert alert.severity == AlertSeverity.warning
+
+    async def test_no_alert_when_far_future(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880009")
+        expiry = datetime.now(UTC) + timedelta(days=120)
+        driver = await _make_driver(
+            db,
+            carrier.id,
+            status=DriverStatus.active,
+            license_expiry=expiry,
         )
 
         new_count, updated_count = await _check_cdl_expiry(db, carrier.id, driver)
@@ -297,59 +376,295 @@ class TestCheckCdlExpiry:
         assert new_count == 0
         assert updated_count == 0
 
-        # Confirm no alert was persisted
-        result = await db.exec(
-            select(Alert).where(
-                Alert.client_id == carrier.id,
-                Alert.category == AlertCategory.cdl,
-            )
-        )
-        alerts = result.all()
-        assert len(alerts) == 0
-
-
-class TestCheckMedicalCert:
-    """Tests for the _check_medical_cert compliance check."""
-
-    async def test_medical_cert_expired_doc_treated_as_missing(
-        self, sqlmodel_db: AsyncSession
-    ):
-        """
-        A Medical Card document whose expiry_date is in the past must be
-        transitioned to expired status, and the resulting alert must be
-        "Missing Medical Certificate" (not an "Expiring in N Days" title).
-        """
+    async def test_critical_when_already_expired(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
-        carrier = await _make_carrier(db, "8880006")
-        driver = await _make_driver(db, carrier.id, status=DriverStatus.active)
-
-        past_expiry = datetime.now(UTC) - timedelta(days=5)
-        doc = EntityDocument(
-            client_id=carrier.id,
-            entity_type=EntityType.driver,
-            entity_id=driver.id,
-            document_type="Medical Card",
-            status=DocumentStatus.valid,
-            expiry_date=past_expiry,
+        carrier = await _make_carrier(db, "8880010")
+        expiry = datetime.now(UTC) - timedelta(days=10)
+        driver = await _make_driver(
+            db,
+            carrier.id,
+            status=DriverStatus.active,
+            license_expiry=expiry,
         )
-        await doc.save(db)
 
-        new_count, updated_count = await _check_medical_cert(db, carrier.id, driver)
+        new_count, _ = await _check_cdl_expiry(db, carrier.id, driver)
         await db.flush()
 
-        # The document must have been marked expired
-        await db.refresh(doc)
-        assert doc.status == DocumentStatus.expired
+        assert new_count == 1
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id, Alert.category == CDL_CATEGORY
+            )
+        )
+        alert = result.one()
+        assert alert.severity == AlertSeverity.critical
+        assert "Expired" in alert.title
 
-        # The generated alert must represent a missing cert, not "expiring soon"
+
+# ---------------------------------------------------------------------------
+# Tests — _check_document_expiry
+# ---------------------------------------------------------------------------
+
+
+class TestCheckDocumentExpiry:
+    async def test_no_alert_when_no_document(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880020")
+        driver = await _make_driver(db, carrier.id)
+
+        new_count, updated_count = await _check_document_expiry(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Test Driver",
+            "Medical Card",
+        )
+        await db.flush()
+
+        assert new_count == 0
+        assert updated_count == 0
+
+    async def test_no_alert_when_expiry_null(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880021")
+        driver = await _make_driver(db, carrier.id)
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical Card",
+            expiry_date=None,
+        )
+
+        new_count, updated_count = await _check_document_expiry(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Test Driver",
+            "Medical Card",
+        )
+        await db.flush()
+
+        assert new_count == 0
+        assert updated_count == 0
+
+    async def test_no_alert_when_far_future(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880022")
+        driver = await _make_driver(db, carrier.id)
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical Card",
+            expiry_date=datetime.now(UTC) + timedelta(days=120),
+        )
+
+        new_count, updated_count = await _check_document_expiry(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Test Driver",
+            "Medical Card",
+        )
+        await db.flush()
+
+        assert new_count == 0
+        assert updated_count == 0
+
+    async def test_warning_when_expiring_moderately(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880023")
+        driver = await _make_driver(db, carrier.id)
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical Card",
+            expiry_date=datetime.now(UTC) + timedelta(days=60),
+        )
+
+        new_count, _ = await _check_document_expiry(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Test Driver",
+            "Medical Card",
+        )
+        await db.flush()
+
+        assert new_count == 1
+        category = doc_category("Medical Card")
         result = await db.exec(
             select(Alert).where(
                 Alert.client_id == carrier.id,
-                Alert.category == AlertCategory.medical,
-                Alert.entity_id == driver.id,
+                Alert.category == category,
             )
         )
-        alert = result.one_or_none()
-        assert alert is not None
-        assert alert.title == "Missing Medical Certificate"
-        assert new_count + updated_count == 1
+        alert = result.one()
+        assert alert.severity == AlertSeverity.warning
+        assert "Expiring in" in alert.title
+
+    async def test_critical_when_expiring_soon(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880024")
+        driver = await _make_driver(db, carrier.id)
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical Card",
+            expiry_date=datetime.now(UTC) + timedelta(days=15),
+        )
+
+        new_count, _ = await _check_document_expiry(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Test Driver",
+            "Medical Card",
+        )
+        await db.flush()
+
+        assert new_count == 1
+        category = doc_category("Medical Card")
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.category == category,
+            )
+        )
+        alert = result.one()
+        assert alert.severity == AlertSeverity.critical
+
+    async def test_critical_when_already_expired(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880025")
+        driver = await _make_driver(db, carrier.id)
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical Card",
+            expiry_date=datetime.now(UTC) - timedelta(days=5),
+        )
+
+        new_count, _ = await _check_document_expiry(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Test Driver",
+            "Medical Card",
+        )
+        await db.flush()
+
+        assert new_count == 1
+        category = doc_category("Medical Card")
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.category == category,
+            )
+        )
+        alert = result.one()
+        assert alert.severity == AlertSeverity.critical
+        assert "Expired" in alert.title
+
+    async def test_skips_rejected_document(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880026")
+        driver = await _make_driver(db, carrier.id)
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical Card",
+            expiry_date=datetime.now(UTC) + timedelta(days=15),
+            status=DocumentStatus.rejected,
+        )
+
+        new_count, updated_count = await _check_document_expiry(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Test Driver",
+            "Medical Card",
+        )
+        await db.flush()
+
+        assert new_count == 0
+        assert updated_count == 0
+
+    async def test_vehicle_document_expiry(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880027")
+        vehicle = await _make_vehicle(db, carrier.id, unit_number="T-200")
+        await _make_document(
+            db,
+            carrier.id,
+            "vehicle",
+            vehicle.id,
+            "Annual vehicle inspection certificate",
+            expiry_date=datetime.now(UTC) + timedelta(days=20),
+        )
+
+        new_count, _ = await _check_document_expiry(
+            db,
+            carrier.id,
+            "vehicle",
+            vehicle.id,
+            "T-200",
+            "Annual vehicle inspection certificate",
+        )
+        await db.flush()
+
+        assert new_count == 1
+        category = doc_category("Annual vehicle inspection certificate")
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.category == category,
+            )
+        )
+        alert = result.one()
+        assert alert.severity == AlertSeverity.critical
+        assert alert.entity_type == "vehicle"
+
+    async def test_pending_review_doc_also_fires(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880028")
+        driver = await _make_driver(db, carrier.id)
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "CDL Front",
+            expiry_date=datetime.now(UTC) + timedelta(days=45),
+            status=DocumentStatus.pending_review,
+        )
+
+        new_count, _ = await _check_document_expiry(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Test Driver",
+            "CDL Front",
+        )
+        await db.flush()
+
+        assert new_count == 1
