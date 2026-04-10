@@ -13,6 +13,7 @@ from sqlmodel import func, select
 from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
 from src.db.models.client import (
     CDL_CATEGORY,
+    DOC_CATEGORY_PREFIX,
     Alert,
     AlertSeverity,
     AlertStatus,
@@ -349,8 +350,8 @@ async def _should_auto_resolve(
         return days >= 90
 
     # -- Document alert (category starts with "doc:") --
-    if alert.category and alert.category.startswith("doc:"):
-        doc_type = alert.category[4:]
+    if alert.category and alert.category.startswith(DOC_CATEGORY_PREFIX):
+        doc_type = alert.category[len(DOC_CATEGORY_PREFIX) :]
 
         # Check entity is still active
         if alert.entity_type == "driver":
@@ -416,7 +417,11 @@ async def _generate_client_alerts_impl(
     total_new = 0
     total_updated = 0
 
-    # ---- Drivers (active, non-archived) ----
+    # ---- Drivers (non-archived; all statuses fetched for auto-resolve) ----
+    # We fetch all non-archived drivers (not just active) because the
+    # auto-resolve logic needs the driver_map to look up license_expiry
+    # for CDL alerts. The loop below skips non-active drivers for alert
+    # generation, but they're still passed to _auto_resolve_stale_alerts.
     driver_stmt = select(Driver).where(
         Driver.client_id == client_id,
         Driver.archived_at.is_(None),
