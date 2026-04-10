@@ -216,7 +216,7 @@ async def _check_document_expiry(
             EntityDocument.client_id == client_id,
             EntityDocument.entity_type == entity_type,
             EntityDocument.entity_id == entity_id,
-            EntityDocument.document_type == document_type,
+            func.lower(EntityDocument.document_type) == document_type.lower(),
             EntityDocument.status != DocumentStatus.rejected,
         )
         .order_by(EntityDocument.expiry_date.desc())
@@ -385,7 +385,7 @@ async def _should_auto_resolve(
                 EntityDocument.client_id == client.id,
                 EntityDocument.entity_type == alert.entity_type,
                 EntityDocument.entity_id == alert.entity_id,
-                EntityDocument.document_type == doc_type,
+                func.lower(EntityDocument.document_type) == doc_type.lower(),
                 EntityDocument.status != DocumentStatus.rejected,
             )
             .limit(1)
@@ -401,7 +401,7 @@ async def _should_auto_resolve(
                 EntityDocument.client_id == client.id,
                 EntityDocument.entity_type == alert.entity_type,
                 EntityDocument.entity_id == alert.entity_id,
-                EntityDocument.document_type == doc_type,
+                func.lower(EntityDocument.document_type) == doc_type.lower(),
                 EntityDocument.status != DocumentStatus.rejected,
                 EntityDocument.expiry_date.isnot(None),
             )
