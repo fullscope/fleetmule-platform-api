@@ -4,7 +4,6 @@ from typing import Literal
 from dotenv import load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .agents import AgentSettings
 from .chat import ChatSettings
 from .infra import InfraSettings
 from .security import SecuritySettings
@@ -19,7 +18,6 @@ LogLevelType = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 class Settings(
     InfraSettings,
     ThirdPartySettings,
-    AgentSettings,
     ChatSettings,
     SecuritySettings,
     BaseSettings,
