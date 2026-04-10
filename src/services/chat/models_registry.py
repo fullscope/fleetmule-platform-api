@@ -68,6 +68,20 @@ REGISTRY: dict[str, ModelInfo] = {
         True,
         False,
     ),
+    "openai:o3": ModelInfo(
+        "openai:o3",
+        "o3",
+        "openai",
+        True,
+        True,
+    ),
+    "openai:o4-mini": ModelInfo(
+        "openai:o4-mini",
+        "o4-mini",
+        "openai",
+        True,
+        True,
+    ),
 }
 
 

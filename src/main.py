@@ -13,9 +13,7 @@ from src.core.observability import setup_observability
 from src.db import init_db
 from src.db.session import AsyncSessionPool
 from src.middleware import AccessLogMiddleware, RequestIDMiddleware
-from src.routes.bot import (
-    router as bot_router,  # TODO: remove — temporary bot integration
-)
+from src.routes.admin_bot import router as admin_bot_router
 from src.services.rbac_service import seed_rbac
 from src.services.system_templates import sync_system_templates
 from src.settings import get_settings
@@ -60,19 +58,44 @@ def _configure_agents() -> None:
         )
         return
 
+    # Belt-and-suspenders guard: BOT_API_KEY must be non-empty when chat is
+    # enabled.  SecuritySettings.model_validator should have already caught
+    # this at startup, but if settings were loaded via an unusual path (e.g.
+    # in tests that bypass validation) we must not configure agents with a
+    # broken signing key.
+    if len(s.BOT_API_KEY) < 32:
+        logger.error(
+            "agents_configure_failed",
+            reason=(
+                "BOT_API_KEY must be at least 32 characters when CHAT_ENABLED=True. "
+                "Generate a secure key with: "
+                "python -c 'import secrets; print(secrets.token_urlsafe(48))'"
+            ),
+        )
+        return
+
     try:
         from fleetmule_agents import AgentsConfig, configure  # noqa: PLC0415
 
+        from src.api.deps import set_inproc_identity  # noqa: PLC0415
+
+        # DEPRECATED: _leg_list was used to build 2-leg chains from the old
+        # CHAT_*_MODEL + CHAT_*_MODEL_FALLBACK setting pairs.  It is retained
+        # for back-compat but no longer called — _configure_agents now reads
+        # the CHAT_*_CHAIN N-leg lists directly (ticket 49).
+        def _leg_list(primary: str, fallback: str | None) -> list[str]:  # noqa: RUF100
+            legs = [primary]
+            if fallback:
+                legs.append(fallback)
+            return legs
+
         configure(
             AgentsConfig(
-                orchestrator_model=s.CHAT_DEFAULT_MODEL,
-                orchestrator_model_fallback=s.CHAT_ORCHESTRATOR_MODEL_FALLBACK,
-                domain_model=s.CHAT_DOMAIN_MODEL,
-                domain_model_fallback=s.CHAT_DOMAIN_MODEL_FALLBACK,
-                enforce_model=s.CHAT_ENFORCE_MODEL,
-                enforce_model_fallback=s.CHAT_ENFORCE_MODEL_FALLBACK,
-                vision_model=s.CHAT_VISION_MODEL,
-                audio_model=s.CHAT_AUDIO_MODEL,
+                orchestrator_models=s.CHAT_ORCHESTRATOR_CHAIN,
+                domain_models=s.CHAT_DOMAIN_CHAIN,
+                enforce_models=s.CHAT_ENFORCE_CHAIN,
+                vision_models=s.CHAT_VISION_CHAIN,
+                audio_models=s.CHAT_AUDIO_CHAIN,
                 gemini_thinking_budget=s.CHAT_GEMINI_THINKING_BUDGET,
                 anthropic_thinking_budget=s.CHAT_ANTHROPIC_THINKING_BUDGET,
                 google_api_key=s.GOOGLE_API_KEY,
@@ -81,10 +104,21 @@ def _configure_agents() -> None:
                 mcp_server_url=s.CHAT_MCP_SERVER_URL,
                 api_base_url=f"http://localhost:{s.API_PORT or 8000}",
                 bot_api_key=s.BOT_API_KEY,
+                transport="inproc",
+                mcp_server=_mcp_server,
+                inproc_context_hook=set_inproc_identity,
             )
         )
         _agents_configured = True
-        logger.info("agents_configured", chat_enabled=True)
+        logger.info(
+            "agents_configured",
+            chat_enabled=True,
+            orchestrator_legs=s.CHAT_ORCHESTRATOR_CHAIN,
+            domain_legs=s.CHAT_DOMAIN_CHAIN,
+            enforce_legs=s.CHAT_ENFORCE_CHAIN,
+            vision_legs=s.CHAT_VISION_CHAIN,
+            audio_legs=s.CHAT_AUDIO_CHAIN,
+        )
     except Exception:
         logger.error("agents_configure_failed", exc_info=True)
 
@@ -94,6 +128,12 @@ settings = get_settings()
 setup_observability()
 logger = structlog.get_logger()
 logger.info("settings_loaded", env=settings.ENV)
+
+# Populated at module load time after `app` is created (see bottom of file).
+# _configure_agents() references this global — by the time it is *called*
+# (at server startup inside lifespan), the variable is already set to the
+# FastMCP server instance.
+_mcp_server: Any = None
 
 # Populated at module load time after `app` is created (see bottom of file).
 # The lifespan function references this global — by the time it is *called*
@@ -193,8 +233,10 @@ app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
 
 app.include_router(api_router, prefix="/api/v1")
 app.include_router(
-    bot_router, prefix="/api/v1/bot", tags=["bot", "mcp_exclude"]
-)  # TODO: remove — temporary bot integration
+    admin_bot_router,
+    prefix="/api/v1/admin/bot",
+    tags=["admin_bot", "mcp_exclude"],
+)
 
 # ── UnifiedChat module ────────────────────────────────────────────────────────
 from redis.asyncio import Redis as AsyncRedis  # noqa: E402
@@ -221,6 +263,7 @@ register_unifiedchat(
 from src.routes.chat import (  # noqa: E402
     conversation_router,
     global_chat_router,
+    global_conversation_router,
     preferences_router,
 )
 
@@ -231,6 +274,11 @@ app.include_router(
 )
 app.include_router(
     global_chat_router,
+    prefix="/api/v1/chat",
+    tags=["chat", "mcp_exclude"],
+)
+app.include_router(
+    global_conversation_router,
     prefix="/api/v1/chat",
     tags=["chat", "mcp_exclude"],
 )
@@ -278,13 +326,35 @@ if settings.MCP_BASE_URL:
     )
     _mcp_auth = MultiAuth(
         server=_google_provider,
-        verifiers=[BotTokenVerifier(bot_api_key=settings.BOT_API_KEY)],
+        verifiers=[
+            BotTokenVerifier(
+                bot_api_key=settings.BOT_API_KEY,
+                legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
+            )
+        ],
     )
 
 # Build the MCP ASGI app and store in the module global that lifespan references.
 # Must be done AFTER all routes are registered (from_fastapi discovers routes at
 # call time) and BEFORE the server starts (lifespan reads this global on startup).
-_mcp_server = FastMCP.from_fastapi(app, name="FleetMule MCP", auth=_mcp_auth)
+#
+# httpx event hook: the OpenAPI proxy inside from_fastapi builds an internal
+# httpx.AsyncClient with an ASGITransport that routes MCP tool calls back into
+# the same FastAPI app.  fastmcp strips the Authorization header by default, so
+# those internal calls arrive without credentials → get_current_user returns
+# 401.  forward_bot_auth_to_internal_call recovers the bot's sub + surface from
+# the MCP AccessToken (or falls back to decoding the raw JWT) and injects the
+# Path 2 shared-secret headers so _resolve_user_by_surface can resolve the user.
+from src.mcp.openapi_proxy_auth import forward_bot_auth_to_internal_call  # noqa: E402
+
+_mcp_server = FastMCP.from_fastapi(
+    app,
+    name="Fleetmule MCP",
+    auth=_mcp_auth,
+    httpx_client_kwargs={
+        "event_hooks": {"request": [forward_bot_auth_to_internal_call]},
+    },
+)
 
 from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
 
@@ -303,6 +373,8 @@ _mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lif
 _mcp_http_app_with_bot_auth = BotApiKeyAuthMiddleware(
     _mcp_http_app,
     bot_api_key=settings.BOT_API_KEY,
+    legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
+    token_ttl_seconds=settings.MCP_TOKEN_TTL_SECONDS,
 )
 app.mount(settings.MCP_PATH, _mcp_http_app_with_bot_auth)
 

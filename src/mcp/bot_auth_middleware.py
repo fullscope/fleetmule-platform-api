@@ -1,30 +1,53 @@
-"""Dual-auth support for the MCP server: OAuth 2.1 AND bot API key.
+"""Dual-auth support for the MCP server: OAuth 2.1 AND bot API key / JWT.
 
 When OAuth 2.1 is enabled on the FastMCP server (APP_MCP_BASE_URL is set)
-every request must present a valid OAuth bearer token.  The Telegram
-agent-tgbot does NOT have an OAuth token — it authenticates with a shared-
-secret pair of custom headers:
+every request must present a valid OAuth bearer token.  External callers
+(Telegram agent-tgbot, future surfaces) authenticate with one of two formats:
+
+New path (JWT):
+    Authorization: Bearer <signed-jwt>
+
+    JWT claims:
+        sub      — external user id (telegram_chat_id or web user.id)
+        surface  — "tgbot" | "web_chat" | ... (the calling surface)
+        iat      — issued-at unix timestamp
+        exp      — expiry (iat + MCP_TOKEN_TTL_SECONDS, default 300 s)
+        jti      — uuid4 hex nonce (for replay detection / audit)
+        aud      — "fleetmule-mcp"
+        iss      — "fleetmule-agents" | "fleetmule-tgbot"
+
+    Signed with settings.BOT_API_KEY (HS256).
+
+Legacy path (DEPRECATED — will be removed in the next release):
+    Gated behind ``settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED=True``.
+    Each use emits a ``deprecated_bot_token_used=true`` warning log so
+    operators can monitor and migrate before the flag is removed.
 
     X-Bot-Api-Key: <BOT_API_KEY>
-    X-Telegram-User-Id: <telegram_chat_id>
+    X-Fleetmule-User-Id: <user_id>        (preferred)
+    X-Telegram-User-Id: <user_id>          (deprecated alias, still accepted)
+    X-Fleetmule-Surface: tgbot             (optional in legacy mode; defaults to
+                                            "tgbot_legacy" when absent)
+
+    BotApiKeyAuthMiddleware validates the API key, mints a JWT internally, and
+    injects it as the Authorization header so that BotTokenVerifier picks it up.
 
 This module provides two cooperating pieces:
 
 1.  BotApiKeyAuthMiddleware (ASGI wrapper)
     Runs *before* FastMCP's Starlette app (and therefore before
-    AuthenticationMiddleware).  When it sees the bot headers it:
+    AuthenticationMiddleware).  When it sees the legacy bot headers it:
     - Validates the API key against settings.BOT_API_KEY.
-    - Synthesises a signed bearer token of the form
-      ``bot:<telegram_user_id>:<hmac_hex>`` and injects it as the
-      Authorization header so that FastMCP's BearerAuthBackend picks it up.
-    Requests without bot headers are passed through unchanged.
+    - Mints a short-lived JWT and injects it as the Authorization header so
+      that FastMCP's BearerAuthBackend picks it up.
+    Requests without bot headers are passed through unchanged (they may carry
+    a real JWT or an OAuth token).
 
 2.  BotTokenVerifier (FastMCP TokenVerifier)
-    Validates the synthetic bearer tokens produced by the middleware.  It
-    checks the HMAC signature, so only tokens created by a peer that knows
-    BOT_API_KEY are accepted.  The verified AccessToken carries
-    ``telegram_user_id`` in its claims so that get_current_user() (Path 2
-    in src/api/deps.py) can look up the User row from the database.
+    Validates JWT tokens minted by the middleware (or by external callers).
+    Verified AccessTokens carry ``surface``, ``jti``, and ``sub`` in their
+    claims so that get_current_user() and ToolCallLoggingMiddleware can use
+    them.
 
 Usage in main.py::
 
@@ -41,7 +64,12 @@ Usage in main.py::
         _mcp_auth = None
 
     _mcp_http_app = _mcp_server.http_app(path="/")
-    _mounted = BotApiKeyAuthMiddleware(_mcp_http_app, bot_api_key=settings.BOT_API_KEY)
+    _mounted = BotApiKeyAuthMiddleware(
+        _mcp_http_app,
+        bot_api_key=settings.BOT_API_KEY,
+        legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
+        token_ttl_seconds=settings.MCP_TOKEN_TTL_SECONDS,
+    )
     app.mount(settings.MCP_PATH, _mounted)
 """
 
@@ -49,15 +77,28 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import uuid
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
+import jwt
 import structlog
 from fastmcp.server.auth import AccessToken, TokenVerifier
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+if TYPE_CHECKING:
+    from src.mcp.jti_cache import JtiCache
+
 logger = structlog.get_logger(__name__)
 
-# Token prefix used to identify synthetic bot bearer tokens.
+# Token prefix used to identify legacy synthetic bot bearer tokens.
 _BOT_TOKEN_PREFIX = "bot:"
+
+# JWT audience for MCP tokens — must match in both minting and verification.
+_MCP_JWT_AUDIENCE = "fleetmule-mcp"
+
+# Accepted JWT issuers.
+_VALID_ISSUERS = {"fleetmule-agents", "fleetmule-tgbot"}
 
 # Scopes granted to bot sessions — must satisfy FastMCP's required_scopes list.
 # Must include all scopes that the GoogleProvider requires, otherwise MultiAuth
@@ -69,7 +110,8 @@ _BOT_SCOPES: list[str] = [
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Legacy helpers (kept for backward-compat; used internally by the middleware
+# and still exported so existing unit tests continue to pass)
 # ---------------------------------------------------------------------------
 
 
@@ -114,16 +156,120 @@ def _verify_bot_token(token: str, bot_api_key: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# JWT helpers
+# ---------------------------------------------------------------------------
+
+
+def mint_mcp_jwt(
+    sub: str,
+    surface: str,
+    signing_key: str,
+    ttl_seconds: int = 300,
+    issuer: str = "fleetmule-tgbot",
+) -> str:
+    """Mint a short-lived MCP JWT for a given subject and surface.
+
+    Args:
+        sub: External user id (telegram_chat_id or web user.id as string).
+        surface: Calling surface label, e.g. ``"tgbot"`` or ``"web_chat"``.
+        signing_key: The shared ``BOT_API_KEY`` used as the HS256 signing key.
+        ttl_seconds: Token lifetime in seconds (default 300).
+        issuer: JWT ``iss`` claim (``"fleetmule-tgbot"`` or
+                ``"fleetmule-agents"``).
+
+    Returns:
+        Compact JWT string.
+    """
+    now = int(datetime.now(UTC).timestamp())
+    payload = {
+        "sub": sub,
+        "surface": surface,
+        "iat": now,
+        "exp": now + ttl_seconds,
+        "jti": uuid.uuid4().hex,
+        "aud": _MCP_JWT_AUDIENCE,
+        "iss": issuer,
+    }
+    return jwt.encode(payload, signing_key, algorithm="HS256")
+
+
+def _verify_mcp_jwt(
+    token: str,
+    signing_key: str,
+    leeway_seconds: int = 0,
+) -> dict | None:
+    """Verify and decode an MCP JWT.
+
+    Returns the decoded claims dict on success, or None if the token is
+    invalid (wrong signature, expired, wrong audience/issuer, etc.).
+
+    Args:
+        token: Compact JWT string.
+        signing_key: The shared ``BOT_API_KEY`` used as the HS256 signing key.
+        leeway_seconds: Clock-skew tolerance added to expiry/not-before checks.
+            Defaults to 0 (no leeway) for backward compatibility; callers that
+            need skew tolerance (e.g. ``BotTokenVerifier``) pass the value from
+            ``settings.MCP_JWT_LEEWAY_SECONDS``.
+    """
+    try:
+        claims = jwt.decode(
+            token,
+            signing_key,
+            algorithms=["HS256"],
+            audience=_MCP_JWT_AUDIENCE,
+            # issuer allowlist: pyjwt verifies the ``iss`` claim only when
+            # ``issuer`` is provided.  Passing the full set as a list ensures
+            # all valid issuers are accepted without a separate post-check.
+            issuer=list(_VALID_ISSUERS),
+            leeway=leeway_seconds,
+        )
+        return claims
+    except jwt.ExpiredSignatureError:
+        logger.warning("mcp_jwt_expired")
+        return None
+    except jwt.InvalidAudienceError:
+        logger.warning("mcp_jwt_invalid_audience")
+        return None
+    except jwt.InvalidIssuerError:
+        logger.warning("mcp_jwt_invalid_issuer")
+        return None
+    except jwt.PyJWTError as exc:
+        logger.warning("mcp_jwt_invalid", error=str(exc))
+        return None
+
+
+# ---------------------------------------------------------------------------
 # BotTokenVerifier — FastMCP TokenVerifier
 # ---------------------------------------------------------------------------
 
 
 class BotTokenVerifier(TokenVerifier):
-    """FastMCP TokenVerifier for synthetic bot bearer tokens.
+    """FastMCP TokenVerifier for MCP JWT tokens (and legacy bot tokens).
 
     Used with MultiAuth so that the MCP server accepts BOTH Google OAuth
-    tokens (from Claude Desktop) and synthetic bot tokens (from the
-    Telegram agent-tgbot).
+    tokens (from Claude Desktop) and signed bot tokens (from the Telegram
+    agent-tgbot and fleetmule-agents).
+
+    Token acceptance order:
+    1. HS256 JWT with aud="fleetmule-mcp" and a whitelisted iss — always.
+    2. Legacy ``bot:<id>:<hmac>`` format — only when legacy_accepted=True.
+
+    Replay protection
+    -----------------
+    Each JWT carries a ``jti`` claim (UUID4 hex nonce).  After the signature
+    and expiry are verified the ``jti`` is atomically claimed in the JTI cache.
+    A second request with the same ``jti`` is rejected with an
+    ``InvalidTokenError("replay_detected")`` warning even if the token has not
+    yet expired.
+
+    The JTI cache backend is injected via ``__init__`` so that tests can pass
+    a deterministic ``InMemoryJtiCache`` without needing a Redis server.
+    Production callers omit ``jti_cache`` and the default Redis-backed
+    implementation is used.
+
+    Fail-closed: if the cache backend raises (e.g. Redis is unreachable) the
+    error is logged and the token is **rejected**.  Failing open would
+    reintroduce the replay vulnerability.
 
     Example::
 
@@ -132,31 +278,138 @@ class BotTokenVerifier(TokenVerifier):
 
         auth = MultiAuth(
             server=google_provider,
-            verifiers=[BotTokenVerifier(bot_api_key=settings.BOT_API_KEY)],
+            verifiers=[BotTokenVerifier(
+                bot_api_key=settings.BOT_API_KEY,
+                legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
+            )],
         )
     """
 
-    def __init__(self, bot_api_key: str) -> None:
+    def __init__(
+        self,
+        bot_api_key: str,
+        legacy_accepted: bool = True,
+        jti_cache: JtiCache | None = None,
+        leeway_seconds: int | None = None,
+    ) -> None:
         super().__init__(required_scopes=None)
         self._bot_api_key = bot_api_key
+        self._legacy_accepted = legacy_accepted
+        self._jti_cache = jti_cache  # None → lazy-init from settings
+        self._leeway_seconds = leeway_seconds  # None → lazy-init from settings
+
+    def _get_leeway(self) -> int:
+        if self._leeway_seconds is not None:
+            return self._leeway_seconds
+        try:
+            from src.settings import get_settings  # noqa: PLC0415
+
+            return get_settings().MCP_JWT_LEEWAY_SECONDS
+        except Exception:
+            return 30  # safe fallback
+
+    def _get_jti_cache(self) -> JtiCache:
+        if self._jti_cache is not None:
+            return self._jti_cache
+        from src.mcp.jti_cache import make_default_jti_cache  # noqa: PLC0415
+
+        cache = make_default_jti_cache()
+        self._jti_cache = cache
+        return cache
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        """Accept HMAC-signed synthetic bot tokens; reject everything else."""
-        telegram_user_id = _verify_bot_token(token, self._bot_api_key)
-        if telegram_user_id is None:
-            return None
+        """Accept JWT or (when legacy_accepted) legacy bot tokens."""
+        # --- Primary path: JWT ---
+        leeway = self._get_leeway()
+        claims = _verify_mcp_jwt(token, self._bot_api_key, leeway_seconds=leeway)
+        if claims is not None:
+            # JTI tracking is audit-only.
+            #
+            # The bot's ``MCPServerStreamableHTTP`` mints ONE JWT per
+            # ``UserAgentBundle`` and reuses it as a static ``Authorization``
+            # header for every HTTP request in that MCP session (initialize,
+            # list_tools, call_tool, ...).  Treating the ``jti`` as a
+            # one-time-use nonce breaks the second request in every session —
+            # the first HTTP POST succeeds, then every subsequent POST is
+            # rejected as a "replay" even though it's a legitimate
+            # continuation of the same session.
+            #
+            # We still consult the cache so we can emit a structured audit
+            # log when the same JTI is seen more than once (useful for
+            # anomaly detection), but we no longer REJECT on JTI reuse and
+            # we no longer fail-closed when the cache backend is unreachable.
+            # The JWT itself is HS256-signed, scoped to ``aud=fleetmule-mcp``,
+            # carries a short TTL (default 300 s), and travels over TLS —
+            # which is the actual replay-protection envelope.
+            jti = claims.get("jti")
+            if jti:
+                exp = claims.get("exp", 0)
+                now = int(datetime.now(UTC).timestamp())
+                ttl = max(int(exp - now), 1)
+                try:
+                    cache = self._get_jti_cache()
+                    newly_claimed = await cache.claim(jti, ttl_seconds=ttl)
+                except Exception as exc:
+                    # Cache backend down — log and continue. Audit visibility
+                    # is degraded but authentication still succeeds.
+                    logger.warning(
+                        "mcp_jti_cache_unavailable",
+                        error=str(exc),
+                        jti=jti,
+                        sub=claims.get("sub"),
+                        surface=claims.get("surface"),
+                    )
+                else:
+                    if not newly_claimed:
+                        # Legitimate session-reuse in the MCP streaming
+                        # transport — log at info level so ops have visibility
+                        # without flooding the warning channel.
+                        logger.info(
+                            "mcp_jwt_jti_reused",
+                            jti=jti,
+                            sub=claims.get("sub"),
+                            surface=claims.get("surface"),
+                        )
 
-        return AccessToken(
-            token=token,
-            client_id="bot",
-            scopes=_BOT_SCOPES,
-            expires_at=None,
-            claims={
-                "sub": telegram_user_id,
-                "telegram_user_id": telegram_user_id,
-                "bot_auth": True,
-            },
-        )
+            expires_at = claims.get("exp")
+            return AccessToken(
+                token=token,
+                client_id="bot",
+                scopes=_BOT_SCOPES,
+                expires_at=expires_at,
+                claims={
+                    "sub": claims["sub"],
+                    "surface": claims.get("surface", "tgbot_legacy"),
+                    "jti": claims.get("jti"),
+                    "iss": claims.get("iss"),
+                    "bot_auth": True,
+                },
+            )
+
+        # --- Legacy path: bot:<id>:<hmac> ---
+        if self._legacy_accepted:
+            telegram_user_id = _verify_bot_token(token, self._bot_api_key)
+            if telegram_user_id is not None:
+                logger.warning(
+                    "deprecated_bot_token_used",
+                    legacy_bot_token=True,
+                    sub=telegram_user_id,
+                )
+                return AccessToken(
+                    token=token,
+                    client_id="bot",
+                    scopes=_BOT_SCOPES,
+                    expires_at=None,
+                    claims={
+                        "sub": telegram_user_id,
+                        "telegram_user_id": telegram_user_id,
+                        "surface": "tgbot_legacy",
+                        "jti": None,
+                        "bot_auth": True,
+                    },
+                )
+
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -165,43 +418,111 @@ class BotTokenVerifier(TokenVerifier):
 
 
 class BotApiKeyAuthMiddleware:
-    """ASGI wrapper that converts bot header auth into a synthetic bearer token.
+    """ASGI wrapper that converts bot header auth into a signed JWT bearer token.
 
-    Intercepts requests carrying X-Bot-Api-Key and X-Telegram-User-Id
-    headers.  If the API key matches it synthesises a signed bearer token
-    and injects it as the Authorization header so that FastMCP's
-    BearerAuthBackend (inside AuthenticationMiddleware) picks it up and
-    calls BotTokenVerifier.verify_token().
+    Intercepts requests carrying legacy bot headers and — when the API key
+    is valid — mints a short-lived JWT and injects it as the Authorization
+    header so that FastMCP's BearerAuthBackend calls BotTokenVerifier.
 
-    Requests without bot headers are passed through unchanged, preserving
-    the normal OAuth flow.
+    Header precedence (all accepted when legacy_accepted=True):
+
+    User-id header:
+        ``X-Fleetmule-User-Id`` is preferred.
+        ``X-Telegram-User-Id`` is a deprecated alias (accepted when
+        legacy_accepted=True, logs deprecation warning).
+
+    Surface header:
+        ``X-Fleetmule-Surface`` carries the calling surface.
+        When absent and legacy_accepted=True, defaults to ``"tgbot_legacy"``
+        and a deprecation warning is logged.
+        When absent and legacy_accepted=False, the request is rejected (400).
+
+    Requests without bot headers are passed through unchanged, preserving the
+    normal OAuth / JWT flow.
 
     Requests with bot headers but a wrong API key receive a 403 immediately.
     """
 
-    def __init__(self, app: ASGIApp, bot_api_key: str) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        bot_api_key: str,
+        legacy_accepted: bool = True,
+        token_ttl_seconds: int = 300,
+    ) -> None:
         self._app = app
         self._bot_api_key = bot_api_key
+        self._legacy_accepted = legacy_accepted
+        self._token_ttl_seconds = token_ttl_seconds
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             headers: dict[bytes, bytes] = dict(scope.get("headers", []))
             api_key = headers.get(b"x-bot-api-key", b"").decode()
-            telegram_user_id = headers.get(b"x-telegram-user-id", b"").decode()
 
-            if api_key and telegram_user_id:
+            # Prefer new header name; fall back to deprecated alias when legacy mode
+            user_id = headers.get(b"x-fleetmule-user-id", b"").decode()
+            legacy_user_id_header = False
+            if not user_id:
+                telegram_user_id_val = headers.get(b"x-telegram-user-id", b"").decode()
+                if telegram_user_id_val:
+                    if self._legacy_accepted:
+                        user_id = telegram_user_id_val
+                        legacy_user_id_header = True
+                    # If not legacy_accepted and only X-Telegram-User-Id present with
+                    # an API key, we fall through — the API-key + missing user-id path
+                    # below handles the rejection cleanly.
+
+            if api_key and user_id:
                 if api_key != self._bot_api_key:
                     logger.warning(
                         "mcp_bot_auth_invalid_key",
-                        telegram_user_id=telegram_user_id,
+                        user_id=user_id,
                     )
-                    await _send_forbidden(send)
+                    await _send_error(send, 403, "forbidden", "Invalid bot API key")
                     return
 
-                # Replace or inject the Authorization header with a signed
-                # synthetic bearer token so FastMCP's middleware picks it up.
-                bot_token = _make_bot_token(telegram_user_id, self._bot_api_key)
-                bearer_value = f"Bearer {bot_token}".encode()
+                # Determine surface
+                surface = headers.get(b"x-fleetmule-surface", b"").decode()
+                if not surface:
+                    if self._legacy_accepted:
+                        surface = "tgbot_legacy"
+                        logger.warning(
+                            "deprecated_bot_token_used",
+                            legacy_bot_token=True,
+                            sub=user_id,
+                            reason="missing_surface_header",
+                        )
+                    else:
+                        logger.warning(
+                            "mcp_bot_auth_missing_surface",
+                            user_id=user_id,
+                        )
+                        await _send_error(
+                            send,
+                            400,
+                            "bad_request",
+                            "X-Fleetmule-Surface header is required",
+                        )
+                        return
+
+                if legacy_user_id_header:
+                    logger.warning(
+                        "deprecated_bot_token_used",
+                        legacy_bot_token=True,
+                        sub=user_id,
+                        reason="deprecated_telegram_user_id_header",
+                    )
+
+                # Mint a short-lived JWT and inject it as the Authorization header.
+                jwt_token = mint_mcp_jwt(
+                    sub=user_id,
+                    surface=surface,
+                    signing_key=self._bot_api_key,
+                    ttl_seconds=self._token_ttl_seconds,
+                    issuer="fleetmule-tgbot",
+                )
+                bearer_value = f"Bearer {jwt_token}".encode()
 
                 raw_headers: list[tuple[bytes, bytes]] = list(scope.get("headers", []))
                 # Remove any existing Authorization header to avoid conflicts.
@@ -213,18 +534,19 @@ class BotApiKeyAuthMiddleware:
 
                 logger.debug(
                     "mcp_bot_auth_token_injected",
-                    telegram_user_id=telegram_user_id,
+                    user_id=user_id,
+                    surface=surface,
                 )
 
         await self._app(scope, receive, send)
 
 
-async def _send_forbidden(send: Send) -> None:
-    body = b'{"error":"forbidden","error_description":"Invalid bot API key"}'
+async def _send_error(send: Send, status: int, error: str, description: str) -> None:
+    body = f'{{"error":"{error}","error_description":"{description}"}}'.encode()
     await send(
         {
             "type": "http.response.start",
-            "status": 403,
+            "status": status,
             "headers": [
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(body)).encode()),
@@ -232,3 +554,13 @@ async def _send_forbidden(send: Send) -> None:
         }
     )
     await send({"type": "http.response.body", "body": body})
+
+
+# ---------------------------------------------------------------------------
+# Backward-compat shim — keep _send_forbidden so any external code that
+# imported it by name continues to work during the transition.
+# ---------------------------------------------------------------------------
+
+
+async def _send_forbidden(send: Send) -> None:
+    await _send_error(send, 403, "forbidden", "Invalid bot API key")

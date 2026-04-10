@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 import src.settings as _settings_module
-from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.api.deps import AdminUser, AsyncSessionDep, ClientDep, CurrentUser
 from src.db.models.chat import ChatConversation, ChatMessage
 from src.db.models.user_chat_preference import UserChatPreference
 from src.services.chat.chat_service import ChatService
@@ -85,6 +85,9 @@ conversation_router = APIRouter(dependencies=_chat_gate)
 # ── Global chat router (not client-scoped) ───────────────────────────────────
 global_chat_router = APIRouter(dependencies=_chat_gate)
 
+# ── Global conversation router (admin-only, not client-scoped) ───────────────
+global_conversation_router = APIRouter(dependencies=_chat_gate)
+
 # ── User preferences router ───────────────────────────────────────────────────
 preferences_router = APIRouter(dependencies=_chat_gate)
 
@@ -123,6 +126,13 @@ class StreamRequest(BaseModel):
     # megabyte-sized payloads before they reach the LLM or the DB column.
     message: str = Field(min_length=1, max_length=32_000)
     model_spec: str | None = None
+    """Deprecated — ignored by the server.
+
+    All requests use the fallback chain configured in
+    ``src/settings/chat.py::CHAT_FALLBACK_CHAIN``.  This field is kept on the
+    request body for back-compat so existing clients sending ``model_spec``
+    do not receive a validation error (see ticket 48).
+    """
 
 
 class ModelReadItem(BaseModel):
@@ -145,6 +155,21 @@ class ChatPreferenceRead(BaseModel):
 
 class ChatPreferenceUpdate(BaseModel):
     preferred_model: str
+
+
+class GlobalConversationCreate(BaseModel):
+    title: str | None = None
+    user_id: int | None = None
+
+
+class GlobalConversationRead(BaseModel):
+    id: UUID
+    user_id: int
+    title: str | None
+    model_spec: str | None
+    archived_at: datetime | None
+    created_at: datetime
+    updated_at: datetime | None
 
 
 # ── Conversation endpoints ────────────────────────────────────────────────────
@@ -298,11 +323,8 @@ async def stream_conversation(
 
     await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
 
-    # Resolve model_spec: explicit body value → user preference → None (default)
-    model_spec = body.model_spec
-    if not model_spec:
-        pref = await _get_or_create_preference(db, current_user.id)
-        model_spec = pref.preferred_model
+    # model_spec is deprecated and ignored by the server (ticket 48).
+    # The fallback chain in CHAT_FALLBACK_CHAIN is always used.
 
     service = ChatService()
 
@@ -313,7 +335,7 @@ async def stream_conversation(
             user=current_user,
             conversation_id=conversation_id,
             message=body.message,
-            model_spec=model_spec,
+            model_spec=None,
         ):
             yield f"data: {event.model_dump_json()}\n\n"
 
@@ -347,7 +369,9 @@ async def archive_conversation(
 # ── Models endpoint ───────────────────────────────────────────────────────────
 
 
-@global_chat_router.get("/models", response_model=ModelsResponse)
+@global_chat_router.get(
+    "/models", response_model=ModelsResponse, include_in_schema=False
+)
 async def list_models(current_user: CurrentUser) -> Any:
     """Return allowed models with display metadata.
 
@@ -371,10 +395,211 @@ async def list_models(current_user: CurrentUser) -> Any:
     return ModelsResponse(models=items, default=settings.CHAT_DEFAULT_MODEL)
 
 
+# ── Global conversation endpoints (admin + super_admin only) ─────────────────
+#
+# These are parallel to the client-scoped endpoints but require no client_id.
+# Conversations are scoped by user_id instead of client_id.
+# client_id IS NULL on all global conversations.
+
+
+@global_conversation_router.post(
+    "/conversations", response_model=GlobalConversationRead, status_code=201
+)
+async def create_global_conversation(
+    body: GlobalConversationCreate,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+) -> Any:
+    """Create a new global (client-agnostic) conversation for an admin user.
+
+    ``user_id`` in the request body allows an admin to create on behalf of
+    another user.  Defaults to the calling admin's own user id.
+    """
+    assert current_user.id is not None
+    target_user_id = body.user_id if body.user_id is not None else current_user.id
+    conv = ChatConversation(
+        client_id=None,
+        user_id=target_user_id,
+        title=body.title,
+    )
+    await conv.save(db)
+    logger.info(
+        "global_chat_conversation_created",
+        conversation_id=str(conv.id),
+        user_id=target_user_id,
+    )
+    return GlobalConversationRead(
+        id=conv.id,
+        user_id=conv.user_id,
+        title=conv.title,
+        model_spec=conv.model_spec,
+        archived_at=conv.archived_at,
+        created_at=conv.created_at,
+        updated_at=conv.updated_at,
+    )
+
+
+@global_conversation_router.get(
+    "/conversations", response_model=list[GlobalConversationRead]
+)
+async def list_global_conversations(
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    include_archived: bool = Query(default=False),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> Any:
+    """List current user's global conversations (client_id IS NULL).
+
+    Archived conversations are excluded unless ``include_archived=true`` is passed.
+    """
+    stmt = select(ChatConversation).where(
+        ChatConversation.client_id.is_(None),
+        ChatConversation.user_id == current_user.id,
+    )
+    if not include_archived:
+        stmt = stmt.where(ChatConversation.archived_at.is_(None))
+    stmt = stmt.order_by(ChatConversation.created_at.desc()).limit(limit).offset(offset)
+    result = await db.execute(stmt)
+    convs = result.scalars().all()
+    return [
+        GlobalConversationRead(
+            id=c.id,
+            user_id=c.user_id,
+            title=c.title,
+            model_spec=c.model_spec,
+            archived_at=c.archived_at,
+            created_at=c.created_at,
+            updated_at=c.updated_at,
+        )
+        for c in convs
+    ]
+
+
+@global_conversation_router.get(
+    "/conversations/{conversation_id}", response_model=GlobalConversationRead
+)
+async def get_global_conversation(
+    conversation_id: UUID,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+) -> Any:
+    """Fetch a single global conversation by ID."""
+    conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
+    return GlobalConversationRead(
+        id=conv.id,
+        user_id=conv.user_id,
+        title=conv.title,
+        model_spec=conv.model_spec,
+        archived_at=conv.archived_at,
+        created_at=conv.created_at,
+        updated_at=conv.updated_at,
+    )
+
+
+@global_conversation_router.get(
+    "/conversations/{conversation_id}/messages",
+    response_model=list[MessageRead],
+)
+async def list_global_messages(
+    conversation_id: UUID,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> Any:
+    """List messages in a global conversation, oldest first."""
+    await _get_global_conversation_or_404(db, conversation_id, current_user.id)
+
+    stmt = (
+        select(ChatMessage)
+        .where(ChatMessage.conversation_id == conversation_id)
+        .order_by(ChatMessage.created_at.asc())
+        .limit(limit)
+        .offset(offset)
+    )
+    result = await db.execute(stmt)
+    msgs = result.scalars().all()
+    return [
+        MessageRead(
+            id=m.id,
+            conversation_id=m.conversation_id,
+            role=m.role,
+            content=m.content,
+            tool_name=m.tool_name,
+            model_spec=m.model_spec,
+            input_tokens=m.input_tokens,
+            output_tokens=m.output_tokens,
+            created_at=m.created_at,
+        )
+        for m in msgs
+    ]
+
+
+@global_conversation_router.post("/conversations/{conversation_id}/stream")
+async def stream_global_conversation(
+    conversation_id: UUID,
+    body: StreamRequest,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+) -> StreamingResponse:
+    """SSE streaming endpoint for global conversations.
+
+    Identical contract to the client-scoped stream endpoint but operates on
+    conversations with ``client_id IS NULL``.
+    """
+    _require_agents_configured()
+
+    await _get_global_conversation_or_404(db, conversation_id, current_user.id)
+
+    # model_spec is deprecated and ignored by the server (ticket 48).
+    # The fallback chain in CHAT_FALLBACK_CHAIN is always used.
+
+    service = ChatService()
+
+    async def event_generator():
+        async for event in service.stream(
+            db=db,
+            client_id=None,
+            user=current_user,
+            conversation_id=conversation_id,
+            message=body.message,
+            model_spec=None,
+        ):
+            yield f"data: {event.model_dump_json()}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@global_conversation_router.delete("/conversations/{conversation_id}", status_code=204)
+async def archive_global_conversation(
+    conversation_id: UUID,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+) -> None:
+    """Soft-archive a global conversation (sets archived_at)."""
+    conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
+    conv.archived_at = datetime.now(UTC)
+    await conv.save(db)
+    logger.info(
+        "global_chat_conversation_archived", conversation_id=str(conversation_id)
+    )
+
+
 # ── User preferences endpoints ────────────────────────────────────────────────
 
 
-@preferences_router.get("/chat-preferences", response_model=ChatPreferenceRead)
+@preferences_router.get(
+    "/chat-preferences", response_model=ChatPreferenceRead, include_in_schema=False
+)
 async def get_chat_preferences(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -387,7 +612,9 @@ async def get_chat_preferences(
     return ChatPreferenceRead(preferred_model=pref.preferred_model)
 
 
-@preferences_router.patch("/chat-preferences", response_model=ChatPreferenceRead)
+@preferences_router.patch(
+    "/chat-preferences", response_model=ChatPreferenceRead, include_in_schema=False
+)
 async def update_chat_preferences(
     body: ChatPreferenceUpdate,
     db: AsyncSessionDep,
@@ -431,6 +658,29 @@ async def _get_conversation_or_404(
         )
     conv = await ChatConversation.find(db, conversation_id)
     if conv is None or conv.client_id != client_id or conv.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    return conv
+
+
+async def _get_global_conversation_or_404(
+    db: AsyncSession,
+    conversation_id: UUID,
+    user_id: int | None,
+) -> ChatConversation:
+    """Fetch a global (client_id IS NULL) conversation owned by user_id or raise 404.
+
+    Enforces user ownership. A ``None`` user_id is treated as "no match".
+    """
+    if user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    conv = await ChatConversation.find(db, conversation_id)
+    if conv is None or conv.client_id is not None or conv.user_id != user_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",

@@ -12,44 +12,40 @@ Responsibilities:
   5. Persist the completed assistant message + usage on success.
   6. Catch all errors and yield an "error" ChatEvent — never let exceptions
      leak after streaming has begun (the HTTP response is already in flight).
-
-Per-request model override:
-  If ``model_spec`` is provided and it's in APP_CHAT_ALLOWED_MODELS, we
-  temporarily inject it into the AgentsConfig's ``user_model_overrides`` dict
-  using the user's stable int key.  This is the simplest approach that re-uses
-  the existing per-user override mechanism in the agents package without
-  requiring API changes.  The key is derived as::
-
-      user_int_key = user.id  # users.id is already an int in this codebase
-
-  After the run completes (or errors), the override is removed so it does not
-  bleed into unrelated requests.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from uuid import UUID
 
 import structlog
-from fleetmule_agents import MCPSessionStaleError, _current_config
+from fleetmule_agents import MCPSessionStaleError
 from fleetmule_agents.core.bundle import UserAgentBundle
 from fleetmule_agents.core.deps import PlatformDeps
+from pydantic_ai import (
+    Agent,
+    FunctionToolResultEvent,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPartDelta,
+)
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
-    ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import Model
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.db.models.chat import ChatConversation, ChatMessage
+from src.db.models.client import Client, UserClientMembership
 from src.db.models.user import User
 from src.settings import get_settings
 
@@ -58,27 +54,87 @@ from .events import ChatEvent
 logger = structlog.get_logger(__name__)
 
 
-@asynccontextmanager
-async def _temporary_model_override(user_id: int, model_spec: str):
-    """Context manager that temporarily installs a per-user model override.
+async def _build_user_clients_preamble(db: AsyncSession, user: User) -> str:
+    """Return a system-context preamble listing the clients this user can access.
 
-    Mutates ``AgentsConfig.user_model_overrides[user_id] = model_spec`` for
-    the duration of the context, then restores the previous value (or removes
-    the key if it wasn't present before).  Thread/task-safe only within a
-    single asyncio event loop — concurrent requests for the same user_id could
-    race, but this is acceptable: the last writer wins and in practice users do
-    not submit two simultaneous chat requests.
+    The global web chat endpoint passes ``client_id=None`` to ``ChatService`` —
+    there is no tenant scope bound to the conversation — so without this
+    preamble the orchestrator has no way to know which ``client_id`` to pass
+    when it calls client-scoped MCP tools (e.g. ``list_drivers_api_v1_clients``).
+    The LLM then tends to hallucinate ``client_id=1``, which 404s in any
+    environment where that id happens not to exist, and the chat stream stalls.
+
+    Admins see every client in the database; non-admins see only clients they
+    have a ``UserClientMembership`` row for. Returns an empty string if the
+    user has access to zero clients — in that case the LLM should ask the
+    user or call ``list_clients_api_v1_clients`` itself, and we let the
+    natural error path handle it.
     """
+    if user.is_admin:
+        result = await db.execute(select(Client.id, Client.name).order_by(Client.id))
+    else:
+        result = await db.execute(
+            select(Client.id, Client.name)
+            .join(
+                UserClientMembership,
+                UserClientMembership.client_id == Client.id,
+            )
+            .where(UserClientMembership.user_id == user.id)
+            .order_by(Client.id)
+        )
+    rows = result.all()
+    if not rows:
+        return ""
+    listing = ", ".join(f"id={r.id} ({r.name})" for r in rows)
+    return (
+        f"[Context — accessible clients for this user: {listing}]\n\n"
+        "When you call a client-scoped tool, you MUST use one of these "
+        "client_ids exactly. Do NOT guess. If the user did not specify a "
+        "client and there are multiple, ask them which one or call "
+        "list_clients_api_v1_clients to confirm.\n\n"
+    )
+
+
+def _build_pydantic_model(spec: str) -> Model:
+    """Build a pydantic-ai ``Model`` instance from a provider-prefixed spec string.
+
+    .. deprecated::
+        This function is no longer called by ``ChatService._run()``.  The web
+        chat surface now always uses the multi-leg ``FallbackModel`` returned
+        by ``src.services.chat.model_chain.get_chat_model_chain()`` (ticket 48).
+        This function is kept for reversibility and is still exercised by
+        ``tests/unit/test_chat_model_builder.py``.
+
+    Uses the ``fleetmule_agents`` model factory so that API keys are sourced
+    from ``AgentsConfig`` (not environment variable auto-loading) and provider
+    construction is consistent with the rest of the agent layer.
+
+    Thinking budgets are read from ``AgentsConfig`` so that models which require
+    thinking mode (e.g. ``gemini-2.5-pro``) receive a valid non-zero budget
+    instead of the hardcoded 0 that previously caused a 400 from the Google API.
+
+    Args:
+        spec: A ``"provider:model_name"`` string, e.g.
+              ``"google-gla:gemini-2.5-flash"`` or
+              ``"anthropic:claude-sonnet-4-5"``.
+
+    Returns:
+        A ``pydantic_ai.models.Model`` instance suitable for passing as
+        ``model=`` to ``agent.iter()``.
+
+    Raises:
+        ValueError: The spec is malformed or uses an unknown provider prefix.
+        ModelFactoryError: The required API key for the provider is not set.
+    """
+    from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
+    from fleetmule_agents.core.model_factory import _build_single_model  # noqa: PLC0415
+
     cfg = _current_config()
-    previous = cfg.user_model_overrides.get(user_id)
-    cfg.user_model_overrides[user_id] = model_spec
-    try:
-        yield
-    finally:
-        if previous is None:
-            cfg.user_model_overrides.pop(user_id, None)
-        else:
-            cfg.user_model_overrides[user_id] = previous
+    # User-selected spec maps onto the orchestrator profile so that
+    # thinking-budget application matches the primary chat model path.
+    # v0.2.0 model_factory renamed _build_from_spec -> _build_single_model
+    # and now requires a profile argument.
+    return _build_single_model(cfg, "orchestrator", spec)
 
 
 class ChatService:
@@ -87,7 +143,7 @@ class ChatService:
     async def stream(
         self,
         db: AsyncSession,
-        client_id: int,
+        client_id: int | None,
         user: User,
         conversation_id: UUID,
         message: str,
@@ -99,34 +155,107 @@ class ChatService:
         exceptions are caught and converted to an ``error`` event — the caller
         MUST NOT propagate exceptions after the generator has been iterated
         once (the HTTP response is already streaming).
+
+        ── Why a producer/consumer queue? ───────────────────────────────
+        ``_run`` opens nested ``async with`` blocks (UserAgentBundle,
+        ``orchestrator.iter()``, ``node.stream(...)``).  pydantic-ai /
+        anyio implement those as cancel scopes that MUST be aentered and
+        aexited from the SAME asyncio task.  When this generator is
+        consumed by Starlette's ``StreamingResponse``, the disconnect
+        path closes the generator from a different task than the one
+        that started it — anyio detects the cross-task aexit and raises::
+
+            RuntimeError: Attempted to exit cancel scope in a different
+                          task than it was entered in
+
+        Wrapping the producer in a dedicated ``asyncio.Task`` keeps every
+        ``async with`` open AND closed inside that single task.  We
+        bridge events to the HTTP-side generator via an ``asyncio.Queue``
+        and a sentinel.  On consumer-side cancellation we cancel the
+        producer task and ``await`` it so its cleanup happens in its
+        own task — exactly where it was entered.
         """
-        settings = get_settings()
+        # model_spec is kept on the signature for back-compat but is ignored
+        # by the server (ticket 48). All requests use the fallback chain
+        # configured in CHAT_FALLBACK_CHAIN.
+        _ = model_spec
 
-        # Validate model_spec against the allowed list
-        effective_model: str | None = None
-        if model_spec and model_spec in settings.CHAT_ALLOWED_MODELS:
-            effective_model = model_spec
+        # Sentinel object signalling end-of-stream from the producer.
+        # ``None`` is fine here because ChatEvent is never None.
+        queue: asyncio.Queue[ChatEvent | None] = asyncio.Queue()
 
-        async for event in self._run(
-            db=db,
-            client_id=client_id,
-            user=user,
-            conversation_id=conversation_id,
-            message=message,
-            effective_model=effective_model,
-        ):
-            yield event
+        async def _producer() -> None:
+            """Run ``_run`` to completion, pushing each event to the queue.
+
+            Final ``put(None)`` always runs (even on cancellation /
+            exception) via ``finally`` so the consumer never deadlocks
+            waiting on an empty queue.  We deliberately do NOT have an
+            ``except CancelledError`` branch — letting the cancellation
+            propagate after the ``finally`` runs is the correct behaviour
+            and avoids any need to wrap the sentinel ``put`` in a
+            cancellation-suppressing helper.
+            """
+            try:
+                async for ev in self._run(
+                    db=db,
+                    client_id=client_id,
+                    user=user,
+                    conversation_id=conversation_id,
+                    message=message,
+                ):
+                    await queue.put(ev)
+            except Exception:
+                # Any unhandled error here is already logged + reported
+                # by ``_run``'s own try/except.  Drop the sentinel via
+                # the finally so the consumer can complete iteration.
+                logger.exception("chat_producer_unexpected_error")
+            finally:
+                # Always drain the consumer — even on cancellation.
+                # ``put_nowait`` is synchronous and is safe to call from
+                # a finally block during cancellation, where any further
+                # ``await`` would otherwise re-raise CancelledError and
+                # leave the consumer waiting on an empty queue forever.
+                # The queue is unbounded so this never raises QueueFull.
+                queue.put_nowait(None)
+
+        producer_task = asyncio.create_task(
+            _producer(), name=f"chat-producer-{conversation_id}"
+        )
+
+        try:
+            while True:
+                ev = await queue.get()
+                if ev is None:
+                    break
+                yield ev
+        finally:
+            # Consumer is exiting (normal completion, GeneratorExit from
+            # Starlette disconnect, or upstream exception).  Cancel the
+            # producer if it's still running and await it so its async
+            # context managers are aexited inside the producer task —
+            # the same task that aentered them.  This is what avoids
+            # the anyio cross-task cancel scope error.
+            if not producer_task.done():
+                producer_task.cancel()
+            try:
+                await producer_task
+            except (asyncio.CancelledError, Exception):
+                # We've already logged inside _producer / _run; swallow
+                # here because we're in a generator finally and any
+                # raise would mask the consumer's own exit reason.
+                pass
 
     async def _run(
         self,
         db: AsyncSession,
-        client_id: int,
+        client_id: int | None,
         user: User,
         conversation_id: UUID,
         message: str,
-        effective_model: str | None,
     ) -> AsyncIterator[ChatEvent]:
         """Inner implementation — separated so stream() can wrap cleanly."""
+        from src.services.chat.model_chain import get_chat_model_chain  # noqa: PLC0415
+
         settings = get_settings()
         # Track whether the user message has been persisted so the error
         # path can write a tombstone assistant reply if needed (avoids a
@@ -139,7 +268,6 @@ class ChatService:
                 data={"message": "Authentication required."},
             )
             return
-        user_id_int: int = user.id
 
         try:
             # ── 1. Load recent history ─────────────────────────────────
@@ -159,6 +287,26 @@ class ChatService:
             # ── 3. Build pydantic-ai message history ───────────────────
             pydantic_history = _build_pydantic_history(history_msgs)
 
+            # ── 3.5 Build accessible-clients preamble (global chat only)
+            # When client_id is None (global web chat), the orchestrator has
+            # no tenant scope bound to the conversation, so it tends to
+            # hallucinate client_ids when calling client-scoped tools. Inject
+            # a system-context preamble listing the ids this user can access
+            # so the LLM picks a real one. Client-scoped chats (client_id set)
+            # skip this — the caller already knows the tenant.
+            #
+            # Important: only the message passed to orchestrator.iter() is
+            # augmented; the persisted ChatMessage.content (saved above) is
+            # the raw user input, so history replay on subsequent turns will
+            # not accumulate stacking preambles.
+            if client_id is None:
+                clients_preamble = await _build_user_clients_preamble(db, user)
+                iter_message = (
+                    f"{clients_preamble}{message}" if clients_preamble else message
+                )
+            else:
+                iter_message = message
+
             # ── 4. Build PlatformDeps ──────────────────────────────────
             platform_deps = PlatformDeps(
                 external_user_id=str(user.id),
@@ -170,140 +318,213 @@ class ChatService:
             )
 
             # ── 5. Stream via UserAgentBundle ─────────────────────────
-            # UserAgentBundle._build_mcp() reads mcp_server_url + bot_api_key
-            # from AgentsConfig (set at startup by _configure_agents()).
-            # The bundle uses "X-Telegram-User-Id" header for the legacy bot
-            # path; for web users we pass str(user.id) — the MCP server
-            # recognises it via get_current_user() using the JWT on the HTTP
-            # request, so the header here is informational only.
-            # user.id is already an int PK — use it directly as the bundle key.
+            # In-process transport: UserAgentBundle constructs an
+            # InProcessMCPTransport that calls FastMCP tools directly,
+            # injecting `user` and `db` into the FastAPI dependency-override
+            # layer.  No loopback HTTP connection is opened.
             bundle = UserAgentBundle(
                 external_user_id=str(user.id),
                 surface_tools=None,
                 surface="web",
+                user=user,
+                db=db,
+            )
+
+            # Model picker is hidden — always use the fleetmule-api chat fallback
+            # chain. model_spec is kept on the request body for schema back-compat
+            # but is intentionally ignored here (see ticket 48).
+            run_model = get_chat_model_chain()
+
+            # Log at run start so operators can see which chain is being used.
+            chain_legs = getattr(run_model, "models", [run_model])
+            leg_names = [getattr(m, "model_name", str(m)) for m in chain_legs]
+            logger.info(
+                "chat_run_started",
+                conversation_id=str(conversation_id),
+                chain_legs=leg_names,
             )
 
             full_text_parts: list[str] = []
             assistant_msg: ChatMessage | None = None
 
-            override_ctx = (
-                _temporary_model_override(user_id_int, effective_model)
-                if effective_model
-                else _noop_context()
-            )
+            async with bundle as b:
+                try:
+                    iter_kwargs: dict = {
+                        "deps": platform_deps,
+                        "message_history": pydantic_history,
+                        "model": run_model,
+                    }
 
-            async with override_ctx:
-                async with bundle as b:
-                    try:
-                        async with b.orchestrator.iter(
-                            message,
-                            deps=platform_deps,
-                            message_history=pydantic_history,
-                        ) as run:
-                            async for node in run:
-                                if hasattr(node, "model_response"):
-                                    # ModelResponse node — contains parts
-                                    for part in node.model_response.parts:
-                                        if isinstance(part, TextPart):
-                                            full_text_parts.append(part.content)
-                                            yield ChatEvent(
-                                                type="delta",
-                                                data={"text": part.content},
-                                            )
-                                        elif isinstance(part, ToolCallPart):
-                                            args_repr = (
-                                                part.args
-                                                if isinstance(part.args, str)
-                                                else json.dumps(part.args)
-                                            )
-                                            yield ChatEvent(
-                                                type="tool_call",
-                                                data={
-                                                    "name": part.tool_name,
-                                                    "args": args_repr,
-                                                },
-                                            )
-                                elif hasattr(node, "tool_responses"):
-                                    for tr in node.tool_responses:
-                                        if isinstance(tr, ToolReturnPart):
+                    async with b.orchestrator.iter(
+                        iter_message,
+                        **iter_kwargs,
+                    ) as run:
+                        async for node in run:
+                            if Agent.is_model_request_node(node):
+                                # Stream tokens from the LLM as they arrive
+                                async with node.stream(run.ctx) as request_stream:
+                                    async for event in request_stream:
+                                        if isinstance(event, PartStartEvent):
+                                            part = event.part
+                                            if isinstance(part, TextPart):
+                                                if part.content:
+                                                    full_text_parts.append(part.content)
+                                                    yield ChatEvent(
+                                                        type="delta",
+                                                        data={"text": part.content},
+                                                    )
+                                            elif isinstance(part, ToolCallPart):
+                                                args_repr = (
+                                                    part.args
+                                                    if isinstance(part.args, str)
+                                                    else json.dumps(part.args)
+                                                )
+                                                yield ChatEvent(
+                                                    type="tool_call",
+                                                    data={
+                                                        "name": part.tool_name,
+                                                        "args": args_repr,
+                                                    },
+                                                )
+                                        elif isinstance(event, PartDeltaEvent):
+                                            if isinstance(event.delta, TextPartDelta):
+                                                chunk = event.delta.content_delta
+                                                if chunk:
+                                                    full_text_parts.append(chunk)
+                                                    yield ChatEvent(
+                                                        type="delta",
+                                                        data={"text": chunk},
+                                                    )
+                                            # ToolCallPartDelta args streaming
+                                            # is intentionally ignored — we
+                                            # already emitted tool_call on
+                                            # PartStartEvent and the frontend
+                                            # does not render incremental args.
+                            elif Agent.is_call_tools_node(node):
+                                async with node.stream(run.ctx) as tool_stream:
+                                    async for event in tool_stream:
+                                        if isinstance(event, FunctionToolResultEvent):
                                             yield ChatEvent(
                                                 type="tool_result",
                                                 data={
-                                                    "name": tr.tool_name,
-                                                    "result": str(tr.content),
+                                                    "name": event.result.tool_name,
+                                                    "result": str(event.result.content),
                                                 },
                                             )
 
-                            # ── 7. Persist assistant message ───────────
-                            final_output = run.result
-                            usage = getattr(final_output, "usage", None)
-                            input_tokens = (
-                                getattr(usage, "request_tokens", None)
-                                if usage
-                                else None
+                        # ── 7. Persist assistant message ───────────
+                        # pydantic-ai's AgentRunResult exposes usage() as a
+                        # callable method (NOT an attribute) and the Usage
+                        # object uses ``input_tokens`` / ``output_tokens``
+                        # field names (NOT ``request_tokens`` / ``response_tokens``
+                        # — those were the legacy 0.0.x names).  Reading the
+                        # bound method object via getattr returns a non-None
+                        # truthy callable, but it has no token attributes,
+                        # so the previous code silently persisted None for
+                        # every chat message.  The other agent paths
+                        # (``agent_runner.py`` / ``application_agent``)
+                        # already use the correct ``result.usage()`` form.
+                        final_output = run.result
+                        input_tokens: int | None = None
+                        output_tokens: int | None = None
+                        if final_output is not None:
+                            try:
+                                usage_obj = final_output.usage()
+                                input_tokens = getattr(usage_obj, "input_tokens", None)
+                                output_tokens = getattr(
+                                    usage_obj, "output_tokens", None
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "chat_usage_extract_failed",
+                                    conversation_id=str(conversation_id),
+                                    exc_info=True,
+                                )
+                        final_text = "".join(full_text_parts)
+                        # Introspect the real answering leg from the run's
+                        # message history.  pydantic-ai populates
+                        # ``ModelResponse.model_name`` with the provider-
+                        # reported model identifier.  We scan backwards for
+                        # the last ``ModelResponse`` in the conversation so
+                        # that tool-call round-trips don't confuse the pick.
+                        # Fallback: first spec in CHAT_FALLBACK_CHAIN (best
+                        # guess that avoids writing CHAT_DEFAULT_MODEL which
+                        # may not match the chain at all — ticket 48).
+                        persisted_model: str | None = None
+                        try:
+                            for msg in reversed(run.all_messages()):
+                                if isinstance(msg, ModelResponse):
+                                    persisted_model = msg.model_name or None
+                                    if persisted_model:
+                                        break
+                        except Exception:
+                            logger.warning(
+                                "chat_model_name_extract_failed",
+                                conversation_id=str(conversation_id),
+                                exc_info=True,
                             )
-                            output_tokens = (
-                                getattr(usage, "response_tokens", None)
-                                if usage
-                                else None
+                        if not persisted_model:
+                            persisted_model = (
+                                settings.CHAT_FALLBACK_CHAIN[0]
+                                if settings.CHAT_FALLBACK_CHAIN
+                                else settings.CHAT_DEFAULT_MODEL
                             )
-                            final_text = "".join(full_text_parts)
-                            assistant_msg = ChatMessage(
-                                conversation_id=conversation_id,
-                                role="assistant",
-                                content=final_text,
-                                model_spec=effective_model,
-                                input_tokens=input_tokens,
-                                output_tokens=output_tokens,
-                            )
-                            await assistant_msg.save(db)
+                        assistant_msg = ChatMessage(
+                            conversation_id=conversation_id,
+                            role="assistant",
+                            content=final_text,
+                            model_spec=persisted_model,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                        )
+                        await assistant_msg.save(db)
 
-                            # Update conversation's last-used model
-                            await self._update_conversation_model(
-                                db, conversation_id, effective_model
-                            )
+                        # Update conversation's last-used model
+                        await self._update_conversation_model(
+                            db, conversation_id, persisted_model
+                        )
 
-                            yield ChatEvent(
-                                type="done",
-                                data={
-                                    "message_id": str(assistant_msg.id),
-                                    "usage": {
-                                        "input_tokens": input_tokens,
-                                        "output_tokens": output_tokens,
-                                    },
+                        yield ChatEvent(
+                            type="done",
+                            data={
+                                "message_id": str(assistant_msg.id),
+                                "usage": {
+                                    "input_tokens": input_tokens,
+                                    "output_tokens": output_tokens,
                                 },
+                            },
+                        )
+
+                except MCPSessionStaleError:
+                    logger.warning(
+                        "chat_mcp_session_stale",
+                        user_id=user.id,
+                        conversation_id=str(conversation_id),
+                    )
+                    yield ChatEvent(
+                        type="error",
+                        data={
+                            "message": (
+                                "The AI connection was reset. "
+                                "Please resend your message."
                             )
+                        },
+                    )
 
-                    except MCPSessionStaleError:
-                        logger.warning(
-                            "chat_mcp_session_stale",
-                            user_id=user.id,
-                            conversation_id=str(conversation_id),
-                        )
-                        yield ChatEvent(
-                            type="error",
-                            data={
-                                "message": (
-                                    "The AI connection was reset. "
-                                    "Please resend your message."
-                                )
-                            },
-                        )
-
-                    except UsageLimitExceeded:
-                        logger.warning(
-                            "chat_usage_limit_exceeded",
-                            user_id=user.id,
-                        )
-                        yield ChatEvent(
-                            type="error",
-                            data={
-                                "message": (
-                                    "Usage limit reached for this session. "
-                                    "Please start a new conversation."
-                                )
-                            },
-                        )
+                except UsageLimitExceeded:
+                    logger.warning(
+                        "chat_usage_limit_exceeded",
+                        user_id=user.id,
+                    )
+                    yield ChatEvent(
+                        type="error",
+                        data={
+                            "message": (
+                                "Usage limit reached for this session. "
+                                "Please start a new conversation."
+                            )
+                        },
+                    )
 
         except Exception:
             # Log the full traceback server-side; never leak exception
@@ -324,7 +545,7 @@ class ChatService:
                         conversation_id=conversation_id,
                         role="assistant",
                         content="",
-                        model_spec=effective_model,
+                        model_spec=None,
                     )
                     await failed_msg.save(db)
                 except Exception:
@@ -390,9 +611,3 @@ def _build_pydantic_history(messages: list[ChatMessage]) -> list:
             history.append(ModelResponse(parts=[TextPart(content=msg.content)]))
         # Skip tool messages — they are internal orchestrator detail
     return history
-
-
-@asynccontextmanager
-async def _noop_context():
-    """No-op async context manager used when no model override is needed."""
-    yield

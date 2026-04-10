@@ -147,6 +147,67 @@ class PevService:
 
         return pev_request
 
+    async def sync_pev_request_for_entry(
+        self,
+        db: AsyncSession,
+        entry,  # EmploymentHistory
+        driver_id: int,
+        client_id: int,
+    ) -> None:
+        """Refresh denormalized employer fields on a pending PevRequest.
+
+        When an EmploymentHistory entry is updated (e.g. employer name or
+        email changes), this helper ensures the corresponding PevRequest
+        reflects those changes — but only if the request is still in
+        ``pending`` status.  Rows in ``sent``, ``completed``, or ``voided``
+        status are intentionally left untouched so that in-flight
+        verifications remain accurate.
+
+        If no PevRequest exists for the entry yet, one is created via
+        :meth:`create_pev_request_for_entry` (idempotent fall-through).
+        """
+        result = await db.execute(
+            select(PevRequest).where(PevRequest.employment_history_id == entry.id)
+        )
+        pev_request = result.scalars().first()
+
+        if pev_request is None:
+            # No row yet — delegate to the create helper (includes auto-send)
+            await self.create_pev_request_for_entry(
+                db=db,
+                entry=entry,
+                driver_id=driver_id,
+                client_id=client_id,
+            )
+            return
+
+        if pev_request.status != PevRequestStatus.pending:
+            logger.debug(
+                "pev_sync_skipped_non_pending",
+                pev_request_id=pev_request.id,
+                status=pev_request.status,
+                employment_history_id=entry.id,
+            )
+            return
+
+        changed = False
+        if pev_request.employer_name != entry.employer_name:
+            pev_request.employer_name = entry.employer_name
+            changed = True
+        if pev_request.employer_email != entry.employer_email:
+            pev_request.employer_email = entry.employer_email
+            changed = True
+
+        if changed:
+            await pev_request.save(db)
+            logger.info(
+                "pev_request_synced",
+                pev_request_id=pev_request.id,
+                employer_name=entry.employer_name,
+                employer_email=entry.employer_email,
+                employment_history_id=entry.id,
+            )
+
     async def send_pev_email(
         self,
         db: AsyncSession,
@@ -462,6 +523,50 @@ class PevService:
             pev_request_id=pev_request.id,
             driver_id=pev_request.driver_id,
             agreement_id=agreement_id,
+        )
+
+    async def handle_employment_entry_deletion(
+        self,
+        db: AsyncSession,
+        employment_history_id: int,
+    ) -> None:
+        """Delete the linked PevRequest if it is still pending.
+
+        Called before an EmploymentHistory entry is deleted so that any
+        associated PevRequest that has not yet been acted on is removed.
+        Rows in ``sent``, ``completed``, or ``voided`` status are left
+        untouched; the ``ondelete="SET NULL"`` FK constraint on
+        ``PevRequest.employment_history_id`` will naturally set that column
+        to NULL when the EmploymentHistory row is subsequently deleted.
+
+        PevAttempt rows will cascade away automatically via the
+        ``"all, delete-orphan"`` relationship on ``PevRequest.attempts``.
+        """
+        result = await db.execute(
+            select(PevRequest).where(
+                PevRequest.employment_history_id == employment_history_id
+            )
+        )
+        pev_request = result.scalars().first()
+        if pev_request is None:
+            return
+
+        if pev_request.status != PevRequestStatus.pending:
+            logger.debug(
+                "pev_delete_skipped_non_pending",
+                pev_request_id=pev_request.id,
+                status=pev_request.status,
+                employment_history_id=employment_history_id,
+            )
+            return
+
+        pev_request_id = pev_request.id
+        await db.delete(pev_request)
+        await db.flush()
+        logger.info(
+            "pev_request_deleted_on_entry_removal",
+            pev_request_id=pev_request_id,
+            employment_history_id=employment_history_id,
         )
 
     async def process_retries(self, db: AsyncSession) -> int:
