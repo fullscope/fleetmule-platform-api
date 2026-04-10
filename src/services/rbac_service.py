@@ -526,9 +526,7 @@ async def seed_rbac(db: AsyncSession) -> None:
                 await db.rollback()
                 logger.info("rbac_role_conflict", key=role_def["key"])
                 # Fetch the role that was created by another worker
-                result = await db.exec(
-                    select(Role).where(Role.key == role_def["key"])
-                )
+                result = await db.exec(select(Role).where(Role.key == role_def["key"]))
                 role = result.one_or_none()
                 if not role:
                     continue
