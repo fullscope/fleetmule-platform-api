@@ -12,6 +12,7 @@ class MessageCreate(SQLModel):
     message_type: str = MessageType.outgoing
     private: bool = False
     content_attributes: dict | None = None
+    channel_type: str | None = None
 
 
 class MessageRead(SQLModel):

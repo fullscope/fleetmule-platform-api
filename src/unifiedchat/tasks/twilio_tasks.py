@@ -1,5 +1,3 @@
-import asyncio
-
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -7,7 +5,9 @@ logger = structlog.get_logger(__name__)
 
 def process_twilio_sms(payload: dict):
     """Celery task: process an inbound Twilio SMS."""
-    asyncio.get_event_loop().run_until_complete(_process_twilio_sms_async(payload))
+    from src.unifiedchat.tasks import run_async
+
+    run_async(_process_twilio_sms_async(payload))
 
 
 async def _process_twilio_sms_async(payload: dict):
@@ -27,7 +27,6 @@ async def _process_twilio_sms_async(payload: dict):
     from redis.asyncio import Redis
     from sqlmodel import select
 
-    from src.db.session import AsyncSessionPool
     from src.settings import settings
     from src.unifiedchat.events.dispatcher import EventDispatcher
     from src.unifiedchat.events.listeners import register_listeners
@@ -36,8 +35,9 @@ async def _process_twilio_sms_async(payload: dict):
     from src.unifiedchat.services.twilio.incoming_message_service import (
         TwilioIncomingMessageService,
     )
+    from src.unifiedchat.tasks import task_db_session
 
-    async with AsyncSessionPool() as db:
+    async with task_db_session() as (db, session_factory):
         # Find channel by to_number
         result = await db.exec(
             select(ChannelPhone).where(ChannelPhone.phone_number == to_number)
@@ -79,7 +79,7 @@ async def _process_twilio_sms_async(payload: dict):
 
         redis = Redis.from_url(settings.REDIS_URL)
         dispatcher = EventDispatcher(
-            redis=redis, db_session_factory=AsyncSessionPool, celery=None
+            redis=redis, db_session_factory=session_factory, celery=None
         )
         register_listeners(dispatcher)
 

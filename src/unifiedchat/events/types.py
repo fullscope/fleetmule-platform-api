@@ -7,4 +7,5 @@ class EventType(StrEnum):
     CONVERSATION_UPDATED = "unifiedchat.conversation.updated"
     CONVERSATION_STATUS_CHANGED = "unifiedchat.conversation.status_changed"
     INBOX_UPDATED = "unifiedchat.inbox.updated"
+    CONTACT_UPDATED = "unifiedchat.contact.updated"
     CALL_STATUS_UPDATED = "unifiedchat.call.status_updated"

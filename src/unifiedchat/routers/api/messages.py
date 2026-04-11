@@ -44,18 +44,26 @@ async def list_messages(
             detail="Access denied",
         )
 
-    # Resolve channel_type from the conversation's inbox
-    inbox = await UcInbox.find(db, conversation.inbox_id)
-    channel_type = inbox.channel_type if inbox else None
-
     result = await db.exec(
         select(UcMessage)
         .where(UcMessage.conversation_id == conversation_id)
         .order_by(UcMessage.created_at.asc())
     )
+    all_msgs = result.all()
+
+    # Resolve channel_type per-message from each message's inbox_id
+    # (merged conversations may contain messages from different inboxes)
+    inbox_ids = {msg.inbox_id for msg in all_msgs}
+    inbox_map: dict[int, str | None] = {}
+    for iid in inbox_ids:
+        ib = await UcInbox.find(db, iid)
+        inbox_map[iid] = ib.channel_type if ib else None
+
     messages = [
-        MessageRead.model_validate(msg, update={"channel_type": channel_type})
-        for msg in result.all()
+        MessageRead.model_validate(
+            msg, update={"channel_type": inbox_map.get(msg.inbox_id)}
+        )
+        for msg in all_msgs
     ]
     logger.info(
         "messages_listed",
@@ -87,11 +95,23 @@ async def create_message(
             detail="Access denied",
         )
 
+    # When channel_type is specified (e.g. for non-guest contacts with merged
+    # conversations), resolve the matching inbox instead of using the
+    # conversation's default inbox.
+    inbox_id = conversation.inbox_id
+    if body.channel_type:
+        inbox_result = await db.exec(
+            select(UcInbox).where(UcInbox.channel_type == body.channel_type)
+        )
+        resolved_inbox = inbox_result.first()
+        if resolved_inbox:
+            inbox_id = resolved_inbox.id
+
     builder = MessageBuilder(
         db=db,
         account_id=conversation.account_id,
         conversation_id=conversation.id,
-        inbox_id=conversation.inbox_id,
+        inbox_id=inbox_id,
     )
     message = await builder.create(
         content=body.content,
@@ -136,7 +156,7 @@ async def create_message(
         EventType.INBOX_UPDATED,
         {
             "account_id": conversation.account_id,
-            "inbox_id": conversation.inbox_id,
+            "inbox_id": inbox_id,
             "event": EventType.INBOX_UPDATED.value,
         },
     )
@@ -149,6 +169,6 @@ async def create_message(
         message_type=body.message_type,
     )
 
-    inbox = await UcInbox.find(db, conversation.inbox_id)
+    inbox = await UcInbox.find(db, inbox_id)
     channel_type = inbox.channel_type if inbox else None
     return MessageRead.model_validate(message, update={"channel_type": channel_type})

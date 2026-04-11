@@ -1,5 +1,3 @@
-import asyncio
-
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -54,11 +52,9 @@ def _normalize_payload(raw: dict) -> dict:
 
 def process_inbound_email(payload: dict):
     """Celery task: process an inbound email from AgentMail."""
-    loop = asyncio.new_event_loop()
-    try:
-        loop.run_until_complete(_process_inbound_email_async(payload))
-    finally:
-        loop.close()
+    from src.unifiedchat.tasks import run_async
+
+    run_async(_process_inbound_email_async(payload))
 
 
 async def _process_inbound_email_async(raw_payload: dict):
@@ -73,8 +69,8 @@ async def _process_inbound_email_async(raw_payload: dict):
         return
 
     from redis.asyncio import Redis
+    from sqlmodel import select
 
-    from src.db.session import AsyncSessionPool
     from src.settings import settings
     from src.unifiedchat.events.dispatcher import EventDispatcher
     from src.unifiedchat.events.listeners import register_listeners
@@ -83,10 +79,9 @@ async def _process_inbound_email_async(raw_payload: dict):
     from src.unifiedchat.services.email.incoming_email_service import (
         IncomingEmailService,
     )
+    from src.unifiedchat.tasks import task_db_session
 
-    async with AsyncSessionPool() as db:
-        from sqlmodel import select
-
+    async with task_db_session() as (db, session_factory):
         result = await db.exec(
             select(ChannelEmail).where(ChannelEmail.email == to_address)
         )
@@ -122,7 +117,7 @@ async def _process_inbound_email_async(raw_payload: dict):
 
         redis = Redis.from_url(settings.REDIS_URL)
         dispatcher = EventDispatcher(
-            redis=redis, db_session_factory=AsyncSessionPool, celery=None
+            redis=redis, db_session_factory=session_factory, celery=None
         )
         register_listeners(dispatcher)
 
