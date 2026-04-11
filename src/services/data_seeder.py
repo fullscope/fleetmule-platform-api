@@ -84,7 +84,7 @@ _SEED_PLACEHOLDER_PDF: bytes = (
     b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\n"
     b"endobj\n"
     b"5 0 obj\n<< /Length 63 >>\nstream\n"
-    b"BT /F1 12 Tf 72 720 Td (FleetMule seed placeholder document) Tj ET\n"
+    b"BT /F1 12 Tf 72 720 Td (Fleetmule seed placeholder document) Tj ET\n"
     b"endstream\nendobj\n"
     b"xref\n0 6\n"
     b"0000000000 65535 f \n"
@@ -999,7 +999,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
             signer_name=f"{app.first_name} {app.last_name}",
             signature_data="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
             ip_address="192.168.1.100",
-            user_agent="Mozilla/5.0 (FleetMule Seed Data)",
+            user_agent="Mozilla/5.0 (Fleetmule Seed Data)",
         )
         db.add(sig)
         count_signatures += 1

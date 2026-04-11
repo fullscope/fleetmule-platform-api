@@ -1,4 +1,4 @@
-"""Shared pagination utilities for FleetMule API.
+"""Shared pagination utilities for Fleetmule API.
 
 Provides:
 - FleetPage: project-default Page type (size=50, max=100)
