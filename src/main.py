@@ -100,6 +100,7 @@ def _configure_agents() -> None:
                 google_api_key=s.GOOGLE_API_KEY,
                 openai_api_key=s.OPENAI_API_KEY or None,
                 anthropic_api_key=s.ANTHROPIC_API_KEY or None,
+                deepseek_api_key=s.DEEPSEEK_API_KEY or None,
                 mcp_server_url=s.CHAT_MCP_SERVER_URL,
                 api_base_url=f"http://localhost:{s.API_PORT or 8000}",
                 bot_api_key=s.BOT_API_KEY,
