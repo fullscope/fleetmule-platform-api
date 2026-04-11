@@ -134,6 +134,13 @@ def _get_required_doc_types(client: Client, entity_type: str) -> list[str]:
     return list(DEFAULT_REQUIRED_DOCUMENTS.get(entity_type, []))
 
 
+def _normalize_doc_type(s: str) -> str:
+    """Canonical form for document type comparison.
+    Lowercase, strip leading/trailing whitespace, collapse runs of whitespace.
+    """
+    return " ".join(s.lower().split())
+
+
 # ---------------------------------------------------------------------------
 # CDL check (driver model field)
 # ---------------------------------------------------------------------------
@@ -216,7 +223,8 @@ async def _check_document_expiry(
             EntityDocument.client_id == client_id,
             EntityDocument.entity_type == entity_type,
             EntityDocument.entity_id == entity_id,
-            func.lower(EntityDocument.document_type) == document_type.lower(),
+            func.lower(func.trim(EntityDocument.document_type))
+            == _normalize_doc_type(document_type),
             EntityDocument.status != DocumentStatus.rejected,
         )
         .order_by(EntityDocument.expiry_date.desc())
@@ -226,9 +234,7 @@ async def _check_document_expiry(
     doc = result.one_or_none()
 
     if doc is None:
-        # Missing-doc alerts disabled until document_type vocabulary is
-        # normalised across upload sources (UI, bulk-intake, API).
-        # Diagnostic log kept so we can map required→stored type strings.
+        # Diagnostic: log near-misses for operators debugging the required-type list
         diag_stmt = (
             select(EntityDocument.document_type)
             .where(
@@ -250,7 +256,24 @@ async def _check_document_expiry(
                 entity_name=entity_name,
                 existing_doc_types=existing_types,
             )
-        return new, updated
+
+        _, is_new = await _upsert_alert(
+            db,
+            client_id=client_id,
+            category=category,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            entity_name=entity_name,
+            severity=AlertSeverity.warning,
+            title=f"Missing {document_type}",
+            message=f"{entity_name} is missing required document: {document_type}.",
+            due_date=None,
+            metadata_={
+                "check": "missing_document",
+                "document_type": document_type,
+            },
+        )
+        return _tally(is_new, new, updated)
 
     # Mark as expired if past due
     await _expire_document_if_due(db, doc)
@@ -376,10 +399,6 @@ async def _should_auto_resolve(
     if alert.category and alert.category.startswith(DOC_CATEGORY_PREFIX):
         doc_type = alert.category[len(DOC_CATEGORY_PREFIX) :]
 
-        # Resolve all missing-doc alerts (feature disabled pending type normalisation)
-        if alert.metadata_ and alert.metadata_.get("check") == "missing_document":
-            return True
-
         # Check entity is still active
         if alert.entity_type == "driver":
             if alert.entity_id is None or alert.entity_id not in active_driver_ids:
@@ -396,7 +415,8 @@ async def _should_auto_resolve(
                 EntityDocument.client_id == client.id,
                 EntityDocument.entity_type == alert.entity_type,
                 EntityDocument.entity_id == alert.entity_id,
-                func.lower(EntityDocument.document_type) == doc_type.lower(),
+                func.lower(func.trim(EntityDocument.document_type))
+                == _normalize_doc_type(doc_type),
                 EntityDocument.status != DocumentStatus.rejected,
             )
             .limit(1)
@@ -412,7 +432,8 @@ async def _should_auto_resolve(
                 EntityDocument.client_id == client.id,
                 EntityDocument.entity_type == alert.entity_type,
                 EntityDocument.entity_id == alert.entity_id,
-                func.lower(EntityDocument.document_type) == doc_type.lower(),
+                func.lower(func.trim(EntityDocument.document_type))
+                == _normalize_doc_type(doc_type),
                 EntityDocument.status != DocumentStatus.rejected,
                 EntityDocument.expiry_date.isnot(None),
             )
