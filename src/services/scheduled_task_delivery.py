@@ -140,7 +140,7 @@ async def _deliver_email(
         for recipient in recipients:
             email_service._send_email_raw(
                 to=recipient,
-                subject=f"FleetMule Report: {task.name}",
+                subject=f"Fleetmule Report: {task.name}",
                 html=f"<h2>{task.name}</h2><pre>{output_text}</pre>",
                 from_email=email_service.get_inbox("default"),
             )

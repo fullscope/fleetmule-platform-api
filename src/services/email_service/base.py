@@ -164,18 +164,18 @@ class BaseEmailService(ABC):
         login_url = f"{settings.FRONTEND_BASE_URL}/login?email={to_email}"
         html = (
             f"<p>Hello {first_name},</p>"
-            f"<p>You have been invited to join FleetMule. "
+            f"<p>You have been invited to join Fleetmule. "
             f"Your temporary login credentials are below:</p>"
             f"<p><strong>Email:</strong> {to_email}<br>"
             f"<strong>Password:</strong> {temporary_password}</p>"
             f"<p>Click <a href='{login_url}'>here</a> to log in.</p>"
             f"<p>You can also sign in with Google OAuth if you prefer.</p>"
             f"<p>For security, please change your password after your first login.</p>"
-            f"<p>Best regards,<br>The FleetMule Team</p>"
+            f"<p>Best regards,<br>The Fleetmule Team</p>"
         )
         return self._send_email_raw(
             to=to_email,
-            subject="You're invited to FleetMule",
+            subject="You're invited to Fleetmule",
             html=html,
             from_email=self.get_inbox("default"),
         )
@@ -347,7 +347,7 @@ class BaseEmailService(ABC):
 
     <hr style="border:none;border-top:1px solid #e2e8f0;margin:24px 0;">
     <p style="font-size:12px;color:#718096;">
-      This is an automated notice from {company_name} via FleetMule.
+      This is an automated notice from {company_name} via Fleetmule.
     </p>
   </div>
 </body>
@@ -375,7 +375,7 @@ class BaseEmailService(ABC):
             f"A copy of your signed consent documents is attached to this email "
             f"for your records.</p>"
             f"<p>If you have any questions, please contact your recruiter.</p>"
-            f"<p>Best regards,<br>The FleetMule Team</p>"
+            f"<p>Best regards,<br>The Fleetmule Team</p>"
         )
         return self._send_email_raw(
             to=to_email or driver.email,
@@ -423,7 +423,7 @@ class BaseEmailService(ABC):
     </div>
     <p style="margin:0 0 4px;">Best,</p>
     <p style="margin:0 0 4px;font-weight:600;">Molly</p>
-    <p style="margin:0;color:#718096;font-size:13px;">FleetMule Compliance Team</p>
+    <p style="margin:0;color:#718096;font-size:13px;">Fleetmule Compliance Team</p>
   </div>
 </body>
 </html>"""
@@ -450,7 +450,7 @@ class BaseEmailService(ABC):
             f"attached to this email for your records.</p>"
             f"<p>We'll be in touch soon. If you have any questions, please "
             f"contact your recruiter.</p>"
-            f"<p>Best regards,<br>The FleetMule Team</p>"
+            f"<p>Best regards,<br>The Fleetmule Team</p>"
         )
         return self._send_email_raw(
             to=to_email or driver.email,
@@ -479,7 +479,7 @@ class BaseEmailService(ABC):
             f"has been completed. A copy of the signed document is attached to this "
             f"email for your records.</p>"
             f"<p>If you have any questions, please contact the sender.</p>"
-            f"<p>Best regards,<br>The FleetMule Team</p>"
+            f"<p>Best regards,<br>The Fleetmule Team</p>"
         )
         return self._send_email_raw(
             to=to_email,
