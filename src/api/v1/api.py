@@ -42,13 +42,13 @@ api_router.include_router(auth.router, prefix="/auth", tags=["auth", "mcp_exclud
 api_router.include_router(
     telegram_auth.router, prefix="/auth", tags=["auth", "mcp_exclude"]
 )
-# users.context_router: GET /me — used by the Telegram bot orchestrator's
-# lookup_client_context via the hiring sub-agent. ONLY agent:hiring has
-# visibility; other sub-agents receive client_id from orchestrator context.
+# users.context_router: GET /me — previously exposed to agent:hiring for
+# lookup_client_context, but client_id is now injected by the bot handler
+# before any sub-agent is invoked. No sub-agent needs this via MCP anymore.
 api_router.include_router(
     users.context_router,
     prefix="/users",
-    tags=["users", "agent:hiring"],
+    tags=["users", "mcp_exclude"],
 )
 # users.router: PATCH /me (self-management) — explicitly mcp_exclude.
 # Sub-agents must not be able to update user profiles or change passwords,
@@ -62,19 +62,12 @@ api_router.include_router(
 api_router.include_router(admin.router, prefix="/admin", tags=["admin", "mcp_exclude"])
 
 # Core Entities
-# clients: every sub-agent needs list_clients / get_client
+# clients: the orchestrator injects client_id into every delegation query,
+# so no sub-agent needs list_clients / get_client via MCP.
 api_router.include_router(
     clients.router,
     prefix="/clients",
-    tags=[
-        "clients",
-        "agent:hiring",
-        "agent:driver_ops",
-        "agent:fleet",
-        "agent:compliance",
-        "agent:docs_esign",
-        "agent:tasks",
-    ],
+    tags=["clients", "mcp_exclude"],
 )
 
 # Nested under Client
@@ -90,17 +83,23 @@ api_router.include_router(
     prefix="/clients/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
 )
+# candidates internal: application form CRUD + PDF exports — not needed by agents
+api_router.include_router(
+    candidates.internal_router,
+    prefix="/clients/{client_id}/candidates",
+    tags=["candidates", "mcp_exclude"],
+)
 # pev: candidate-scoped concern, owned by hiring
 api_router.include_router(
     pev.router,
     prefix="/clients/{client_id}/candidates/{driver_id}/pev",
     tags=["pev", "agent:hiring"],
 )
-# documents: docs_esign owns workflow; hiring + driver_ops attach/list CDLs, MVRs
+# documents: docs_esign owns workflow; driver_ops attaches/lists CDLs, MVRs
 api_router.include_router(
     documents.router,
     prefix="/clients/{client_id}/documents",
-    tags=["documents", "agent:docs_esign", "agent:hiring", "agent:driver_ops"],
+    tags=["documents", "agent:docs_esign", "agent:driver_ops"],
 )
 api_router.include_router(
     document_templates.generate_router,
@@ -147,11 +146,11 @@ api_router.include_router(
     prefix="/clients/{client_id}/insurance-contacts",
     tags=["insurance-contacts", "agent:compliance", "agent:fleet"],
 )
-# credentials: show up in hiring (CDL) and compliance (currency checks)
+# credentials: compliance owns currency checks
 api_router.include_router(
     credentials.router,
     prefix="/clients/{client_id}/credentials",
-    tags=["credentials", "agent:compliance", "agent:hiring"],
+    tags=["credentials", "agent:compliance"],
 )
 api_router.include_router(
     client_users.router,
