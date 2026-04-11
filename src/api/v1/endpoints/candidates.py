@@ -104,6 +104,7 @@ settings = get_settings()
 email_service = get_email_service()
 
 router = APIRouter()
+internal_router = APIRouter()
 logger = structlog.get_logger(__name__)
 
 
@@ -704,7 +705,7 @@ async def update_candidate_application(
     return _build_application_response(app)
 
 
-@router.post(
+@internal_router.post(
     "/{candidate_id}/application/{collection}",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
@@ -771,7 +772,7 @@ async def add_application_entry(
     return _build_application_response(app)
 
 
-@router.put(
+@internal_router.put(
     "/{candidate_id}/application/{collection}/{entry_id}",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
@@ -849,7 +850,7 @@ async def update_application_entry(
     return _build_application_response(app)
 
 
-@router.delete(
+@internal_router.delete(
     "/{candidate_id}/application/{collection}/{entry_id}",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
@@ -918,7 +919,7 @@ async def delete_application_entry(
     return _build_application_response(app)
 
 
-@router.get(
+@internal_router.get(
     "/{candidate_id}/export-pdf",
     dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
 )
@@ -963,7 +964,7 @@ async def export_candidate_application_pdf(
     )
 
 
-@router.get(
+@internal_router.get(
     "/{candidate_id}/consents/export-pdf",
     dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
 )
