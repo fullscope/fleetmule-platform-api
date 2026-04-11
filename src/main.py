@@ -78,16 +78,6 @@ def _configure_agents() -> None:
 
         from src.api.deps import set_inproc_identity  # noqa: PLC0415
 
-        # DEPRECATED: _leg_list was used to build 2-leg chains from the old
-        # CHAT_*_MODEL + CHAT_*_MODEL_FALLBACK setting pairs.  It is retained
-        # for back-compat but no longer called — _configure_agents now reads
-        # the CHAT_*_CHAIN N-leg lists directly (ticket 49).
-        def _leg_list(primary: str, fallback: str | None) -> list[str]:  # noqa: RUF100
-            legs = [primary]
-            if fallback:
-                legs.append(fallback)
-            return legs
-
         configure(
             AgentsConfig(
                 orchestrator_models=s.CHAT_ORCHESTRATOR_CHAIN,
