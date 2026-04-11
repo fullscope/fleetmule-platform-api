@@ -17,8 +17,21 @@ from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.conversation_participant import UcConversationParticipant
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import UcMessage
+from src.unifiedchat.models.message import ChannelType, UcMessage
 from src.unifiedchat.schemas.message import MessageCreate, MessageRead
+
+
+def _resolve_channel_type(inbox: UcInbox, explicit: str | None = None) -> str | None:
+    """Derive channel_type from the inbox when not explicitly provided."""
+    if explicit:
+        return explicit
+    if inbox.email or inbox.agentmail_mailbox_id:
+        return ChannelType.email
+    if inbox.telegram_id:
+        return ChannelType.telegram
+    if inbox.phone_number:
+        return ChannelType.sms
+    return None
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -51,20 +64,7 @@ async def list_messages(
     )
     all_msgs = result.all()
 
-    # Resolve channel_type per-message from each message's inbox_id
-    # (merged conversations may contain messages from different inboxes)
-    inbox_ids = {msg.inbox_id for msg in all_msgs}
-    inbox_map: dict[int, str | None] = {}
-    for iid in inbox_ids:
-        ib = await UcInbox.find(db, iid)
-        inbox_map[iid] = ib.channel_type if ib else None
-
-    messages = [
-        MessageRead.model_validate(
-            msg, update={"channel_type": inbox_map.get(msg.inbox_id)}
-        )
-        for msg in all_msgs
-    ]
+    messages = [MessageRead.model_validate(msg) for msg in all_msgs]
     logger.info(
         "messages_listed",
         conversation_id=conversation_id,
@@ -95,17 +95,12 @@ async def create_message(
             detail="Access denied",
         )
 
-    # When channel_type is specified (e.g. for non-guest contacts with merged
-    # conversations), resolve the matching inbox instead of using the
-    # conversation's default inbox.
     inbox_id = conversation.inbox_id
-    if body.channel_type:
-        inbox_result = await db.exec(
-            select(UcInbox).where(UcInbox.channel_type == body.channel_type)
-        )
-        resolved_inbox = inbox_result.first()
-        if resolved_inbox:
-            inbox_id = resolved_inbox.id
+    inbox = await UcInbox.find(db, inbox_id)
+
+    channel_type = body.channel_type
+    if not channel_type and inbox:
+        channel_type = _resolve_channel_type(inbox, body.channel_type)
 
     builder = MessageBuilder(
         db=db,
@@ -120,6 +115,7 @@ async def create_message(
         private=body.private,
         content_attributes=body.content_attributes or {},
         sender_id=current_user.id,
+        channel_type=channel_type,
     )
 
     # Update sender's last_seen_at so their own message doesn't count as unread
@@ -169,6 +165,4 @@ async def create_message(
         message_type=body.message_type,
     )
 
-    inbox = await UcInbox.find(db, inbox_id)
-    channel_type = inbox.channel_type if inbox else None
-    return MessageRead.model_validate(message, update={"channel_type": channel_type})
+    return MessageRead.model_validate(message)

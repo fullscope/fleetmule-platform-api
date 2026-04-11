@@ -3,7 +3,7 @@ from datetime import datetime
 from pydantic import model_validator
 from sqlmodel import SQLModel
 
-from src.unifiedchat.models.message import ContentType, MessageType
+from src.unifiedchat.models.message import ChannelType, ContentType, MessageType
 
 
 class MessageCreate(SQLModel):
@@ -25,6 +25,7 @@ class MessageRead(SQLModel):
     message_type: str
     content: str | None
     content_type: str
+    channel_type: str | None
     content_attributes: dict
     status: str
     source_id: str | None
@@ -35,7 +36,6 @@ class MessageRead(SQLModel):
     # Unified fields across all channels
     subject: str | None = None
     body: str | None = None
-    channel_type: str | None = None
 
     @model_validator(mode="after")
     def _populate_unified_fields(self) -> "MessageRead":

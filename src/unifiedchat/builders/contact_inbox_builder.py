@@ -12,7 +12,7 @@ class ContactInboxBuilder:
     """Find or create a Contact and ContactInbox for an incoming message.
 
     Lookup priority:
-    1. Find by identifier (channel-specific ID)
+    1. Find by telegram_id (channel-specific ID)
     2. Find by email (case-insensitive)
     3. Find by phone_number
     4. Create new contact if not found
@@ -35,7 +35,7 @@ class ContactInboxBuilder:
         name: str | None = None,
         email: str | None = None,
         phone_number: str | None = None,
-        identifier: str | None = None,
+        telegram_id: str | None = None,
         avatar_url: str | None = None,
         additional_attributes: dict | None = None,
     ) -> tuple[UcContact, UcContactInbox]:
@@ -53,8 +53,8 @@ class ContactInboxBuilder:
             if contact:
                 return contact, contact_inbox
 
-        # Find existing contact by identifier / email / phone
-        contact = await self._find_existing_contact(identifier, email, phone_number)
+        # Find existing contact by telegram_id / email / phone
+        contact = await self._find_existing_contact(telegram_id, email, phone_number)
 
         if not contact:
             contact = UcContact(
@@ -62,7 +62,7 @@ class ContactInboxBuilder:
                 name=name,
                 email=email,
                 phone_number=phone_number,
-                identifier=identifier,
+                telegram_id=telegram_id,
                 avatar_url=avatar_url,
                 additional_attributes=additional_attributes or {},
             )
@@ -86,14 +86,14 @@ class ContactInboxBuilder:
 
     async def _find_existing_contact(
         self,
-        identifier: str | None,
+        telegram_id: str | None,
         email: str | None,
         phone_number: str | None,
     ) -> UcContact | None:
-        if identifier:
+        if telegram_id:
             result = await self.db.exec(
                 select(UcContact).where(
-                    UcContact.identifier == identifier,
+                    UcContact.telegram_id == telegram_id,
                 )
             )
             if contact := result.first():

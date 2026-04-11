@@ -37,7 +37,7 @@ async def on_channel_delivery_event(payload: dict, ctx: EventContext):
         if not inbox:
             return
 
-        if inbox.channel_type == "telegram":
+        if inbox.telegram_id:
             await _deliver_telegram(db, message, inbox)
 
 

@@ -18,7 +18,6 @@ from src.unifiedchat.models.contact import UcContact
 from src.unifiedchat.models.contact_inbox import UcContactInbox
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.conversation_participant import UcConversationParticipant
-from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import UcMessage
 from src.unifiedchat.schemas.contact import (
     ContactCreate,
@@ -40,10 +39,16 @@ async def list_contacts(
     contact_type: str | None = Query(
         None, description="Filter by type: 'client', 'driver', or 'guest'"
     ),
+    is_blocked: bool | None = Query(
+        None, description="Filter by blocked status. Defaults to showing only non-blocked."
+    ),
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """List contacts scoped by the user's role, optionally filtered by type."""
-    stmt = select(UcContact).where(UcContact.is_blocked == False)  # noqa: E712
+    if is_blocked is not None:
+        stmt = select(UcContact).where(UcContact.is_blocked == is_blocked)
+    else:
+        stmt = select(UcContact).where(UcContact.is_blocked == False)  # noqa: E712
 
     if account_scope is not None:
         stmt = stmt.where(UcContact.account_id.in_(account_scope))
@@ -484,9 +489,8 @@ async def list_contact_messages(
 ) -> Any:
     """Get all messages across all conversations for a contact.
 
-    Returns messages from every channel (email, telegram, phone) unified
-    in a single chronological list. Each message includes its channel_type
-    so the UI can show channel indicators.
+    Returns messages from every conversation unified
+    in a single chronological list.
     """
     contact = await UcContact.find(db, contact_id)
     if not contact:
@@ -514,23 +518,7 @@ async def list_contact_messages(
     )
     all_msgs = msg_result.all()
 
-    # Build inbox_id -> channel_type map from each message's own inbox_id
-    # (merged conversations may contain messages from different inboxes)
-    msg_inbox_ids = list({msg.inbox_id for msg in all_msgs})
-    inbox_result = await db.exec(
-        select(UcInbox.id, UcInbox.channel_type).where(UcInbox.id.in_(msg_inbox_ids))
-    ) if msg_inbox_ids else None
-    channel_map: dict[int, str] = (
-        {row.id: row.channel_type for row in inbox_result.all()}
-        if inbox_result else {}
-    )
-
-    messages = []
-    for msg in all_msgs:
-        channel_type = channel_map.get(msg.inbox_id)
-        messages.append(
-            MessageRead.model_validate(msg, update={"channel_type": channel_type})
-        )
+    messages = [MessageRead.model_validate(msg) for msg in all_msgs]
 
     logger.info(
         "contact_messages_listed",

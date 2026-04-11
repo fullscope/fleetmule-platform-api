@@ -50,13 +50,13 @@ async def _process_voice_call_async(payload: dict):
         # Auto-create inbox if not found
         if not inbox:
             inbox_result = await db.exec(
-                select(UcInbox).where(UcInbox.channel_type == "phone")
+                select(UcInbox).where(UcInbox.phone_number == to_number)
             )
             inbox = inbox_result.first()
             if not inbox:
                 inbox = UcInbox(
                     name="Phone",
-                    channel_type="phone",
+                    phone_number=to_number,
                     lock_to_single_conversation=True,
                 )
                 await inbox.save(db)

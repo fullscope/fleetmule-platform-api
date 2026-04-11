@@ -20,7 +20,6 @@ class UnifiedChatSettings(BaseSettings):
     # settings (APP_AGENTMAIL__*) via get_settings().
     agentmail_api_key: str = ""
     agentmail_webhook_secret: str = ""
-    agentmail_webhook_url: str = ""
 
     # Twilio
     twilio_account_sid: str = ""

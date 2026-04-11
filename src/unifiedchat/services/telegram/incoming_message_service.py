@@ -8,7 +8,7 @@ from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.channels.telegram import ChannelTelegram
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import ContentType
+from src.unifiedchat.models.message import ChannelType, ContentType
 
 logger = structlog.get_logger(__name__)
 
@@ -55,6 +55,7 @@ class TelegramIncomingMessageService:
             content_type=content_type,
             source_id=message_id,
             contact_id=contact.id,
+            channel_type=ChannelType.telegram,
         )
 
         # Step 4: dispatch events
@@ -94,7 +95,7 @@ class TelegramIncomingMessageService:
         )
         return await builder.find_or_create(
             name=name,
-            identifier=telegram_user_id,
+            telegram_id=telegram_user_id,
             avatar_url=None,
             additional_attributes={"username": sender.get("username")},
         )

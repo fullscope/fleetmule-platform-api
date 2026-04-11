@@ -39,29 +39,25 @@ async def _process_telegram_event_async(payload: dict):
     from src.unifiedchat.tasks import task_db_session
 
     async with task_db_session() as (db, session_factory):
-        # Find channel by chat_id
+        # Look up inbox by matching telegram_id
+        inbox_result = await db.exec(
+            select(UcInbox).where(UcInbox.telegram_id == chat_id)
+        )
+        inbox = inbox_result.first()
+
+        if not inbox:
+            logger.info(
+                "telegram_ignored_no_inbox",
+                chat_id=chat_id,
+            )
+            return
+
+        # Find or auto-create the channel for this inbox
         result = await db.exec(
             select(ChannelTelegram).where(ChannelTelegram.chat_id == chat_id)
         )
         channel = result.first()
 
-        if channel:
-            inbox = await UcInbox.find(db, channel.inbox_id)
-        else:
-            inbox = None
-
-        # Auto-create inbox if not found
-        if not inbox:
-            inbox_result = await db.exec(
-                select(UcInbox).where(UcInbox.channel_type == "telegram")
-            )
-            inbox = inbox_result.first()
-            if not inbox:
-                inbox = UcInbox(name="Telegram", channel_type="telegram")
-                await inbox.save(db)
-                logger.info("telegram_inbox_auto_created", inbox_id=inbox.id)
-
-        # Auto-create channel if not found
         if not channel:
             chat_title = chat.get("title") or chat.get("first_name", "") or ""
             channel = ChannelTelegram(

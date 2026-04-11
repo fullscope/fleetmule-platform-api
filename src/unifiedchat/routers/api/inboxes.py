@@ -7,29 +7,34 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.unifiedchat.dependencies import UcCurrentUser, get_uc_db
 from src.unifiedchat.models.inbox import UcInbox
+from src.unifiedchat.schemas.inbox import InboxRead
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 
-class InboxRead(SQLModel):
-    id: int
-    name: str
-    channel_type: str
-    channel_id: int
-    greeting_enabled: bool
-    enable_auto_assignment: bool
-    lock_to_single_conversation: bool
-
-
 class InboxCreate(SQLModel):
     name: str
-    channel_type: str
-    channel_id: int = 0
     greeting_enabled: bool = False
     greeting_message: str | None = None
     enable_auto_assignment: bool = True
     lock_to_single_conversation: bool = False
+    email: str | None = None
+    phone_number: str | None = None
+    telegram_id: str | None = None
+
+
+class InboxUpdate(SQLModel):
+    model_config = {"extra": "ignore"}
+
+    name: str | None = None
+    email: str | None = None
+    phone_number: str | None = None
+    telegram_id: str | None = None
+    greeting_enabled: bool | None = None
+    greeting_message: str | None = None
+    enable_auto_assignment: bool | None = None
+    lock_to_single_conversation: bool | None = None
 
 
 @router.get("/", response_model=list[InboxRead])
@@ -56,7 +61,6 @@ async def create_inbox(
     logger.info(
         "inbox_created",
         inbox_id=inbox.id,
-        channel_type=body.channel_type,
     )
     return inbox
 
@@ -73,4 +77,24 @@ async def get_inbox(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
+    return inbox
+
+
+@router.patch("/{inbox_id}", response_model=InboxRead)
+async def update_inbox(
+    inbox_id: int,
+    body: InboxUpdate,
+    current_user: UcCurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """Update an existing inbox."""
+    inbox = await UcInbox.find(db, inbox_id)
+    if not inbox:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
+        )
+    for field, value in body.model_dump(exclude_unset=True).items():
+        setattr(inbox, field, value)
+    await inbox.save(db)
+    logger.info("inbox_updated", inbox_id=inbox.id)
     return inbox

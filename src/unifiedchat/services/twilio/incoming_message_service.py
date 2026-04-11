@@ -8,7 +8,7 @@ from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.channels.phone import ChannelPhone
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import ContentType
+from src.unifiedchat.models.message import ChannelType, ContentType
 
 logger = structlog.get_logger(__name__)
 
@@ -69,6 +69,7 @@ class TwilioIncomingMessageService:
             source_id=message_sid,
             contact_id=contact.id,
             content_attributes=content_attributes,
+            channel_type=ChannelType.sms,
         )
 
         # Step 4: dispatch events

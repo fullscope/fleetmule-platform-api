@@ -4,6 +4,8 @@ from pydantic import ConfigDict
 from sqlmodel import SQLModel
 
 from src.unifiedchat.models.conversation import ConversationStatus
+from src.unifiedchat.schemas.contact import ContactRead
+from src.unifiedchat.schemas.inbox import InboxRead
 from src.unifiedchat.schemas.message import MessageRead
 
 
@@ -40,4 +42,5 @@ class ConversationRead(SQLModel):
     updated_at: datetime | None
     unread_count: int = 0
     last_message: MessageRead | None = None
-    channel_type: str | None = None
+    contact: ContactRead | None = None
+    inbox: InboxRead | None = None

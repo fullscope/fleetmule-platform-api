@@ -11,21 +11,9 @@ from src.unifiedchat.dependencies import get_uc_celery
 logger = structlog.get_logger(__name__)
 router = APIRouter()
 
-# Module-level cache for the webhook secret discovered during registration.
-# Populated by ``register_agentmail_webhook()`` at startup.
-_webhook_secret: str | None = None
-
-
-def set_webhook_secret(secret: str) -> None:
-    """Store the webhook secret returned by AgentMail registration."""
-    global _webhook_secret
-    _webhook_secret = secret
-
 
 def _get_webhook_secret() -> str:
-    """Resolve the webhook HMAC secret (auto-discovered → UC config → skip)."""
-    if _webhook_secret:
-        return _webhook_secret
+    """Resolve the webhook HMAC secret from config (empty = skip verification)."""
     return uc_settings.agentmail_webhook_secret
 
 
@@ -63,10 +51,12 @@ async def receive_email(
         "unifiedchat.process_inbound_email",
         args=[payload],
     )
+    msg = payload.get("message") or {}
     logger.info(
         "agentmail_webhook_received",
-        inbox_id=payload.get("inbox_id"),
-        from_=payload.get("from"),
-        subject=payload.get("subject"),
+        event_type=payload.get("event_type"),
+        inbox_id=msg.get("inbox_id"),
+        from_=msg.get("from_") or msg.get("from"),
+        subject=msg.get("subject"),
     )
     return {"ok": True}

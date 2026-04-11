@@ -14,14 +14,17 @@ from src.unifiedchat.dependencies import (
     get_uc_dispatcher,
 )
 from src.unifiedchat.events.types import EventType
+from src.unifiedchat.models.contact import UcContact
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.conversation_participant import UcConversationParticipant
 from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import UcMessage
+from src.unifiedchat.schemas.contact import ContactRead
 from src.unifiedchat.schemas.conversation import (
     ConversationRead,
     ConversationUpdate,
 )
+from src.unifiedchat.schemas.inbox import InboxRead
 from src.unifiedchat.schemas.message import MessageRead
 
 logger = structlog.get_logger(__name__)
@@ -104,29 +107,15 @@ async def _get_last_messages(
     return {msg.conversation_id: msg for msg in result.all()}
 
 
-async def _get_channel_types(
-    db: AsyncSession,
-    inbox_ids: list[int],
-) -> dict[int, str]:
-    """Return {inbox_id: channel_type} for the given inboxes."""
-    if not inbox_ids:
-        return {}
-    stmt = select(UcInbox.id, UcInbox.channel_type).where(UcInbox.id.in_(inbox_ids))
-    result = await db.exec(stmt)
-    return {row.id: row.channel_type for row in result.all()}
-
-
 async def _gather_conversation_meta(
     db: AsyncSession,
     user_id: int,
     conversation_ids: list[int],
-    inbox_ids: list[int],
-) -> tuple[dict[int, int], dict[int, UcMessage], dict[int, str]]:
-    """Return (unread_map, last_msg_map, channel_type_map) in one pass."""
+) -> tuple[dict[int, int], dict[int, UcMessage]]:
+    """Return (unread_map, last_msg_map) in one pass."""
     unread_map = await _get_unread_counts(db, user_id, conversation_ids)
     last_msg_map = await _get_last_messages(db, conversation_ids)
-    channel_type_map = await _get_channel_types(db, inbox_ids)
-    return unread_map, last_msg_map, channel_type_map
+    return unread_map, last_msg_map
 
 
 @router.get("/", response_model=list[ConversationRead])
@@ -136,9 +125,20 @@ async def list_conversations(
     inbox_id: int | None = None,
     status_filter: str | None = None,
     assignee_id: int | None = None,
+    contact_type: str | None = None,
+    blocked_only: bool = False,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """List conversations scoped by the user's role."""
+    """List conversations scoped by the user's role.
+
+    contact_type filters by the associated contact:
+      - "client": is_guest=False, account_id IS NOT NULL, driver_id IS NULL
+      - "driver": is_guest=False, driver_id IS NOT NULL
+      - "guest": is_guest=True
+
+    blocked_only: when True, returns only conversations with blocked contacts.
+    By default, blocked contacts' conversations are excluded.
+    """
     stmt = select(UcConversation)
 
     # Admin: no account filter. Non-admin: filter to their clients.
@@ -152,30 +152,76 @@ async def list_conversations(
     if assignee_id is not None:
         stmt = stmt.where(UcConversation.assignee_id == assignee_id)
 
+    if blocked_only:
+        stmt = stmt.join(UcContact, UcConversation.contact_id == UcContact.id).where(
+            UcContact.is_blocked.is_(True)
+        )
+    else:
+        # Filter by contact type via join on uc_contacts
+        if contact_type is not None:
+            stmt = stmt.join(UcContact, UcConversation.contact_id == UcContact.id)
+            if contact_type == "client":
+                stmt = stmt.where(
+                    UcContact.is_guest.is_(False),
+                    UcContact.account_id.isnot(None),
+                    UcContact.driver_id.is_(None),
+                    UcContact.is_blocked.is_(False)
+                )
+            elif contact_type == "driver":
+                stmt = stmt.where(
+                    UcContact.is_guest.is_(False),
+                    UcContact.driver_id.isnot(None),
+                    UcContact.is_blocked.is_(False)
+                )
+            elif contact_type == "guest":
+                stmt = stmt.where(
+                    UcContact.is_guest.is_(True),
+                    UcContact.is_blocked.is_(False)
+                )
+
     stmt = stmt.order_by(UcConversation.created_at.desc())
     result = await db.exec(stmt)
     conversations = list(result.all())
 
-    # Compute unread counts, last messages, and channel types
+    # Compute unread counts and last messages
     conv_ids = [c.id for c in conversations]
     inbox_ids = list({c.inbox_id for c in conversations})
-    unread_map, last_msg_map, channel_type_map = await _gather_conversation_meta(
+    unread_map, last_msg_map = await _gather_conversation_meta(
         db,
         current_user.id,
         conv_ids,
-        inbox_ids,
     )
+
+    # Batch-load contacts and inboxes for embedding
+    contact_ids = list({c.contact_id for c in conversations})
+    contact_map: dict[int, UcContact] = {}
+    if contact_ids:
+        contact_result = await db.exec(
+            select(UcContact).where(UcContact.id.in_(contact_ids))
+        )
+        contact_map = {c.id: c for c in contact_result.all()}
+
+    inbox_map: dict[int, UcInbox] = {}
+    if inbox_ids:
+        inbox_result = await db.exec(
+            select(UcInbox).where(UcInbox.id.in_(inbox_ids))
+        )
+        inbox_map = {i.id: i for i in inbox_result.all()}
 
     items = []
     for conv in conversations:
         data = ConversationRead.model_validate(conv)
         data.unread_count = unread_map.get(conv.id, 0)
-        data.channel_type = channel_type_map.get(conv.inbox_id)
         msg = last_msg_map.get(conv.id)
         if msg:
-            msg_data = MessageRead.model_validate(msg)
-            msg_data.channel_type = data.channel_type
-            data.last_message = msg_data
+            data.last_message = MessageRead.model_validate(msg)
+        # Embed related contact and inbox
+        contact = contact_map.get(conv.contact_id)
+        if contact:
+            data.contact = ContactRead.model_validate(contact)
+        inbox = inbox_map.get(conv.inbox_id)
+        if inbox:
+            data.inbox = InboxRead.model_validate(inbox)
         items.append(data)
 
     logger.info(
@@ -184,6 +230,7 @@ async def list_conversations(
         count=len(conversations),
         inbox_id=inbox_id,
         status_filter=status_filter,
+        contact_type=contact_type,
     )
     return items
 
@@ -208,20 +255,23 @@ async def get_conversation(
             detail="Access denied",
         )
 
-    unread_map, last_msg_map, channel_type_map = await _gather_conversation_meta(
+    unread_map, last_msg_map = await _gather_conversation_meta(
         db,
         current_user.id,
         [conversation.id],
-        [conversation.inbox_id],
     )
     data = ConversationRead.model_validate(conversation)
     data.unread_count = unread_map.get(conversation.id, 0)
-    data.channel_type = channel_type_map.get(conversation.inbox_id)
     msg = last_msg_map.get(conversation.id)
     if msg:
-        msg_data = MessageRead.model_validate(msg)
-        msg_data.channel_type = data.channel_type
-        data.last_message = msg_data
+        data.last_message = MessageRead.model_validate(msg)
+    # Embed related contact and inbox
+    contact = await UcContact.find(db, conversation.contact_id)
+    if contact:
+        data.contact = ContactRead.model_validate(contact)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if inbox:
+        data.inbox = InboxRead.model_validate(inbox)
     return data
 
 
@@ -281,20 +331,23 @@ async def update_conversation(
         fields=list(data.keys()),
     )
 
-    unread_map, last_msg_map, channel_type_map = await _gather_conversation_meta(
+    unread_map, last_msg_map = await _gather_conversation_meta(
         db,
         current_user.id,
         [conversation.id],
-        [conversation.inbox_id],
     )
     result = ConversationRead.model_validate(conversation)
     result.unread_count = unread_map.get(conversation.id, 0)
-    result.channel_type = channel_type_map.get(conversation.inbox_id)
     msg = last_msg_map.get(conversation.id)
     if msg:
-        msg_data = MessageRead.model_validate(msg)
-        msg_data.channel_type = result.channel_type
-        result.last_message = msg_data
+        result.last_message = MessageRead.model_validate(msg)
+    # Embed related contact and inbox
+    contact = await UcContact.find(db, conversation.contact_id)
+    if contact:
+        result.contact = ContactRead.model_validate(contact)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if inbox:
+        result.inbox = InboxRead.model_validate(inbox)
     return result
 
 

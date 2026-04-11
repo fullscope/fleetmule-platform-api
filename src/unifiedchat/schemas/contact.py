@@ -18,7 +18,6 @@ class ContactCreate(SQLModel):
     email: str | None = None
     phone_number: str | None = None
     telegram_id: str | None = None
-    identifier: str | None = None
     avatar_url: str | None = None
     additional_attributes: dict | None = None
     custom_attributes: dict | None = None
@@ -54,7 +53,6 @@ class ContactRead(SQLModel):
     email: str | None
     phone_number: str | None
     telegram_id: str | None
-    identifier: str | None
     avatar_url: str | None
     is_blocked: bool
     is_guest: bool

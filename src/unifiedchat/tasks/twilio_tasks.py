@@ -38,33 +38,25 @@ async def _process_twilio_sms_async(payload: dict):
     from src.unifiedchat.tasks import task_db_session
 
     async with task_db_session() as (db, session_factory):
-        # Find channel by to_number
+        # Look up inbox by matching phone number
+        inbox_result = await db.exec(
+            select(UcInbox).where(UcInbox.phone_number == to_number)
+        )
+        inbox = inbox_result.first()
+
+        if not inbox:
+            logger.info(
+                "twilio_sms_ignored_no_inbox",
+                to_number=to_number,
+            )
+            return
+
+        # Find or auto-create the channel for this inbox
         result = await db.exec(
             select(ChannelPhone).where(ChannelPhone.phone_number == to_number)
         )
         channel = result.first()
 
-        if channel:
-            inbox = await UcInbox.find(db, channel.inbox_id)
-        else:
-            inbox = None
-
-        # Auto-create inbox if not found
-        if not inbox:
-            inbox_result = await db.exec(
-                select(UcInbox).where(UcInbox.channel_type == "phone")
-            )
-            inbox = inbox_result.first()
-            if not inbox:
-                inbox = UcInbox(
-                    name="Phone",
-                    channel_type="phone",
-                    lock_to_single_conversation=True,
-                )
-                await inbox.save(db)
-                logger.info("phone_inbox_auto_created", inbox_id=inbox.id)
-
-        # Auto-create channel if not found
         if not channel:
             channel = ChannelPhone(
                 phone_number=to_number,

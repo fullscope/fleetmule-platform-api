@@ -10,7 +10,7 @@ from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.channels.phone import ChannelPhone
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import ContentType
+from src.unifiedchat.models.message import ChannelType, ContentType
 
 logger = structlog.get_logger(__name__)
 
@@ -65,6 +65,7 @@ class InboundCallBuilder:
         message = await msg_builder.create(
             content="Voice Call",
             content_type=ContentType.voice_call,
+            channel_type=ChannelType.phone_call,
             source_id=call_sid,
             contact_id=contact.id,
             content_attributes={

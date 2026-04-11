@@ -6,7 +6,7 @@ from src.unifiedchat.builders.message_builder import MessageBuilder
 from src.unifiedchat.config import settings
 from src.unifiedchat.models.channels.phone import ChannelPhone
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import ContentType, MessageType
+from src.unifiedchat.models.message import ChannelType, ContentType, MessageType
 from src.unifiedchat.services.voice.provider.twilio_adapter import TwilioAdapter
 
 logger = structlog.get_logger(__name__)
@@ -59,6 +59,7 @@ class OutboundCallBuilder:
         message = await msg_builder.create(
             content="Voice Call",
             content_type=ContentType.voice_call,
+            channel_type=ChannelType.phone_call,
             message_type=MessageType.outgoing,
             source_id=call.sid,
             sender_id=sender_id,
