@@ -170,3 +170,4 @@ class ChatSettings(BaseSettings):
     GOOGLE_API_KEY: str | None = None
     ANTHROPIC_API_KEY: str | None = None
     OPENAI_API_KEY: str | None = None
+    DEEPSEEK_API_KEY: str | None = None
