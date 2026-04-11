@@ -101,6 +101,7 @@ def _configure_agents() -> None:
                 openai_api_key=s.OPENAI_API_KEY or None,
                 anthropic_api_key=s.ANTHROPIC_API_KEY or None,
                 deepseek_api_key=s.DEEPSEEK_API_KEY or None,
+                dev_mode=s.ENV != "prod",
                 mcp_server_url=s.CHAT_MCP_SERVER_URL,
                 api_base_url=f"http://localhost:{s.API_PORT or 8000}",
                 bot_api_key=s.BOT_API_KEY,
@@ -113,6 +114,7 @@ def _configure_agents() -> None:
         logger.info(
             "agents_configured",
             chat_enabled=True,
+            env=s.ENV,
             orchestrator_legs=s.CHAT_ORCHESTRATOR_CHAIN,
             domain_legs=s.CHAT_DOMAIN_CHAIN,
             enforce_legs=s.CHAT_ENFORCE_CHAIN,
