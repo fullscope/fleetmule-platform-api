@@ -97,7 +97,7 @@ async def check_user_linked(
     db: AsyncSessionDep,
     telegram_user_id: str,
 ) -> dict:
-    """Check if a Telegram user has a linked, active FleetMule account.
+    """Check if a Telegram user has a linked, active Fleetmule account.
 
     Used by the bot in place of ``GET /api/v1/users/me`` — that endpoint runs
     the full ``get_current_user`` dependency which decodes the bearer token

@@ -688,6 +688,8 @@ class DriverApplicationRead(BaseModel):
     date_available: date | None = None
     legal_right_to_work: bool | None = None
     emergency_contact_info: str | None = None
+    # SSN — only last 4 digits are exposed to carriers
+    ssn_last_four: str | None = None
 
     # Address
     street_address: str | None = None

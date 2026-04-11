@@ -1204,8 +1204,8 @@ wheels = [
 
 [[package]]
 name = "fleetmule-agents"
-version = "0.2.4"
-source = { git = "https://github.com/fleetmule/fleetmule-agents.git?tag=v0.2.4#095b43f64a71f3ebed73460f85ea3fb0942446e0" }
+version = "0.2.5"
+source = { git = "https://github.com/fleetmule/fleetmule-agents.git?tag=v0.2.5#2fc816c2fac4839799ad854466aa96e63af9c4be" }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
@@ -1295,7 +1295,7 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.129.0" },
     { name = "fastapi-pagination", extras = ["sqlmodel"], specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=2.0" },
-    { name = "fleetmule-agents", git = "https://github.com/fleetmule/fleetmule-agents.git?tag=v0.2.4" },
+    { name = "fleetmule-agents", git = "https://github.com/fleetmule/fleetmule-agents.git?tag=v0.2.5" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "humanize", specifier = ">=4.15.0" },
     { name = "itsdangerous", specifier = ">=2.2.0" },

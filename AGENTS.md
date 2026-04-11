@@ -1,10 +1,10 @@
-# FleetMule API - Agent Instructions
+# Fleetmule API - Agent Instructions
 
-## About FleetMule
+## About Fleetmule
 
-**FleetMule** is an AI-powered safety and compliance platform for the trucking and transportation industry. It helps fleet carriers, owner-operators, and logistics companies manage the full lifecycle of driver onboarding, DOT compliance, vehicle maintenance, and regulatory reporting — replacing manual spreadsheets and outdated legacy systems with an intelligent, automated workflow.
+**Fleetmule** is an AI-powered safety and compliance platform for the trucking and transportation industry. It helps fleet carriers, owner-operators, and logistics companies manage the full lifecycle of driver onboarding, DOT compliance, vehicle maintenance, and regulatory reporting — replacing manual spreadsheets and outdated legacy systems with an intelligent, automated workflow.
 
-**This repository** (`fleetmule-api`) is the backend API powering the FleetMule platform. Built with FastAPI and SQLModel (async), it handles:
+**This repository** (`fleetmule-api`) is the backend API powering the Fleetmule platform. Built with FastAPI and SQLModel (async), it handles:
 
 - **Driver hiring pipeline** - Lead tracking, application intake (AI-assisted via Pydantic-AI/Gemini chatbot), background checks (Checkr), MVR/PSP screening, FMCSA Clearinghouse queries, drug testing, orientation, and contract e-signatures
 - **Compliance monitoring** - Automated alerts for expiring CDLs, medical certificates, insurance, DOT inspections, UCR/BOC-3 filings, and MCS-150 updates. Continuous FMCSA data sync.
