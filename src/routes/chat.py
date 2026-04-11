@@ -35,7 +35,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 import src.settings as _settings_module
-from src.api.deps import AdminUser, AsyncSessionDep, ClientDep, CurrentUser
+from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.core.security import ADMIN_ROLES
 from src.db.models.chat import ChatConversation, ChatMessage
 from src.db.models.user_chat_preference import UserChatPreference
 from src.services.chat.chat_service import ChatService
@@ -395,11 +396,15 @@ async def list_models(current_user: CurrentUser) -> Any:
     return ModelsResponse(models=items, default=settings.CHAT_DEFAULT_MODEL)
 
 
-# ── Global conversation endpoints (admin + super_admin only) ─────────────────
+# ── Global conversation endpoints (any authenticated user) ───────────────────
 #
 # These are parallel to the client-scoped endpoints but require no client_id.
 # Conversations are scoped by user_id instead of client_id.
 # client_id IS NULL on all global conversations.
+#
+# All authenticated users may create and manage their own global conversations.
+# Admin/super_admin users additionally may create conversations on behalf of
+# another user by passing ``user_id`` in the create request body.
 
 
 @global_conversation_router.post(
@@ -408,14 +413,22 @@ async def list_models(current_user: CurrentUser) -> Any:
 async def create_global_conversation(
     body: GlobalConversationCreate,
     db: AsyncSessionDep,
-    current_user: AdminUser,
+    current_user: CurrentUser,
 ) -> Any:
-    """Create a new global (client-agnostic) conversation for an admin user.
+    """Create a new global (client-agnostic) conversation.
 
-    ``user_id`` in the request body allows an admin to create on behalf of
-    another user.  Defaults to the calling admin's own user id.
+    Available to any authenticated user. ``user_id`` in the request body
+    allows an admin to create on behalf of another user; non-admin callers
+    may only create conversations for themselves and receive 403 if they
+    attempt to specify a different ``user_id``.
     """
     assert current_user.id is not None
+    is_admin = current_user.role.value in ADMIN_ROLES
+    if body.user_id is not None and body.user_id != current_user.id and not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only admins may create conversations on behalf of other users",
+        )
     target_user_id = body.user_id if body.user_id is not None else current_user.id
     conv = ChatConversation(
         client_id=None,
@@ -444,7 +457,7 @@ async def create_global_conversation(
 )
 async def list_global_conversations(
     db: AsyncSessionDep,
-    current_user: AdminUser,
+    current_user: CurrentUser,
     include_archived: bool = Query(default=False),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
@@ -482,7 +495,7 @@ async def list_global_conversations(
 async def get_global_conversation(
     conversation_id: UUID,
     db: AsyncSessionDep,
-    current_user: AdminUser,
+    current_user: CurrentUser,
 ) -> Any:
     """Fetch a single global conversation by ID."""
     conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
@@ -504,7 +517,7 @@ async def get_global_conversation(
 async def list_global_messages(
     conversation_id: UUID,
     db: AsyncSessionDep,
-    current_user: AdminUser,
+    current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
@@ -541,7 +554,7 @@ async def stream_global_conversation(
     conversation_id: UUID,
     body: StreamRequest,
     db: AsyncSessionDep,
-    current_user: AdminUser,
+    current_user: CurrentUser,
 ) -> StreamingResponse:
     """SSE streaming endpoint for global conversations.
 
@@ -583,7 +596,7 @@ async def stream_global_conversation(
 async def archive_global_conversation(
     conversation_id: UUID,
     db: AsyncSessionDep,
-    current_user: AdminUser,
+    current_user: CurrentUser,
 ) -> None:
     """Soft-archive a global conversation (sets archived_at)."""
     conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
