@@ -19,10 +19,14 @@ from src.db.models.client import (
 )
 from src.db.models.document import DocumentStatus, EntityDocument
 from src.db.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
+from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
 from src.services.compliance_service import (
+    _auto_resolve_stale_alerts,
     _check_cdl_expiry,
     _check_document_expiry,
+    _get_required_doc_types,
     _upsert_alert,
+    generate_client_alerts,
 )
 
 # ---------------------------------------------------------------------------
@@ -408,7 +412,7 @@ class TestCheckCdlExpiry:
 
 class TestCheckDocumentExpiry:
     async def test_no_alert_when_no_document(self, sqlmodel_db: AsyncSession):
-        """No doc uploaded -> no alert (missing-doc alerts disabled)."""
+        """No doc uploaded -> fires a 'Missing' warning alert."""
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880020")
         driver = await _make_driver(db, carrier.id)
@@ -419,12 +423,25 @@ class TestCheckDocumentExpiry:
             "driver",
             driver.id,
             "Test Driver",
-            "Medical Card",
+            "Medical card",
         )
         await db.flush()
 
-        assert new_count == 0
+        assert new_count == 1
         assert updated_count == 0
+        category = doc_category("Medical card")
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.category == category,
+            )
+        )
+        alert = result.one()
+        assert alert.severity == AlertSeverity.warning
+        assert alert.title == "Missing Medical card"
+        assert alert.metadata_ is not None
+        assert alert.metadata_["check"] == "missing_document"
+        assert alert.metadata_["document_type"] == "Medical card"
 
     async def test_no_alert_when_expiry_null(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
@@ -583,7 +600,7 @@ class TestCheckDocumentExpiry:
         assert "Expired" in alert.title
 
     async def test_skips_rejected_document(self, sqlmodel_db: AsyncSession):
-        """All docs rejected -> no alert (missing-doc alerts disabled)."""
+        """All docs rejected -> fires a 'Missing' warning (rejected docs don't count)."""
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880026")
         driver = await _make_driver(db, carrier.id)
@@ -607,8 +624,18 @@ class TestCheckDocumentExpiry:
         )
         await db.flush()
 
-        assert new_count == 0
+        assert new_count == 1
         assert updated_count == 0
+        category = doc_category("Medical Card")
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.category == category,
+            )
+        )
+        alert = result.one()
+        assert alert.title == "Missing Medical Card"
+        assert alert.metadata_["check"] == "missing_document"
 
     async def test_vehicle_document_expiry(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
@@ -670,3 +697,277 @@ class TestCheckDocumentExpiry:
         await db.flush()
 
         assert new_count == 1
+
+    async def test_missing_doc_alert_resolves_when_uploaded_no_expiry(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """Seeded missing alert resolves when a valid doc with no expiry is uploaded."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880030")
+        driver = await _make_driver(db, carrier.id)
+        category = doc_category("Medical card")
+
+        # Seed the missing alert
+        missing_alert = await _make_alert(
+            db,
+            carrier.id,
+            category=category,
+            entity_type="driver",
+            entity_id=driver.id,
+            title="Missing Medical card",
+            message="Test Driver is missing required document: Medical card.",
+        )
+        missing_alert.metadata_ = {
+            "check": "missing_document",
+            "document_type": "Medical card",
+        }
+        db.add(missing_alert)
+        await db.flush()
+
+        # Upload a valid doc with no expiry
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical card",
+            expiry_date=None,
+            status=DocumentStatus.valid,
+        )
+        await db.flush()
+
+        vehicles: list[Vehicle] = []
+        resolved = await _auto_resolve_stale_alerts(
+            db, carrier.id, carrier, [driver], vehicles
+        )
+        await db.flush()
+
+        assert resolved == 1
+        result = await db.exec(
+            select(Alert).where(Alert.id == missing_alert.id)
+        )
+        alert = result.one()
+        assert alert.status == AlertStatus.resolved
+
+    async def test_missing_doc_alert_resolves_when_uploaded_far_future(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """Seeded missing alert resolves when a valid doc with far-future expiry is uploaded."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880031")
+        driver = await _make_driver(db, carrier.id)
+        category = doc_category("Medical card")
+
+        missing_alert = await _make_alert(
+            db,
+            carrier.id,
+            category=category,
+            entity_type="driver",
+            entity_id=driver.id,
+            title="Missing Medical card",
+            message="Test Driver is missing required document: Medical card.",
+        )
+        missing_alert.metadata_ = {
+            "check": "missing_document",
+            "document_type": "Medical card",
+        }
+        db.add(missing_alert)
+        await db.flush()
+
+        # Upload a valid doc with expiry far in the future (> 90 days)
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical card",
+            expiry_date=datetime.now(UTC) + timedelta(days=200),
+            status=DocumentStatus.valid,
+        )
+        await db.flush()
+
+        vehicles: list[Vehicle] = []
+        resolved = await _auto_resolve_stale_alerts(
+            db, carrier.id, carrier, [driver], vehicles
+        )
+        await db.flush()
+
+        assert resolved == 1
+        result = await db.exec(
+            select(Alert).where(Alert.id == missing_alert.id)
+        )
+        alert = result.one()
+        assert alert.status == AlertStatus.resolved
+
+    async def test_missing_doc_alert_stays_active_when_only_rejected_doc(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """Missing alert stays active when only a rejected doc exists."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880032")
+        driver = await _make_driver(db, carrier.id)
+        category = doc_category("Medical card")
+
+        missing_alert = await _make_alert(
+            db,
+            carrier.id,
+            category=category,
+            entity_type="driver",
+            entity_id=driver.id,
+            title="Missing Medical card",
+            message="Test Driver is missing required document: Medical card.",
+        )
+        missing_alert.metadata_ = {
+            "check": "missing_document",
+            "document_type": "Medical card",
+        }
+        db.add(missing_alert)
+        await db.flush()
+
+        # Upload only a rejected doc
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical card",
+            expiry_date=datetime.now(UTC) + timedelta(days=200),
+            status=DocumentStatus.rejected,
+        )
+        await db.flush()
+
+        vehicles: list[Vehicle] = []
+        resolved = await _auto_resolve_stale_alerts(
+            db, carrier.id, carrier, [driver], vehicles
+        )
+        await db.flush()
+
+        assert resolved == 0
+        result = await db.exec(
+            select(Alert).where(Alert.id == missing_alert.id)
+        )
+        alert = result.one()
+        assert alert.status == AlertStatus.active
+
+    async def test_missing_doc_alert_transitions_to_expiring_on_upload(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """Missing alert transitions to expiry alert when doc with near-term expiry is uploaded."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880033")
+        driver = await _make_driver(db, carrier.id)
+        name = "Test Driver"
+
+        # Start with a missing alert
+        _, _ = await _check_document_expiry(
+            db, carrier.id, "driver", driver.id, name, "Medical card"
+        )
+        await db.flush()
+
+        category = doc_category("Medical card")
+        result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id, Alert.category == category
+            )
+        )
+        missing_alert = result.one()
+        assert missing_alert.title == "Missing Medical card"
+        alert_id = missing_alert.id
+
+        # Upload a doc with near-term expiry (15 days)
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Medical card",
+            expiry_date=datetime.now(UTC) + timedelta(days=15),
+            status=DocumentStatus.valid,
+        )
+        await db.flush()
+
+        # Run the check again — should transition the same alert row
+        _, _ = await _check_document_expiry(
+            db, carrier.id, "driver", driver.id, name, "Medical card"
+        )
+        await db.flush()
+
+        result = await db.exec(
+            select(Alert).where(Alert.id == alert_id)
+        )
+        transitioned = result.one()
+        assert transitioned.severity == AlertSeverity.critical
+        assert "Expiring in" in transitioned.title
+        assert transitioned.metadata_ is not None
+        assert "document_id" in transitioned.metadata_
+        assert "days_until_expiry" in transitioned.metadata_
+
+    async def test_doc_type_normalization_matches_trailing_whitespace_and_case(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """Required type 'Medical card' matches stored '  Medical Card  ' (lower + trim)."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880034")
+        driver = await _make_driver(db, carrier.id)
+
+        # Upload doc with leading/trailing whitespace and wrong casing
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "  Medical Card  ",
+            expiry_date=None,
+            status=DocumentStatus.valid,
+        )
+        await db.flush()
+
+        # Query with canonical required type — should find the doc (no missing alert)
+        new_count, updated_count = await _check_document_expiry(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            "Test Driver",
+            "Medical card",
+        )
+        await db.flush()
+
+        # Doc found (no expiry) -> no alert at all
+        assert new_count == 0
+        assert updated_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Tests — generate_client_alerts (end-to-end)
+# ---------------------------------------------------------------------------
+
+
+class TestGenerateClientAlerts:
+    async def test_active_driver_no_docs_generates_missing_alerts(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """Active driver with no docs generates one missing alert per required driver doc type."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880040")
+        driver = await _make_driver(db, carrier.id, status=DriverStatus.active)
+
+        await generate_client_alerts(carrier.id, db)
+
+        required_driver_docs = _get_required_doc_types(carrier, "driver")
+
+        # Verify driver-scoped missing doc alerts
+        alerts_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.status == AlertStatus.active,
+                Alert.entity_type == "driver",
+                Alert.entity_id == driver.id,
+            )
+        )
+        driver_alerts = list(alerts_result.all())
+        assert len(driver_alerts) == len(required_driver_docs)
+        for alert in driver_alerts:
+            assert alert.category.startswith("doc:")
+            assert alert.metadata_ is not None
+            assert alert.metadata_["check"] == "missing_document"
