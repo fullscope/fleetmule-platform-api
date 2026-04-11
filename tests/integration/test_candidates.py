@@ -1280,3 +1280,74 @@ class TestClearinghouseCheckEndpoints:
         )
 
         assert resp.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# GET /{candidate_id}/application — SSN last-four exposure
+# ---------------------------------------------------------------------------
+
+# A stable Fernet key used only in tests (generated via Fernet.generate_key())
+_TEST_FERNET_KEY = "jwZvdSmfg9-EEDJYfwUqRYddSYVGZmo7hxm7ms-1cJg="
+
+
+class TestGetCandidateApplicationSsnLastFour:
+    """Test GET /api/v1/clients/{client_id}/candidates/{candidate_id}/application
+    SSN masking behaviour: only the last 4 digits are exposed."""
+
+    @pytest.mark.asyncio
+    async def test_get_application_returns_ssn_last_four_not_raw_ssn(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Response contains ssn_last_four='6789' and no raw 'ssn' key."""
+        from src.db.encryption import EncryptionService
+
+        enc_service = EncryptionService(_TEST_FERNET_KEY)
+
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SSN100001")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        # Encrypt and store the SSN using the test key
+        app.ssn_encrypted = enc_service.encrypt("123-45-6789")
+        await app.save(db)
+
+        with patch(
+            "src.db.encryption.get_encryption_service",
+            return_value=enc_service,
+        ):
+            resp = await client.get(
+                f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ssn_last_four"] == "6789"
+        assert "ssn" not in data
+
+    @pytest.mark.asyncio
+    async def test_get_application_ssn_last_four_is_none_when_no_ssn(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When no SSN is stored, ssn_last_four is null and 'ssn' is absent."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="SSN100002")
+        driver, app = await _make_candidate_with_application(db, c.id)
+        # Ensure no SSN is set
+        assert app.ssn_encrypted is None
+
+        resp = await client.get(
+            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ssn_last_four"] is None
+        assert "ssn" not in data

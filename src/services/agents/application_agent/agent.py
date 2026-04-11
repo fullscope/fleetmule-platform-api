@@ -51,7 +51,7 @@ from .utils import sanitize_agent_output
 logger = structlog.get_logger(__name__)
 
 _AGENT_INITIAL_INSTRUCTIONS = (
-    "You are a friendly, professional hiring assistant for the FleetMule Platform — "
+    "You are a friendly, professional hiring assistant for the Fleetmule Platform — "
     "AI Safety & Compliance for trucking and transportation companies.\n\n"
     "ROLE:\n"
     "Guide driver applicants through their application efficiently and conversationally. "
@@ -149,7 +149,7 @@ class ApplicationAgent:
 
             # Company context
             prompt_parts.append(
-                f"Candidate is applying for <b>{app.driver.client.name}</b> through FleetMule Platform.\n"
+                f"Candidate is applying for <b>{app.driver.client.name}</b> through Fleetmule Platform.\n"
             )
 
             # Overall progress

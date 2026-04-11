@@ -596,7 +596,7 @@ async def get_candidate_application(
 
     await db.refresh(app, ["driving_experience"])
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
-    res["ssn"] = app.ssn_decrypted
+    res["ssn_last_four"] = _ssn_last_four(app.ssn_decrypted)
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
     res["address_history"] = [x.model_dump() for x in app.address_history]
     res["violations"] = [x.model_dump() for x in app.violations]
@@ -607,10 +607,18 @@ async def get_candidate_application(
     return res
 
 
+def _ssn_last_four(raw: str | None) -> str | None:
+    """Return only the last 4 digits of an SSN string, or None."""
+    if not raw:
+        return None
+    digits = "".join(c for c in raw if c.isdigit())
+    return digits[-4:] if len(digits) >= 4 else None
+
+
 def _build_application_response(app) -> dict:
     """Build the standard application response dict."""
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
-    res["ssn"] = app.ssn_decrypted
+    res["ssn_last_four"] = _ssn_last_four(app.ssn_decrypted)
     for _, _, rel_attr in COLLECTION_MAP.values():
         res[rel_attr] = [x.model_dump() for x in getattr(app, rel_attr)]
     return res
