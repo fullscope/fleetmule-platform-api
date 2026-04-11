@@ -59,12 +59,13 @@ dev = [
 
 
 [tool.uv.sources]
-# Production: pin to a tagged release so deployments are reproducible and the
-# Docker build in CI does not need access to a local sibling directory.
+# Tracks the production branch of fleetmule-agents. uv.lock pins the exact
+# commit SHA so Docker builds are reproducible. To pick up new changes:
+#   uv lock && git add uv.lock && git commit
 # For local development against unreleased fleetmule-agents changes, swap to
 #     fleetmule-agents = { path = "../fleetmule-agents", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
-fleetmule-agents = { git = "https://github.com/fleetmule/fleetmule-agents.git", tag = "v0.2.4" }
+fleetmule-agents = { git = "https://github.com/fleetmule/fleetmule-agents.git", branch = "production" }
 
 [tool.ruff]
 line-length = 88
