@@ -8,8 +8,11 @@ Routes under test:
   DELETE /api/v1/chat/conversations/{conversation_id}
   POST   /api/v1/chat/conversations/{conversation_id}/stream
 
-Global conversations have client_id IS NULL and are accessible only to
-admin and super_admin users.  Non-admin users receive 403.
+Global conversations have client_id IS NULL and are accessible to any
+authenticated user. Each user only sees their own global conversations.
+Admins additionally may create conversations on behalf of another user
+by passing ``user_id`` in the create request body; non-admins attempting
+this receive 403.
 """
 
 from __future__ import annotations
@@ -141,7 +144,7 @@ class TestCreateGlobalConversation:
         data = response.json()
         assert data["user_id"] == test_user.id
 
-    async def test_non_admin_gets_403(
+    async def test_non_admin_creates_global_conversation(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -149,12 +152,37 @@ class TestCreateGlobalConversation:
         test_token: str,
         test_settings,
     ):
-        """Non-admin users must receive 403 when creating a global conversation."""
+        """Non-admin users may create their own global conversations."""
         _chat_enabled_settings(test_settings)
 
         response = await client.post(
             "/api/v1/chat/conversations",
-            json={"title": "Should be rejected"},
+            json={"title": "Non-admin conv"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["user_id"] == test_user.id
+        assert data["title"] == "Non-admin conv"
+
+    async def test_non_admin_cannot_create_on_behalf_of_other_user(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        test_settings,
+    ):
+        """Non-admin cannot create a global conversation on behalf of another user."""
+        _chat_enabled_settings(test_settings)
+
+        assert admin_user.id is not None
+
+        response = await client.post(
+            "/api/v1/chat/conversations",
+            json={"title": "Impersonation attempt", "user_id": admin_user.id},
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
@@ -248,22 +276,35 @@ class TestListGlobalConversations:
         for item in admin_items:
             assert item["user_id"] == admin_user.id
 
-    async def test_non_admin_gets_403(
+    async def test_non_admin_lists_own_global_conversations(
         self,
         client: AsyncClient,
+        db: AsyncSession,
         test_user: User,
         test_token: str,
+        super_admin_user: User,
         test_settings,
     ):
-        """Non-admin receives 403 on list endpoint."""
+        """Non-admin may list their own global conversations, and only those."""
         _chat_enabled_settings(test_settings)
+
+        assert test_user.id is not None
+        assert super_admin_user.id is not None
+        await _make_global_conversation(db, test_user.id, "My conv")
+        await _make_global_conversation(db, super_admin_user.id, "Someone else's conv")
 
         response = await client.get(
             "/api/v1/chat/conversations",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 200
+        items = response.json()
+        titles = [i["title"] for i in items]
+        assert "My conv" in titles
+        assert "Someone else's conv" not in titles
+        for item in items:
+            assert item["user_id"] == test_user.id
 
 
 # ---------------------------------------------------------------------------
@@ -336,16 +377,39 @@ class TestGetGlobalConversation:
         # Global endpoint must not surface client-scoped conversations
         assert response.status_code == 404
 
-    async def test_non_admin_gets_403(
+    async def test_non_admin_gets_own_global_conversation(
         self,
         client: AsyncClient,
         db: AsyncSession,
-        super_admin_user: User,
         test_user: User,
         test_token: str,
         test_settings,
     ):
-        """Non-admin gets 403 even for an existing conversation."""
+        """Non-admin can fetch their own global conversation by ID."""
+        _chat_enabled_settings(test_settings)
+
+        assert test_user.id is not None
+        conv = await _make_global_conversation(db, test_user.id, "My conv")
+
+        response = await client.get(
+            f"/api/v1/chat/conversations/{conv.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == str(conv.id)
+        assert data["user_id"] == test_user.id
+
+    async def test_non_admin_cannot_get_other_users_conversation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        test_token: str,
+        test_settings,
+    ):
+        """Non-admin gets 404 for a conversation owned by another user."""
         _chat_enabled_settings(test_settings)
 
         assert super_admin_user.id is not None
@@ -356,7 +420,8 @@ class TestGetGlobalConversation:
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        assert response.status_code == 403
+        # Ownership isolation: conv exists but does not belong to this user
+        assert response.status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -399,7 +464,38 @@ class TestListGlobalMessages:
         assert items[0]["content"] == "Hello from global"
         assert items[0]["role"] == "user"
 
-    async def test_non_admin_gets_403(
+    async def test_non_admin_lists_own_messages(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        test_settings,
+    ):
+        """Non-admin can list messages in their own global conversation."""
+        _chat_enabled_settings(test_settings)
+
+        assert test_user.id is not None
+        conv = await _make_global_conversation(db, test_user.id, "My conv")
+
+        msg = ChatMessage(
+            conversation_id=conv.id,
+            role="user",
+            content="Hello from non-admin",
+        )
+        await msg.save(db)
+
+        response = await client.get(
+            f"/api/v1/chat/conversations/{conv.id}/messages",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()
+        assert len(items) == 1
+        assert items[0]["content"] == "Hello from non-admin"
+
+    async def test_non_admin_cannot_list_messages_in_other_users_conv(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -407,7 +503,7 @@ class TestListGlobalMessages:
         test_token: str,
         test_settings,
     ):
-        """Non-admin cannot list messages in a global conversation."""
+        """Non-admin gets 404 when listing messages in another user's conv."""
         _chat_enabled_settings(test_settings)
 
         assert admin_user.id is not None
@@ -418,7 +514,7 @@ class TestListGlobalMessages:
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -461,7 +557,30 @@ class TestArchiveGlobalConversation:
         ids = [item["id"] for item in list_resp.json()]
         assert str(conv.id) not in ids
 
-    async def test_non_admin_gets_403(
+    async def test_non_admin_archives_own_global_conversation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        test_settings,
+    ):
+        """Non-admin can archive their own global conversation."""
+        _chat_enabled_settings(test_settings)
+
+        assert test_user.id is not None
+        conv = await _make_global_conversation(db, test_user.id, "My conv")
+
+        resp = await client.delete(
+            f"/api/v1/chat/conversations/{conv.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert resp.status_code == 204
+
+        await db.refresh(conv)
+        assert conv.archived_at is not None
+
+    async def test_non_admin_cannot_archive_other_users_conversation(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -469,7 +588,7 @@ class TestArchiveGlobalConversation:
         test_token: str,
         test_settings,
     ):
-        """Non-admin cannot archive a global conversation."""
+        """Non-admin gets 404 when trying to archive another user's conv."""
         _chat_enabled_settings(test_settings)
 
         assert super_admin_user.id is not None
@@ -479,7 +598,7 @@ class TestArchiveGlobalConversation:
             f"/api/v1/chat/conversations/{conv.id}",
             headers={"Authorization": f"Bearer {test_token}"},
         )
-        assert resp.status_code == 403
+        assert resp.status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -528,7 +647,37 @@ class TestStreamGlobalConversation:
         assert '"type":"delta"' in body
         assert '"type":"done"' in body
 
-    async def test_non_admin_gets_403(
+    async def test_non_admin_can_stream_own_global_conversation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        test_settings,
+    ):
+        """Non-admin can stream their own global conversation."""
+        _chat_enabled_settings(test_settings)
+
+        assert test_user.id is not None
+        conv = await _make_global_conversation(db, test_user.id, "My stream conv")
+
+        with patch(
+            "src.routes.chat.ChatService.stream",
+            new=self._fake_stream,
+        ):
+            response = await client.post(
+                f"/api/v1/chat/conversations/{conv.id}/stream",
+                json={"message": "Hello"},
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers["content-type"]
+        body = response.text
+        assert '"type":"delta"' in body
+        assert '"type":"done"' in body
+
+    async def test_non_admin_cannot_stream_other_users_conversation(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -536,7 +685,7 @@ class TestStreamGlobalConversation:
         test_token: str,
         test_settings,
     ):
-        """Non-admin cannot stream a global conversation."""
+        """Non-admin gets 404 when trying to stream another user's conv."""
         _chat_enabled_settings(test_settings)
 
         assert admin_user.id is not None
@@ -548,7 +697,7 @@ class TestStreamGlobalConversation:
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 404
 
 
 # ---------------------------------------------------------------------------
