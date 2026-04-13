@@ -30,7 +30,9 @@ class TelegramIncomingMessageService:
     async def process(self, message_data: dict):
         sender = message_data.get("from", {})
         if not sender.get("id"):
-            logger.warning("telegram_message_missing_sender_id", message_data=message_data)
+            logger.warning(
+                "telegram_message_missing_sender_id", message_data=message_data
+            )
             return
 
         # Step 1: identify contact
