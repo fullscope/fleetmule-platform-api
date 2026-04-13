@@ -57,6 +57,7 @@ Deep-nested: `/clients/{client_id}/vehicles/{vehicle_id}/pm-schedules`
 - Inherit `TimestampMixin, CRUDMixin, SQLModel, table=True`
 - Active Record: `.save(db)`, `.find(db, id)`, `.delete(db)`, `.find_all(db)`
 - Enums: use `CIEnum` from `src/db/models/enums.py` (case-insensitive). Never redefine it.
+- **CRITICAL — Adding new enum values:** `CIEnum` extends `StrEnum`, but SQLAlchemy creates **native PostgreSQL ENUM types** for them. Adding a new value to any `CIEnum` (e.g., `ScheduledTaskType`, `EntityType`, `DriverStatus`) requires an Alembic migration with `ALTER TYPE <enum_name> ADD VALUE IF NOT EXISTS '<new_value>'`. Without this migration, PostgreSQL will reject the new value at runtime with `invalid input value for enum`. Tests pass because SQLite doesn't have native enums — the bug only manifests in production/dev with Postgres.
 - PK: `id: int | None = Field(default=None, primary_key=True)`
 - Timestamps: always `datetime.now(UTC)`, never `datetime.utcnow()`
 - New models must be exported in `src/db/models/__init__.py` for Alembic autogenerate to detect them
