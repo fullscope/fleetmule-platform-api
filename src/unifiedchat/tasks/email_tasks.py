@@ -3,6 +3,13 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 
+def _extract_email(raw: str) -> str:
+    """Extract bare email from 'Display Name <addr>' format."""
+    if "<" in raw and ">" in raw:
+        return raw.split("<", 1)[1].rstrip(">").strip()
+    return raw.strip()
+
+
 def _normalize_payload(raw: dict) -> dict:
     """Normalize an AgentMail webhook payload to a canonical dict.
 
@@ -17,25 +24,21 @@ def _normalize_payload(raw: dict) -> dict:
 
     # ``from_`` / ``from`` → ``from_address``
     from_raw = msg.get("from_") or msg.get("from") or msg.get("from_address") or ""
-    # AgentMail sends "Display Name <addr>" — extract the bare address
-    if "<" in from_raw and ">" in from_raw:
-        from_address = from_raw.split("<", 1)[1].rstrip(">").strip()
-    else:
-        from_address = from_raw.strip()
+    from_address = _extract_email(from_raw)
 
-    # ``to`` → ``to_addresses`` (always a list)
+    # ``to`` → ``to_addresses`` (always a list of bare addresses)
     to_raw = msg.get("to") or msg.get("to_addresses") or []
     if isinstance(to_raw, str):
-        to_addresses = [to_raw]
+        to_addresses = [_extract_email(to_raw)]
     else:
-        to_addresses = list(to_raw)
+        to_addresses = [_extract_email(addr) for addr in to_raw]
 
-    # ``cc``
+    # ``cc`` (always a list of bare addresses)
     cc_raw = msg.get("cc") or msg.get("cc_addresses") or []
     if isinstance(cc_raw, str):
-        cc_addresses = [cc_raw]
+        cc_addresses = [_extract_email(cc_raw)]
     else:
-        cc_addresses = list(cc_raw)
+        cc_addresses = [_extract_email(addr) for addr in cc_raw]
 
     return {
         "inbox_id": msg.get("inbox_id") or msg.get("mailbox_id") or "",
