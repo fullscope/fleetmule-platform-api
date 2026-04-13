@@ -5,7 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class UnifiedChatSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
-        env_prefix="UC_",
+        env_prefix="APP_",
         extra="ignore",
     )
 
