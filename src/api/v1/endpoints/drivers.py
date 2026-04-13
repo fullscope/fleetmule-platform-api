@@ -188,6 +188,16 @@ async def update_driver(
                 exc_info=True,
             )
 
+    # Re-link inspections if CDL fields changed
+    cdl_fields = {"license_number", "license_state"}
+    if cdl_fields & set(update_data.keys()):
+        from src.services.inspection_linking_service import link_inspections_for_client
+
+        try:
+            await link_inspections_for_client(client_id=driver.client_id, db=db)
+        except Exception as exc:
+            logger.warning("inspection_relink_on_cdl_change_failed", error=str(exc))
+
     return driver
 
 

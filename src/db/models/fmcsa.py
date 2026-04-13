@@ -73,6 +73,39 @@ class FmcsaInspection(TimestampMixin, CRUDMixin, SQLModel, table=True):
         sa_column=Column("raw_payload", sa.JSON, nullable=True),
     )
 
+    # ── Driver / Vehicle linking ──
+    driver_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("drivers.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    vehicle_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("vehicles.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    link_method: str | None = Field(default=None, max_length=30)
+    # Values: "auto_cdl", "auto_employment", "auto_vin", "manual"
+    linked_by_user_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    linked_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    notes: str | None = Field(default=None, sa_type=sa.Text)
+
 
 # ──────────────────────────────────────────────
 # FmcsaViolation
