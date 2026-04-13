@@ -18,6 +18,7 @@ class EntityType(CIEnum):
     vehicle = "vehicle"
     candidate = "candidate"
     carrier = "carrier"
+    inspection = "inspection"
 
 
 class DocumentStatus(CIEnum):

@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlmodel import SQLModel
 
 from src.db.models.client import AlertSeverity, AlertStatus
@@ -100,6 +100,8 @@ class InspectionRead(SQLModel):
     fmcsa_inspection_id: str | None = None
     created_at: datetime | None = None
     # Fields enriched from raw_payload
+    # NOTE: license_number/license_state are always None with current FMCSA
+    # Socrata data — those datasets do not include driver CDL fields.
     license_number: str | None = None
     license_state: str | None = None
     unit_type_desc: str | None = None
@@ -129,6 +131,43 @@ class InspectionRead(SQLModel):
     subt_alcohol_viol: int | None = None
     vh_maint_viol: int | None = None
     hm_viol: int | None = None
+    # Linking fields
+    driver_id: int | None = None
+    vehicle_id: int | None = None
+    link_method: str | None = None
+    linked_at: datetime | None = None
+    notes: str | None = None
+    # Denormalized display fields (populated via JOIN)
+    driver_name: str | None = None
+    vehicle_unit_number: str | None = None
+
+
+class InspectionUpdate(SQLModel):
+    """Update inspection notes."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    notes: str | None = None
+
+
+class InspectionDriverAssign(SQLModel):
+    """Assign/unassign a driver to an inspection."""
+
+    driver_id: int  # The driver ID to link
+
+
+class InspectionVehicleAssign(SQLModel):
+    """Assign/unassign a vehicle to an inspection."""
+
+    vehicle_id: int  # The vehicle ID to link
+
+
+class LinkingResultRead(SQLModel):
+    """Result of auto-linking."""
+
+    driver_linked: int = 0
+    vehicle_linked: int = 0
+    unlinked: int = 0
 
 
 class ViolationRead(SQLModel):
@@ -238,4 +277,5 @@ class SyncResponse(SQLModel):
     basics: dict | None = None
     carrier_profile: dict | None = None
     insurance: dict | None = None
+    linking: dict | None = None
     sync_statuses: list[SyncStatusRead] = []

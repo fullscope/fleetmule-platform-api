@@ -24,6 +24,7 @@ from src.db.models.document import (
     EntityType,
 )
 from src.db.models.driver import Driver, LifecycleStage, Vehicle
+from src.db.models.fmcsa import FmcsaInspection
 from src.db.models.rbac import PERMISSIONS
 from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
@@ -694,38 +695,50 @@ async def link_document(
         )
 
     # Verify target entity exists and belongs to the same client
-    entity_model_map: dict[EntityType, type] = {
-        EntityType.driver: Driver,
-        EntityType.vehicle: Vehicle,
-        EntityType.candidate: Driver,  # candidates stored in drivers table
-        EntityType.carrier: Client,
-    }
-    model_cls = entity_model_map.get(body.entity_type)
-    if model_cls is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported entity_type: {body.entity_type}",
-        )
-
-    entity = await model_cls.find(db, body.entity_id)
-    if entity is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"{body.entity_type.value} with id {body.entity_id} not found",
-        )
-    # For carrier, the entity IS the client; for others, check client_id
-    if body.entity_type == EntityType.carrier:
-        if entity.id != client.id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Carrier with id {body.entity_id} not found for this client",
+    if body.entity_type == EntityType.inspection:
+        result = await db.execute(
+            select(FmcsaInspection).where(
+                FmcsaInspection.id == body.entity_id,
+                FmcsaInspection.client_id == client.id,
             )
+        )
+        if not result.scalar_one_or_none():
+            raise HTTPException(status_code=404, detail="Inspection not found")
+        # Skip the generic entity validation below
+        entity = None
     else:
-        if getattr(entity, "client_id", None) != client.id:
+        entity_model_map: dict[EntityType, type] = {
+            EntityType.driver: Driver,
+            EntityType.vehicle: Vehicle,
+            EntityType.candidate: Driver,  # candidates stored in drivers table
+            EntityType.carrier: Client,
+        }
+        model_cls = entity_model_map.get(body.entity_type)
+        if model_cls is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported entity_type: {body.entity_type}",
+            )
+
+        entity = await model_cls.find(db, body.entity_id)
+        if entity is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
+                detail=f"{body.entity_type.value} with id {body.entity_id} not found",
             )
+        # For carrier, the entity IS the client; for others, check client_id
+        if body.entity_type == EntityType.carrier:
+            if entity.id != client.id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Carrier with id {body.entity_id} not found for this client",
+                )
+        else:
+            if getattr(entity, "client_id", None) != client.id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"{body.entity_type.value} with id {body.entity_id} not found for this client",
+                )
 
     # Validate entity_type matches the driver's lifecycle stage to prevent
     # documents being filed under the wrong type (which breaks migration and
