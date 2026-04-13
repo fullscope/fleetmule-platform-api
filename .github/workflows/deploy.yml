@@ -108,7 +108,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=fleetmule-platform-api
 
       - name: Build and push Clearinghouse image
-        if: steps.check-clearinghouse.outputs.changed == 'true'
+        if: steps.check-clearinghouse.outputs.changed == 'true' && github.ref_name == 'production'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -296,9 +296,9 @@ jobs:
             --output text)
           echo "Celery task definition: ${CELERY_TASK_DEF_ARN}"
 
-          # --- Register Clearinghouse task definition (only if image was rebuilt) ---
+          # --- Register Clearinghouse task definition (production only, and only if image was rebuilt) ---
           HAS_CH_CHANGES="${{ needs.build-and-push.outputs.has_clearinghouse_changes }}"
-          if [ "$HAS_CH_CHANGES" == "true" ]; then
+          if [ "$HAS_CH_CHANGES" == "true" ] && [ "$DEPLOY_ENV" == "production" ]; then
             # Uses its own Docker image (Chromium) from a separate ECR repo.
             # Single container — no sidecars. CMD from Dockerfile, no command override.
             aws ecs describe-task-definition \
@@ -336,7 +336,7 @@ jobs:
             --desired-count 1 \
             --force-new-deployment
 
-          if [ "$HAS_CH_CHANGES" == "true" ]; then
+          if [ "$HAS_CH_CHANGES" == "true" ] && [ "$DEPLOY_ENV" == "production" ]; then
             aws ecs update-service \
               --cluster $CLUSTER \
               --service $CLEARINGHOUSE_SERVICE \
@@ -359,7 +359,7 @@ jobs:
           wait $API_PID || API_OK=1
           wait $CELERY_PID || CELERY_OK=1
 
-          if [ "$HAS_CH_CHANGES" == "true" ]; then
+          if [ "$HAS_CH_CHANGES" == "true" ] && [ "$DEPLOY_ENV" == "production" ]; then
             aws ecs wait services-stable --cluster $CLUSTER --services $CLEARINGHOUSE_SERVICE &
             CLEARINGHOUSE_PID=$!
             CLEARINGHOUSE_OK=0
@@ -370,6 +370,6 @@ jobs:
           if [ "$API_OK" -ne 0 ]; then echo "API service failed to stabilize"; fi
           if [ "$CELERY_OK" -ne 0 ]; then echo "Celery service failed to stabilize"; fi
           if [ "$API_OK" -ne 0 ] || [ "$CELERY_OK" -ne 0 ]; then exit 1; fi
-          if [ "$HAS_CH_CHANGES" == "true" ] && [ "${CLEARINGHOUSE_OK:-0}" -ne 0 ]; then exit 1; fi
+          if [ "$HAS_CH_CHANGES" == "true" ] && [ "$DEPLOY_ENV" == "production" ] && [ "${CLEARINGHOUSE_OK:-0}" -ne 0 ]; then exit 1; fi
 
           echo "All services deployed successfully!"
