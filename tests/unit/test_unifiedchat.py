@@ -380,12 +380,12 @@ class TestContactInboxBuilderFindOrCreate:
                     db=db, inbox_id=10, source_id="src1", account_id=5
                 )
                 contact, ci = await builder.find_or_create(
-                    name="John", email="john@test.com", identifier="tg123"
+                    name="John", email="john@test.com", telegram_id="tg123"
                 )
 
         assert contact.name == "John"
         assert contact.email == "john@test.com"
-        assert contact.identifier == "tg123"
+        assert contact.telegram_id == "tg123"
         assert contact.account_id == 5
         assert ci.inbox_id == 10
         assert ci.source_id == "src1"
@@ -409,7 +409,7 @@ class TestContactInboxBuilderFindOrCreate:
 
         with patch.object(UcContactInbox, "save", new_callable=AsyncMock):
             builder = ContactInboxBuilder(db=db, inbox_id=10, source_id="src1")
-            contact, ci = await builder.find_or_create(identifier="tg123")
+            contact, ci = await builder.find_or_create(telegram_id="tg123")
 
         assert contact.id == 50
         assert ci.contact_id == 50
@@ -563,7 +563,7 @@ class TestTelegramExtractContent:
     def _service(self):
         return TelegramIncomingMessageService(
             db=_mock_db(),
-            channel=MagicMock(),
+            chat_id="123",
             inbox=_mock_inbox(),
             dispatcher=_mock_dispatcher(),
         )
@@ -802,7 +802,6 @@ class TestIncomingEmailService:
     def _make_svc(self, db=None, dispatcher=None):
         return IncomingEmailService(
             db=db or _mock_db(),
-            channel=MagicMock(),
             inbox=_mock_inbox(),
             dispatcher=dispatcher or _mock_dispatcher(),
         )
@@ -927,7 +926,7 @@ class TestTelegramIncomingMessageService:
         msg = _make_message()
 
         svc = TelegramIncomingMessageService(
-            db=db, channel=MagicMock(), inbox=_mock_inbox(), dispatcher=dispatcher
+            db=db, chat_id="12345", inbox=_mock_inbox(), dispatcher=dispatcher
         )
 
         with (
@@ -957,14 +956,14 @@ class TestTelegramIncomingMessageService:
 
         call_kwargs = find_or_create_mock.call_args[1]
         assert call_kwargs["name"] == "John Doe"
-        assert call_kwargs["identifier"] == "12345"
-        assert call_kwargs["additional_attributes"] == {"username": "johndoe"}
+        assert call_kwargs["telegram_id"] == "12345"
+        assert call_kwargs["telegram_username"] == "johndoe"
 
     async def test_process_returns_early_with_no_sender_id(self):
         dispatcher = _mock_dispatcher()
         svc = TelegramIncomingMessageService(
             db=_mock_db(),
-            channel=MagicMock(),
+            chat_id="",
             inbox=_mock_inbox(),
             dispatcher=dispatcher,
         )
