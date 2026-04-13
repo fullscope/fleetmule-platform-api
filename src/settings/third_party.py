@@ -196,7 +196,7 @@ class ThirdPartySettings(BaseSettings):
     TWILIO_API_KEY_SECRET: str = ""
 
     # SMS — provider selection + per-provider config
-    sms_default_provider: Literal["twilio", "agentphone"] = "agentphone"
+    sms_default_provider: Literal["twilio", "agentphone"] = "twilio"
     agentphone_sms: AgentPhoneSmsConfig = Field(default_factory=AgentPhoneSmsConfig)
 
     # Telegram
