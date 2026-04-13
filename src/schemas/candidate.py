@@ -89,6 +89,13 @@ class SendApplicationRequest(SQLModel):
     send_sms: bool = False
 
 
+class SendConsentsRequest(SQLModel):
+    """Optional body for send-consents endpoint to control delivery channels."""
+
+    send_email: bool = True
+    send_sms: bool = False
+
+
 class SendSmsRequest(SQLModel):
     sms_type: str
     custom_message: str | None = None

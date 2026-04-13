@@ -68,6 +68,7 @@ from src.schemas.candidate import (
     RoadTestScheduleRequest,
     SendApplicationRequest,
     SendApplicationResponse,
+    SendConsentsRequest,
     SendConsentsResponse,
     SendSmsRequest,
     StageUpdate,
@@ -523,10 +524,24 @@ async def send_consents(
     current_user: CurrentUser,
     client: ClientDep,
     candidate: DriverDep,
+    background_tasks: BackgroundTasks,
+    body: SendConsentsRequest | None = None,
 ) -> Any:
-    """Send consent request to candidate."""
-    if not candidate.email:
+    """Send consent request to candidate via email and/or SMS."""
+    send_email = body.send_email if body else True
+    send_sms = body.send_sms if body else False
+
+    if send_email and not candidate.email:
         raise HTTPException(status_code=400, detail="Candidate email is missing")
+
+    if send_sms and not candidate.phone:
+        raise HTTPException(status_code=400, detail="Candidate phone number is missing")
+
+    if not send_email and not send_sms:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one delivery channel (email or SMS) must be enabled",
+        )
 
     # Generate token on demand - same as send_application
     if not candidate.application_token:
@@ -552,32 +567,63 @@ async def send_consents(
         f"{settings.FRONTEND_BASE_URL}/apply/{candidate.application_token}/consents"
     )
 
-    try:
-        email_service.send_consent_request(candidate, consent_url)
-        candidate.application_consent_status = ApplicationConsentStatus.link_sent
-        candidate.application_consent_last_sent_at = datetime.now(UTC)
-        candidate.application_consent_sent_count = (
-            candidate.application_consent_sent_count or 0
-        ) + 1
-        candidate.application_consent_last_sent_via = "email"
+    channels: list[str] = []
+    warnings: list[str] = []
 
-        # Log activity
-        activity = CandidateActivity(
-            driver_id=candidate.id,
-            type="consent_link_sent",
-            description=f"Consent request sent via email by {current_user.first_name} {current_user.last_name}",
-            metadata_={"channels": ["email"]},
-            actor_id=str(current_user.id),
-        )
-        await activity.save(db)
+    # Send email if requested
+    if send_email:
+        try:
+            email_service.send_consent_request(candidate, consent_url)
+            channels.append("email")
+        except Exception:
+            warnings.append("Failed to send email")
 
-        await candidate.save(db)
-    except Exception:
+    # Send SMS if requested
+    if send_sms:
+        sms_service = get_sms_service()
+        if sms_service.is_configured():
+            background_tasks.add_task(
+                sms_service.send_hiring_sms,
+                candidate,
+                "consent_link",
+                {
+                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                    "clientName": client.name,
+                    "applicationLink": consent_url,
+                },
+            )
+            channels.append("sms")
+        else:
+            warnings.append("SMS service is not configured")
+
+    # If nothing succeeded, raise
+    if not channels:
         raise HTTPException(
-            status_code=502, detail="Failed to send consent email. Try again."
-        ) from None
+            status_code=502,
+            detail="Failed to send consent request. Please try again.",
+        )
 
-    return SendConsentsResponse(candidate=candidate, warnings=[])
+    candidate.application_consent_status = ApplicationConsentStatus.link_sent
+    candidate.application_consent_last_sent_at = datetime.now(UTC)
+    candidate.application_consent_sent_count = (
+        candidate.application_consent_sent_count or 0
+    ) + 1
+
+    # Log activity with channel info
+    channel_label = " & ".join(channels)
+    candidate.application_consent_last_sent_via = channel_label
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="consent_link_sent",
+        description=f"Consent request sent via {channel_label} by {current_user.first_name} {current_user.last_name}",
+        metadata_={"channels": channels},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    await candidate.save(db)
+
+    return SendConsentsResponse(candidate=candidate, warnings=warnings)
 
 
 @router.get(
