@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import structlog
 from twilio.base.exceptions import TwilioRestException
 from twilio.rest import Client as TwilioClient
@@ -67,7 +69,8 @@ class TwilioSmsService(BaseSmsService):
 
         try:
             client = self._get_client()
-            message = client.messages.create(
+            message = await asyncio.to_thread(
+                client.messages.create,
                 body=body,
                 to=formatted,
                 from_=self._from_number,
