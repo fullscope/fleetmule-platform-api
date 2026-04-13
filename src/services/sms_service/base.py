@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 import structlog
 
 from src.db.models.driver import Driver
+from src.settings.settings import get_settings
 
 logger = structlog.get_logger()
 
@@ -245,10 +246,25 @@ class BaseSmsService(ABC):
             SmsAuthenticationError: Provider auth failure (bad credentials).
             SmsDeliveryError: Any other provider API error.
         """
-        self._assert_configured()
+        settings = get_settings()
+        mock = settings.DEBUG_MOCK_SMS_SERVICE
+
+        if not mock:
+            self._assert_configured()
 
         if not driver.phone:
             raise SmsInvalidNumberError(f"Driver {driver.id} has no phone number")
 
         message_body = self.get_hiring_sms_template(sms_type, params)
+
+        if mock:
+            logger.warning(
+                "debug_skipped_sms_sending_by_mock",
+                to=driver.phone,
+                sms_type=sms_type,
+                body_preview=message_body[:80],
+                driver_id=driver.id,
+            )
+            return
+
         await self._send(driver.phone, message_body)

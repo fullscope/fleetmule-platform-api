@@ -237,9 +237,12 @@ class TestTwilioSmsService:
         with patch(
             "src.services.sms_service.twilio_provider.get_settings"
         ) as mock_settings:
+            mock_settings.return_value.DEBUG_MOCK_SMS_SERVICE = False
             mock_settings.return_value.TWILIO_ACCOUNT_SID = sid
             mock_settings.return_value.TWILIO_AUTH_TOKEN = token
             mock_settings.return_value.TWILIO_PHONE_NUMBER = phone
+            mock_settings.return_value.TWILIO_API_KEY_SID = ""
+            mock_settings.return_value.TWILIO_API_KEY_SECRET = ""
             return TwilioSmsService()
 
     def test_is_configured_true_with_valid_creds(self):
@@ -348,6 +351,7 @@ class TestAgentPhoneSmsService:
         with patch(
             "src.services.sms_service.agentphone_provider.get_settings"
         ) as mock_settings:
+            mock_settings.return_value.DEBUG_MOCK_SMS_SERVICE = False
             mock_settings.return_value.agentphone_sms.api_key = api_key
             mock_settings.return_value.agentphone_sms.agent_id = agent_id
             mock_settings.return_value.agentphone_sms.phone_number = phone
@@ -573,6 +577,7 @@ class TestAgentPhoneWebhookRegistration:
         with patch(
             "src.services.sms_service.agentphone_provider.get_settings"
         ) as mock_settings:
+            mock_settings.return_value.DEBUG_MOCK_SMS_SERVICE = False
             mock_settings.return_value.agentphone_sms.api_key = api_key
             mock_settings.return_value.agentphone_sms.agent_id = agent_id
             mock_settings.return_value.agentphone_sms.phone_number = phone
