@@ -744,9 +744,50 @@ async def _handle_missing_documents_check(db, task, _run):
     }
 
 
+async def _handle_fmcsa_auto_sync(db, task, _run):
+    """System task: sync FMCSA data for the client."""
+    from src.db.models.client import Client
+    from src.services.fmcsa_socrata_service import get_socrata_service
+
+    client_obj = await Client.find(db, task.client_id)
+    if not client_obj or not client_obj.usdot_number:
+        return {
+            "output_text": "Skipped: client has no USDOT number configured.",
+            "output_data": {"status": "skipped", "reason": "no_usdot"},
+        }
+
+    service = get_socrata_service()
+    result = await service.sync_all(task.client_id, client_obj.usdot_number, db)
+
+    # Build summary
+    insp_count = result.get("inspections", {}).get("records_upserted", 0)
+    viol_count = result.get("violations", {}).get("records_upserted", 0)
+    crash_count = result.get("crashes", {}).get("records_upserted", 0)
+    linking = result.get("linking", {})
+    driver_linked = linking.get("driver_linked", 0)
+    vehicle_linked = linking.get("vehicle_linked", 0)
+
+    errors = [k for k, v in result.items() if isinstance(v, dict) and "error" in v]
+    status_str = "partial" if errors else "success"
+
+    output_text = (
+        f"FMCSA sync {status_str}. "
+        f"Inspections: {insp_count}, Violations: {viol_count}, Crashes: {crash_count}. "
+        f"Linked: {driver_linked} drivers, {vehicle_linked} vehicles."
+    )
+    if errors:
+        output_text += f" Errors in: {', '.join(errors)}."
+
+    return {
+        "output_text": output_text,
+        "output_data": result,
+    }
+
+
 # Handler registry — maps ScheduledTaskType to async handler functions
 AUTOMATION_HANDLERS = {
     ScheduledTaskType.compliance_scan: _handle_compliance_scan,
+    ScheduledTaskType.fmcsa_auto_sync: _handle_fmcsa_auto_sync,
     ScheduledTaskType.expiration_reminder: _handle_expiration_reminder,
     ScheduledTaskType.inactive_candidate_followup: _handle_inactive_candidate_followup,
     ScheduledTaskType.weekly_kpi_report: _handle_weekly_kpi_report,

@@ -9,6 +9,7 @@ from .enums import CIEnum
 
 class ScheduledTaskType(CIEnum):
     compliance_scan = "compliance_scan"
+    fmcsa_auto_sync = "fmcsa_auto_sync"
     expiration_reminder = "expiration_reminder"
     inactive_candidate_followup = "inactive_candidate_followup"
     weekly_kpi_report = "weekly_kpi_report"

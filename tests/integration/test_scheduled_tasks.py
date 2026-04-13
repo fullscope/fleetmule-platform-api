@@ -924,10 +924,28 @@ class TestSystemAutomationGuards:
         assert "cannot be deleted" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
-    async def test_update_system_task_returns_403(
+    async def test_update_system_task_non_status_returns_403(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """PATCH /scheduled-tasks/{id} — system tasks cannot be modified."""
+        """PATCH /scheduled-tasks/{id} — system tasks cannot have non-status fields modified."""
+        carrier = await _make_carrier(db, "1238002")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(db, carrier)
+
+        response = await client.patch(
+            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"name": "Hacked Name"},
+        )
+
+        assert response.status_code == 403
+        assert "can only be paused or resumed" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_update_system_task_status_returns_200(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH /scheduled-tasks/{id} — system tasks can have their status toggled."""
         carrier = await _make_carrier(db, "1238002")
         await _add_membership(db, admin_user, carrier)
         task = await _make_system_task(db, carrier)
@@ -938,8 +956,8 @@ class TestSystemAutomationGuards:
             json={"status": "paused"},
         )
 
-        assert response.status_code == 403
-        assert "cannot be modified" in response.json()["detail"].lower()
+        assert response.status_code == 200
+        assert response.json()["status"] == "paused"
 
     @pytest.mark.asyncio
     async def test_trigger_system_task_returns_201(
