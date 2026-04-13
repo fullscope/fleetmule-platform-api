@@ -17,7 +17,7 @@ from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.conversation_participant import UcConversationParticipant
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import ChannelType, UcMessage
+from src.unifiedchat.models.message import ChannelType, UcMessage, MessageStatus
 from src.unifiedchat.schemas.message import MessageCreate, MessageRead
 
 
@@ -116,6 +116,7 @@ async def create_message(
         content_attributes=body.content_attributes or {},
         sender_id=current_user.id,
         channel_type=channel_type,
+        status=MessageStatus.pending
     )
 
     # Update sender's last_seen_at so their own message doesn't count as unread

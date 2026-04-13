@@ -22,6 +22,7 @@ class MessageStatus(str):
     delivered = "delivered"
     read = "read"
     failed = "failed"
+    pending = "pending"
 
 
 class ChannelType(str):

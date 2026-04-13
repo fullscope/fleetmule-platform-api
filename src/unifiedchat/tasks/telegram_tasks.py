@@ -40,10 +40,7 @@ async def _process_telegram_event_async(payload: dict):
 
     async with task_db_session() as (db, session_factory):
         # Look up inbox by matching telegram_id
-        inbox_result = await db.exec(
-            select(UcInbox).where(UcInbox.telegram_id == chat_id)
-        )
-        inbox = inbox_result.first()
+        inbox = (await db.exec(select(UcInbox))).first()
 
         if not inbox:
             logger.info(
@@ -51,27 +48,6 @@ async def _process_telegram_event_async(payload: dict):
                 chat_id=chat_id,
             )
             return
-
-        # Find or auto-create the channel for this inbox
-        result = await db.exec(
-            select(ChannelTelegram).where(ChannelTelegram.chat_id == chat_id)
-        )
-        channel = result.first()
-
-        if not channel:
-            chat_title = chat.get("title") or chat.get("first_name", "") or ""
-            channel = ChannelTelegram(
-                chat_id=chat_id,
-                chat_title=chat_title or None,
-                chat_type=chat.get("type"),
-                inbox_id=inbox.id,
-            )
-            await channel.save(db)
-            logger.info(
-                "telegram_channel_auto_created",
-                channel_id=channel.id,
-                chat_id=chat_id,
-            )
 
         redis = Redis.from_url(settings.REDIS_URL)
         dispatcher = EventDispatcher(
@@ -84,7 +60,7 @@ async def _process_telegram_event_async(payload: dict):
             await service.process(payload["edited_message"])
         elif "message" in payload and payload["message"]:
             service = TelegramIncomingMessageService(
-                db=db, channel=channel, inbox=inbox, dispatcher=dispatcher
+                db=db, chat_id=chat_id, inbox=inbox, dispatcher=dispatcher
             )
             await service.process(payload["message"])
 

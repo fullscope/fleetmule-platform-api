@@ -38,6 +38,7 @@ class UcContact(TimestampMixin, CRUDMixin, SQLModel, table=True):
     email: str | None = Field(default=None, max_length=255, index=True)
     phone_number: str | None = Field(default=None, max_length=50, index=True)
     telegram_id: str | None = Field(default=None, max_length=255, index=True)
+    telegram_username: str | None = Field(default=None, max_length=255)
     avatar_url: str | None = Field(default=None, sa_type=sa.Text)
     is_blocked: bool = Field(default=False)
     is_guest: bool = Field(

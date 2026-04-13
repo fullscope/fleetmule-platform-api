@@ -42,13 +42,18 @@ async def send_email(
             for a in attachments
         ]
 
+    headers = {}
+    if in_reply_to:
+        headers["In-Reply-To"] = in_reply_to
+        headers["References"] = in_reply_to
+
     result = client.inboxes.messages.send(
         mailbox_id,
         to=to,
         subject=subject,
         html=body_html,
         attachments=am_attachments,
-        in_reply_to=in_reply_to,
+        headers=headers or None,
     )
     logger.info(
         "agentmail_sent",

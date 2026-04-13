@@ -262,6 +262,8 @@ async def merge_contacts(
         target.phone_number = source.phone_number
     if not target.telegram_id and source.telegram_id:
         target.telegram_id = source.telegram_id
+    if not target.telegram_username and source.telegram_username:
+        target.telegram_username = source.telegram_username
     if not target.name and source.name:
         target.name = source.name
 

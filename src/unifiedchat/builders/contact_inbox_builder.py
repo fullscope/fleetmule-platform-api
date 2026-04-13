@@ -36,6 +36,7 @@ class ContactInboxBuilder:
         email: str | None = None,
         phone_number: str | None = None,
         telegram_id: str | None = None,
+        telegram_username: str | None = None,
         avatar_url: str | None = None,
         additional_attributes: dict | None = None,
     ) -> tuple[UcContact, UcContactInbox]:
@@ -63,6 +64,7 @@ class ContactInboxBuilder:
                 email=email,
                 phone_number=phone_number,
                 telegram_id=telegram_id,
+                telegram_username=telegram_username,
                 avatar_url=avatar_url,
                 additional_attributes=additional_attributes or {},
             )
