@@ -1054,6 +1054,25 @@ class FMCSASocrataService:
                 error_message=str(exc)[:1000],
             )
 
+        # Step 6: Link drivers and vehicles to inspections
+        try:
+            from src.services.inspection_linking_service import (
+                link_inspections_for_client,
+            )
+
+            linking_result = await link_inspections_for_client(
+                client_id=client_id, db=db
+            )
+            result["linking"] = linking_result
+            logger.info(
+                "inspection_linking_complete", client_id=client_id, **linking_result
+            )
+        except Exception as exc:
+            logger.error(
+                "inspection_linking_error", client_id=client_id, error=str(exc)
+            )
+            result["linking"] = {"error": str(exc)}
+
         logger.info("socrata_sync_all_done", client_id=client_id, result=result)
         return result
 

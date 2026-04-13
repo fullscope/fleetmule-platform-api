@@ -13,6 +13,7 @@ from src.api.deps import (
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.db.models.client import Alert, AlertSeverity, AlertStatus
+from src.db.models.driver import Driver, Vehicle
 from src.db.models.fmcsa import (
     FmcsaCarrierProfile,
     FmcsaCrash,
@@ -29,8 +30,12 @@ from src.schemas.compliance import (
     CarrierSafetyOverview,
     ComplianceBasicsResponse,
     CrashRead,
+    InspectionDriverAssign,
     InspectionRead,
+    InspectionUpdate,
+    InspectionVehicleAssign,
     InsuranceRecordRead,
+    LinkingResultRead,
     SyncResponse,
     SyncStatusRead,
     ViolationRead,
@@ -244,6 +249,85 @@ async def get_basic_scores(
         ) from e
 
 
+def _enrich_inspection(
+    insp: FmcsaInspection,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    unit_number: str | None = None,
+) -> InspectionRead:
+    """Build an enriched InspectionRead from a model + optional JOIN columns."""
+    data = InspectionRead.model_validate(insp, from_attributes=True)
+    if insp.raw_payload:
+        data.license_number = insp.raw_payload.get("license_number")
+        data.license_state = insp.raw_payload.get("license_state")
+        data.unit_type_desc = insp.raw_payload.get(
+            "unit_type_desc"
+        ) or insp.raw_payload.get("unit_type_description")
+        tw = insp.raw_payload.get("time_weight")
+        if tw is not None:
+            try:
+                data.time_weight = float(tw)
+            except (ValueError, TypeError):
+                pass
+        data.county_code_state = insp.raw_payload.get("county_code_state")
+
+        # Location & context
+        data.location_desc = insp.raw_payload.get("location_desc")
+        data.shipper_name = insp.raw_payload.get("shipper_name")
+
+        # Facility type - decode F/R to Fixed/Roadside
+        facility_code = insp.raw_payload.get("insp_facility")
+        if facility_code:
+            data.insp_facility = INSPECTION_FACILITY_MAP.get(
+                facility_code, facility_code
+            )
+
+        # Boolean flags
+        data.post_acc_ind = insp.raw_payload.get("post_acc_ind") == "Y"
+        data.traffic_enf = insp.raw_payload.get("traffic_enf") == "Y"
+
+        # Timing
+        data.insp_start_time = insp.raw_payload.get("insp_start_time")
+        data.insp_end_time = insp.raw_payload.get("insp_end_time")
+
+        # Vehicle weight
+        gcvw = insp.raw_payload.get("gross_comb_veh_wt")
+        if gcvw is not None:
+            try:
+                data.gross_comb_veh_wt = int(gcvw)
+            except (ValueError, TypeError):
+                pass
+
+        # Unit 2 (trailer) details
+        data.unit_type_desc2 = insp.raw_payload.get("unit_type_desc2")
+        data.unit_make2 = insp.raw_payload.get("unit_make2")
+        data.unit_license2 = insp.raw_payload.get("unit_license2")
+        data.unit_license_state2 = insp.raw_payload.get("unit_license_state2")
+        data.unit_decal_number = insp.raw_payload.get("unit_decal_number")
+
+        # Per-BASIC violation breakdowns (from SMS Input dataset)
+        for field in (
+            "unsafe_viol",
+            "fatigued_viol",
+            "dr_fitness_viol",
+            "subt_alcohol_viol",
+            "vh_maint_viol",
+            "hm_viol",
+        ):
+            val = insp.raw_payload.get(field)
+            if val is not None:
+                try:
+                    setattr(data, field, int(val))
+                except (ValueError, TypeError):
+                    pass
+
+    # Denormalized driver/vehicle names from JOIN
+    data.driver_name = f"{first_name} {last_name}".strip() if first_name else None
+    data.vehicle_unit_number = unit_number
+
+    return data
+
+
 @router.get(
     "/inspections",
     response_model=list[InspectionRead],
@@ -253,6 +337,8 @@ async def get_inspections(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    driver_id: int | None = None,
+    vehicle_id: int | None = None,
 ) -> Any:
     """Get inspection records for this client from the cached database."""
     if not client.usdot_number:
@@ -262,83 +348,314 @@ async def get_inspections(
         )
 
     stmt = (
-        select(FmcsaInspection)
+        select(
+            FmcsaInspection,
+            Driver.first_name,
+            Driver.last_name,
+            Vehicle.unit_number,
+        )
+        .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
+        .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
         .where(FmcsaInspection.client_id == client.id)
         .order_by(FmcsaInspection.inspection_date.desc())
     )
+
+    if driver_id is not None:
+        stmt = stmt.where(FmcsaInspection.driver_id == driver_id)
+    if vehicle_id is not None:
+        stmt = stmt.where(FmcsaInspection.vehicle_id == vehicle_id)
+
     result = await db.execute(stmt)
-    inspections = result.scalars().all()
+    rows = result.all()
 
     enriched: list[InspectionRead] = []
-    for insp in inspections:
-        data = InspectionRead.model_validate(insp, from_attributes=True)
-        if insp.raw_payload:
-            data.license_number = insp.raw_payload.get("license_number")
-            data.license_state = insp.raw_payload.get("license_state")
-            data.unit_type_desc = insp.raw_payload.get(
-                "unit_type_desc"
-            ) or insp.raw_payload.get("unit_type_description")
-            tw = insp.raw_payload.get("time_weight")
-            if tw is not None:
-                try:
-                    data.time_weight = float(tw)
-                except (ValueError, TypeError):
-                    pass
-            data.county_code_state = insp.raw_payload.get("county_code_state")
-
-            # Location & context
-            data.location_desc = insp.raw_payload.get("location_desc")
-            data.shipper_name = insp.raw_payload.get("shipper_name")
-
-            # Facility type - decode F/R to Fixed/Roadside
-            facility_code = insp.raw_payload.get("insp_facility")
-            if facility_code:
-                data.insp_facility = INSPECTION_FACILITY_MAP.get(
-                    facility_code, facility_code
-                )
-
-            # Boolean flags
-            data.post_acc_ind = insp.raw_payload.get("post_acc_ind") == "Y"
-            data.traffic_enf = insp.raw_payload.get("traffic_enf") == "Y"
-
-            # Timing
-            data.insp_start_time = insp.raw_payload.get("insp_start_time")
-            data.insp_end_time = insp.raw_payload.get("insp_end_time")
-
-            # Vehicle weight
-            gcvw = insp.raw_payload.get("gross_comb_veh_wt")
-            if gcvw is not None:
-                try:
-                    data.gross_comb_veh_wt = int(gcvw)
-                except (ValueError, TypeError):
-                    pass
-
-            # Unit 2 (trailer) details
-            data.unit_type_desc2 = insp.raw_payload.get("unit_type_desc2")
-            data.unit_make2 = insp.raw_payload.get("unit_make2")
-            data.unit_license2 = insp.raw_payload.get("unit_license2")
-            data.unit_license_state2 = insp.raw_payload.get("unit_license_state2")
-            data.unit_decal_number = insp.raw_payload.get("unit_decal_number")
-
-            # Per-BASIC violation breakdowns (from SMS Input dataset)
-            for field in (
-                "unsafe_viol",
-                "fatigued_viol",
-                "dr_fitness_viol",
-                "subt_alcohol_viol",
-                "vh_maint_viol",
-                "hm_viol",
-            ):
-                val = insp.raw_payload.get(field)
-                if val is not None:
-                    try:
-                        setattr(data, field, int(val))
-                    except (ValueError, TypeError):
-                        pass
-
-        enriched.append(data)
+    for insp, first_name, last_name, unit_number in rows:
+        enriched.append(_enrich_inspection(insp, first_name, last_name, unit_number))
 
     return enriched
+
+
+@router.get(
+    "/inspections/{inspection_id}",
+    response_model=InspectionRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+)
+async def get_inspection_detail(
+    inspection_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get a single inspection record with driver/vehicle denormalization."""
+    stmt = (
+        select(
+            FmcsaInspection,
+            Driver.first_name,
+            Driver.last_name,
+            Vehicle.unit_number,
+        )
+        .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
+        .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
+        .where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
+        )
+    )
+    result = await db.execute(stmt)
+    row = result.one_or_none()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+    insp, first_name, last_name, unit_number = row
+    return _enrich_inspection(insp, first_name, last_name, unit_number)
+
+
+@router.patch(
+    "/inspections/{inspection_id}",
+    response_model=InspectionRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+)
+async def update_inspection(
+    inspection_id: int,
+    body: InspectionUpdate,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Update inspection notes."""
+    insp_result = await db.execute(
+        select(FmcsaInspection).where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
+        )
+    )
+    inspection = insp_result.scalar_one_or_none()
+    if not inspection:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+
+    update_data = body.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(inspection, field, value)
+    await inspection.save(db)
+
+    # Re-query with JOINs to get denormalized names
+    stmt = (
+        select(
+            FmcsaInspection,
+            Driver.first_name,
+            Driver.last_name,
+            Vehicle.unit_number,
+        )
+        .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
+        .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
+        .where(FmcsaInspection.id == inspection_id)
+    )
+    result = await db.execute(stmt)
+    row = result.one()
+    insp, first_name, last_name, unit_number = row
+    return _enrich_inspection(insp, first_name, last_name, unit_number)
+
+
+@router.post(
+    "/inspections/{inspection_id}/link-driver",
+    response_model=InspectionRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+)
+async def link_driver_to_inspection(
+    inspection_id: int,
+    body: InspectionDriverAssign,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Manually assign a driver to an inspection."""
+    insp_result = await db.execute(
+        select(FmcsaInspection).where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
+        )
+    )
+    inspection = insp_result.scalar_one_or_none()
+    if not inspection:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+
+    driver_result = await db.execute(
+        select(Driver).where(
+            Driver.id == body.driver_id,
+            Driver.client_id == client.id,
+        )
+    )
+    driver = driver_result.scalar_one_or_none()
+    if not driver:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Driver not found"
+        )
+
+    inspection.driver_id = body.driver_id
+    inspection.link_method = "manual"
+    inspection.linked_by_user_id = current_user.id
+    inspection.linked_at = datetime.now(UTC)
+    await inspection.save(db)
+
+    return _enrich_inspection(
+        inspection,
+        first_name=driver.first_name,
+        last_name=driver.last_name,
+    )
+
+
+@router.delete(
+    "/inspections/{inspection_id}/link-driver",
+    response_model=InspectionRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+)
+async def unlink_driver_from_inspection(
+    inspection_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Unlink a driver from an inspection."""
+    insp_result = await db.execute(
+        select(FmcsaInspection).where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
+        )
+    )
+    inspection = insp_result.scalar_one_or_none()
+    if not inspection:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+
+    inspection.driver_id = None
+    if inspection.vehicle_id is None:
+        inspection.link_method = None
+        inspection.linked_by_user_id = None
+        inspection.linked_at = None
+    await inspection.save(db)
+
+    return _enrich_inspection(inspection)
+
+
+@router.post(
+    "/inspections/{inspection_id}/link-vehicle",
+    response_model=InspectionRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+)
+async def link_vehicle_to_inspection(
+    inspection_id: int,
+    body: InspectionVehicleAssign,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Manually assign a vehicle to an inspection."""
+    insp_result = await db.execute(
+        select(FmcsaInspection).where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
+        )
+    )
+    inspection = insp_result.scalar_one_or_none()
+    if not inspection:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+
+    vehicle_result = await db.execute(
+        select(Vehicle).where(
+            Vehicle.id == body.vehicle_id,
+            Vehicle.client_id == client.id,
+        )
+    )
+    vehicle = vehicle_result.scalar_one_or_none()
+    if not vehicle:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
+        )
+
+    inspection.vehicle_id = body.vehicle_id
+    inspection.link_method = "manual"
+    inspection.linked_by_user_id = current_user.id
+    inspection.linked_at = datetime.now(UTC)
+    await inspection.save(db)
+
+    return _enrich_inspection(
+        inspection,
+        unit_number=vehicle.unit_number,
+    )
+
+
+@router.delete(
+    "/inspections/{inspection_id}/link-vehicle",
+    response_model=InspectionRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+)
+async def unlink_vehicle_from_inspection(
+    inspection_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Unlink a vehicle from an inspection."""
+    insp_result = await db.execute(
+        select(FmcsaInspection).where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
+        )
+    )
+    inspection = insp_result.scalar_one_or_none()
+    if not inspection:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+
+    inspection.vehicle_id = None
+    if inspection.driver_id is None:
+        inspection.link_method = None
+        inspection.linked_by_user_id = None
+        inspection.linked_at = None
+    await inspection.save(db)
+
+    return _enrich_inspection(inspection)
+
+
+@router.post(
+    "/inspections/{inspection_id}/relink",
+    response_model=LinkingResultRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+)
+async def relink_inspection(
+    inspection_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Trigger auto-relinking for a specific inspection."""
+    # Verify inspection belongs to client
+    insp_result = await db.execute(
+        select(FmcsaInspection).where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
+        )
+    )
+    inspection = insp_result.scalar_one_or_none()
+    if not inspection:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+
+    from src.services.inspection_linking_service import link_inspections_for_client
+
+    return await link_inspections_for_client(
+        client_id=client.id, db=db, inspection_ids=[inspection_id]
+    )
 
 
 @router.get(

@@ -130,9 +130,13 @@ async def create_client(
     await membership.save(db)
 
     # Seed system automations for the new client
-    from src.services.compliance_service import ensure_compliance_scan_task
+    from src.services.compliance_service import (
+        ensure_compliance_scan_task,
+        ensure_fmcsa_auto_sync_task,
+    )
 
     await ensure_compliance_scan_task(db, client.id)
+    await ensure_fmcsa_auto_sync_task(db, client.id)
 
     return await _build_client_read(db, client)
 
@@ -166,9 +170,13 @@ async def update_client(
     await client.save(db)
 
     # Ensure system automations exist for this client (idempotent)
-    from src.services.compliance_service import ensure_compliance_scan_task
+    from src.services.compliance_service import (
+        ensure_compliance_scan_task,
+        ensure_fmcsa_auto_sync_task,
+    )
 
     await ensure_compliance_scan_task(db, client.id)
+    await ensure_fmcsa_auto_sync_task(db, client.id)
 
     return await _build_client_read(db, client)
 

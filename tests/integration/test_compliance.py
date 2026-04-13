@@ -16,6 +16,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models.client import Client, UserClientMembership
+from src.db.models.driver import Driver, Vehicle
 from src.db.models.fmcsa import (
     FmcsaCrash,
     FmcsaDataType,
@@ -117,6 +118,29 @@ async def _make_sync_log(
     )
     await log.save(db)
     return log
+
+
+async def _make_driver(db: AsyncSession, client_id: int, **kwargs) -> Driver:
+    defaults = {
+        "client_id": client_id,
+        "first_name": "John",
+        "last_name": "Doe",
+    }
+    defaults.update(kwargs)
+    d = Driver(**defaults)
+    await d.save(db)
+    return d
+
+
+async def _make_vehicle(db: AsyncSession, client_id: int, **kwargs) -> Vehicle:
+    defaults = {
+        "client_id": client_id,
+        "unit_number": "UNIT-001",
+    }
+    defaults.update(kwargs)
+    v = Vehicle(**defaults)
+    await v.save(db)
+    return v
 
 
 # ---------------------------------------------------------------------------
@@ -1246,3 +1270,528 @@ class TestViolationCitationAndUnitNumber:
         item = response.json()[0]
         assert item["citation_number"] == "TX123456"
         assert item["unit_number"] == "Trailer"
+
+
+# ---------------------------------------------------------------------------
+# GET /inspections — filter params (driver_id / vehicle_id) and enrichment
+# ---------------------------------------------------------------------------
+
+
+class TestGetInspectionsFilterParams:
+    """Test GET /api/v1/clients/{client_id}/compliance/inspections with filters."""
+
+    @pytest.mark.asyncio
+    async def test_get_inspections_filter_by_driver_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Filtering by driver_id returns only inspections linked to that driver."""
+        carrier = await _make_client_with_dot(db, usdot="7100001")
+        await _add_membership(db, admin_user, carrier)
+        driver = await _make_driver(db, carrier.id)
+
+        await _make_inspection(
+            db, carrier.id, report_number="RPT-FDRV-001", driver_id=driver.id
+        )
+        await _make_inspection(db, carrier.id, report_number="RPT-FDRV-002")
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            params={"driver_id": driver.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["report_number"] == "RPT-FDRV-001"
+
+    @pytest.mark.asyncio
+    async def test_get_inspections_filter_by_vehicle_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Filtering by vehicle_id returns only inspections linked to that vehicle."""
+        carrier = await _make_client_with_dot(db, usdot="7100002")
+        await _add_membership(db, admin_user, carrier)
+        vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-FV-001")
+
+        await _make_inspection(
+            db, carrier.id, report_number="RPT-FVEH-001", vehicle_id=vehicle.id
+        )
+        await _make_inspection(db, carrier.id, report_number="RPT-FVEH-002")
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            params={"vehicle_id": vehicle.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["report_number"] == "RPT-FVEH-001"
+
+    @pytest.mark.asyncio
+    async def test_get_inspections_returns_driver_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When inspection is linked to a driver the response includes driver_name."""
+        carrier = await _make_client_with_dot(db, usdot="7100003")
+        await _add_membership(db, admin_user, carrier)
+        driver = await _make_driver(
+            db, carrier.id, first_name="Alice", last_name="Walker"
+        )
+
+        await _make_inspection(
+            db, carrier.id, report_number="RPT-DNAME-001", driver_id=driver.id
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["driver_name"] == "Alice Walker"
+
+    @pytest.mark.asyncio
+    async def test_get_inspections_returns_vehicle_unit_number(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When inspection is linked to a vehicle the response includes vehicle_unit_number."""
+        carrier = await _make_client_with_dot(db, usdot="7100004")
+        await _add_membership(db, admin_user, carrier)
+        vehicle = await _make_vehicle(db, carrier.id, unit_number="TRUCK-42")
+
+        await _make_inspection(
+            db, carrier.id, report_number="RPT-VUNIT-001", vehicle_id=vehicle.id
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["vehicle_unit_number"] == "TRUCK-42"
+
+
+# ---------------------------------------------------------------------------
+# GET /inspections/{id}
+# ---------------------------------------------------------------------------
+
+
+class TestGetInspectionDetail:
+    """Test GET /api/v1/clients/{client_id}/compliance/inspections/{id}"""
+
+    @pytest.mark.asyncio
+    async def test_get_inspection_detail_success(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns a single inspection with all expected fields."""
+        carrier = await _make_client_with_dot(db, usdot="7200001")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(
+            db,
+            carrier.id,
+            report_number="RPT-DETAIL-001",
+            inspection_date=date(2025, 4, 10),
+            state="TX",
+            level=2,
+            total_violations_count=3,
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == insp.id
+        assert data["report_number"] == "RPT-DETAIL-001"
+        assert data["inspection_date"] == "2025-04-10"
+        assert data["state"] == "TX"
+        assert data["level"] == 2
+        assert data["total_violations_count"] == 3
+
+    @pytest.mark.asyncio
+    async def test_get_inspection_detail_not_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns 404 when the inspection does not exist."""
+        carrier = await _make_client_with_dot(db, usdot="7200002")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_inspection_detail_cross_tenant(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns 404 when the inspection belongs to a different client."""
+        carrier = await _make_client_with_dot(db, usdot="7200003")
+        other_carrier = await _make_client_with_dot(db, usdot="7200004")
+        await _add_membership(db, admin_user, carrier)
+
+        insp = await _make_inspection(
+            db, other_carrier.id, report_number="RPT-XTEN-001"
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# PATCH /inspections/{id}
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateInspection:
+    """Test PATCH /api/v1/clients/{client_id}/compliance/inspections/{id}"""
+
+    @pytest.mark.asyncio
+    async def test_update_inspection_notes_success(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with notes saves the value and returns the updated inspection."""
+        carrier = await _make_client_with_dot(db, usdot="7300001")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-UPD-001")
+
+        response = await client.patch(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}",
+            json={"notes": "Reviewed by safety manager"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["notes"] == "Reviewed by safety manager"
+        assert data["id"] == insp.id
+
+    @pytest.mark.asyncio
+    async def test_update_inspection_not_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH on a non-existent inspection returns 404."""
+        carrier = await _make_client_with_dot(db, usdot="7300002")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.patch(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/99999",
+            json={"notes": "should not save"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# POST /inspections/{id}/link-driver
+# ---------------------------------------------------------------------------
+
+
+class TestLinkDriverToInspection:
+    """Test POST /api/v1/clients/{client_id}/compliance/inspections/{id}/link-driver"""
+
+    @pytest.mark.asyncio
+    async def test_link_driver_success(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Manual driver assignment sets link_method to manual."""
+        carrier = await _make_client_with_dot(db, usdot="7400001")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-LINK-001")
+        driver = await _make_driver(
+            db, carrier.id, first_name="Jane", last_name="Smith"
+        )
+
+        response = await client.post(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+            json={"driver_id": driver.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["driver_id"] == driver.id
+        assert data["link_method"] == "manual"
+        assert data["linked_at"] is not None
+        assert data["driver_name"] == "Jane Smith"
+
+    @pytest.mark.asyncio
+    async def test_link_driver_not_found_inspection(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns 404 when the inspection does not exist."""
+        carrier = await _make_client_with_dot(db, usdot="7400002")
+        await _add_membership(db, admin_user, carrier)
+        driver = await _make_driver(db, carrier.id)
+
+        response = await client.post(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/99999/link-driver",
+            json={"driver_id": driver.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_link_driver_not_found_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns 404 when the specified driver does not exist."""
+        carrier = await _make_client_with_dot(db, usdot="7400003")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-LINK-003")
+
+        response = await client.post(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+            json={"driver_id": 99999},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_link_driver_cross_tenant(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns 404 when the driver belongs to a different client."""
+        carrier = await _make_client_with_dot(db, usdot="7400004")
+        other_carrier = await _make_client_with_dot(db, usdot="7400005")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-LINK-004")
+        other_driver = await _make_driver(db, other_carrier.id)
+
+        response = await client.post(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+            json={"driver_id": other_driver.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# DELETE /inspections/{id}/link-driver
+# ---------------------------------------------------------------------------
+
+
+class TestUnlinkDriverFromInspection:
+    """Test DELETE /api/v1/clients/{client_id}/compliance/inspections/{id}/link-driver"""
+
+    @pytest.mark.asyncio
+    async def test_unlink_driver_success(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unlinking a driver clears driver_id, link_method, and linked_at."""
+        carrier = await _make_client_with_dot(db, usdot="7500001")
+        await _add_membership(db, admin_user, carrier)
+        driver = await _make_driver(db, carrier.id)
+        insp = await _make_inspection(
+            db,
+            carrier.id,
+            report_number="RPT-UNLINK-001",
+            driver_id=driver.id,
+        )
+        # Set link fields directly on the model so they exist before we unlink
+        insp.link_method = "manual"
+        await insp.save(db)
+
+        response = await client.delete(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["driver_id"] is None
+        assert data["link_method"] is None
+        assert data["linked_at"] is None
+
+
+# ---------------------------------------------------------------------------
+# POST /inspections/{id}/link-vehicle
+# ---------------------------------------------------------------------------
+
+
+class TestLinkVehicleToInspection:
+    """Test POST /api/v1/clients/{client_id}/compliance/inspections/{id}/link-vehicle"""
+
+    @pytest.mark.asyncio
+    async def test_link_vehicle_success(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Manual vehicle assignment sets vehicle_id and link_method to manual."""
+        carrier = await _make_client_with_dot(db, usdot="7600001")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-LVEH-001")
+        vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-LVEH-001")
+
+        response = await client.post(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-vehicle",
+            json={"vehicle_id": vehicle.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["vehicle_id"] == vehicle.id
+        assert data["link_method"] == "manual"
+        assert data["linked_at"] is not None
+        assert data["vehicle_unit_number"] == "UNIT-LVEH-001"
+
+    @pytest.mark.asyncio
+    async def test_link_vehicle_not_found_inspection(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns 404 when the inspection does not exist."""
+        carrier = await _make_client_with_dot(db, usdot="7600002")
+        await _add_membership(db, admin_user, carrier)
+        vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-LVEH-002")
+
+        response = await client.post(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/99999/link-vehicle",
+            json={"vehicle_id": vehicle.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_link_vehicle_not_found_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns 404 when the specified vehicle does not exist."""
+        carrier = await _make_client_with_dot(db, usdot="7600003")
+        await _add_membership(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-LVEH-003")
+
+        response = await client.post(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-vehicle",
+            json={"vehicle_id": 99999},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# DELETE /inspections/{id}/link-vehicle
+# ---------------------------------------------------------------------------
+
+
+class TestUnlinkVehicleFromInspection:
+    """Test DELETE /api/v1/clients/{client_id}/compliance/inspections/{id}/link-vehicle"""
+
+    @pytest.mark.asyncio
+    async def test_unlink_vehicle_success(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unlinking a vehicle clears vehicle_id."""
+        carrier = await _make_client_with_dot(db, usdot="7700001")
+        await _add_membership(db, admin_user, carrier)
+        vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-UVEH-001")
+        insp = await _make_inspection(
+            db,
+            carrier.id,
+            report_number="RPT-UVEH-001",
+            vehicle_id=vehicle.id,
+        )
+        insp.link_method = "manual"
+        await insp.save(db)
+
+        response = await client.delete(
+            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-vehicle",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["vehicle_id"] is None
