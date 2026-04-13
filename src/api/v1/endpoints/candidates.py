@@ -1158,8 +1158,6 @@ async def run_mvr(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Initiate an MVR (Motor Vehicle Report) check."""
-    from src.services.sms_service import get_sms_service
-
     if not candidate.license_number or not candidate.license_state:
         raise HTTPException(
             status_code=400,
@@ -1210,19 +1208,19 @@ async def run_mvr(
     )
     await activity.save(db)
 
-    # Fire-and-forget SMS
-    sms_service = get_sms_service()
-    if sms_service.is_configured() and candidate.phone:
-        background_tasks.add_task(
-            sms_service.send_hiring_sms,
-            candidate,
-            "screening_started",
-            {
-                "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                "clientName": client.name,
-                "screeningType": "MVR",
-            },
-        )
+    # SMS temporarily disabled — uncomment when ready to enable
+    # sms_service = get_sms_service()
+    # if sms_service.is_configured() and candidate.phone:
+    #     background_tasks.add_task(
+    #         sms_service.send_hiring_sms,
+    #         candidate,
+    #         "screening_started",
+    #         {
+    #             "candidateName": f"{candidate.first_name} {candidate.last_name}",
+    #             "clientName": client.name,
+    #             "screeningType": "MVR",
+    #         },
+    #     )
 
     return candidate
 
@@ -1241,7 +1239,6 @@ async def run_background_check(
 ) -> Any:
     """Initiate a background check."""
     from src.services.checkr_service import get_checkr_service
-    from src.services.sms_service import get_sms_service
 
     if not candidate.license_number or not candidate.license_state:
         raise HTTPException(
@@ -1274,19 +1271,19 @@ async def run_background_check(
     )
     await activity.save(db)
 
-    # Fire-and-forget SMS
-    sms_service = get_sms_service()
-    if sms_service.is_configured() and candidate.phone:
-        background_tasks.add_task(
-            sms_service.send_hiring_sms,
-            candidate,
-            "screening_started",
-            {
-                "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                "clientName": client.name,
-                "screeningType": "Background Check",
-            },
-        )
+    # SMS temporarily disabled — uncomment when ready to enable
+    # sms_service = get_sms_service()
+    # if sms_service.is_configured() and candidate.phone:
+    #     background_tasks.add_task(
+    #         sms_service.send_hiring_sms,
+    #         candidate,
+    #         "screening_started",
+    #         {
+    #             "candidateName": f"{candidate.first_name} {candidate.last_name}",
+    #             "clientName": client.name,
+    #             "screeningType": "Background Check",
+    #         },
+    #     )
 
     return candidate
 
@@ -1746,8 +1743,6 @@ async def schedule_drug_test(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Send scheduling link and update drug test status to scheduled."""
-    from src.services.sms_service import get_sms_service
-
     # Store scheduling details in drug_test_notes JSON
     candidate.drug_test_notes = {
         "scheduling_url": body.scheduling_url,
@@ -1800,22 +1795,22 @@ async def schedule_drug_test(
                 from_email=email_service.get_inbox("default"),
             )
         except Exception:
-            pass  # Email is best-effort; SMS below is primary channel
+            pass  # Email is best-effort; SMS send disabled (see below)
 
-    # Fire-and-forget SMS with scheduling link
-    sms_service = get_sms_service()
-    if sms_service.is_configured() and candidate.phone:
-        background_tasks.add_task(
-            sms_service.send_hiring_sms,
-            candidate,
-            "screening_started",
-            {
-                "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                "clientName": client.name,
-                "screeningType": "Drug Test",
-                "customMessage": body.scheduling_url,
-            },
-        )
+    # SMS temporarily disabled — uncomment when ready to enable
+    # sms_service = get_sms_service()
+    # if sms_service.is_configured() and candidate.phone:
+    #     background_tasks.add_task(
+    #         sms_service.send_hiring_sms,
+    #         candidate,
+    #         "screening_started",
+    #         {
+    #             "candidateName": f"{candidate.first_name} {candidate.last_name}",
+    #             "clientName": client.name,
+    #             "screeningType": "Drug Test",
+    #             "customMessage": body.scheduling_url,
+    #         },
+    #     )
 
     return candidate
 

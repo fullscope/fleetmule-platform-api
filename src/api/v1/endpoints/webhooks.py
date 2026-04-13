@@ -56,22 +56,21 @@ async def checkr_webhook(
             db=db,
         )
 
-        # Fire-and-forget SMS for background check result
-        from src.services.sms_service import get_sms_service
-
-        sms_service = get_sms_service()
-        if sms_service.is_configured() and driver.phone:
-            sms_type = (
-                "background_passed" if check_result == "clear" else "background_failed"
-            )
-            background_tasks.add_task(
-                sms_service.send_hiring_sms,
-                driver,
-                sms_type,
-                {
-                    "candidateName": f"{driver.first_name} {driver.last_name}",
-                },
-            )
+        # SMS temporarily disabled — uncomment when ready to enable
+        # from src.services.sms_service import get_sms_service
+        # sms_service = get_sms_service()
+        # if sms_service.is_configured() and driver.phone:
+        #     sms_type = (
+        #         "background_passed" if check_result == "clear" else "background_failed"
+        #     )
+        #     background_tasks.add_task(
+        #         sms_service.send_hiring_sms,
+        #         driver,
+        #         sms_type,
+        #         {
+        #             "candidateName": f"{driver.first_name} {driver.last_name}",
+        #         },
+        #     )
 
     elif event_type == "motor_vehicle_report.completed":
         # MVR subreport completed — only update MVR fields
@@ -103,20 +102,19 @@ async def checkr_webhook(
             db=db,
         )
 
-        # Fire-and-forget SMS for MVR result
-        from src.services.sms_service import get_sms_service
-
-        sms_service = get_sms_service()
-        if sms_service.is_configured() and driver.phone:
-            sms_type = "mvr_passed" if mvr_result == "clear" else "mvr_failed"
-            background_tasks.add_task(
-                sms_service.send_hiring_sms,
-                driver,
-                sms_type,
-                {
-                    "candidateName": f"{driver.first_name} {driver.last_name}",
-                },
-            )
+        # SMS temporarily disabled — uncomment when ready to enable
+        # from src.services.sms_service import get_sms_service
+        # sms_service = get_sms_service()
+        # if sms_service.is_configured() and driver.phone:
+        #     sms_type = "mvr_passed" if mvr_result == "clear" else "mvr_failed"
+        #     background_tasks.add_task(
+        #         sms_service.send_hiring_sms,
+        #         driver,
+        #         sms_type,
+        #         {
+        #             "candidateName": f"{driver.first_name} {driver.last_name}",
+        #         },
+        #     )
 
     return {"status": "received"}
 
@@ -223,18 +221,17 @@ async def tazworks_webhook(
             db=db,
         )
 
-        # Fire-and-forget SMS
-        from src.services.sms_service import get_sms_service
-
-        sms_service = get_sms_service()
-        if sms_service.is_configured() and driver.phone:
-            sms_type = "mvr_passed" if passed else "mvr_failed"
-            background_tasks.add_task(
-                sms_service.send_hiring_sms,
-                driver,
-                sms_type,
-                {"candidateName": f"{driver.first_name} {driver.last_name}"},
-            )
+        # SMS temporarily disabled — uncomment when ready to enable
+        # from src.services.sms_service import get_sms_service
+        # sms_service = get_sms_service()
+        # if sms_service.is_configured() and driver.phone:
+        #     sms_type = "mvr_passed" if passed else "mvr_failed"
+        #     background_tasks.add_task(
+        #         sms_service.send_hiring_sms,
+        #         driver,
+        #         sms_type,
+        #         {"candidateName": f"{driver.first_name} {driver.last_name}"},
+        #     )
 
     return {"status": "received"}
 

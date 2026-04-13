@@ -67,7 +67,8 @@ async def _poll_clearinghouse_consents() -> None:
         upload_clearinghouse_screenshot,
     )
     from src.services.notification_service import notify_screening_complete
-    from src.services.sms_service import get_sms_service
+    # SMS temporarily disabled — uncomment when ready to enable
+    # from src.services.sms_service import get_sms_service
 
     now = datetime.now(UTC)
 
@@ -116,7 +117,8 @@ async def _poll_clearinghouse_consents() -> None:
 
                 resolved_count = 0
                 still_pending_count = 0
-                sms_service = get_sms_service()
+                # SMS temporarily disabled — uncomment when ready to enable
+                # sms_service = get_sms_service()
 
                 for driver in pending_drivers:
                     query_id = driver.clearinghouse_query_id
@@ -219,31 +221,31 @@ async def _poll_clearinghouse_consents() -> None:
                             db=db,
                         )
 
-                        # SMS notification
-                        if sms_service.is_configured() and driver.phone:
-                            sms_type = None
-                            if ch_result == ClearinghouseResult.prohibited:
-                                sms_type = "clearinghouse_failed"
-                            elif ch_result == ClearinghouseResult.not_prohibited:
-                                sms_type = "clearinghouse_passed"
-
-                            if sms_type:
-                                try:
-                                    await sms_service.send_hiring_sms(
-                                        driver,
-                                        sms_type,
-                                        {
-                                            "candidateName": (
-                                                f"{driver.first_name} {driver.last_name}"
-                                            )
-                                        },
-                                    )
-                                except Exception as exc:
-                                    logger.warning(
-                                        "clearinghouse_consent_poll_sms_failed",
-                                        driver_id=driver.id,
-                                        error=str(exc),
-                                    )
+                        # SMS temporarily disabled — uncomment when ready to enable
+                        # if sms_service.is_configured() and driver.phone:
+                        #     sms_type = None
+                        #     if ch_result == ClearinghouseResult.prohibited:
+                        #         sms_type = "clearinghouse_failed"
+                        #     elif ch_result == ClearinghouseResult.not_prohibited:
+                        #         sms_type = "clearinghouse_passed"
+                        #
+                        #     if sms_type:
+                        #         try:
+                        #             await sms_service.send_hiring_sms(
+                        #                 driver,
+                        #                 sms_type,
+                        #                 {
+                        #                     "candidateName": (
+                        #                         f"{driver.first_name} {driver.last_name}"
+                        #                     )
+                        #                 },
+                        #             )
+                        #         except Exception as exc:
+                        #             logger.warning(
+                        #                 "clearinghouse_consent_poll_sms_failed",
+                        #                 driver_id=driver.id,
+                        #                 error=str(exc),
+                        #             )
 
                         resolved_count += 1
                         logger.info(
