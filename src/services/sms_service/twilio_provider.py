@@ -59,8 +59,7 @@ class TwilioSmsService(BaseSmsService):
         # API Key auth (preferred)
         if self._has_api_key():
             return (
-                bool(self._account_sid)
-                and self._account_sid not in _PLACEHOLDER_VALUES
+                bool(self._account_sid) and self._account_sid not in _PLACEHOLDER_VALUES
             )
         # Fallback: Account SID + Auth Token
         return (

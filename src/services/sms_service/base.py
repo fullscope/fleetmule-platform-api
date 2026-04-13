@@ -153,6 +153,10 @@ class BaseSmsService(ABC):
                 f"Hi {first_name}! Please complete your driver application "
                 f"for {company}: {application_link}"
             ),
+            "consent_link": (
+                f"Hi {first_name}! Please complete your consent forms "
+                f"for {company}: {application_link}"
+            ),
             "screening_started": (
                 f"Hi {first_name}! Your {screening_type} screening has started. "
                 f"We'll notify you when it's complete."
