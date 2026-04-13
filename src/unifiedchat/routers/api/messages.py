@@ -33,6 +33,7 @@ def _resolve_channel_type(inbox: UcInbox, explicit: str | None = None) -> str | 
         return ChannelType.sms
     return None
 
+
 logger = structlog.get_logger(__name__)
 router = APIRouter()
 
@@ -116,7 +117,7 @@ async def create_message(
         content_attributes=body.content_attributes or {},
         sender_id=current_user.id,
         channel_type=channel_type,
-        status=MessageStatus.pending
+        status=MessageStatus.pending,
     )
 
     # Update sender's last_seen_at so their own message doesn't count as unread

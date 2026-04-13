@@ -22,9 +22,9 @@ async def on_channel_delivery_event(payload: dict, ctx: EventContext):
     inbox channel is Telegram, sends the message via the Telegram Bot API.
     """
     logger.info(
-            "on_channel_delivery_event",
-            message_id=payload.get("message_id"),
-        )
+        "on_channel_delivery_event",
+        message_id=payload.get("message_id"),
+    )
 
     message_id = payload.get("message_id")
     if not message_id:
@@ -36,10 +36,10 @@ async def on_channel_delivery_event(payload: dict, ctx: EventContext):
             return
 
         logger.info(
-                    "on_channel_delivery_event" + message.channel_type,
-                    channel_type=message.channel_type,
-                    message_inbox_id=message.inbox_id,
-                )
+            "on_channel_delivery_event" + message.channel_type,
+            channel_type=message.channel_type,
+            message_inbox_id=message.inbox_id,
+        )
 
         # Only deliver outgoing messages that haven't been sourced yet
         if message.message_type != MessageType.outgoing:
@@ -57,10 +57,10 @@ async def on_channel_delivery_event(payload: dict, ctx: EventContext):
             return
 
         logger.info(
-                    "on_channel_delivery_event" + message.channel_type,
-                    channel_type=message.channel_type,
-                    message_inbox_id=message.inbox_id,
-                )
+            "on_channel_delivery_event" + message.channel_type,
+            channel_type=message.channel_type,
+            message_inbox_id=message.inbox_id,
+        )
 
         if message.channel_type == ChannelType.email:
             inbox = await UcInbox.find(db, message.inbox_id)
@@ -151,7 +151,11 @@ async def _deliver_telegram(
 
     try:
         async with httpx.AsyncClient(timeout=30.0) as http:
-            payload: dict = {"chat_id": telegram_id, "text": text, "parse_mode": "Markdown"}
+            payload: dict = {
+                "chat_id": telegram_id,
+                "text": text,
+                "parse_mode": "Markdown",
+            }
             response = await http.post(send_url, json=payload)
 
             if response.status_code == 200 and response.json().get("ok"):

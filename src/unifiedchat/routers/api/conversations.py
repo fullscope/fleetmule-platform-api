@@ -165,18 +165,17 @@ async def list_conversations(
                     UcContact.is_guest.is_(False),
                     UcContact.account_id.isnot(None),
                     UcContact.driver_id.is_(None),
-                    UcContact.is_blocked.is_(False)
+                    UcContact.is_blocked.is_(False),
                 )
             elif contact_type == "driver":
                 stmt = stmt.where(
                     UcContact.is_guest.is_(False),
                     UcContact.driver_id.isnot(None),
-                    UcContact.is_blocked.is_(False)
+                    UcContact.is_blocked.is_(False),
                 )
             elif contact_type == "guest":
                 stmt = stmt.where(
-                    UcContact.is_guest.is_(True),
-                    UcContact.is_blocked.is_(False)
+                    UcContact.is_guest.is_(True), UcContact.is_blocked.is_(False)
                 )
 
     stmt = stmt.order_by(UcConversation.created_at.desc())
@@ -203,9 +202,7 @@ async def list_conversations(
 
     inbox_map: dict[int, UcInbox] = {}
     if inbox_ids:
-        inbox_result = await db.exec(
-            select(UcInbox).where(UcInbox.id.in_(inbox_ids))
-        )
+        inbox_result = await db.exec(select(UcInbox).where(UcInbox.id.in_(inbox_ids)))
         inbox_map = {i.id: i for i in inbox_result.all()}
 
     items = []

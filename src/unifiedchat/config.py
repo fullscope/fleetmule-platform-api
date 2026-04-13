@@ -19,7 +19,9 @@ class UnifiedChatSettings(BaseSettings):
     # AgentMail — UC-specific overrides (UC_AGENTMAIL_*).
     # When blank the webhook handler / client fall back to the main app
     # settings (APP_AGENTMAIL__*) via get_settings().
-    agentmail_api_key: str = Field(default="", validation_alias="APP_AGENTMAIL__API_KEY")
+    agentmail_api_key: str = Field(
+        default="", validation_alias="APP_AGENTMAIL__API_KEY"
+    )
     agentmail_webhook_secret: str = ""
 
     # Twilio

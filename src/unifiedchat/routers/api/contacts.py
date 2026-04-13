@@ -40,7 +40,8 @@ async def list_contacts(
         None, description="Filter by type: 'client', 'driver', or 'guest'"
     ),
     is_blocked: bool | None = Query(
-        None, description="Filter by blocked status. Defaults to showing only non-blocked."
+        None,
+        description="Filter by blocked status. Defaults to showing only non-blocked.",
     ),
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
@@ -100,7 +101,11 @@ async def create_contact(
     Requires a contact_type ('client' or 'driver') and the corresponding
     account_id or driver_id.  Manually created contacts are never guests.
     """
-    if body.account_id and account_scope is not None and body.account_id not in account_scope:
+    if (
+        body.account_id
+        and account_scope is not None
+        and body.account_id not in account_scope
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
@@ -242,17 +247,26 @@ async def merge_contacts(
     """
     target = await UcContact.find(db, contact_id)
     if not target:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Target contact not found")
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, detail="Target contact not found"
+        )
 
     source = await UcContact.find(db, body.source_contact_id)
     if not source:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Source contact not found")
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, detail="Source contact not found"
+        )
 
     if target.id == source.id:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Cannot merge a contact into itself")
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, detail="Cannot merge a contact into itself"
+        )
 
     if account_scope is not None:
-        if target.account_id not in account_scope or source.account_id not in account_scope:
+        if (
+            target.account_id not in account_scope
+            or source.account_id not in account_scope
+        ):
             raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     # Copy missing channel identifiers from source to target
@@ -284,9 +298,7 @@ async def merge_contacts(
         if target_conv:
             # Same inbox — merge messages into the target conversation
             msgs_result = await db.exec(
-                select(UcMessage).where(
-                    UcMessage.conversation_id == source_conv.id
-                )
+                select(UcMessage).where(UcMessage.conversation_id == source_conv.id)
             )
             for msg in msgs_result.all():
                 msg.conversation_id = target_conv.id
@@ -326,9 +338,7 @@ async def merge_contacts(
             if any_target_conv:
                 # Merge messages into the existing target conversation
                 msgs_result = await db.exec(
-                    select(UcMessage).where(
-                        UcMessage.conversation_id == source_conv.id
-                    )
+                    select(UcMessage).where(UcMessage.conversation_id == source_conv.id)
                 )
                 for msg in msgs_result.all():
                     msg.conversation_id = any_target_conv.id
@@ -368,9 +378,7 @@ async def merge_contacts(
 
                 # Update messages contact_id
                 msgs_result = await db.exec(
-                    select(UcMessage).where(
-                        UcMessage.conversation_id == source_conv.id
-                    )
+                    select(UcMessage).where(UcMessage.conversation_id == source_conv.id)
                 )
                 for msg in msgs_result.all():
                     msg.contact_id = target.id

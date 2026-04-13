@@ -84,9 +84,7 @@ async def _process_inbound_email_async(raw_payload: dict):
 
     async with task_db_session() as (db, session_factory):
         # Look up inbox by matching email address
-        inbox_result = await db.exec(
-            select(UcInbox).where(UcInbox.email == to_address)
-        )
+        inbox_result = await db.exec(select(UcInbox).where(UcInbox.email == to_address))
         inbox = inbox_result.first()
 
         if not inbox:
@@ -108,9 +106,7 @@ async def _process_inbound_email_async(raw_payload: dict):
         )
         register_listeners(dispatcher)
 
-        service = IncomingEmailService(
-            db=db, inbox=inbox, dispatcher=dispatcher
-        )
+        service = IncomingEmailService(db=db, inbox=inbox, dispatcher=dispatcher)
         await service.process(payload)
         logger.info("email_task_completed", to_address=to_address)
 
