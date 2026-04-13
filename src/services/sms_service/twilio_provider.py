@@ -24,6 +24,15 @@ logger = structlog.get_logger()
 class TwilioSmsService(BaseSmsService):
     def __init__(self) -> None:
         settings = get_settings()
+        if settings.DEBUG_MOCK_SMS_SERVICE:
+            self._account_sid = ""
+            self._auth_token = ""
+            self._from_number = ""
+            self._api_key_sid = ""
+            self._api_key_secret = ""
+            self._client = None
+            logger.warning("debug_skipped_twilio_client_init_by_mock")
+            return
         self._account_sid: str = settings.TWILIO_ACCOUNT_SID
         self._auth_token: str = settings.TWILIO_AUTH_TOKEN
         self._from_number: str = settings.TWILIO_PHONE_NUMBER

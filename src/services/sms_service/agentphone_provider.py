@@ -33,6 +33,14 @@ _AGENTPHONE_API_BASE = "https://api.agentphone.to/v1"
 class AgentPhoneSmsService(BaseSmsService):
     def __init__(self) -> None:
         settings = get_settings()
+        if settings.DEBUG_MOCK_SMS_SERVICE:
+            self._api_key = ""
+            self._agent_id = ""
+            self._from_number = ""
+            self._webhook_url = ""
+            self.webhook_secret = ""
+            logger.warning("debug_skipped_agentphone_client_init_by_mock")
+            return
         cfg = settings.agentphone_sms
         self._api_key: str = cfg.api_key
         self._agent_id: str = cfg.agent_id

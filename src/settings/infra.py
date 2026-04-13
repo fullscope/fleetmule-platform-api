@@ -43,6 +43,7 @@ class RDBSettings(BaseSettings):
 
 class DebuggingSettings(BaseSettings):
     DEBUG_MOCK_EMAIL_SERVICE: bool = False
+    DEBUG_MOCK_SMS_SERVICE: bool = False
     DEBUG_SEED_DEV_DUMMY_DATA: bool = False
     DEBUG_GRANT_ADMIN_GOOGLE_LOGINS: bool = False
     INITIAL_ADMIN_EMAIL: str | None = None
