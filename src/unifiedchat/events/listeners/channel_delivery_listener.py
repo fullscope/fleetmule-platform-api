@@ -1,10 +1,16 @@
 import structlog
+
 from src.unifiedchat.events.dispatcher import EventContext
 from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.contact import UcContact
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import MessageStatus, MessageType, UcMessage, ChannelType
+from src.unifiedchat.models.message import (
+    ChannelType,
+    MessageStatus,
+    MessageType,
+    UcMessage,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -19,7 +25,7 @@ async def on_channel_delivery_event(payload: dict, ctx: EventContext):
             "on_channel_delivery_event",
             message_id=payload.get("message_id"),
         )
-    
+
     message_id = payload.get("message_id")
     if not message_id:
         return

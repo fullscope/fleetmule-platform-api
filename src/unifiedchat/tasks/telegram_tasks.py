@@ -28,7 +28,6 @@ async def _process_telegram_event_async(payload: dict):
     from src.settings import settings
     from src.unifiedchat.events.dispatcher import EventDispatcher
     from src.unifiedchat.events.listeners import register_listeners
-    from src.unifiedchat.models.channels.telegram import ChannelTelegram
     from src.unifiedchat.models.inbox import UcInbox
     from src.unifiedchat.services.telegram.incoming_message_service import (
         TelegramIncomingMessageService,

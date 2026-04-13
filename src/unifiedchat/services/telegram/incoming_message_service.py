@@ -6,7 +6,6 @@ from src.unifiedchat.builders.conversation_builder import ConversationBuilder
 from src.unifiedchat.builders.message_builder import MessageBuilder
 from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
-from src.unifiedchat.models.channels.telegram import ChannelTelegram
 from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import ChannelType, ContentType
 

@@ -17,7 +17,7 @@ from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.conversation_participant import UcConversationParticipant
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import ChannelType, UcMessage, MessageStatus
+from src.unifiedchat.models.message import ChannelType, MessageStatus, UcMessage
 from src.unifiedchat.schemas.message import MessageCreate, MessageRead
 
 

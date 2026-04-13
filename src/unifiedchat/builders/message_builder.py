@@ -3,7 +3,6 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.unifiedchat.models.conversation import ConversationStatus, UcConversation
 from src.unifiedchat.models.message import (
-    ChannelType,
     ContentType,
     MessageStatus,
     MessageType,

@@ -3,7 +3,7 @@ from datetime import datetime
 from pydantic import model_validator
 from sqlmodel import SQLModel
 
-from src.unifiedchat.models.message import ChannelType, ContentType, MessageType
+from src.unifiedchat.models.message import ContentType, MessageType
 
 
 class MessageCreate(SQLModel):
