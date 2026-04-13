@@ -22,6 +22,14 @@ class MessageStatus(str):
     delivered = "delivered"
     read = "read"
     failed = "failed"
+    pending = "pending"
+
+
+class ChannelType(str):
+    email = "email"
+    sms = "sms"
+    phone_call = "phone_call"
+    telegram = "telegram"
 
 
 class ContentType(str):
@@ -86,6 +94,7 @@ class UcMessage(TimestampMixin, CRUDMixin, SQLModel, table=True):
     message_type: str = Field(default=MessageType.incoming, max_length=50)
     content: str | None = Field(default=None, sa_type=sa.Text)
     content_type: str = Field(default=ContentType.text, max_length=50)
+    channel_type: str | None = Field(default=None, max_length=50)
     content_attributes: dict = Field(
         default_factory=dict,
         sa_column=Column(JSONB, nullable=False, server_default="{}"),

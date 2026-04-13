@@ -38,6 +38,7 @@ class MessageBuilder:
         content_attributes: dict | None = None,
         status: str = MessageStatus.sent,
         private: bool = False,
+        channel_type: str | None = None,
     ) -> UcMessage:
         message = UcMessage(
             account_id=self.account_id,
@@ -45,6 +46,7 @@ class MessageBuilder:
             inbox_id=self.inbox_id,
             content=content,
             content_type=content_type,
+            channel_type=channel_type,
             message_type=message_type,
             source_id=source_id,
             sender_id=sender_id,

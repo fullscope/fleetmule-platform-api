@@ -6,8 +6,8 @@ from src.unifiedchat.builders.conversation_builder import ConversationBuilder
 from src.unifiedchat.builders.message_builder import MessageBuilder
 from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
-from src.unifiedchat.models.channels.email import ChannelEmail
 from src.unifiedchat.models.inbox import UcInbox
+from src.unifiedchat.models.message import ChannelType, ContentType
 
 logger = structlog.get_logger(__name__)
 
@@ -18,12 +18,10 @@ class IncomingEmailService:
     def __init__(
         self,
         db: AsyncSession,
-        channel: ChannelEmail,
         inbox: UcInbox,
         dispatcher: EventDispatcher,
     ):
         self.db = db
-        self.channel = channel
         self.inbox = inbox
         self.dispatcher = dispatcher
 
@@ -71,9 +69,11 @@ class IncomingEmailService:
 
         message = await msg_builder.create(
             content=content,
+            content_type=ContentType.text,
             source_id=message_id,
             contact_id=contact.id,
             content_attributes=content_attributes,
+            channel_type=ChannelType.email,
         )
 
         # Step 4: dispatch events

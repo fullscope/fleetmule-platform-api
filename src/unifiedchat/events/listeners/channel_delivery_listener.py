@@ -1,11 +1,16 @@
 import structlog
-from sqlmodel import select
 
 from src.unifiedchat.events.dispatcher import EventContext
-from src.unifiedchat.models.channels.telegram import ChannelTelegram
+from src.unifiedchat.events.types import EventType
+from src.unifiedchat.models.contact import UcContact
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import MessageType, UcMessage
+from src.unifiedchat.models.message import (
+    ChannelType,
+    MessageStatus,
+    MessageType,
+    UcMessage,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -16,6 +21,11 @@ async def on_channel_delivery_event(payload: dict, ctx: EventContext):
     Listens to MESSAGE_CREATED events. If the message is outgoing and the
     inbox channel is Telegram, sends the message via the Telegram Bot API.
     """
+    logger.info(
+        "on_channel_delivery_event",
+        message_id=payload.get("message_id"),
+    )
+
     message_id = payload.get("message_id")
     if not message_id:
         return
@@ -25,48 +35,172 @@ async def on_channel_delivery_event(payload: dict, ctx: EventContext):
         if not message:
             return
 
+        logger.info(
+            "on_channel_delivery_event" + message.channel_type,
+            channel_type=message.channel_type,
+            message_inbox_id=message.inbox_id,
+        )
+
         # Only deliver outgoing messages that haven't been sourced yet
         if message.message_type != MessageType.outgoing:
             return
-        if message.source_id:
+        # if message.source_id:
+        #     return
+        # if message.private:
+        #     return
+
+        conversation = await UcConversation.find(db, message.conversation_id)
+        if not conversation:
             return
-        if message.private:
+        contact = await UcContact.find(db, conversation.contact_id)
+        if not contact:
             return
 
-        inbox = await UcInbox.find(db, message.inbox_id)
-        if not inbox:
-            return
+        logger.info(
+            "on_channel_delivery_event" + message.channel_type,
+            channel_type=message.channel_type,
+            message_inbox_id=message.inbox_id,
+        )
 
-        if inbox.channel_type == "telegram":
-            await _deliver_telegram(db, message, inbox)
+        if message.channel_type == ChannelType.email:
+            inbox = await UcInbox.find(db, message.inbox_id)
+            if not inbox:
+                return
+            inbox_id = inbox.agentmail_mailbox_id
+
+            await _deliver_email(db, message, contact.email, inbox_id, ctx)
+
+        if message.channel_type == ChannelType.telegram:
+            await _deliver_telegram(db, message, contact.telegram_id, ctx)
 
 
-async def _deliver_telegram(db, message: UcMessage, inbox: UcInbox):
+async def _deliver_email(
+    db, message: UcMessage, target_email: str, mailbox_id: str, ctx: EventContext
+):
+    """Send the message to the contact's email via AgentMail."""
+    from src.unifiedchat.services.email.agentmail_client import send_email
+
+    attrs = message.content_attributes or {}
+    subject = attrs.get("subject", "")
+    body_html = attrs.get("body_html", message.content or "")
+    attachments = attrs.get("attachments")
+    in_reply_to = attrs.get("in_reply_to")
+
+    try:
+        result = await send_email(
+            mailbox_id=mailbox_id,
+            to=target_email,
+            subject=subject,
+            body_html=body_html,
+            attachments=attachments,
+            in_reply_to=in_reply_to,
+        )
+        source_id = getattr(result, "message_id", None) or getattr(result, "id", None)
+        message.source_id = str(source_id) if source_id else None
+        message.status = MessageStatus.sent
+        await message.save(db)
+    except Exception:
+        logger.exception(
+            "email_delivery_failed",
+            message_id=message.id,
+            to=target_email,
+            mailbox_id=mailbox_id,
+        )
+        message.status = MessageStatus.failed
+        await message.save(db)
+
+    await _publish_message_status(message, ctx)
+
+
+async def _publish_message_status(message: UcMessage, ctx: EventContext):
+    """Publish MESSAGE_UPDATED so the frontend reflects the new status."""
+    import json
+
+    payload = {
+        "message_id": message.id,
+        "conversation_id": message.conversation_id,
+        "inbox_id": message.inbox_id,
+        "account_id": message.conversation.account_id,
+        "status": message.status,
+    }
+    await ctx.redis.publish(EventType.MESSAGE_UPDATED.value, json.dumps(payload))
+
+
+async def _deliver_telegram(
+    db, message: UcMessage, telegram_id: str | None, ctx: EventContext
+):
     """Send the message to Telegram via the Bot API."""
-    result = await db.exec(
-        select(ChannelTelegram).where(ChannelTelegram.inbox_id == inbox.id)
-    )
-    channel = result.first()
-    if not channel:
+    if not telegram_id:
         logger.warning(
-            "telegram_channel_not_found",
-            inbox_id=inbox.id,
+            "telegram_delivery_skipped_no_telegram_id",
             message_id=message.id,
         )
         return
 
-    conversation = await UcConversation.find(db, message.conversation_id)
-    if not conversation:
+    from src.unifiedchat.config import settings
+
+    bot_token = settings.telegram_bot_token
+    if not bot_token:
+        logger.error("telegram_bot_token_missing")
         return
 
-    from src.unifiedchat.services.telegram.send_telegram_service import (
-        SendTelegramService,
-    )
+    import httpx
 
-    service = SendTelegramService(
-        db=db,
-        channel=channel,
-        inbox=inbox,
-        conversation=conversation,
-    )
-    await service.deliver(message)
+    send_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    text = message.content or ""
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            payload: dict = {
+                "chat_id": telegram_id,
+                "text": text,
+                "parse_mode": "Markdown",
+            }
+            response = await http.post(send_url, json=payload)
+
+            if response.status_code == 200 and response.json().get("ok"):
+                source_id = response.json()["result"]["message_id"]
+                message.source_id = str(source_id)
+                message.status = MessageStatus.sent
+                await message.save(db)
+                logger.info(
+                    "telegram_message_delivered",
+                    chat_id=telegram_id,
+                    message_id=message.id,
+                    source_id=source_id,
+                )
+                await _publish_message_status(message, ctx)
+                return
+
+            # Retry without parse_mode if Telegram can't parse entities
+            if (
+                response.status_code == 400
+                and "can't parse entities" in response.text.lower()
+            ):
+                logger.warning("telegram_parse_mode_fallback", chat_id=telegram_id)
+                fallback_payload = {"chat_id": telegram_id, "text": text}
+                response = await http.post(send_url, json=fallback_payload)
+                if response.status_code == 200 and response.json().get("ok"):
+                    source_id = response.json()["result"]["message_id"]
+                    message.source_id = str(source_id)
+                    message.status = MessageStatus.sent
+                    await message.save(db)
+                    await _publish_message_status(message, ctx)
+                    return
+
+            logger.warning(
+                "telegram_send_failed",
+                chat_id=telegram_id,
+                status_code=response.status_code,
+                response_body=response.text[:200],
+            )
+    except Exception:
+        logger.exception(
+            "telegram_delivery_failed",
+            message_id=message.id,
+            chat_id=telegram_id,
+        )
+
+    message.status = MessageStatus.failed
+    await message.save(db)
+    await _publish_message_status(message, ctx)

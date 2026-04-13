@@ -16,8 +16,10 @@ class UcInbox(TimestampMixin, CRUDMixin, SQLModel, table=True):
 
     id: int | None = Field(default=None, primary_key=True)
     name: str = Field(max_length=255)
-    channel_type: str = Field(max_length=50)
-    channel_id: int = Field(default=0)
+    email: str | None = Field(default=None, max_length=255)
+    agentmail_mailbox_id: str | None = Field(default=None, max_length=255)
+    phone_number: str | None = Field(default=None, max_length=50)
+    telegram_id: str | None = Field(default=None, max_length=255)
     greeting_enabled: bool = Field(default=False)
     greeting_message: str | None = Field(default=None, sa_type=sa.Text)
     enable_auto_assignment: bool = Field(default=True)

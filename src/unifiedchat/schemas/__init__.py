@@ -2,6 +2,8 @@ from .contact import ContactCreate, ContactRead, ContactUpdate
 from .conversation import ConversationCreate, ConversationRead, ConversationUpdate
 from .message import MessageCreate, MessageRead
 from .webhook_payloads import (
+    AgentMailMessage,
+    AgentMailThread,
     AgentMailWebhookPayload,
     TelegramWebhookPayload,
     TwilioSmsWebhookPayload,
@@ -17,6 +19,8 @@ __all__ = [
     "ConversationUpdate",
     "MessageCreate",
     "MessageRead",
+    "AgentMailMessage",
+    "AgentMailThread",
     "AgentMailWebhookPayload",
     "TelegramWebhookPayload",
     "TwilioSmsWebhookPayload",

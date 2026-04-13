@@ -1,6 +1,5 @@
 # UnifiedChat models (pluggable inbox module)
 from src.unifiedchat.models import (
-    ChannelEmail,
     ChannelPhone,
     ChannelTelegram,
     ContentType,
@@ -292,7 +291,6 @@ __all__ = [
     "MessageType",
     "UcAutomationRule",
     "ChannelTelegram",
-    "ChannelEmail",
     "ChannelPhone",
     "UcConversationParticipant",
 ]

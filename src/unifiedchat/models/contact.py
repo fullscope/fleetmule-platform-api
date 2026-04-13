@@ -25,11 +25,26 @@ class UcContact(TimestampMixin, CRUDMixin, SQLModel, table=True):
             index=True,
         ),
     )
+    driver_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("drivers.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
     name: str | None = Field(default=None, max_length=255)
     email: str | None = Field(default=None, max_length=255, index=True)
     phone_number: str | None = Field(default=None, max_length=50, index=True)
-    identifier: str | None = Field(default=None, max_length=255, index=True)
+    telegram_id: str | None = Field(default=None, max_length=255, index=True)
+    telegram_username: str | None = Field(default=None, max_length=255)
     avatar_url: str | None = Field(default=None, sa_type=sa.Text)
+    is_blocked: bool = Field(default=False)
+    is_guest: bool = Field(
+        default=True,
+        sa_column=Column(sa.Boolean, nullable=False, server_default="true"),
+    )
     additional_attributes: dict = Field(
         default_factory=dict,
         sa_column=Column(JSONB, nullable=False, server_default="{}"),

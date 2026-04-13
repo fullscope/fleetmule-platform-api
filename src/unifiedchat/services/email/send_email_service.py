@@ -2,7 +2,6 @@ import structlog
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.unifiedchat.builders.message_builder import MessageBuilder
-from src.unifiedchat.models.channels.email import ChannelEmail
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import MessageType
@@ -17,12 +16,10 @@ class SendEmailService:
     def __init__(
         self,
         db: AsyncSession,
-        channel: ChannelEmail,
         inbox: UcInbox,
         conversation: UcConversation,
     ):
         self.db = db
-        self.channel = channel
         self.inbox = inbox
         self.conversation = conversation
 
@@ -36,7 +33,7 @@ class SendEmailService:
         in_reply_to: str | None = None,
     ):
         result = await send_email(
-            mailbox_id=self.channel.agentmail_mailbox_id,
+            mailbox_id=self.inbox.agentmail_mailbox_id,
             to=to,
             subject=subject,
             body_html=body_html,

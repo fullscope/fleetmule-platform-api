@@ -1,5 +1,3 @@
-import asyncio
-
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -7,7 +5,9 @@ logger = structlog.get_logger(__name__)
 
 def process_telegram_event(payload: dict):
     """Celery task: process a Telegram webhook event."""
-    asyncio.get_event_loop().run_until_complete(_process_telegram_event_async(payload))
+    from src.unifiedchat.tasks import run_async
+
+    run_async(_process_telegram_event_async(payload))
 
 
 async def _process_telegram_event_async(payload: dict):
@@ -25,11 +25,9 @@ async def _process_telegram_event_async(payload: dict):
     from redis.asyncio import Redis
     from sqlmodel import select
 
-    from src.db.session import AsyncSessionPool
     from src.settings import settings
     from src.unifiedchat.events.dispatcher import EventDispatcher
     from src.unifiedchat.events.listeners import register_listeners
-    from src.unifiedchat.models.channels.telegram import ChannelTelegram
     from src.unifiedchat.models.inbox import UcInbox
     from src.unifiedchat.services.telegram.incoming_message_service import (
         TelegramIncomingMessageService,
@@ -37,49 +35,22 @@ async def _process_telegram_event_async(payload: dict):
     from src.unifiedchat.services.telegram.update_message_service import (
         TelegramUpdateMessageService,
     )
+    from src.unifiedchat.tasks import task_db_session
 
-    async with AsyncSessionPool() as db:
-        # Find channel by chat_id
-        result = await db.exec(
-            select(ChannelTelegram).where(ChannelTelegram.chat_id == chat_id)
-        )
-        channel = result.first()
+    async with task_db_session() as (db, session_factory):
+        # Look up inbox by matching telegram_id
+        inbox = (await db.exec(select(UcInbox))).first()
 
-        if channel:
-            inbox = await UcInbox.find(db, channel.inbox_id)
-        else:
-            inbox = None
-
-        # Auto-create inbox if not found
         if not inbox:
-            inbox_result = await db.exec(
-                select(UcInbox).where(UcInbox.channel_type == "telegram")
-            )
-            inbox = inbox_result.first()
-            if not inbox:
-                inbox = UcInbox(name="Telegram", channel_type="telegram")
-                await inbox.save(db)
-                logger.info("telegram_inbox_auto_created", inbox_id=inbox.id)
-
-        # Auto-create channel if not found
-        if not channel:
-            chat_title = chat.get("title") or chat.get("first_name", "") or ""
-            channel = ChannelTelegram(
-                chat_id=chat_id,
-                chat_title=chat_title or None,
-                chat_type=chat.get("type"),
-                inbox_id=inbox.id,
-            )
-            await channel.save(db)
             logger.info(
-                "telegram_channel_auto_created",
-                channel_id=channel.id,
+                "telegram_ignored_no_inbox",
                 chat_id=chat_id,
             )
+            return
 
         redis = Redis.from_url(settings.REDIS_URL)
         dispatcher = EventDispatcher(
-            redis=redis, db_session_factory=AsyncSessionPool, celery=None
+            redis=redis, db_session_factory=session_factory, celery=None
         )
         register_listeners(dispatcher)
 
@@ -88,7 +59,7 @@ async def _process_telegram_event_async(payload: dict):
             await service.process(payload["edited_message"])
         elif "message" in payload and payload["message"]:
             service = TelegramIncomingMessageService(
-                db=db, channel=channel, inbox=inbox, dispatcher=dispatcher
+                db=db, chat_id=chat_id, inbox=inbox, dispatcher=dispatcher
             )
             await service.process(payload["message"])
 

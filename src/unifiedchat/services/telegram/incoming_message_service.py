@@ -6,9 +6,8 @@ from src.unifiedchat.builders.conversation_builder import ConversationBuilder
 from src.unifiedchat.builders.message_builder import MessageBuilder
 from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
-from src.unifiedchat.models.channels.telegram import ChannelTelegram
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import ContentType
+from src.unifiedchat.models.message import ChannelType, ContentType
 
 logger = structlog.get_logger(__name__)
 
@@ -19,24 +18,21 @@ class TelegramIncomingMessageService:
     def __init__(
         self,
         db: AsyncSession,
-        channel: ChannelTelegram,
+        chat_id: str,
         inbox: UcInbox,
         dispatcher: EventDispatcher,
     ):
         self.db = db
-        self.channel = channel
+        self.chat_id = chat_id
         self.inbox = inbox
         self.dispatcher = dispatcher
 
     async def process(self, message_data: dict):
         sender = message_data.get("from", {})
-        telegram_user_id = str(sender.get("id", ""))
-        if not telegram_user_id:
-            logger.warning("telegram_message_no_sender")
-            return
+        # telegram_user_id = str(sender.get("id", ""))
 
         # Step 1: identify contact
-        contact, contact_inbox = await self._set_contact(sender, telegram_user_id)
+        contact, contact_inbox = await self._set_contact(sender, self.chat_id)
 
         # Step 2: find or create conversation
         conversation, created = await self._set_conversation(contact.id)
@@ -55,6 +51,7 @@ class TelegramIncomingMessageService:
             content_type=content_type,
             source_id=message_id,
             contact_id=contact.id,
+            channel_type=ChannelType.telegram,
         )
 
         # Step 4: dispatch events
@@ -80,7 +77,7 @@ class TelegramIncomingMessageService:
             },
         )
 
-    async def _set_contact(self, sender: dict, telegram_user_id: str):
+    async def _set_contact(self, sender: dict, chat_id: str):
         name_parts = [
             sender.get("first_name", ""),
             sender.get("last_name", ""),
@@ -90,13 +87,13 @@ class TelegramIncomingMessageService:
         builder = ContactInboxBuilder(
             db=self.db,
             inbox_id=self.inbox.id,
-            source_id=telegram_user_id,
+            source_id=chat_id,
         )
         return await builder.find_or_create(
             name=name,
-            identifier=telegram_user_id,
+            telegram_id=chat_id,
             avatar_url=None,
-            additional_attributes={"username": sender.get("username")},
+            telegram_username=sender.get("username"),
         )
 
     async def _set_conversation(self, contact_id: int):

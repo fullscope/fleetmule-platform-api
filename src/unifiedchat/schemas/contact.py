@@ -1,39 +1,72 @@
 from datetime import datetime
+from enum import StrEnum
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, model_validator
 from sqlmodel import SQLModel
 
 
+class ContactType(StrEnum):
+    client = "client"
+    driver = "driver"
+
+
 class ContactCreate(SQLModel):
+    contact_type: ContactType
+    account_id: int | None = None
+    driver_id: int | None = None
     name: str | None = None
     email: str | None = None
     phone_number: str | None = None
-    identifier: str | None = None
+    telegram_id: str | None = None
+    telegram_username: str | None = None
     avatar_url: str | None = None
     additional_attributes: dict | None = None
     custom_attributes: dict | None = None
+
+    @model_validator(mode="after")
+    def validate_contact_type_id(self):
+        if self.contact_type == ContactType.client and not self.account_id:
+            raise ValueError("account_id is required when contact_type is 'client'")
+        if self.contact_type == ContactType.driver and not self.driver_id:
+            raise ValueError("driver_id is required when contact_type is 'driver'")
+        return self
 
 
 class ContactUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
     account_id: int | None = None
+    driver_id: int | None = None
     name: str | None = None
     email: str | None = None
     phone_number: str | None = None
+    telegram_id: str | None = None
+    telegram_username: str | None = None
     avatar_url: str | None = None
+    is_guest: bool | None = None
     custom_attributes: dict | None = None
 
 
 class ContactRead(SQLModel):
     id: int
     account_id: int | None
+    driver_id: int | None
     name: str | None
     email: str | None
     phone_number: str | None
-    identifier: str | None
+    telegram_id: str | None
+    telegram_username: str | None
     avatar_url: str | None
+    is_blocked: bool
+    is_guest: bool
     additional_attributes: dict
     custom_attributes: dict
     created_at: datetime
     updated_at: datetime | None
+
+
+class ContactMerge(SQLModel):
+    """Merge another contact into this one. All conversations from the
+    source contact will be reassigned to the target contact."""
+
+    source_contact_id: int
