@@ -188,9 +188,12 @@ class ThirdPartySettings(BaseSettings):
     fmcsa_psp: FmcsaPspConfig = Field(default_factory=FmcsaPspConfig)
 
     # SMS — Twilio
-    TWILIO_ACCOUNT_SID: str = Field("", validation_alias="TWILIO_ACCOUNT_SID")
-    TWILIO_AUTH_TOKEN: str = Field("", validation_alias="TWILIO_AUTH_TOKEN")
-    TWILIO_PHONE_NUMBER: str = Field("", validation_alias="TWILIO_PHONE_NUMBER")
+    TWILIO_ACCOUNT_SID: str = ""
+    TWILIO_AUTH_TOKEN: str = ""
+    TWILIO_PHONE_NUMBER: str = ""
+    # API Key auth (recommended) — leave empty to fall back to Account SID + Auth Token
+    TWILIO_API_KEY_SID: str = ""
+    TWILIO_API_KEY_SECRET: str = ""
 
     # SMS — provider selection + per-provider config
     sms_default_provider: Literal["twilio", "agentphone"] = "agentphone"

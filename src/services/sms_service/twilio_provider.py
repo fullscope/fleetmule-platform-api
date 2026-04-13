@@ -27,17 +27,38 @@ class TwilioSmsService(BaseSmsService):
         self._account_sid: str = settings.TWILIO_ACCOUNT_SID
         self._auth_token: str = settings.TWILIO_AUTH_TOKEN
         self._from_number: str = settings.TWILIO_PHONE_NUMBER
+        # API Key auth (preferred) — falls back to Account SID + Auth Token
+        self._api_key_sid: str = settings.TWILIO_API_KEY_SID
+        self._api_key_secret: str = settings.TWILIO_API_KEY_SECRET
         self._client: TwilioClient | None = None
 
+    def _has_api_key(self) -> bool:
+        """Return True when API Key SID + Secret are present and non-placeholder."""
+        return (
+            bool(self._api_key_sid)
+            and self._api_key_sid not in _PLACEHOLDER_VALUES
+            and bool(self._api_key_secret)
+            and self._api_key_secret not in _PLACEHOLDER_VALUES
+        )
+
     def is_configured(self) -> bool:
-        """Return True only when all three Twilio credentials are present and non-placeholder."""
+        """Return True when phone + either API Key or Account credentials are present."""
+        if not (
+            bool(self._from_number) and self._from_number not in _PLACEHOLDER_VALUES
+        ):
+            return False
+        # API Key auth (preferred)
+        if self._has_api_key():
+            return (
+                bool(self._account_sid)
+                and self._account_sid not in _PLACEHOLDER_VALUES
+            )
+        # Fallback: Account SID + Auth Token
         return (
             bool(self._account_sid)
             and self._account_sid not in _PLACEHOLDER_VALUES
             and bool(self._auth_token)
             and self._auth_token not in _PLACEHOLDER_VALUES
-            and bool(self._from_number)
-            and self._from_number not in _PLACEHOLDER_VALUES
         )
 
     def _assert_configured(self) -> None:
@@ -45,12 +66,21 @@ class TwilioSmsService(BaseSmsService):
         if not self.is_configured():
             raise SmsNotConfiguredError(
                 "Twilio credentials are not configured. "
-                "Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_PHONE_NUMBER."
+                "Set TWILIO_ACCOUNT_SID + TWILIO_PHONE_NUMBER and either "
+                "TWILIO_API_KEY_SID + TWILIO_API_KEY_SECRET (recommended) "
+                "or TWILIO_AUTH_TOKEN."
             )
 
     def _get_client(self) -> TwilioClient:
         if self._client is None:
-            self._client = TwilioClient(self._account_sid, self._auth_token)
+            if self._has_api_key():
+                # API Key auth: (key_sid, key_secret, account_sid)
+                self._client = TwilioClient(
+                    self._api_key_sid, self._api_key_secret, self._account_sid
+                )
+            else:
+                # Account auth: (account_sid, auth_token)
+                self._client = TwilioClient(self._account_sid, self._auth_token)
         return self._client
 
     async def _send(self, to_phone: str | None, body: str) -> None:
