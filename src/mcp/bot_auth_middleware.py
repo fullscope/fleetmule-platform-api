@@ -626,11 +626,21 @@ async def _send_jti_unavailable(send: Send) -> None:
     handle it consistently with other API error responses.  No
     ``WWW-Authenticate`` header is included because this is a service
     availability error, not an authentication failure.
+
+    ``Retry-After: 30`` (RFC 7231 §7.1.3) tells compliant clients to back off
+    for 30 seconds before retrying — long enough for Redis to recover from a
+    brief blip, short enough that a human-driven session does not feel stalled.
+
+    ``Cache-Control: no-store`` prevents intermediary proxies (CloudFront,
+    nginx caches) from serving a stale 503 to subsequent requests that arrive
+    after the cache backend has recovered.
     """
     body = b'{"detail":"JTI cache unavailable; retry"}'
     headers: list[tuple[bytes, bytes]] = [
         (b"content-type", b"application/json"),
         (b"content-length", str(len(body)).encode()),
+        (b"retry-after", b"30"),
+        (b"cache-control", b"no-store"),
     ]
     await send(
         {
