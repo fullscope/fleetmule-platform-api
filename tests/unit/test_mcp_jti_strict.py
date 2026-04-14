@@ -364,6 +364,26 @@ class TestBotApiKeyAuthMiddleware503:
         header_dict = dict(start_events[0].get("headers", []))
         assert header_dict.get(b"content-type") == b"application/json"
 
+    async def test_503_has_retry_after_header(self):
+        """HTTP 503 must include Retry-After: 30 (RFC 7231 §7.1.3) so that
+        compliant clients back off before retrying."""
+        exc = JtiCacheUnavailableError(jti=uuid.uuid4().hex, error="Redis down")
+        events = await self._call_middleware_with_inner_app(inner_raises=exc)
+
+        start_events = [e for e in events if e.get("type") == "http.response.start"]
+        header_dict = dict(start_events[0].get("headers", []))
+        assert header_dict.get(b"retry-after") == b"30"
+
+    async def test_503_has_cache_control_no_store(self):
+        """HTTP 503 must include Cache-Control: no-store so that intermediary
+        proxies do not cache the error response."""
+        exc = JtiCacheUnavailableError(jti=uuid.uuid4().hex, error="Redis down")
+        events = await self._call_middleware_with_inner_app(inner_raises=exc)
+
+        start_events = [e for e in events if e.get("type") == "http.response.start"]
+        header_dict = dict(start_events[0].get("headers", []))
+        assert header_dict.get(b"cache-control") == b"no-store"
+
     async def test_normal_inner_app_response_passes_through(self):
         """When the inner app does NOT raise, the normal 200 response
         is forwarded unchanged."""
