@@ -185,7 +185,7 @@ class TestSendTelegramEndpoint:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -247,7 +247,7 @@ class TestSendTelegramEndpoint:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -350,7 +350,7 @@ class TestSendTelegramEndpoint:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=False,
             ),
@@ -532,7 +532,7 @@ class TestSendDriverDocumentsToTelegram:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -596,7 +596,7 @@ class TestSendDriverDocumentsToTelegram:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -744,7 +744,7 @@ class TestSendVehicleDocumentsToTelegram:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -808,7 +808,7 @@ class TestSendVehicleDocumentsToTelegram:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),

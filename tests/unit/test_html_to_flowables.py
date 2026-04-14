@@ -5,7 +5,7 @@ from reportlab.lib.colors import HexColor, toColor
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import Paragraph, Table
 
-from src.services.pdf_service.html_to_flowables import (
+from fleetmule_core.services.docs.pdf.html_to_flowables import (
     _HTMLToFlowablesParser,
     html_to_flowables,
 )

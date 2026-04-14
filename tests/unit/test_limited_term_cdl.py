@@ -16,7 +16,7 @@ import pytest
 from fleetmule_core.models.candidate import FlagType, HiringFlag
 
 from src.schemas.driver import CDLScanResult
-from src.services.document_processor import ExtractedCDLData
+from fleetmule_core.services.docs.documents import ExtractedCDLData
 
 # ---------------------------------------------------------------------------
 # ExtractedCDLData

@@ -8,9 +8,9 @@ from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import generate_password, get_password_hash
 from src.schemas.client_users import ClientUserInvite, ClientUserRead
-from src.services.rbac_service import sync_user_role
 
 log = structlog.get_logger()
 

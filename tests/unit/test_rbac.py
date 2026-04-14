@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import get_password_hash
-from src.services.rbac_service import (
+from src.bootstrap.rbac_service import (
     get_user_permissions,
     seed_rbac,
 )

@@ -1305,7 +1305,7 @@ class TestGetCandidateApplicationSsnLastFour:
         admin_token: str,
     ):
         """Response contains ssn_last_four='6789' and no raw 'ssn' key."""
-        from src.db.encryption import EncryptionService
+        from fleetmule_core.db.encryption import EncryptionService
 
         enc_service = EncryptionService(_TEST_FERNET_KEY)
 
@@ -1316,14 +1316,16 @@ class TestGetCandidateApplicationSsnLastFour:
         app.ssn_encrypted = enc_service.encrypt("123-45-6789")
         await app.save(db)
 
-        with patch(
-            "src.db.encryption.get_encryption_service",
-            return_value=enc_service,
-        ):
+        import fleetmule_core.db.encryption as _enc_mod
+
+        _enc_mod._encryption_service = enc_service
+        try:
             resp = await client.get(
                 f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
+        finally:
+            _enc_mod._encryption_service = None
 
         assert resp.status_code == 200
         data = resp.json()

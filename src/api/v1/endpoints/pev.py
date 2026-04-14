@@ -15,6 +15,7 @@ from fleetmule_core.models.driver_application import (
 )
 from fleetmule_core.models.esign import EsignAgreement, EsignArtifactType
 from fleetmule_core.models.pev import PevAttemptMethod, PevRequest, PevRequestStatus
+from fleetmule_core.services.pev_service import pev_service
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -35,7 +36,6 @@ from src.schemas.pev import (
     PevSendRequest,
     PevUpdateRequest,
 )
-from src.services.pev_service import pev_service
 
 logger = structlog.get_logger(__name__)
 

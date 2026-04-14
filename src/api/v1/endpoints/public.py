@@ -337,8 +337,7 @@ async def patch_consents(
             if not app_email:
                 return
             from fleetmule_core.integrations.email import get_email_service
-
-            from src.services.pdf_service import pdf_service
+            from fleetmule_core.services.docs.pdf import pdf_service
 
             try:
                 await db.refresh(driver, ["client"])
@@ -1144,8 +1143,7 @@ async def sign_application(
             if not app_email:
                 return
             from fleetmule_core.integrations.email import get_email_service
-
-            from src.services.pdf_service import pdf_service
+            from fleetmule_core.services.docs.pdf import pdf_service
 
             try:
                 await db.refresh(driver, ["client"])
@@ -1191,7 +1189,7 @@ async def sign_application(
     # Trigger PEV requests for all previous employers (fire-and-forget)
     async def _trigger_pev_requests() -> None:
         try:
-            from src.services.pev_service import pev_service
+            from fleetmule_core.services.pev_service import pev_service
 
             await pev_service.create_pev_requests_for_application(
                 db, driver.id, driver.client_id
@@ -1205,9 +1203,8 @@ async def sign_application(
     async def _upload_application_document() -> None:
         try:
             from fleetmule_core.models.document import EntityType as DocEntityType
-
-            from src.services.document_upload_service import upload_system_document
-            from src.services.pdf_service import pdf_service
+            from fleetmule_core.services.docs.documents import upload_system_document
+            from fleetmule_core.services.docs.pdf import pdf_service
 
             try:
                 await db.refresh(driver, ["client"])
@@ -1364,7 +1361,7 @@ def _compile_esign_html_public(
     use_label_fallback: bool = True,
 ) -> str:
     """Replace {{field_id}} placeholders with values (leave unfilled ones as-is)."""
-    from src.services.pdf_service.utils import format_field_label
+    from fleetmule_core.services.docs.pdf.utils import format_field_label
 
     # Phase 1: Expand repeatable group blocks
     content_html = _expand_repeat_blocks(content_html, values)
@@ -1572,9 +1569,8 @@ async def _generate_signed_document_pdf(
     import asyncio
     from io import BytesIO
 
+    from fleetmule_core.services.docs.pdf import pdf_service
     from pypdf import PdfReader, PdfWriter
-
-    from src.services.pdf_service import pdf_service
 
     field_values = dict(agreement.field_values or {})
 
@@ -1691,9 +1687,8 @@ async def _generate_pdf_type_signed_document(
     from io import BytesIO
 
     from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.services.docs.pdf import pdf_service
     from pypdf import PdfReader, PdfWriter
-
-    from src.services.pdf_service import pdf_service
 
     s3_service = get_s3_service()
 
@@ -1853,7 +1848,7 @@ async def preview_esign_pdf(
     """
     import asyncio
 
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     # 1. Validate agreement UUID
     try:
@@ -2128,8 +2123,8 @@ async def sign_esign_document(
 
     # Imports inside function just to avoid circular dependencies for now
     from fleetmule_core.models.client import Client
+    from fleetmule_core.services.docs.pdf import pdf_service
 
-    from src.services.pdf_service import pdf_service
     from src.settings.settings import get_settings
 
     settings = get_settings()
@@ -2317,7 +2312,7 @@ async def sign_esign_document(
         # Use a savepoint so that a PEV-hook failure rolls back only its own
         # changes without invalidating the outer transaction.
         try:
-            from src.services.pev_service import pev_service
+            from fleetmule_core.services.pev_service import pev_service
 
             async with db.begin_nested():
                 await pev_service.handle_pev_completion(db, agreement.id, commit=False)
@@ -2520,8 +2515,7 @@ async def sign_esign_document(
         try:
             from fleetmule_core.models.document import EntityType as DocEntityType
             from fleetmule_core.models.pev import PevRequest
-
-            from src.services.document_upload_service import upload_system_document
+            from fleetmule_core.services.docs.documents import upload_system_document
 
             pev_result = await db.execute(
                 select(PevRequest).where(PevRequest.esign_agreement_id == agreement.id)
@@ -2643,7 +2637,10 @@ async def process_media_endpoint(
     file: UploadFile = File(...),
 ) -> Any:
     """Unified endpoint for processing documents and audio transcription."""
-    from src.services.document_processor import process_document, transcribe_audio
+    from fleetmule_core.services.docs.documents import (
+        process_document,
+        transcribe_audio,
+    )
 
     try:
         file_bytes = await file.read()
@@ -2774,8 +2771,7 @@ async def chat_with_agent(
 ) -> Any:
     """Chat with the Application Agent."""
     from fleetmule_core.services.agents.application_agent import application_agent
-
-    from src.services.document_processor import process_document
+    from fleetmule_core.services.docs.documents import process_document
 
     result = await db.execute(select(Driver).where(Driver.application_token == token))
     driver = result.scalars().one_or_none()
@@ -2912,7 +2908,7 @@ async def export_public_consent_pdf(
     """
     from io import BytesIO
 
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     result = await db.execute(
         select(Driver)
@@ -3090,7 +3086,7 @@ async def export_public_application_pdf(
     """
     from io import BytesIO
 
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     driver = await _get_driver_by_token(db, token)
 

@@ -62,8 +62,8 @@ from fleetmule_core.models.user import User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from src.bootstrap.rbac_service import seed_rbac, sync_user_role
 from src.core.security import generate_password, get_password_hash
-from src.services.rbac_service import seed_rbac, sync_user_role
 
 logger = structlog.get_logger()
 

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.document import EntityDocumentFile
 
-from src.services.telegram_share_service import (
+from fleetmule_core.services.telegram_share_service import (
     TelegramShareResult,
     TelegramShareService,
 )

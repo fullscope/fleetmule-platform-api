@@ -9,6 +9,7 @@ from sqlmodel import delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import generate_password, get_password_hash
 from src.schemas.admin import (
     PasswordReset,
@@ -22,7 +23,6 @@ from src.schemas.admin import (
     UserClientAssign,
     UserClientMembershipRead,
 )
-from src.services.rbac_service import sync_user_role
 
 log = structlog.get_logger()
 

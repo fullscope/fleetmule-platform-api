@@ -224,7 +224,7 @@ async def scan_cdl(
     back: UploadFile | None = File(None, description="Back of CDL image (optional)"),
 ) -> Any:
     """Scan CDL front (and optional back) to extract driver data. No DB writes."""
-    from src.services.document_processor import (
+    from fleetmule_core.services.docs.documents import (
         detect_document_type,
         extract_cdl_data,
         preprocess_image,

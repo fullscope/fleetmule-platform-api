@@ -600,7 +600,7 @@ async def add_application_entry(
 
     # Auto-create PEV request for new employment entries
     if collection == CollectionName.employment:
-        from src.services.pev_service import pev_service
+        from fleetmule_core.services.pev_service import pev_service
 
         try:
             await pev_service.create_pev_request_for_entry(
@@ -678,7 +678,7 @@ async def update_application_entry(
 
     # Sync PEV request when employer fields on an employment entry change
     if collection == CollectionName.employment:
-        from src.services.pev_service import pev_service
+        from fleetmule_core.services.pev_service import pev_service
 
         try:
             await pev_service.sync_pev_request_for_entry(
@@ -727,7 +727,7 @@ async def delete_application_entry(
 
     # Delete the linked pending PevRequest before removing the employment entry
     if collection == CollectionName.employment:
-        from src.services.pev_service import pev_service
+        from fleetmule_core.services.pev_service import pev_service
 
         try:
             await pev_service.handle_employment_entry_deletion(
@@ -777,7 +777,7 @@ async def export_candidate_application_pdf(
     candidate: DriverDep,
 ) -> Response:
     """Generate and return a PDF of the candidate's application."""
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     app = await candidate.get_application(db)
     await db.refresh(app, ["driving_experience"])
@@ -826,7 +826,7 @@ async def export_candidate_consent_pdf(
     """Generate and return a PDF of the candidate's signed consent form(s)."""
     from io import BytesIO
 
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     app = await candidate.get_application(db)
 
@@ -1480,7 +1480,7 @@ async def run_psp(
     candidate: DriverDep,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
-    from src.services.notification_service import notify_screening_complete
+    from fleetmule_core.services.notification_service import notify_screening_complete
 
     try:
         return await hiring_service.run_psp(
@@ -1758,7 +1758,7 @@ async def scan_cdl(
     back: UploadFile | None = File(None, description="Back of CDL image (optional)"),
 ) -> Any:
     """Scan CDL front (and optional back) to extract candidate data. No DB writes."""
-    from src.services.document_processor import (
+    from fleetmule_core.services.docs.documents import (
         detect_document_type,
         extract_cdl_data,
         preprocess_image,

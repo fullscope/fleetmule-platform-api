@@ -430,7 +430,7 @@ class TestPevSendEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -470,7 +470,7 @@ class TestPevSendEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -515,7 +515,7 @@ class TestPevSendEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -753,7 +753,7 @@ class TestPevSendAllEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -807,7 +807,7 @@ class TestPevSendAllEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -848,7 +848,7 @@ class TestPevSendAllEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -888,7 +888,7 @@ class TestPevSendAllEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
             side_effect=RuntimeError("SMTP timeout"),
         ):

@@ -15,7 +15,7 @@ def process_pev_retries():
 
 
 async def _process_pev_retries():
-    from src.services.pev_service import pev_service
+    from fleetmule_core.services.pev_service import pev_service
 
     async with get_async_db() as db:
         count = await pev_service.process_retries(db)

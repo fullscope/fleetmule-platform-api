@@ -21,9 +21,9 @@ from fleetmule_core.models.user import User
 from fleetmule_core.services import client_service, user_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.bootstrap.rbac_service import get_user_permissions
 from src.core.security import ADMIN_ROLES
 from src.mcp.bot_auth_middleware import _verify_mcp_jwt
-from src.services.rbac_service import get_user_permissions
 from src.settings import Settings, get_settings
 
 # ── In-process MCP identity injection ─────────────────────────────────────────
