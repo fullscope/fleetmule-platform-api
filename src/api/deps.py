@@ -8,8 +8,8 @@ import structlog
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from fleetmule_core.db.session import get_db
-from fleetmule_core.exceptions import InactiveUser, NotFound
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.exceptions import InactiveUser, NotFound, PermissionDenied
+from fleetmule_core.models.client import Client
 from fleetmule_core.models.credential import ClientCredential
 from fleetmule_core.models.document import EntityDocument
 from fleetmule_core.models.document_template import DocumentTemplate
@@ -18,9 +18,8 @@ from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, Work
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.task import Task
 from fleetmule_core.models.user import User
-from fleetmule_core.services import user_service
+from fleetmule_core.services import client_service, user_service
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
 
 from src.core.security import ADMIN_ROLES
 from src.mcp.bot_auth_middleware import _verify_mcp_jwt
@@ -443,15 +442,16 @@ def require_signed_bot_token(surface: str) -> Callable:
 async def get_client(
     client_id: int, current_user: CurrentUser, db: AsyncSessionDep
 ) -> Client:
-    """Dependency for ensuring client access."""
-    client = await Client.find(db, client_id)
-    if client is None:
-        # Rich detail gives the in-proc MCP caller (the agent orchestrator)
-        # an actionable remediation hint: when it picks a bad client_id it
-        # should fall back to the listing tool instead of retrying other
-        # fabricated ids. Browser clients don't parse this string — the
-        # frontend hardcodes its own "Client not found" fallback — so this
-        # change is safe for the web UI.
+    """Dependency for ensuring client access.
+
+    Delegates tenant resolution to ``client_service.resolve_for_user`` and
+    translates domain exceptions to HTTP responses:
+    - NotFound       → 404 with an actionable MCP-friendly message
+    - PermissionDenied → 403
+    """
+    try:
+        return await client_service.resolve_for_user(db, current_user, client_id)
+    except NotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=(
@@ -459,23 +459,12 @@ async def get_client(
                 "Call list_clients_api_v1_clients first to discover valid "
                 "client ids."
             ),
-        )
-
-    if current_user.is_admin:
-        return client
-
-    result = await db.execute(
-        select(UserClientMembership).where(
-            UserClientMembership.user_id == current_user.id,
-            UserClientMembership.client_id == client_id,
-        )
-    )
-    if result.scalar_one_or_none() is None:
+        ) from exc
+    except PermissionDenied as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No access to this client",
-        )
-    return client
+        ) from exc
 
 
 ClientDep = Annotated[Client, Depends(get_client)]
