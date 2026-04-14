@@ -1027,7 +1027,7 @@ async def bulk_document_intake(
             )
         )
 
-    from src.services.bulk_intake_service import process_bulk_intake
+    from fleetmule_core.services.bulk_intake import process_bulk_intake
 
     return await process_bulk_intake(
         client_id=client.id,

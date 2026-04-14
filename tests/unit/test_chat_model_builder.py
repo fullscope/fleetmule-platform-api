@@ -14,12 +14,19 @@ from __future__ import annotations
 
 import pytest
 from fleetmule_agents import AgentsConfig, configure
+from fleetmule_agents.core.config import _current_config
+from fleetmule_agents.core.model_factory import ModelFactoryError, _build_single_model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel
 
-from src.services.chat.chat_service import _build_pydantic_model
 from src.settings.chat import ChatSettings
+
+
+def _build_pydantic_model(spec: str):
+    """Thin compatibility shim: delegates to fleetmule_agents._build_single_model."""
+    cfg = _current_config()
+    return _build_single_model(cfg, "orchestrator", spec)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -84,7 +91,7 @@ class TestBuildPydanticModel:
 
     def test_missing_openai_key_raises_model_factory_error(self):
         """When openai_api_key is None, requesting an OpenAI model raises."""
-        from fleetmule_agents.core.model_factory import ModelFactoryError
+        # ModelFactoryError is already imported at module level
 
         configure(
             AgentsConfig(
@@ -141,7 +148,7 @@ class TestChatAllowedModelsDefault:
 
     def test_all_default_specs_are_in_registry(self):
         """Every default spec must be present in the models registry."""
-        from src.services.chat.models_registry import REGISTRY
+        from fleetmule_core.services.chat.models_registry import REGISTRY
 
         settings = ChatSettings()
         for spec in settings.CHAT_ALLOWED_MODELS:

@@ -15,10 +15,9 @@ import pytest
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.services.chat.events import ChatEvent
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.services.chat.events import ChatEvent
 
 # ---------------------------------------------------------------------------
 # Helpers
