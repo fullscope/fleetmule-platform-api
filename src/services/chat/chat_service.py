@@ -262,6 +262,13 @@ class ChatService:
         # path can write a tombstone assistant reply if needed (avoids a
         # dangling user turn in the conversation history).
         user_msg_persisted = False
+        # Track bundle lifecycle so the outer except can emit targeted log events.
+        # _bundle_constructed: set to True once UserAgentBundle(...) is created.
+        # _bundle_ready:       set to True once bundle.__aenter__() completes.
+        # Both are initialised before the outer try so the except block can always
+        # reference them without risk of NameError.
+        _bundle_constructed = False
+        _bundle_ready = False
         # Narrow user.id once — every authenticated user has an int PK.
         if user.id is None:
             yield ChatEvent(
@@ -331,6 +338,7 @@ class ChatService:
                 user=user,
                 db=db,
             )
+            _bundle_constructed = True
 
             # Model picker is hidden — always use the fleetmule-api chat fallback
             # chain. model_spec is kept on the request body for schema back-compat
@@ -350,6 +358,7 @@ class ChatService:
             assistant_msg: ChatMessage | None = None
 
             async with bundle as b:
+                _bundle_ready = True
                 try:
                     iter_kwargs: dict = {
                         "deps": platform_deps,
@@ -533,6 +542,27 @@ class ChatService:
             # detail to the client (raw str(exc) on a SQLAlchemy /
             # pydantic-ai error can disclose query text, table names,
             # API URLs, or auth header names).
+            #
+            # Emit a targeted event when the bundle was constructed but
+            # __aenter__() failed before the agent loop started.  This is the
+            # most likely site for the 16:29 UTC production failures given the
+            # ~53–80 ms response times (too fast for an LLM round-trip) and
+            # the absence of new MCP session-ID logs in that window.
+            #
+            # Common __aenter__ failure modes on the inproc transport:
+            #   RuntimeError — _build_mcp() called before configure(), or
+            #                  mcp_server is None, or smoke_test_tags() found
+            #                  an untagged MCP tool
+            #   Exception    — build_orchestrator() or orchestrator.__aenter__()
+            # These are separate from MCPSessionStaleError / UsageLimitExceeded
+            # which are caught inside the bundle block by the inner handlers.
+            if _bundle_constructed and not _bundle_ready:
+                logger.error(
+                    "chat_bundle_enter_failed",
+                    user_id=user.id,
+                    conversation_id=str(conversation_id),
+                    exc_info=True,
+                )
             logger.error(
                 "chat_stream_error",
                 user_id=user.id,
