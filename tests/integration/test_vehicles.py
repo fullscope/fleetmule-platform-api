@@ -87,17 +87,21 @@ class TestVehiclesListEndpoint:
 
     @pytest.mark.asyncio
     async def test_list_vehicles_happy_path(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
     ):
         """Returns vehicles belonging to the client."""
         tc = await _make_client(db, "VL111111", "List Vehicles Happy")
-        await _add_membership(db, test_user, tc)
+        await _add_membership(db, admin_user, tc)
         await _make_vehicle(db, tc.id, "T-001")
         await _make_vehicle(db, tc.id, "T-002")
 
         response = await client.get(
             f"/api/v1/clients/{tc.id}/vehicles/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -109,18 +113,22 @@ class TestVehiclesListEndpoint:
 
     @pytest.mark.asyncio
     async def test_list_vehicles_pagination(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
     ):
-        """Pagination params limit the result set."""
+        """Pagination params limit the result set (uses fastapi_pagination size/page)."""
         tc = await _make_client(db, "VL222222", "List Vehicles Pagination")
-        await _add_membership(db, test_user, tc)
+        await _add_membership(db, admin_user, tc)
         for i in range(5):
             await _make_vehicle(db, tc.id, f"PAG-{i}")
 
         response = await client.get(
             f"/api/v1/clients/{tc.id}/vehicles/",
-            params={"limit": 2, "offset": 0},
-            headers={"Authorization": f"Bearer {test_token}"},
+            params={"size": 2, "page": 1},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -133,40 +141,47 @@ class TestVehiclesListEndpoint:
         self,
         client: AsyncClient,
         db: AsyncSession,
-        test_user: User,
-        test_token: str,
+        admin_user: User,
+        admin_token: str,
     ):
-        """Vehicles from another client do not appear in the list."""
-        tc_mine = await _make_client(db, "VL333333", "Mine")
-        tc_other = await _make_client(db, "VL444444", "Other")
-        await _add_membership(db, test_user, tc_mine)
+        """Vehicles from another client do not appear in the list.
 
-        await _make_vehicle(db, tc_mine.id, "MINE-1")
-        await _make_vehicle(db, tc_other.id, "OTHER-1")
+        Admin can access any client, so we verify that the list for client A
+        does not contain vehicles created under client B even though the admin
+        could also access client B.
+        """
+        tc_a = await _make_client(db, "VL333333", "TenantA")
+        tc_b = await _make_client(db, "VL444444", "TenantB")
+
+        await _make_vehicle(db, tc_a.id, "TENANT-A-1")
+        await _make_vehicle(db, tc_b.id, "TENANT-B-1")
 
         response = await client.get(
-            f"/api/v1/clients/{tc_mine.id}/vehicles/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            f"/api/v1/clients/{tc_a.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
         unit_numbers = [v["unit_number"] for v in response.json()["items"]]
-        assert "MINE-1" in unit_numbers
-        assert "OTHER-1" not in unit_numbers
+        assert "TENANT-A-1" in unit_numbers
+        assert "TENANT-B-1" not in unit_numbers
 
     @pytest.mark.asyncio
     async def test_list_vehicles_default_excludes_archived(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
     ):
         """Default listing must not include archived vehicles."""
         tc = await _make_client(db, "VL555555", "Archived Exclusion")
-        await _add_membership(db, test_user, tc)
         await _make_vehicle(db, tc.id, "ACTIVE-V")
         await _make_vehicle(db, tc.id, "ARCH-V", archived=True)
 
         response = await client.get(
             f"/api/v1/clients/{tc.id}/vehicles/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -235,16 +250,19 @@ class TestVehiclesGetEndpoint:
 
     @pytest.mark.asyncio
     async def test_get_vehicle_happy_path(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
     ):
         """Fetching an existing vehicle returns the full resource."""
         tc = await _make_client(db, "VG111111", "Get Vehicle Happy")
-        await _add_membership(db, test_user, tc)
         vehicle = await _make_vehicle(db, tc.id, "GET-001", vin="GETVIN0000000001")
 
         response = await client.get(
             f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -258,19 +276,19 @@ class TestVehiclesGetEndpoint:
         self,
         client: AsyncClient,
         db: AsyncSession,
-        test_user: User,
-        test_token: str,
+        admin_user: User,
+        admin_token: str,
     ):
-        """A vehicle that belongs to another client must return 404."""
-        tc_mine = await _make_client(db, "VG222222", "Get Mine")
-        tc_other = await _make_client(db, "VG333333", "Get Other")
-        await _add_membership(db, test_user, tc_mine)
+        """A vehicle that belongs to client B, looked up under client A, must return 404."""
+        tc_a = await _make_client(db, "VG222222", "GetA")
+        tc_b = await _make_client(db, "VG333333", "GetB")
 
-        other_vehicle = await _make_vehicle(db, tc_other.id, "OTHER-GET-001")
+        vehicle_b = await _make_vehicle(db, tc_b.id, "OTHER-GET-001")
 
+        # Admin can access tc_a, but vehicle_b belongs to tc_b — VehicleDep rejects it
         response = await client.get(
-            f"/api/v1/clients/{tc_mine.id}/vehicles/{other_vehicle.id}",
-            headers={"Authorization": f"Bearer {test_token}"},
+            f"/api/v1/clients/{tc_a.id}/vehicles/{vehicle_b.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 404
