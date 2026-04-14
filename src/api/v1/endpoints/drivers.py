@@ -119,11 +119,16 @@ async def update_driver(
     driver: DriverDep,
 ) -> Any:
     """Update a driver."""
+    from src.services.compliance_service import generate_client_alerts
+    from src.services.inspection_linking_service import link_inspections_for_client
+
     return await driver_service.update_driver(
         db,
         actor=current_user,
         driver=driver,
         data=driver_in.model_dump(exclude_unset=True),
+        alerts_fn=generate_client_alerts,
+        link_fn=link_inspections_for_client,
     )
 
 

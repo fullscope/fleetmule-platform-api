@@ -1474,12 +1474,15 @@ async def run_psp(
     candidate: DriverDep,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
+    from src.services.notification_service import notify_screening_complete
+
     try:
         return await hiring_service.run_psp(
             db,
             actor=current_user,
             candidate=candidate,
             dot_number=client.usdot_number,
+            notify_fn=notify_screening_complete,
         )
     except DomainValidationError as exc:
         msg = str(exc)
@@ -1708,8 +1711,7 @@ async def create_flag(
 ) -> Any:
     """Flag a candidate with a reason."""
     from fleetmule_core.models.candidate import HiringFlag
-
-    from src.services.notification_service import notify_candidate_flagged
+    from fleetmule_core.services.notification_service import notify_candidate_flagged
 
     flag = HiringFlag(driver_id=candidate.id, **flag_in.model_dump())
     await flag.save(db)
