@@ -142,9 +142,7 @@ class TelegramIncomingMessageService:
             },
         )
 
-    async def _set_contact(
-        self, sender: dict, telegram_id: str, source_id: str
-    ):
+    async def _set_contact(self, sender: dict, telegram_id: str, source_id: str):
         name_parts = [
             sender.get("first_name", ""),
             sender.get("last_name", ""),
@@ -163,9 +161,7 @@ class TelegramIncomingMessageService:
             telegram_username=sender.get("username"),
         )
 
-    async def _set_conversation(
-        self, contact_id: int, identifier: str | None = None
-    ):
+    async def _set_conversation(self, contact_id: int, identifier: str | None = None):
         builder = ConversationBuilder(
             db=self.db,
             inbox_id=self.inbox.id,
@@ -189,7 +185,10 @@ class TelegramIncomingMessageService:
         )
         channel = result.first()
         if channel:
-            if channel.chat_type != self.chat_type or channel.chat_title != self.chat_title:
+            if (
+                channel.chat_type != self.chat_type
+                or channel.chat_title != self.chat_title
+            ):
                 channel.chat_type = self.chat_type
                 channel.chat_title = self.chat_title
                 await channel.save(self.db)

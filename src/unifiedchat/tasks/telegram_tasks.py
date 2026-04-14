@@ -19,7 +19,9 @@ async def _process_telegram_event_async(payload: dict):
     chat_title = chat.get("title")
 
     logger.info(
-        "telegram_task_started", chat_id=chat_id, chat_type=chat_type,
+        "telegram_task_started",
+        chat_id=chat_id,
+        chat_type=chat_type,
     )
 
     if not chat_id:
