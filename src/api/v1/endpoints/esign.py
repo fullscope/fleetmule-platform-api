@@ -37,6 +37,7 @@ from fleetmule_core.services.docs.esign import (
     resolve_auto_fill_values,
     validate_sender_required_fields,
 )
+from fleetmule_core.services.docs.pdf.utils import format_field_label
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.orm import selectinload
 from sqlmodel import SQLModel, or_, select
@@ -77,7 +78,6 @@ from src.schemas.esign import (
     EsignTemplateRead,
     EsignTemplateUpdate,
 )
-from src.services.pdf_service.utils import format_field_label
 from src.settings import settings
 
 logger = structlog.get_logger()
@@ -286,7 +286,7 @@ async def preview_pdf(
     import asyncio
     import re as _re
 
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     logger.info(
         "esign_preview_pdf_request",
@@ -331,7 +331,9 @@ async def preview_pdf(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="overlay_config is required for pdf_overlay renderer",
             )
-        from src.services.pdf_service.signed_document_pdf import EXAMPLE_SIGNATURE_B64
+        from fleetmule_core.services.docs.pdf.signed_document_pdf import (
+            EXAMPLE_SIGNATURE_B64,
+        )
 
         # Inject sample signature into overlay signature fields for preview
         sig_fields = request.overlay_config.get("signatures", {})
@@ -761,7 +763,7 @@ async def send_preview(
         driver = result.scalar_one_or_none()
 
     auto_fill_context: dict = {}
-    from src.services.template_service import template_service
+    from fleetmule_core.services.docs.templates import template_service
 
     auto_fill_context = template_service.build_context(
         client=client,
@@ -1315,7 +1317,7 @@ async def create_agreement(
     # 2. Build auto-fill context from entity data when available
     auto_fill_context: dict = {}
     if driver is not None or client is not None:
-        from src.services.template_service import template_service
+        from fleetmule_core.services.docs.templates import template_service
 
         auto_fill_context = template_service.build_context(
             client=client,
@@ -1996,7 +1998,7 @@ async def create_package(
     # 3. Build auto-fill context once
     auto_fill_context: dict = {}
     if driver is not None or client is not None:
-        from src.services.template_service import template_service
+        from fleetmule_core.services.docs.templates import template_service
 
         auto_fill_context = template_service.build_context(
             client=client,

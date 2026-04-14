@@ -217,7 +217,7 @@ class TestUploadTemplate:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.template_service.TemplateService.convert_docx_to_html",
+                "fleetmule_core.services.docs.templates.TemplateService.convert_docx_to_html",
                 new_callable=AsyncMock,
                 return_value="<p>Hello {{company.name}}</p>",
             ),
@@ -574,7 +574,7 @@ class TestGenerateDocument:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.template_service.TemplateService.generate_pdf",
+                "fleetmule_core.services.docs.templates.TemplateService.generate_pdf",
                 new_callable=AsyncMock,
                 return_value=fake_pdf,
             ),
@@ -617,7 +617,7 @@ class TestGenerateDocument:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.template_service.TemplateService.generate_pdf",
+                "fleetmule_core.services.docs.templates.TemplateService.generate_pdf",
                 new_callable=AsyncMock,
                 return_value=fake_pdf,
             ),
@@ -661,7 +661,7 @@ class TestGenerateDocument:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.template_service.TemplateService.generate_pdf",
+                "fleetmule_core.services.docs.templates.TemplateService.generate_pdf",
                 new_callable=AsyncMock,
                 return_value=fake_pdf,
             ),
@@ -787,7 +787,7 @@ class TestGenerateDocument:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.template_service.TemplateService.generate_pdf",
+                "fleetmule_core.services.docs.templates.TemplateService.generate_pdf",
                 new_callable=AsyncMock,
                 return_value=fake_pdf,
             ),

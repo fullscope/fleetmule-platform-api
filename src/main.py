@@ -1,20 +1,21 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fleetmule_core.db.session import AsyncSessionPool
+from fleetmule_core.services.docs.system_templates import sync_system_templates
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.api.v1.api import api_router
+from src.bootstrap.rbac_service import seed_rbac
 from src.core.observability import setup_observability
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RequestIDMiddleware
 from src.routes.admin_bot import router as admin_bot_router
-from src.services.rbac_service import seed_rbac
-from src.services.system_templates import sync_system_templates
 from src.settings import get_settings
 
 # Tracks whether fleetmule_agents was configured successfully at startup.
@@ -147,18 +148,19 @@ async def lifespan(app: FastAPI):
         # Seed RBAC permissions and roles (idempotent)
         async with AsyncSessionPool() as db:
             await seed_rbac(db)
-            await sync_system_templates(db)
+            _templates_dir = Path(__file__).parent / "templates" / "system"
+            await sync_system_templates(db, templates_dir=_templates_dir)
 
             # Ensure initial admin user exists (idempotent, all environments)
             if settings.INITIAL_ADMIN_EMAIL:
-                from src.services.data_seeder import ensure_initial_admin
+                from src.bootstrap.data_seeder import ensure_initial_admin
 
                 await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
 
             if settings.DEBUG_SEED_DEV_DUMMY_DATA:
                 from sqlalchemy.exc import IntegrityError
 
-                from src.services.data_seeder import seed_dev_data
+                from src.bootstrap.data_seeder import seed_dev_data
 
                 try:
                     await seed_dev_data(db)

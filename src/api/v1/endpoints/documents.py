@@ -13,6 +13,7 @@ from fleetmule_core.models.document import (
 )
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
+from fleetmule_core.services.telegram_share_service import TelegramShareService
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
@@ -42,7 +43,6 @@ from src.schemas.document import (
     PresignedUrlResponse,
     TelegramShareResponse,
 )
-from src.services.telegram_share_service import TelegramShareService
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -313,7 +313,7 @@ async def upload_document(
     # Auto-extract with AI when requested (best-effort, never fails the upload)
     if use_ai:
         try:
-            from src.services.document_extraction_service import extract_document_data
+            from fleetmule_core.services.docs.documents import extract_document_data
 
             await extract_document_data(db, document.id)
         except Exception as exc:
@@ -344,7 +344,7 @@ async def extract_document_data_endpoint(
     document_id: int,
 ) -> Any:
     """Run AI extraction on an existing document and save results to extracted_data."""
-    from src.services.document_extraction_service import extract_document_data
+    from fleetmule_core.services.docs.documents import extract_document_data
 
     # Validate document exists and belongs to this client
     document = await EntityDocument.find(db, document_id)

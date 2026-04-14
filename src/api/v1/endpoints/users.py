@@ -7,9 +7,9 @@ from fleetmule_core.models.client import Client, UserClientMembership
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
+from src.bootstrap.rbac_service import get_user_permissions
 from src.core.security import ADMIN_ROLES, get_password_hash, verify_password
 from src.schemas.user import UserPublic, UserUpdate
-from src.services.rbac_service import get_user_permissions
 
 router = APIRouter()  # Self-management (write) — UNTAGGED for agents
 context_router = APIRouter()  # Context-only (read) — agent:hiring tagged

@@ -8,7 +8,7 @@ import pytest
 from fleetmule_core.models.esign import EsignSigner
 
 from fleetmule_core.integrations.email import EmailService
-from src.services.pdf_service import pdf_service
+from fleetmule_core.services.docs.pdf import pdf_service
 
 
 class TestPDFService:

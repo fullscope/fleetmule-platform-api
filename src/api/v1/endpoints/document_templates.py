@@ -11,6 +11,7 @@ from fleetmule_core.models.document_template import (
     DocumentTemplateCategory,
     DocumentTemplateStatus,
 )
+from fleetmule_core.services.docs.templates import template_service
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
@@ -28,7 +29,6 @@ from src.schemas.document_template import (
     DocumentTemplateUpdate,
     GenerateDocumentRequest,
 )
-from src.services.template_service import template_service
 
 logger = structlog.get_logger()
 

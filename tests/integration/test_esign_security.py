@@ -30,7 +30,7 @@ from httpx import AsyncClient
 from sqlmodel import select
 
 from src.core.security import create_access_token
-from src.services.rbac_service import seed_rbac, sync_user_role
+from src.bootstrap.rbac_service import seed_rbac, sync_user_role
 
 _MINIMAL_PDF = (
     b"%PDF-1.4\n"
@@ -301,7 +301,7 @@ class TestSignerNameCaseInsensitiveMatching:
 
         with (
             patch("fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
             patch(
                 "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),

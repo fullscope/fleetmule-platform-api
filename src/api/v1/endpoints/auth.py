@@ -8,9 +8,9 @@ from fleetmule_core.models.user import User
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
+from src.bootstrap.rbac_service import sync_user_role
 from src.core import security
 from src.db.crud.user import sync_user_with_db
-from src.services.rbac_service import sync_user_role
 from src.settings import get_settings
 
 settings = get_settings()
