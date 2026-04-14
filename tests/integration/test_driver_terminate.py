@@ -5,9 +5,6 @@ Integration tests for the POST /{driver_id}/terminate endpoint.
 from datetime import date
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from fleetmule_core.models.client import Activity, Client, UserClientMembership
 from fleetmule_core.models.driver import (
     AssignmentStatus,
@@ -21,6 +18,8 @@ from fleetmule_core.models.driver import (
 )
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers

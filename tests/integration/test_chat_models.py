@@ -7,10 +7,9 @@ settings singleton before each request.
 from __future__ import annotations
 
 import pytest
+from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from fleetmule_core.models.user import User
 
 
 def _chat_enabled_settings(base_settings):

@@ -6,7 +6,6 @@ from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 from fleetmule_core.models.fmcsa import (
     FmcsaCrash,
     FmcsaDataType,
@@ -16,6 +15,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
+
 from src.services.fmcsa_constants import BASIC_CATEGORY_MAP, VIOLATION_CODE_DESCRIPTIONS
 from src.services.fmcsa_socrata_service import (
     FMCSASocrataService,
@@ -24,7 +24,6 @@ from src.services.fmcsa_socrata_service import (
     _violation_type_from_code,
     get_socrata_service,
 )
-
 
 # ---------------------------------------------------------------------------
 # Pure helper function tests (no DB, no network)
@@ -472,9 +471,8 @@ class TestSyncInspections:
     @pytest.mark.asyncio
     async def test_sync_inspections_writes_sync_log(self, db):
         """sync_inspections should create/update a FmcsaSyncLog entry."""
-        from sqlmodel import select
-
         from fleetmule_core.models.client import Client
+        from sqlmodel import select
 
         client = Client(
             name="Log Carrier", usdot_number="3333331", driver_count=1, vehicle_count=1

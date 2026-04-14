@@ -20,7 +20,6 @@ from src.services.fmcsa_constants import (
     get_violation_description,
 )
 
-
 # ---------------------------------------------------------------------------
 # BASIC_CATEGORY_MAP coverage
 # ---------------------------------------------------------------------------

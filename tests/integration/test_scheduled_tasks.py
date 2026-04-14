@@ -1,9 +1,6 @@
 """Integration tests for the scheduled tasks (automations) endpoints."""
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.scheduled_task import (
     ScheduledTask,
@@ -11,6 +8,8 @@ from fleetmule_core.models.scheduled_task import (
     ScheduledTaskType,
 )
 from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # Base URL pattern: /api/v1/clients/{client_id}/scheduled-tasks
 

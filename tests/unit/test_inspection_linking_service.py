@@ -22,6 +22,7 @@ from fleetmule_core.models.driver import (
     VehicleAssignment,
 )
 from fleetmule_core.models.fmcsa import FmcsaInspection
+
 from src.services.inspection_linking_service import (
     _build_cdl_map,
     _build_vin_map,
@@ -387,9 +388,8 @@ class TestLinkInspectionsForClient:
         assert result["vehicle_linked"] == 0
 
         # Reload — must be untouched
-        from sqlmodel import select as sqlmodel_select
-
         from fleetmule_core.models.fmcsa import FmcsaInspection as FI
+        from sqlmodel import select as sqlmodel_select
 
         refreshed = (
             (await db.execute(sqlmodel_select(FI).where(FI.id == insp.id)))
@@ -418,9 +418,8 @@ class TestLinkInspectionsForClient:
 
         assert result["vehicle_linked"] == 1
 
-        from sqlmodel import select as sqlmodel_select
-
         from fleetmule_core.models.fmcsa import FmcsaInspection as FI
+        from sqlmodel import select as sqlmodel_select
 
         refreshed = (
             (await db.execute(sqlmodel_select(FI).where(FI.id == insp.id)))
@@ -457,9 +456,8 @@ class TestLinkInspectionsForClient:
         # CDL won't match; employment should match the single hired driver
         assert result["driver_linked"] == 1
 
-        from sqlmodel import select as sqlmodel_select
-
         from fleetmule_core.models.fmcsa import FmcsaInspection as FI
+        from sqlmodel import select as sqlmodel_select
 
         refreshed = (
             (await db.execute(sqlmodel_select(FI).where(FI.id == insp.id)))

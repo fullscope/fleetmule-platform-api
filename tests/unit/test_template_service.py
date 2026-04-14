@@ -1,9 +1,9 @@
 """Unit tests for TemplateService: detect_placeholders, build_context, compile_template."""
 
 import pytest
-
 from fleetmule_core.models.client import Client
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleType
+
 from src.services.template_service import TemplateService
 
 

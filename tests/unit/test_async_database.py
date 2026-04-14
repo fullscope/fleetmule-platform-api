@@ -4,10 +4,10 @@ Tests SQLModel async operations and session management.
 """
 
 import pytest
+from fleetmule_core.models.user import User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import get_password_hash
-from fleetmule_core.models.user import User, UserRole
 
 
 class TestAsyncDatabaseSaveOperation:

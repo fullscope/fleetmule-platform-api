@@ -12,13 +12,12 @@ Covers:
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
-
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
-from fleetmule_core.models.driver_application import DriverApplication, EmploymentHistory
+from fleetmule_core.models.driver_application import (
+    DriverApplication,
+    EmploymentHistory,
+)
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementEntityType,
@@ -31,6 +30,9 @@ from fleetmule_core.models.esign import (
 )
 from fleetmule_core.models.pev import PevAttempt, PevRequest, PevRequestStatus
 from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 # ---------------------------------------------------------------------------
 # Test data helpers

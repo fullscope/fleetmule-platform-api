@@ -12,12 +12,12 @@ from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.user import User, UserRole
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from src.services.chat.events import ChatEvent
 
 # ---------------------------------------------------------------------------

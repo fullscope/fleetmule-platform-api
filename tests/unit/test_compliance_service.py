@@ -6,8 +6,8 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
+
 from src.services.compliance_service import _expire_document_if_due
 
 

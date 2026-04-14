@@ -726,8 +726,9 @@ class TestResolveUserBySurface:
         """tgbot surface looks up via telegram_chat_id, not users.id."""
         from unittest.mock import AsyncMock, MagicMock
 
-        from src.api.deps import _resolve_user_by_surface
         from fleetmule_core.models.user import User
+
+        from src.api.deps import _resolve_user_by_surface
 
         fake_user = MagicMock(spec=User)
         fake_user.id = 99
@@ -748,8 +749,9 @@ class TestResolveUserBySurface:
         """tgbot_legacy surface also looks up via telegram_chat_id."""
         from unittest.mock import AsyncMock, MagicMock
 
-        from src.api.deps import _resolve_user_by_surface
         from fleetmule_core.models.user import User
+
+        from src.api.deps import _resolve_user_by_surface
 
         fake_user = MagicMock(spec=User)
         mock_result = MagicMock()
@@ -793,8 +795,9 @@ class TestResolveUserBySurface:
         """A non-telegram surface (e.g. web_chat) uses integer PK lookup."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from src.api.deps import _resolve_user_by_surface
         from fleetmule_core.models.user import User
+
+        from src.api.deps import _resolve_user_by_surface
 
         fake_user = MagicMock(spec=User)
 

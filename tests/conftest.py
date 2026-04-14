@@ -4,6 +4,7 @@ from datetime import timedelta
 
 import pytest
 import pytest_asyncio
+from fleetmule_core.models.user import User, UserRole
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -14,7 +15,6 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
-from fleetmule_core.models.user import User, UserRole
 from src.main import app
 from src.settings import Settings, get_settings
 

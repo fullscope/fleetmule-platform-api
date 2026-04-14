@@ -7,9 +7,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from httpx import AsyncClient
-from sqlmodel import select
-
 from fleetmule_core.models.client import Client
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.esign import (
@@ -19,6 +16,8 @@ from fleetmule_core.models.esign import (
     EsignSigner,
     EsignTemplate,
 )
+from httpx import AsyncClient
+from sqlmodel import select
 
 
 class TestEsignAgreementCreation:

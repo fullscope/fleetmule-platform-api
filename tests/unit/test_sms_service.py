@@ -29,7 +29,6 @@ from src.services.sms_service import (
 )
 from src.services.sms_service.base import BaseSmsService
 
-
 # ---------------------------------------------------------------------------
 # TestPhoneFormatting
 # ---------------------------------------------------------------------------
