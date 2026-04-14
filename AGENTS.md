@@ -87,7 +87,7 @@ class MyModel(TimestampMixin, CRUDMixin, SQLModel, table=True):
 
 ```python
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
-from src.db.models.rbac import PERMISSIONS
+from fleetmule_core.auth.permissions import PERMISSIONS
 from fastapi import APIRouter, Depends
 from src.api.deps import require_permission
 
