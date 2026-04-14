@@ -427,6 +427,7 @@ if settings.MCP_DEPRECATED_PATH and settings.MCP_DEPRECATED_PATH != settings.MCP
     _deprecated_mcp_app = DeprecatedPathMiddleware(
         _mcp_http_app_with_rate_limit,
         canonical_path=settings.MCP_PATH,
+        sunset_date=settings.MCP_DEPRECATED_SUNSET_DATE,
     )
     app.mount(settings.MCP_DEPRECATED_PATH, _deprecated_mcp_app)
     logger.info(
