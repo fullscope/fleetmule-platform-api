@@ -163,7 +163,7 @@ class TestDatabaseSession:
             await user.save(db)
 
         # Query active users
-        result = await db.execute(select(User).where(User.is_active == True))
+        result = await db.execute(select(User).where(User.is_active))
         active_users = result.scalars().all()
 
         assert len(active_users) >= 2

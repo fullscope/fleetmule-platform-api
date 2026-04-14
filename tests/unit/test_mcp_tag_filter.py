@@ -57,7 +57,9 @@ def _build_server(name: str = "test") -> FastMCP:
 
 def _tool_names(server: FastMCP) -> set[str]:
     """Synchronously fetch the set of visible tool names from *server*."""
-    return {t.name for t in asyncio.get_event_loop().run_until_complete(server.list_tools())}
+    return {
+        t.name for t in asyncio.get_event_loop().run_until_complete(server.list_tools())
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +86,12 @@ class TestTagFilterDenylist:
         server = _build_server("deny-3")
         TagFilter(deny_tags=set()).apply_to_server(server)
         visible = _tool_names(server)
-        assert visible == {"tool_public", "tool_hidden", "tool_overlap", "tool_untagged"}
+        assert visible == {
+            "tool_public",
+            "tool_hidden",
+            "tool_overlap",
+            "tool_untagged",
+        }
 
     def test_deny_multiple_tags_hides_union(self):
         server = FastMCP("deny-4")
@@ -132,7 +139,12 @@ class TestTagFilterAllowlist:
         server = _build_server("allow-3")
         TagFilter(allow_tags=set()).apply_to_server(server)
         visible = _tool_names(server)
-        assert visible == {"tool_public", "tool_hidden", "tool_overlap", "tool_untagged"}
+        assert visible == {
+            "tool_public",
+            "tool_hidden",
+            "tool_overlap",
+            "tool_untagged",
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -207,11 +219,13 @@ class TestTagFilterStrictMode:
             return x
 
         with caplog.at_level(logging.WARNING):
-            TagFilter(deny_tags={"nonexistent_tag"}, strict=False).apply_to_server(server)
+            TagFilter(deny_tags={"nonexistent_tag"}, strict=False).apply_to_server(
+                server
+            )
 
-        assert any("nonexistent_tag" in record.message for record in caplog.records) or any(
-            "nonexistent_tag" in str(record.__dict__) for record in caplog.records
-        )
+        assert any(
+            "nonexistent_tag" in record.message for record in caplog.records
+        ) or any("nonexistent_tag" in str(record.__dict__) for record in caplog.records)
 
     def test_strict_true_does_not_raise_when_all_tags_known(self):
         server = FastMCP("strict-5")
@@ -262,9 +276,7 @@ class TestTagFilterBeforeAfterParity:
         new_hidden = all_tools - _tool_names(new_server)
 
         assert new_hidden == legacy_hidden, (
-            f"Hidden sets diverged!\n"
-            f"  legacy: {legacy_hidden}\n"
-            f"  new:    {new_hidden}"
+            f"Hidden sets diverged!\n  legacy: {legacy_hidden}\n  new:    {new_hidden}"
         )
 
 
@@ -323,7 +335,9 @@ class TestTagFilterProductionWiring:
 
         visible = _tool_names(server)
         assert "login" not in visible, "auth/mcp_exclude tool must be hidden"
-        assert "upload_document" not in visible, "documents/mcp_exclude tool must be hidden"
+        assert "upload_document" not in visible, (
+            "documents/mcp_exclude tool must be hidden"
+        )
 
     def test_non_excluded_tools_visible_after_wiring(self):
         """Tools without mcp_exclude must remain accessible."""

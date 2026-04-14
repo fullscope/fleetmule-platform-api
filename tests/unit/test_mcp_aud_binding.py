@@ -93,9 +93,7 @@ def _make_jwt_token(aud: str | list[str] | None = _EXPECTED_AUD) -> str:
     payload: dict[str, Any] = {"sub": "user123", "exp": 9999999999}
     if aud is not None:
         payload["aud"] = aud
-    payload_enc = base64.urlsafe_b64encode(
-        json.dumps(payload).encode()
-    ).rstrip(b"=")
+    payload_enc = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=")
     sig = base64.urlsafe_b64encode(b"fakesig").rstrip(b"=")
     return f"{header.decode()}.{payload_enc.decode()}.{sig.decode()}"
 
@@ -229,7 +227,9 @@ class TestOffMode:
 
 
 class TestLogOnlyMode:
-    def _make_mw(self, expected_aud: str | None = _EXPECTED_AUD) -> AudBindingMiddleware:
+    def _make_mw(
+        self, expected_aud: str | None = _EXPECTED_AUD
+    ) -> AudBindingMiddleware:
         return AudBindingMiddleware(None, mode="log_only", expected_aud=expected_aud)
 
     async def test_log_only_passes_correct_aud(self):
@@ -303,7 +303,9 @@ class TestLogOnlyMode:
 
 
 class TestEnforceMode:
-    def _make_mw(self, expected_aud: str | None = _EXPECTED_AUD) -> AudBindingMiddleware:
+    def _make_mw(
+        self, expected_aud: str | None = _EXPECTED_AUD
+    ) -> AudBindingMiddleware:
         return AudBindingMiddleware(None, mode="enforce", expected_aud=expected_aud)
 
     async def test_enforce_allows_correct_aud(self):

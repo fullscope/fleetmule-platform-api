@@ -21,7 +21,6 @@ from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -34,9 +33,7 @@ async def _make_client(db: AsyncSession, usdot: str, name: str) -> Client:
 
 
 async def _add_membership(db: AsyncSession, user: User, client: Client) -> None:
-    m = UserClientMembership(
-        user_id=user.id, client_id=client.id, access_scope="full"
-    )
+    m = UserClientMembership(user_id=user.id, client_id=client.id, access_scope="full")
     await m.save(db)
 
 

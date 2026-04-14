@@ -26,7 +26,7 @@ class TestConfigureAgentsRedisUrl:
         def fake_configure(cfg):
             captured.append(cfg)
 
-        fake_config_cls = MagicMock(side_effect=lambda **kw: MagicMock(**kw))
+        MagicMock(side_effect=lambda **kw: MagicMock(**kw))
 
         # We need to capture the kwargs passed to AgentsConfig(...)
         captured_kwargs: list[dict] = []
@@ -82,6 +82,7 @@ class TestConfigureAgentsRedisUrl:
             ):
                 # Re-import to pick up the patched sys.modules entry
                 import importlib
+
                 import src.main as main_mod
 
                 importlib.reload(main_mod)
@@ -160,7 +161,9 @@ class TestConfigureAgentsRedisUrl:
                 else:
                     del sys.modules["fleetmule_agents"]
 
-        assert len(captured_kwargs) == 1, "AgentsConfig should have been constructed once"
+        assert len(captured_kwargs) == 1, (
+            "AgentsConfig should have been constructed once"
+        )
         assert "redis_url" in captured_kwargs[0], (
             "redis_url must be forwarded to AgentsConfig"
         )
@@ -216,7 +219,9 @@ class TestConfigureAgentsRedisUrl:
             else:
                 del sys.modules["fleetmule_agents"]
 
-        assert len(captured_kwargs) == 1, "AgentsConfig should have been constructed once"
+        assert len(captured_kwargs) == 1, (
+            "AgentsConfig should have been constructed once"
+        )
         assert "redis_url" in captured_kwargs[0], (
             "redis_url must always be forwarded to AgentsConfig"
         )

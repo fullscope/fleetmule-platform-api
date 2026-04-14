@@ -742,9 +742,7 @@ class TestCheckDocumentExpiry:
         await db.flush()
 
         assert resolved == 1
-        result = await db.exec(
-            select(Alert).where(Alert.id == missing_alert.id)
-        )
+        result = await db.exec(select(Alert).where(Alert.id == missing_alert.id))
         alert = result.one()
         assert alert.status == AlertStatus.resolved
 
@@ -792,9 +790,7 @@ class TestCheckDocumentExpiry:
         await db.flush()
 
         assert resolved == 1
-        result = await db.exec(
-            select(Alert).where(Alert.id == missing_alert.id)
-        )
+        result = await db.exec(select(Alert).where(Alert.id == missing_alert.id))
         alert = result.one()
         assert alert.status == AlertStatus.resolved
 
@@ -842,9 +838,7 @@ class TestCheckDocumentExpiry:
         await db.flush()
 
         assert resolved == 0
-        result = await db.exec(
-            select(Alert).where(Alert.id == missing_alert.id)
-        )
+        result = await db.exec(select(Alert).where(Alert.id == missing_alert.id))
         alert = result.one()
         assert alert.status == AlertStatus.active
 
@@ -891,9 +885,7 @@ class TestCheckDocumentExpiry:
         )
         await db.flush()
 
-        result = await db.exec(
-            select(Alert).where(Alert.id == alert_id)
-        )
+        result = await db.exec(select(Alert).where(Alert.id == alert_id))
         transitioned = result.one()
         assert transitioned.severity == AlertSeverity.critical
         assert "Expiring in" in transitioned.title

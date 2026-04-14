@@ -79,9 +79,7 @@ async def _passthrough_app(scope, receive, send):
             "headers": [(b"content-type", b"application/json")],
         }
     )
-    await send(
-        {"type": "http.response.body", "body": _PASSTHROUGH_RESPONSE["body"]}
-    )
+    await send({"type": "http.response.body", "body": _PASSTHROUGH_RESPONSE["body"]})
 
 
 class _Collector:
@@ -309,9 +307,7 @@ class TestMiddlewareFreshSessionBinding:
         mw = MCPSessionClientBindingMiddleware(
             _passthrough_app, mode="enforce", store=store, session_ttl_seconds=300
         )
-        scope = _make_scope(
-            path="/api/v1/clients/99/drivers", session_id="sess-path"
-        )
+        scope = _make_scope(path="/api/v1/clients/99/drivers", session_id="sess-path")
         collector = await _drive(mw, scope)
         assert collector.status == 200
         assert await store.get("sess-path") == 99
@@ -415,9 +411,7 @@ class TestMiddlewareEnforceMode:
 
         await store.set("sess-path-mismatch", 5, 300)
 
-        scope = _make_scope(
-            path="/clients/7/drivers", session_id="sess-path-mismatch"
-        )
+        scope = _make_scope(path="/clients/7/drivers", session_id="sess-path-mismatch")
         c = await _drive(mw, scope)
         assert c.status == 403
 

@@ -5,9 +5,8 @@ Unit tests for PDF and Email services
 import base64
 
 import pytest
-from fleetmule_core.models.esign import EsignSigner
-
 from fleetmule_core.integrations.email import EmailService
+from fleetmule_core.models.esign import EsignSigner
 from fleetmule_core.services.docs.pdf import pdf_service
 
 
@@ -253,14 +252,13 @@ class TestEsignEmailIntegration:
     @pytest.mark.asyncio
     async def test_first_signer_email_on_agreement_creation(self, db):
         """Test that first signer receives email on agreement creation"""
+        from fleetmule_core.integrations.email import get_email_service
         from fleetmule_core.models.client import Client
         from fleetmule_core.models.esign import (
             EsignAgreement,
             EsignSigner,
             EsignTemplate,
         )
-
-        from fleetmule_core.integrations.email import get_email_service
 
         test_client = Client(
             name="Email Test Co",

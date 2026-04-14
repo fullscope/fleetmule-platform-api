@@ -315,9 +315,7 @@ class TestDeprecatedPathMiddlewareNonHttpScopes:
         with caplog.at_level(logging.DEBUG):
             await _run(mw, scope)
         new_records = caplog.records[initial_count:]
-        assert all(
-            "deprecated_path" not in r.getMessage() for r in new_records
-        )
+        assert all("deprecated_path" not in r.getMessage() for r in new_records)
 
 
 # ---------------------------------------------------------------------------
@@ -378,9 +376,7 @@ class TestDeprecatedPathMiddlewareRfc8594Headers:
     async def test_deprecation_header_is_true(self):
         mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
         _, send = await _run(mw, _make_scope())
-        start = next(
-            e for e in send.events if e.get("type") == "http.response.start"
-        )
+        start = next(e for e in send.events if e.get("type") == "http.response.start")
         header_dict = dict(start["headers"])
         assert header_dict.get(b"deprecation") == b"true"
 
@@ -388,9 +384,7 @@ class TestDeprecatedPathMiddlewareRfc8594Headers:
     async def test_link_header_rel_successor_version(self):
         mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
         _, send = await _run(mw, _make_scope())
-        start = next(
-            e for e in send.events if e.get("type") == "http.response.start"
-        )
+        start = next(e for e in send.events if e.get("type") == "http.response.start")
         header_dict = dict(start["headers"])
         link = header_dict.get(b"link", b"").decode()
         assert 'rel="successor-version"' in link
@@ -401,9 +395,7 @@ class TestDeprecatedPathMiddlewareRfc8594Headers:
         """Link header path must reflect settings.MCP_PATH, not a hardcoded value."""
         mw = DeprecatedPathMiddleware(None, canonical_path="/mcp-custom")
         _, send = await _run(mw, _make_scope())
-        start = next(
-            e for e in send.events if e.get("type") == "http.response.start"
-        )
+        start = next(e for e in send.events if e.get("type") == "http.response.start")
         header_dict = dict(start["headers"])
         link = header_dict.get(b"link", b"").decode()
         assert "/mcp-custom" in link
@@ -412,9 +404,7 @@ class TestDeprecatedPathMiddlewareRfc8594Headers:
     async def test_sunset_header_default_date(self):
         mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
         _, send = await _run(mw, _make_scope())
-        start = next(
-            e for e in send.events if e.get("type") == "http.response.start"
-        )
+        start = next(e for e in send.events if e.get("type") == "http.response.start")
         header_dict = dict(start["headers"])
         assert header_dict.get(b"sunset") == b"Wed, 01 Jul 2026 00:00:00 GMT"
 
@@ -425,9 +415,7 @@ class TestDeprecatedPathMiddlewareRfc8594Headers:
             None, canonical_path="/mcp", sunset_date=custom_date
         )
         _, send = await _run(mw, _make_scope())
-        start = next(
-            e for e in send.events if e.get("type") == "http.response.start"
-        )
+        start = next(e for e in send.events if e.get("type") == "http.response.start")
         header_dict = dict(start["headers"])
         assert header_dict.get(b"sunset") == custom_date.encode("latin-1")
 
@@ -436,9 +424,7 @@ class TestDeprecatedPathMiddlewareRfc8594Headers:
         """All three required RFC 8594 headers must appear on every HTTP response."""
         mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
         _, send = await _run(mw, _make_scope())
-        start = next(
-            e for e in send.events if e.get("type") == "http.response.start"
-        )
+        start = next(e for e in send.events if e.get("type") == "http.response.start")
         header_names = {k.lower() for k, _ in start["headers"]}
         assert b"deprecation" in header_names
         assert b"link" in header_names

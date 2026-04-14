@@ -316,7 +316,7 @@ class TestUserProfileWorkflow:
         )
 
         assert get_response.status_code == 200
-        current_profile = get_response.json()
+        get_response.json()
 
         # Step 2: Update profile
         update_response = await client.patch(

@@ -28,6 +28,7 @@ def _build_pydantic_model(spec: str):
     cfg = _current_config()
     return _build_single_model(cfg, "orchestrator", spec)
 
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------

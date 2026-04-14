@@ -3,7 +3,6 @@ Unit tests for the FMCSA constants/lookup module.
 """
 
 import pytest
-
 from fleetmule_core.integrations.fmcsa import (
     BASIC_CATEGORY_MAP,
     CARGO_BODY_TYPE_MAP,
@@ -535,7 +534,7 @@ class TestParseBasicsArray:
         """Test that get_carrier_basics wraps a list into basicsArray dict."""
         from fleetmule_core.integrations.fmcsa import FMCSAService
 
-        svc = FMCSAService()
+        FMCSAService()
         # Simulate what _request returns for a list
         raw_list = [
             {"basic": {"basicsType": {"basicsCode": "X"}}},
