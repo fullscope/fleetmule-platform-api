@@ -39,6 +39,7 @@ class MessageBuilder:
         status: str = MessageStatus.sent,
         private: bool = False,
         channel_type: str | None = None,
+        sender_name: str | None = None,
     ) -> UcMessage:
         message = UcMessage(
             account_id=self.account_id,
@@ -54,6 +55,7 @@ class MessageBuilder:
             content_attributes=content_attributes or {},
             status=status,
             private=private,
+            sender_name=sender_name,
         )
         await message.save(self.db)
 

@@ -7,6 +7,7 @@ from src.unifiedchat.builders.message_builder import MessageBuilder
 from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.channels.phone import ChannelPhone
+from src.unifiedchat.models.conversation import ConversationStatus
 from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import ChannelType, ContentType
 
@@ -43,6 +44,14 @@ class TwilioIncomingMessageService:
 
         # Step 2: find or create conversation
         conversation, created = await self._set_conversation(contact.id)
+
+        if not created and conversation.status == ConversationStatus.archived:
+            logger.info(
+                "twilio_message_ignored_archived_conversation",
+                conversation_id=conversation.id,
+                from_number=from_number,
+            )
+            return
 
         # Step 3: create message
         content_type = ContentType.text

@@ -71,7 +71,12 @@ async def on_channel_delivery_event(payload: dict, ctx: EventContext):
             await _deliver_email(db, message, contact.email, inbox_id, ctx)
 
         if message.channel_type == ChannelType.telegram:
-            await _deliver_telegram(db, message, contact.telegram_id, ctx)
+            # For group/supergroup conversations the target is the group
+            # chat_id stored in additional_attributes, not the individual
+            # contact's telegram_id.
+            attrs = conversation.additional_attributes or {}
+            telegram_target = attrs.get("telegram_chat_id") or contact.telegram_id
+            await _deliver_telegram(db, message, telegram_target, ctx)
 
 
 async def _deliver_email(

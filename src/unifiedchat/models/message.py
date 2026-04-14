@@ -101,6 +101,7 @@ class UcMessage(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
     status: str = Field(default=MessageStatus.sent, max_length=50)
     source_id: str | None = Field(default=None, max_length=255, index=True)
+    sender_name: str | None = Field(default=None, max_length=255)
     private: bool = Field(default=False)
     external_source_ids: dict = Field(
         default_factory=dict,

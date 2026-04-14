@@ -15,7 +15,7 @@ from src.unifiedchat.dependencies import (
 )
 from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.contact import UcContact
-from src.unifiedchat.models.conversation import UcConversation
+from src.unifiedchat.models.conversation import ConversationStatus, UcConversation
 from src.unifiedchat.models.conversation_participant import UcConversationParticipant
 from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import UcMessage
@@ -28,6 +28,22 @@ from src.unifiedchat.schemas.inbox import InboxRead
 from src.unifiedchat.schemas.message import MessageRead
 
 logger = structlog.get_logger(__name__)
+
+# Fields to exclude when validating ORM → schema to avoid triggering
+# lazy-loaded relationship access outside a greenlet context.
+_CONVERSATION_RELATIONSHIP_FIELDS = {"contact", "inbox", "messages", "participants"}
+
+
+def _validate_conversation(conversation: UcConversation) -> ConversationRead:
+    """Build ConversationRead without touching lazy-loaded relationships."""
+    data = {
+        k: v
+        for k, v in conversation.__dict__.items()
+        if not k.startswith("_") and k not in _CONVERSATION_RELATIONSHIP_FIELDS
+    }
+    return ConversationRead.model_validate(data)
+
+
 router = APIRouter()
 
 
@@ -207,7 +223,7 @@ async def list_conversations(
 
     items = []
     for conv in conversations:
-        data = ConversationRead.model_validate(conv)
+        data = _validate_conversation(conv)
         data.unread_count = unread_map.get(conv.id, 0)
         msg = last_msg_map.get(conv.id)
         if msg:
@@ -257,7 +273,7 @@ async def get_conversation(
         current_user.id,
         [conversation.id],
     )
-    data = ConversationRead.model_validate(conversation)
+    data = _validate_conversation(conversation)
     data.unread_count = unread_map.get(conversation.id, 0)
     msg = last_msg_map.get(conversation.id)
     if msg:
@@ -333,7 +349,7 @@ async def update_conversation(
         current_user.id,
         [conversation.id],
     )
-    result = ConversationRead.model_validate(conversation)
+    result = _validate_conversation(conversation)
     result.unread_count = unread_map.get(conversation.id, 0)
     msg = last_msg_map.get(conversation.id)
     if msg:
@@ -390,6 +406,119 @@ async def mark_conversation_read(
 
     logger.info(
         "conversation_marked_read",
+        conversation_id=conversation_id,
+        user_id=current_user.id,
+    )
+
+
+@router.post("/{conversation_id}/restore", response_model=ConversationRead)
+async def restore_conversation(
+    conversation_id: int,
+    current_user: UcCurrentUser,
+    account_scope: AccountScope,
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> Any:
+    """Restore an archived conversation back to open status."""
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    if account_scope is not None and conversation.account_id not in account_scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied",
+        )
+    if conversation.status != ConversationStatus.archived:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Conversation is not archived",
+        )
+
+    old_status = conversation.status
+    conversation.status = ConversationStatus.open
+    await conversation.save(db)
+
+    await dispatcher.dispatch(
+        EventType.CONVERSATION_STATUS_CHANGED,
+        {
+            "account_id": conversation.account_id,
+            "conversation_id": conversation.id,
+            "old_status": old_status,
+            "new_status": conversation.status,
+            "event": EventType.CONVERSATION_STATUS_CHANGED.value,
+        },
+    )
+    await dispatcher.dispatch(
+        EventType.INBOX_UPDATED,
+        {
+            "account_id": conversation.account_id,
+            "inbox_id": conversation.inbox_id,
+            "event": EventType.INBOX_UPDATED.value,
+        },
+    )
+
+    logger.info(
+        "conversation_restored",
+        conversation_id=conversation.id,
+        user_id=current_user.id,
+    )
+
+    unread_map, last_msg_map = await _gather_conversation_meta(
+        db, current_user.id, [conversation.id]
+    )
+    result = _validate_conversation(conversation)
+    result.unread_count = unread_map.get(conversation.id, 0)
+    msg = last_msg_map.get(conversation.id)
+    if msg:
+        result.last_message = MessageRead.model_validate(msg)
+    contact = await UcContact.find(db, conversation.contact_id)
+    if contact:
+        result.contact = ContactRead.model_validate(contact)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if inbox:
+        result.inbox = InboxRead.model_validate(inbox)
+    return result
+
+
+@router.delete("/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_conversation(
+    conversation_id: int,
+    current_user: UcCurrentUser,
+    account_scope: AccountScope,
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> None:
+    """Delete a conversation and all its messages."""
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    if account_scope is not None and conversation.account_id not in account_scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied",
+        )
+
+    inbox_id = conversation.inbox_id
+    account_id = conversation.account_id
+    await conversation.delete(db)
+
+    await dispatcher.dispatch(
+        EventType.INBOX_UPDATED,
+        {
+            "account_id": account_id,
+            "inbox_id": inbox_id,
+            "event": EventType.INBOX_UPDATED.value,
+        },
+    )
+
+    logger.info(
+        "conversation_deleted",
         conversation_id=conversation_id,
         user_id=current_user.id,
     )

@@ -56,7 +56,9 @@ class ConversationBuilder:
         return conversation, True
 
     async def _find_existing(self, identifier: str | None) -> UcConversation | None:
-        # If identifier is provided (e.g. call_sid), look up by that
+        # If identifier is provided (e.g. call_sid or group chat_id),
+        # look up by that — intentionally not scoped to contact_id so
+        # that group conversations are shared across all members.
         if identifier:
             result = await self.db.exec(
                 select(UcConversation).where(

@@ -19,6 +19,7 @@ class ConversationStatus(str):
     pending = "pending"
     resolved = "resolved"
     snoozed = "snoozed"
+    archived = "archived"
 
 
 class UcConversation(TimestampMixin, CRUDMixin, SQLModel, table=True):
@@ -69,10 +70,16 @@ class UcConversation(TimestampMixin, CRUDMixin, SQLModel, table=True):
     )
     priority: int | None = Field(default=None)
     snoozed_until: str | None = Field(default=None, max_length=50)
+    telegram_chat_type: str | None = Field(default=None, max_length=50)
+    telegram_chat_title: str | None = Field(default=None, max_length=255)
 
-    messages: list["UcMessage"] = Relationship(back_populates="conversation")
+    messages: list["UcMessage"] = Relationship(
+        back_populates="conversation",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
     contact: Optional["UcContact"] = Relationship(back_populates="conversations")
     inbox: Optional["UcInbox"] = Relationship(back_populates="conversations")
     participants: list["UcConversationParticipant"] = Relationship(
-        back_populates="conversation"
+        back_populates="conversation",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
