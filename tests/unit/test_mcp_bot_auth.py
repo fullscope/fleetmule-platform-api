@@ -1096,12 +1096,12 @@ class TestReplayCache:
         result = await verifier.verify_token(token)
         assert result is not None
 
-    async def test_second_use_of_same_jti_is_accepted_and_audited(self):
-        """Reusing the same JWT across multiple HTTP requests in one MCP
-        session is legitimate (the bot's MCPServerStreamableHTTP reuses a
-        single JWT for initialize + list_tools + call_tool). Both calls must
-        succeed. The JTI cache is consulted for audit purposes only; a reuse
-        is logged at ``info`` level but not rejected."""
+    async def test_second_use_of_same_jti_is_rejected_as_replay(self):
+        """Reusing the same JWT a second time must be rejected as a replay.
+
+        P5.1: replay detection is always enforced regardless of the
+        MCP_STRICT_JTI flag.  The first use claims the jti; the second use
+        sees the jti is already claimed and returns None."""
         from src.mcp.jti_cache import InMemoryJtiCache
 
         # Share one cache across two verifier calls to simulate reuse
@@ -1119,11 +1119,9 @@ class TestReplayCache:
         first = await verifier.verify_token(token)
         assert first is not None
 
-        # Second use — must ALSO succeed (JTI is audit-only now)
+        # Second use — replay detected, must be rejected
         second = await verifier.verify_token(token)
-        assert second is not None
-        # Both results carry the same jti claim
-        assert first.claims["jti"] == second.claims["jti"]
+        assert second is None
 
     async def test_redis_failure_does_not_reject_token_fail_open_audit_only(
         self,

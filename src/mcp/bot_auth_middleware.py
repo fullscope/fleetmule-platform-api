@@ -243,6 +243,21 @@ def _verify_mcp_jwt(
 # ---------------------------------------------------------------------------
 
 
+class JtiCacheUnavailableError(Exception):
+    """Raised by BotTokenVerifier when MCP_STRICT_JTI=True and the JTI cache
+    backend is unreachable.
+
+    ``BotApiKeyAuthMiddleware`` catches this exception at the ASGI boundary and
+    converts it to an HTTP 503 response so that callers can retry once the
+    Redis backend recovers.
+    """
+
+    def __init__(self, jti: str, error: str) -> None:
+        super().__init__(f"JTI cache unavailable: {error}")
+        self.jti = jti
+        self.cache_error = error
+
+
 class BotTokenVerifier(TokenVerifier):
     """FastMCP TokenVerifier for MCP JWT tokens (and legacy bot tokens).
 
@@ -258,18 +273,25 @@ class BotTokenVerifier(TokenVerifier):
     -----------------
     Each JWT carries a ``jti`` claim (UUID4 hex nonce).  After the signature
     and expiry are verified the ``jti`` is atomically claimed in the JTI cache.
-    A second request with the same ``jti`` is rejected with an
-    ``InvalidTokenError("replay_detected")`` warning even if the token has not
-    yet expired.
+    A second request with the same ``jti`` is rejected (returns ``None``) with
+    a structured ``mcp.jti.replay_detected`` log.
 
     The JTI cache backend is injected via ``__init__`` so that tests can pass
     a deterministic ``InMemoryJtiCache`` without needing a Redis server.
     Production callers omit ``jti_cache`` and the default Redis-backed
     implementation is used.
 
-    Fail-closed: if the cache backend raises (e.g. Redis is unreachable) the
-    error is logged and the token is **rejected**.  Failing open would
-    reintroduce the replay vulnerability.
+    Fail-closed (MCP_STRICT_JTI=True)
+    -----------------------------------
+    If the cache backend raises (e.g. Redis is unreachable) and
+    ``MCP_STRICT_JTI=True``, ``JtiCacheUnavailableError`` is raised.
+    ``BotApiKeyAuthMiddleware`` wraps the inner app and converts this to HTTP
+    503 with body ``{"detail": "JTI cache unavailable; retry"}``.
+
+    Fail-open (MCP_STRICT_JTI=False, default)
+    ------------------------------------------
+    When the flag is False, a cache error is logged at warning level and the
+    token is allowed through.  This matches the previous soft-fail behaviour.
 
     Example::
 
@@ -291,12 +313,14 @@ class BotTokenVerifier(TokenVerifier):
         legacy_accepted: bool = True,
         jti_cache: JtiCache | None = None,
         leeway_seconds: int | None = None,
+        strict_jti: bool | None = None,
     ) -> None:
         super().__init__(required_scopes=None)
         self._bot_api_key = bot_api_key
         self._legacy_accepted = legacy_accepted
         self._jti_cache = jti_cache  # None → lazy-init from settings
         self._leeway_seconds = leeway_seconds  # None → lazy-init from settings
+        self._strict_jti = strict_jti  # None → lazy-init from settings
 
     def _get_leeway(self) -> int:
         if self._leeway_seconds is not None:
@@ -308,6 +332,16 @@ class BotTokenVerifier(TokenVerifier):
         except Exception:
             return 30  # safe fallback
 
+    def _get_strict_jti(self) -> bool:
+        if self._strict_jti is not None:
+            return self._strict_jti
+        try:
+            from src.settings import get_settings  # noqa: PLC0415
+
+            return get_settings().MCP_STRICT_JTI
+        except Exception:
+            return False  # safe fallback — fail-open when settings unavailable
+
     def _get_jti_cache(self) -> JtiCache:
         if self._jti_cache is not None:
             return self._jti_cache
@@ -318,29 +352,17 @@ class BotTokenVerifier(TokenVerifier):
         return cache
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        """Accept JWT or (when legacy_accepted) legacy bot tokens."""
+        """Accept JWT or (when legacy_accepted) legacy bot tokens.
+
+        Raises:
+            JtiCacheUnavailableError: when MCP_STRICT_JTI=True and the JTI
+                cache backend is unreachable.  Callers should convert this to
+                HTTP 503.
+        """
         # --- Primary path: JWT ---
         leeway = self._get_leeway()
         claims = _verify_mcp_jwt(token, self._bot_api_key, leeway_seconds=leeway)
         if claims is not None:
-            # JTI tracking is audit-only.
-            #
-            # The bot's ``MCPServerStreamableHTTP`` mints ONE JWT per
-            # ``UserAgentBundle`` and reuses it as a static ``Authorization``
-            # header for every HTTP request in that MCP session (initialize,
-            # list_tools, call_tool, ...).  Treating the ``jti`` as a
-            # one-time-use nonce breaks the second request in every session —
-            # the first HTTP POST succeeds, then every subsequent POST is
-            # rejected as a "replay" even though it's a legitimate
-            # continuation of the same session.
-            #
-            # We still consult the cache so we can emit a structured audit
-            # log when the same JTI is seen more than once (useful for
-            # anomaly detection), but we no longer REJECT on JTI reuse and
-            # we no longer fail-closed when the cache backend is unreachable.
-            # The JWT itself is HS256-signed, scoped to ``aud=fleetmule-mcp``,
-            # carries a short TTL (default 300 s), and travels over TLS —
-            # which is the actual replay-protection envelope.
             jti = claims.get("jti")
             if jti:
                 exp = claims.get("exp", 0)
@@ -350,8 +372,17 @@ class BotTokenVerifier(TokenVerifier):
                     cache = self._get_jti_cache()
                     newly_claimed = await cache.claim(jti, ttl_seconds=ttl)
                 except Exception as exc:
-                    # Cache backend down — log and continue. Audit visibility
-                    # is degraded but authentication still succeeds.
+                    if self._get_strict_jti():
+                        # Fail-closed: cache unavailable is a hard rejection.
+                        logger.warning(
+                            "mcp.jti.fail_closed",
+                            jti=jti,
+                            mcp_session_id=None,
+                            error=str(exc),
+                            user_id=claims.get("sub"),
+                        )
+                        raise JtiCacheUnavailableError(jti=jti, error=str(exc)) from exc
+                    # Fail-open (default): log and allow through.
                     logger.warning(
                         "mcp_jti_cache_unavailable",
                         error=str(exc),
@@ -361,15 +392,17 @@ class BotTokenVerifier(TokenVerifier):
                     )
                 else:
                     if not newly_claimed:
-                        # Legitimate session-reuse in the MCP streaming
-                        # transport — log at info level so ops have visibility
-                        # without flooding the warning channel.
-                        logger.info(
-                            "mcp_jwt_jti_reused",
+                        # Replay detected — same JTI has already been claimed.
+                        # This is always a hard rejection regardless of
+                        # MCP_STRICT_JTI; the flag only governs cache-
+                        # unavailability, not replay enforcement.
+                        logger.warning(
+                            "mcp.jti.replay_detected",
                             jti=jti,
                             sub=claims.get("sub"),
                             surface=claims.get("surface"),
                         )
+                        return None
 
             expires_at = claims.get("exp")
             return AccessToken(
@@ -558,7 +591,13 @@ class BotApiKeyAuthMiddleware:
                     surface=surface,
                 )
 
-        await self._app(scope, receive, send)
+        try:
+            await self._app(scope, receive, send)
+        except JtiCacheUnavailableError:
+            # BotTokenVerifier raised this when MCP_STRICT_JTI=True and Redis
+            # is unreachable.  Convert to 503 at the ASGI boundary so the
+            # response is well-formed regardless of what FastMCP emits.
+            await _send_jti_unavailable(send)
 
 
 async def _send_error(send: Send, status: int, error: str, description: str) -> None:
@@ -574,6 +613,29 @@ async def _send_error(send: Send, status: int, error: str, description: str) -> 
         {
             "type": "http.response.start",
             "status": status,
+            "headers": headers,
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _send_jti_unavailable(send: Send) -> None:
+    """Send HTTP 503 when the JTI cache is unavailable in strict mode.
+
+    Uses the FastAPI-style ``{"detail": ...}`` body shape so that clients
+    handle it consistently with other API error responses.  No
+    ``WWW-Authenticate`` header is included because this is a service
+    availability error, not an authentication failure.
+    """
+    body = b'{"detail":"JTI cache unavailable; retry"}'
+    headers: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode()),
+    ]
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 503,
             "headers": headers,
         }
     )
