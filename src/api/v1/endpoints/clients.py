@@ -137,6 +137,7 @@ async def create_client(
 
     await ensure_compliance_scan_task(db, client.id)
     await ensure_fmcsa_auto_sync_task(db, client.id)
+    await db.commit()
 
     return await _build_client_read(db, client)
 
@@ -177,6 +178,7 @@ async def update_client(
 
     await ensure_compliance_scan_task(db, client.id)
     await ensure_fmcsa_auto_sync_task(db, client.id)
+    await db.commit()
 
     return await _build_client_read(db, client)
 

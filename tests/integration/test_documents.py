@@ -507,7 +507,9 @@ class TestRequiredDocumentTypesEndpoint:
         admin_token: str,
     ):
         """Client with no settings returns the global DEFAULT_REQUIRED_DOCUMENTS constant."""
-        from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
+        from fleetmule_core.constants.required_documents import (
+            DEFAULT_REQUIRED_DOCUMENTS,
+        )
 
         c = await _make_client_with_membership(db, admin_user, usdot="5000001")
 
@@ -529,9 +531,10 @@ class TestRequiredDocumentTypesEndpoint:
         admin_token: str,
     ):
         """Client with a driver override returns custom driver list; other keys fall back to globals."""
+        from fleetmule_core.constants.required_documents import (
+            DEFAULT_REQUIRED_DOCUMENTS,
+        )
         from sqlalchemy.orm.attributes import flag_modified
-
-        from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
 
         c = await _make_client_with_membership(db, admin_user, usdot="5000002")
 

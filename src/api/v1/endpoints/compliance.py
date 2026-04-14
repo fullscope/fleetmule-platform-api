@@ -106,6 +106,7 @@ async def trigger_alert_generation(
 ) -> Any:
     """Manually trigger a compliance scan for this client."""
     counts = await generate_client_alerts(client.id, db)
+    await db.commit()
     return AlertGenerateResponse(**counts)
 
 
