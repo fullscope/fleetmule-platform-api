@@ -249,6 +249,26 @@ async def _send_403(send: _Send, detail: str) -> None:
     await send({"type": "http.response.body", "body": body, "more_body": False})
 
 
+async def _send_503(send: _Send) -> None:
+    """Emit a minimal 503 Service Unavailable ASGI response.
+
+    Used in enforce mode when the session store is unreachable — we cannot
+    validate the binding so we fail-closed rather than allow lateral movement.
+    """
+    body = json.dumps({"detail": "session store unavailable"}).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 503,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
 class MCPSessionClientBindingMiddleware:
     """ASGI middleware that binds ``Mcp-Session-Id`` to a single ``client_id``.
 
@@ -334,7 +354,13 @@ class MCPSessionClientBindingMiddleware:
                 session_id=session_id,
                 error=str(exc),
             )
-            # Fail open (store unavailable) — log and proceed without binding.
+            if self._mode == "enforce":
+                # Fail-closed in enforce mode: a store error means we cannot
+                # validate the binding, so we must refuse the request rather
+                # than silently allow lateral tenant movement.
+                await _send_503(send)
+                return
+            # log_only / off: fail-open — log and proceed without binding.
             await self._app(scope, receive, send)
             return
 
