@@ -195,7 +195,7 @@ async def create_document(
     await document.save(db)
 
     # In-app notification for document upload
-    from src.services.notification_service import notify_document_uploaded
+    from fleetmule_core.services.notification_service import notify_document_uploaded
 
     await notify_document_uploaded(
         client_id=client.id,
@@ -297,7 +297,7 @@ async def upload_document(
     await file_record.save(db)
 
     # In-app notification for document upload
-    from src.services.notification_service import notify_document_uploaded
+    from fleetmule_core.services.notification_service import notify_document_uploaded
 
     await notify_document_uploaded(
         client_id=client.id,

@@ -915,8 +915,7 @@ async def create_notification(
         NotificationPriority,
         NotificationType,
     )
-
-    from src.services.notification_service import notify_client_users
+    from fleetmule_core.services.notification_service import notify_client_users
 
     notifications = await notify_client_users(
         client_id=ctx.deps.client_id,
