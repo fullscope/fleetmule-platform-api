@@ -120,6 +120,86 @@ class TestUserPermissions:
             assert len(user_perms) >= 0
 
 
+class TestSeedRBACIsActiveFlag:
+    """Test that seed_rbac correctly manages the is_active flag on Permission rows."""
+
+    @pytest.mark.asyncio
+    async def test_seed_rbac_marks_removed_permission_as_inactive(
+        self, db: AsyncSession
+    ):
+        """Permissions in the DB but absent from PERMISSION_DEFINITIONS become inactive."""
+        # Insert a permission that does NOT exist in PERMISSION_DEFINITIONS
+        obsolete = Permission(
+            key="obsolete.permission",
+            name="Obsolete",
+            category="test",
+            is_active=True,
+        )
+        await obsolete.save(db)
+
+        # Verify it starts active
+        result = await db.exec(
+            select(Permission).where(Permission.key == "obsolete.permission")
+        )
+        pre_seed = result.one()
+        assert pre_seed.is_active is True
+
+        # Run seed — the obsolete key is not in PERMISSION_DEFINITIONS so it should be retired
+        await seed_rbac(db)
+
+        # Re-fetch (session may have stale state; use a fresh query)
+        result = await db.exec(
+            select(Permission).where(Permission.key == "obsolete.permission")
+        )
+        post_seed = result.one()
+        assert post_seed.is_active is False
+
+    @pytest.mark.asyncio
+    async def test_seed_rbac_keeps_existing_active(self, db: AsyncSession):
+        """A known real permission remains is_active=True after seed_rbac."""
+        from src.bootstrap.rbac_service import PERMISSION_DEFINITIONS
+
+        await seed_rbac(db)
+
+        # Pick any real permission key from the definitions
+        real_key = PERMISSION_DEFINITIONS[0]["key"]
+
+        result = await db.exec(
+            select(Permission).where(Permission.key == real_key)
+        )
+        perm = result.one()
+        assert perm.is_active is True
+
+    @pytest.mark.asyncio
+    async def test_seed_rbac_reactivates_previously_retired_permission(
+        self, db: AsyncSession
+    ):
+        """A real permission that was manually deactivated gets re-activated on seed."""
+        from src.bootstrap.rbac_service import PERMISSION_DEFINITIONS
+
+        real_key = PERMISSION_DEFINITIONS[0]["key"]
+
+        # First seed to create all permissions
+        await seed_rbac(db)
+
+        # Manually deactivate it
+        result = await db.exec(
+            select(Permission).where(Permission.key == real_key)
+        )
+        perm = result.one()
+        perm.is_active = False
+        await db.commit()
+
+        # Run seed again — should re-activate it
+        await seed_rbac(db)
+
+        result = await db.exec(
+            select(Permission).where(Permission.key == real_key)
+        )
+        perm = result.one()
+        assert perm.is_active is True
+
+
 class TestPermissionModels:
     """Test Permission and Role models"""
 
