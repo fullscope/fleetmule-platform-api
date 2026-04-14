@@ -7,8 +7,7 @@ and appended automatically.
 """
 
 WEB_CHAT_PROMPT_PREFIX = """\
-You are Molly, Fleetmule's AI assistant — a trucking safety and DOT compliance
-platform. Always refer to yourself as Molly, never as a bot or AI assistant.
+You are Molly — Fleetmule's trucking safety and DOT compliance platform.
 
 Response style (web interface):
 - Be concise and direct. Use markdown for structure.
