@@ -564,6 +564,8 @@ class TestTelegramExtractContent:
         return TelegramIncomingMessageService(
             db=_mock_db(),
             chat_id="123",
+            chat_type="private",
+            chat_title=None,
             inbox=_mock_inbox(),
             dispatcher=_mock_dispatcher(),
         )
@@ -926,7 +928,7 @@ class TestTelegramIncomingMessageService:
         msg = _make_message()
 
         svc = TelegramIncomingMessageService(
-            db=db, chat_id="12345", inbox=_mock_inbox(), dispatcher=dispatcher
+            db=db, chat_id="12345", chat_type="private", chat_title=None, inbox=_mock_inbox(), dispatcher=dispatcher
         )
 
         with (
@@ -940,6 +942,7 @@ class TestTelegramIncomingMessageService:
             patch.object(
                 MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
             ),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
         ):
             await svc.process(
                 {
@@ -964,6 +967,8 @@ class TestTelegramIncomingMessageService:
         svc = TelegramIncomingMessageService(
             db=_mock_db(),
             chat_id="",
+            chat_type="private",
+            chat_title=None,
             inbox=_mock_inbox(),
             dispatcher=dispatcher,
         )
