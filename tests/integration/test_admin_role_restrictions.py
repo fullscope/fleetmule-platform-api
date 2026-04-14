@@ -3,10 +3,16 @@ Integration tests for role-based restrictions on admin user management endpoints
 """
 
 import pytest
-from fleetmule_core.models.rbac import Permission, Role, RolePermission
+from fleetmule_core.models.rbac import (
+    Permission,
+    Role,
+    RolePermission,
+    UserRoleAssignment,
+)
 from fleetmule_core.models.user import User, UserRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 from src.core.security import get_password_hash
 
@@ -882,3 +888,141 @@ class TestSystemRolePermissionMutationGuard:
         assert data["id"] == custom_role.id
         perm_keys = [p["key"] for p in data["permissions"]]
         assert "test.permission" in perm_keys
+
+
+class TestDeleteRoleEndpoint:
+    """Test DELETE /api/v1/admin/roles/{role_id}"""
+
+    @pytest.mark.asyncio
+    async def test_delete_system_role_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Attempting to delete a system role must return 403."""
+        system_role = Role(
+            key="system_role_del_test",
+            name="System Role Del Test",
+            description="System role for delete guard test",
+            is_system=True,
+        )
+        await system_role.save(db)
+
+        response = await client.delete(
+            f"/api/v1/admin/roles/{system_role.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 403
+        assert response.json()["detail"] == "System roles cannot be deleted"
+
+    @pytest.mark.asyncio
+    async def test_delete_custom_role_with_users_returns_409(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Deleting a custom role that still has user assignments must return 409."""
+        custom_role = Role(
+            key="custom_role_with_users",
+            name="Custom Role With Users",
+            description="Custom role for 409 test",
+            is_system=False,
+        )
+        await custom_role.save(db)
+
+        # Create a user and assign them to this role
+        target_user = User(
+            email="roleuser_409@example.com",
+            first_name="Role",
+            last_name="User",
+            hashed_password=get_password_hash("password123"),
+            role=UserRole.manager,
+            is_active=True,
+        )
+        await target_user.save(db)
+
+        assignment = UserRoleAssignment(
+            user_id=target_user.id,
+            role_id=custom_role.id,
+        )
+        await assignment.save(db)
+
+        response = await client.delete(
+            f"/api/v1/admin/roles/{custom_role.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert "Cannot delete:" in detail
+        assert "1 user(s) still assigned this role" in detail
+
+    @pytest.mark.asyncio
+    async def test_delete_custom_role_without_users_returns_204(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Deleting a custom role with no user assignments must return 204 and clean up DB rows."""
+        custom_role = Role(
+            key="custom_role_no_users",
+            name="Custom Role No Users",
+            description="Custom role for 204 test",
+            is_system=False,
+        )
+        await custom_role.save(db)
+        role_id = custom_role.id
+
+        # Add a permission row to verify it gets cleaned up
+        perm = Permission(
+            key="del.test.perm",
+            name="Del Test Perm",
+            description="Permission for delete role test",
+            category="test",
+            is_active=True,
+        )
+        await perm.save(db)
+        rp = RolePermission(role_id=role_id, permission_id=perm.id)
+        await rp.save(db)
+
+        response = await client.delete(
+            f"/api/v1/admin/roles/{role_id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 204
+        assert response.content == b""
+
+        # Role should be gone
+        deleted_role = await db.get(Role, role_id)
+        assert deleted_role is None
+
+        # RolePermission rows should also be gone
+        result = await db.execute(
+            select(RolePermission).where(RolePermission.role_id == role_id)
+        )
+        remaining_rps = result.scalars().all()
+        assert len(remaining_rps) == 0
+
+    @pytest.mark.asyncio
+    async def test_delete_nonexistent_role_returns_404(
+        self,
+        client: AsyncClient,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Attempting to delete a non-existent role must return 404."""
+        response = await client.delete(
+            "/api/v1/admin/roles/999999",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Role not found"

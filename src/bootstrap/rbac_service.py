@@ -303,6 +303,13 @@ PERMISSION_DEFINITIONS: list[dict] = [
         "description": "Create, edit, pause, and delete scheduled tasks",
         "category": PERMISSION_CATEGORIES["AUTOMATIONS"],
     },
+    # Role management permissions
+    {
+        "key": PERMISSIONS.ROLES_DELETE,
+        "name": "Delete Roles",
+        "description": "Delete custom (non-system) roles",
+        "category": PERMISSION_CATEGORIES["SETTINGS"],
+    },
 ]
 
 
