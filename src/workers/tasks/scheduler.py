@@ -22,9 +22,7 @@ def poll_due_tasks():
 
 
 async def _poll_due_tasks_async():
-    from sqlmodel import select
-
-    from src.db.models.scheduled_task import (
+    from fleetmule_core.models.scheduled_task import (
         RunStatus,
         ScheduledTask,
         ScheduledTaskRun,
@@ -32,6 +30,7 @@ async def _poll_due_tasks_async():
         ScheduledTaskType,
         TriggeredBy,
     )
+    from sqlmodel import select
 
     now = datetime.now(UTC)
     async with get_async_db() as db:

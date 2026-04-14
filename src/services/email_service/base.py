@@ -8,8 +8,8 @@ from abc import ABC, abstractmethod
 from datetime import date
 
 import structlog
+from fleetmule_core.models.driver import Driver
 
-from src.db.models.driver import Driver
 from src.settings.settings import get_settings
 from src.settings.third_party import EmailInboxes
 

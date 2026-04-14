@@ -1,9 +1,6 @@
 from datetime import date, datetime
 
-from pydantic import ConfigDict
-from sqlmodel import SQLModel
-
-from src.db.models.driver import (
+from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
     ClearinghouseQueryType,
@@ -19,6 +16,8 @@ from src.db.models.driver import (
     OrientationStatus,
     RoadTestStatus,
 )
+from pydantic import ConfigDict
+from sqlmodel import SQLModel
 
 
 class DriverCreate(SQLModel):

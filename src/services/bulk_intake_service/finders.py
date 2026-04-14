@@ -2,10 +2,9 @@
 
 from typing import Any
 
+from fleetmule_core.models.driver import Driver, Vehicle
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
-
-from src.db.models.driver import Driver, Vehicle
 
 
 async def _find_driver_by_license(

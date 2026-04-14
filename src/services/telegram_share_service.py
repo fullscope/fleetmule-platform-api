@@ -9,8 +9,7 @@ from dataclasses import dataclass, field
 
 import httpx
 import structlog
-
-from src.db.models.document import EntityDocumentFile
+from fleetmule_core.models.document import EntityDocumentFile
 
 logger = structlog.get_logger()
 

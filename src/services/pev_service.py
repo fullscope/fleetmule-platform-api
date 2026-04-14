@@ -13,11 +13,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.candidate import CandidateActivity
-from src.db.models.esign import (
+from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementEntityType,
     EsignAgreementStatus,
@@ -27,7 +24,14 @@ from src.db.models.esign import (
     EsignSignerStatus,
     EsignTemplate,
 )
-from src.db.models.pev import PevAttempt, PevAttemptMethod, PevRequest, PevRequestStatus
+from fleetmule_core.models.pev import (
+    PevAttempt,
+    PevAttemptMethod,
+    PevRequest,
+    PevRequestStatus,
+)
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger()
 
@@ -57,8 +61,8 @@ class PevService:
         email is dispatched immediately; otherwise the request is left in
         ``pending`` status until an admin provides the address.
         """
-        from src.db.models.driver import Driver
-        from src.db.models.driver_application import DriverApplication
+        from fleetmule_core.models.driver import Driver
+        from fleetmule_core.models.driver_application import DriverApplication
 
         driver = await Driver.find(db, driver_id)
         if not driver:
@@ -221,11 +225,12 @@ class PevService:
         ``esign_agreement_id`` is None).  Logs a PevAttempt and updates
         retry scheduling after each call.
         """
-        from src.db.models.driver import Driver
-        from src.db.models.driver_application import (
+        from fleetmule_core.models.driver import Driver
+        from fleetmule_core.models.driver_application import (
             DriverApplication,
             EmploymentHistory,
         )
+
         from src.services.email_service import get_email_service
 
         # Ensure we have an email address
@@ -369,7 +374,7 @@ class PevService:
         Pre-fills sender fields from the driver's application data and
         creates a single employer signer linked to the PEV request.
         """
-        from src.db.models.client import Client
+        from fleetmule_core.models.client import Client
 
         # Locate the global PEV template
         result = await db.execute(

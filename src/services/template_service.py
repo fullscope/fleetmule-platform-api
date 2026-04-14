@@ -7,11 +7,17 @@ from io import BytesIO
 
 import mammoth
 import structlog
-
-from src.db.models.client import Client
-from src.db.models.document import EntityDocument, EntityDocumentFile, EntityType
-from src.db.models.document_template import DocumentTemplate, DocumentTemplateCategory
-from src.db.models.driver import Driver, Vehicle
+from fleetmule_core.models.client import Client
+from fleetmule_core.models.document import (
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
+from fleetmule_core.models.document_template import (
+    DocumentTemplate,
+    DocumentTemplateCategory,
+)
+from fleetmule_core.models.driver import Driver, Vehicle
 
 logger = structlog.get_logger()
 

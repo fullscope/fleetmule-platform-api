@@ -10,9 +10,9 @@ import pytest
 from httpx import AsyncClient
 from sqlmodel import select
 
-from src.db.models.client import Client
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.esign import (
+from fleetmule_core.models.client import Client
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignArtifact,
     EsignEvent,
@@ -869,7 +869,7 @@ class TestImportGlobalTemplateEndpoint:
         await global_template.save(db)
 
         # Fetch the imported template and verify it wasn't affected
-        from src.db.models.esign import EsignTemplate as EsignTemplateModel
+        from fleetmule_core.models.esign import EsignTemplate as EsignTemplateModel
 
         imported = await EsignTemplateModel.find(db, imported_id)
         assert imported is not None
@@ -1747,7 +1747,7 @@ class TestArchiveRestoreAgreementEndpoints:
         self, client: AsyncClient, db, admin_token: str
     ):
         """Test that archiving a package also archives all its child agreements."""
-        from src.db.models.esign import EsignPackage
+        from fleetmule_core.models.esign import EsignPackage
 
         test_client = Client(
             name="Archive Pkg Co",
@@ -1812,7 +1812,7 @@ class TestArchiveRestoreAgreementEndpoints:
         """Test that restoring a package also restores all its child agreements."""
         from datetime import UTC, datetime
 
-        from src.db.models.esign import EsignPackage
+        from fleetmule_core.models.esign import EsignPackage
 
         test_client = Client(
             name="Restore Pkg Co",

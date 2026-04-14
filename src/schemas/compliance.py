@@ -1,9 +1,8 @@
 from datetime import date, datetime
 
+from fleetmule_core.models.client import AlertSeverity, AlertStatus
 from pydantic import BaseModel, ConfigDict
 from sqlmodel import SQLModel
-
-from src.db.models.client import AlertSeverity, AlertStatus
 
 
 class AlertRead(SQLModel):

@@ -21,8 +21,8 @@ import uuid
 
 import httpx
 import structlog
+from fleetmule_core.models.driver import Driver
 
-from src.db.models.driver import Driver
 from src.services.psp_service.base import BasePSPService, PspOrderResult
 from src.settings.settings import get_settings
 

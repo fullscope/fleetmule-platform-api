@@ -16,6 +16,28 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.client import Activity
+from fleetmule_core.models.document import EntityDocument, EntityType
+from fleetmule_core.models.driver import (
+    ApplicationConsentStatus,
+    ApplicationStatus,
+    ClearinghouseQueryType,
+    ClearinghouseResult,
+    ClearinghouseStatus,
+    ClearinghouseSubmissionStatus,
+    Driver,
+    LifecycleStage,
+)
+from fleetmule_core.models.driver_application import (
+    Accident,
+    AddressHistory,
+    DrivingExperience,
+    EmploymentHistory,
+    UnemploymentPeriod,
+    Violation,
+)
 from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy import update as sa_update
@@ -30,28 +52,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.candidate import CandidateActivity
-from src.db.models.client import Activity
-from src.db.models.document import EntityDocument, EntityType
-from src.db.models.driver import (
-    ApplicationConsentStatus,
-    ApplicationStatus,
-    ClearinghouseQueryType,
-    ClearinghouseResult,
-    ClearinghouseStatus,
-    ClearinghouseSubmissionStatus,
-    Driver,
-    LifecycleStage,
-)
-from src.db.models.driver_application import (
-    Accident,
-    AddressHistory,
-    DrivingExperience,
-    EmploymentHistory,
-    UnemploymentPeriod,
-    Violation,
-)
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.candidate import (
     CandidateDetailRead,
     CdlReviewUpdate,
@@ -2384,7 +2384,8 @@ async def create_flag(
     flag_in: HiringFlagCreate,
 ) -> Any:
     """Flag a candidate with a reason."""
-    from src.db.models.candidate import HiringFlag
+    from fleetmule_core.models.candidate import HiringFlag
+
     from src.services.notification_service import notify_candidate_flagged
 
     flag = HiringFlag(driver_id=candidate.id, **flag_in.model_dump())

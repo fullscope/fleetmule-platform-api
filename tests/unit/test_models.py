@@ -5,7 +5,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.user import User, UserRole
+from fleetmule_core.models.user import User, UserRole
 
 
 class TestUserModelBasics:

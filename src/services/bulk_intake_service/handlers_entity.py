@@ -1,10 +1,8 @@
 """Handlers that create new Driver or Vehicle entities when no duplicate is found."""
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.candidate import FlagType, HiringFlag
-from src.db.models.document import DocumentStatus, EntityType
-from src.db.models.driver import (
+from fleetmule_core.models.candidate import FlagType, HiringFlag
+from fleetmule_core.models.document import DocumentStatus, EntityType
+from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
     DriverType,
@@ -13,6 +11,8 @@ from src.db.models.driver import (
     VehicleStatus,
     VehicleType,
 )
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from src.services.document_processor import (
     extract_cdl_data,
     extract_id_data,

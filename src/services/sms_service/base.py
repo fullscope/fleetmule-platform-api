@@ -9,8 +9,8 @@ import re
 from abc import ABC, abstractmethod
 
 import structlog
+from fleetmule_core.models.driver import Driver
 
-from src.db.models.driver import Driver
 from src.settings.settings import get_settings
 
 logger = structlog.get_logger()

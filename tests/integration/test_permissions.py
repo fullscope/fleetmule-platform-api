@@ -5,7 +5,7 @@ Integration tests for RBAC and permissions in API endpoints.
 import pytest
 from httpx import AsyncClient
 
-from src.db.models.user import UserRole
+from fleetmule_core.models.user import UserRole
 
 
 class TestPermissionEnforcement:

@@ -25,6 +25,9 @@ import structlog
 from fleetmule_agents import MCPSessionStaleError
 from fleetmule_agents.core.bundle import UserAgentBundle
 from fleetmule_agents.core.deps import PlatformDeps
+from fleetmule_core.models.chat import ChatConversation, ChatMessage
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.user import User
 from pydantic_ai import (
     Agent,
     FunctionToolResultEvent,
@@ -44,9 +47,6 @@ from pydantic_ai.models import Model
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.db.models.chat import ChatConversation, ChatMessage
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.user import User
 from src.settings import get_settings
 
 from .events import ChatEvent

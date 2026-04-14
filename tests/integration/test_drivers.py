@@ -8,9 +8,9 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.user import User
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.user import User
 
 
 class TestDriversListEndpoint:

@@ -1,8 +1,8 @@
 """Carrier-level document handlers and fallback handlers for unrecognized types."""
 
+from fleetmule_core.models.document import DocumentStatus, EntityType
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.document import DocumentStatus, EntityType
 from src.services.document_processor import (
     extract_insurance_cert_data,
     extract_w9_data,

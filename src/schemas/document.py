@@ -1,9 +1,8 @@
 from datetime import datetime
 
+from fleetmule_core.models.document import DocumentStatus, EntityType
 from pydantic import AnyUrl, ConfigDict
 from sqlmodel import SQLModel
-
-from src.db.models.document import DocumentStatus, EntityType
 
 
 class DocumentLabel(SQLModel):

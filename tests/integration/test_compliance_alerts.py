@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.db.models.client import (
+from fleetmule_core.models.client import (
     CDL_CATEGORY,
     Alert,
     AlertSeverity,
@@ -17,8 +17,8 @@ from src.db.models.client import (
     Client,
     doc_category,
 )
-from src.db.models.document import DocumentStatus, EntityDocument
-from src.db.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
+from fleetmule_core.models.document import DocumentStatus, EntityDocument
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
 from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
 from src.services.compliance_service import (
     _auto_resolve_stale_alerts,

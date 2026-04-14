@@ -1,11 +1,11 @@
 import structlog
 from fastapi import APIRouter, Header, HTTPException, status
+from fleetmule_core.models.user import User
 from pydantic import BaseModel
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.core.security import create_access_token
-from src.db.models.user import User
 from src.settings import get_settings
 
 logger = structlog.get_logger()

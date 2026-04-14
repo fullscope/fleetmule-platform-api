@@ -1,12 +1,8 @@
 from datetime import UTC, date, datetime, timedelta
 
 import structlog
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
-
-from src.core.security import generate_password, get_password_hash
-from src.db.models.application import ApplicationSignature
-from src.db.models.candidate import (
+from fleetmule_core.models.application import ApplicationSignature
+from fleetmule_core.models.candidate import (
     CandidateActivity,
     CandidateChecklist,
     CandidateChecklistStatus,
@@ -14,19 +10,19 @@ from src.db.models.candidate import (
     FlagType,
     HiringFlag,
 )
-from src.db.models.client import (
+from fleetmule_core.models.client import (
     Activity,
     AlertSeverity,
     Client,
     UserClientMembership,
 )
-from src.db.models.document import (
+from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
     EntityDocumentFile,
     EntityType,
 )
-from src.db.models.driver import (
+from fleetmule_core.models.driver import (
     AssignmentRole,
     AssignmentStatus,
     Driver,
@@ -39,7 +35,7 @@ from src.db.models.driver import (
     VehicleStatus,
     VehicleType,
 )
-from src.db.models.driver_application import (
+from fleetmule_core.models.driver_application import (
     Accident,
     AddressHistory,
     DriverApplication,
@@ -47,7 +43,7 @@ from src.db.models.driver_application import (
     UnemploymentPeriod,
     Violation,
 )
-from src.db.models.esign import (
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementEntityType,
     EsignAgreementStatus,
@@ -62,7 +58,11 @@ from src.db.models.esign import (
     EsignStatus,
     EsignTemplate,
 )
-from src.db.models.user import User, UserRole
+from fleetmule_core.models.user import User, UserRole
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from src.core.security import generate_password, get_password_hash
 from src.services.rbac_service import seed_rbac, sync_user_role
 
 logger = structlog.get_logger()

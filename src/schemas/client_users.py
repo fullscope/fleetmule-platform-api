@@ -1,9 +1,8 @@
 from datetime import datetime
 
+from fleetmule_core.models.user import UserRole
 from pydantic import model_validator
 from sqlmodel import SQLModel
-
-from src.db.models.user import UserRole
 
 
 class ClientUserRead(SQLModel):

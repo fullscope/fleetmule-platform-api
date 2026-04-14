@@ -4,10 +4,10 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
-from src.db.models.driver import Driver
 
 logger = structlog.get_logger()
 

@@ -1,12 +1,11 @@
 from datetime import datetime
 
-from pydantic import ConfigDict
-from sqlmodel import SQLModel
-
-from src.db.models.document_template import (
+from fleetmule_core.models.document_template import (
     DocumentTemplateCategory,
     DocumentTemplateStatus,
 )
+from pydantic import ConfigDict
+from sqlmodel import SQLModel
 
 
 class GenerateDocumentRequest(SQLModel):

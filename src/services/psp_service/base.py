@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
-from src.db.models.driver import Driver
+from fleetmule_core.models.driver import Driver
 
 
 @dataclass

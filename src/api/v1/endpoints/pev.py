@@ -7,6 +7,14 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver_application import (
+    DriverApplication,
+    EmploymentHistory,
+)
+from fleetmule_core.models.esign import EsignAgreement, EsignArtifactType
+from fleetmule_core.models.pev import PevAttemptMethod, PevRequest, PevRequestStatus
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -18,11 +26,6 @@ from src.api.deps import (
     CurrentUser,
     require_permission,
 )
-from src.db.models.driver import Driver
-from src.db.models.driver_application import DriverApplication, EmploymentHistory
-from src.db.models.esign import EsignAgreement, EsignArtifactType
-from src.db.models.pev import PevAttemptMethod, PevRequest, PevRequestStatus
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.pev import (
     PevAttemptRead,
@@ -536,7 +539,7 @@ async def download_pev_pdf(
             detail="eSign agreement not found",
         )
 
-    from src.db.models.esign import EsignArtifact
+    from fleetmule_core.models.esign import EsignArtifact
 
     result = await db.execute(
         select(EsignArtifact).where(

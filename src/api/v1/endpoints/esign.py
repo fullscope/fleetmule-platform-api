@@ -13,19 +13,9 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import delete as sa_delete
-from sqlalchemy.orm import selectinload
-from sqlmodel import SQLModel, or_, select
-
-from src.api.deps import (
-    AsyncSessionDep,
-    ClientDep,
-    CurrentUser,
-    require_permission,
-)
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models import Driver
-from src.db.models.esign import (
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models import Driver
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementEntityType,
     EsignAgreementStatus,
@@ -41,7 +31,17 @@ from src.db.models.esign import (
     EsignTemplatePackageItem,
     RendererType,
 )
-from src.db.models.rbac import PERMISSIONS
+from sqlalchemy import delete as sa_delete
+from sqlalchemy.orm import selectinload
+from sqlmodel import SQLModel, or_, select
+
+from src.api.deps import (
+    AsyncSessionDep,
+    ClientDep,
+    CurrentUser,
+    require_permission,
+)
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.esign import (
     EsignAgreementCreate,
@@ -1641,7 +1641,7 @@ async def download_agreement(
             detail="Agreement not completed yet",
         )
 
-    from src.db.models.esign import EsignArtifact
+    from fleetmule_core.models.esign import EsignArtifact
 
     result = await db.execute(
         select(EsignArtifact).where(
@@ -1698,14 +1698,14 @@ async def link_agreement_to_entity(
     Creates an EntityDocument + EntityDocumentFile record referencing the
     agreement's final PDF artifact so it appears in the entity's documents tab.
     """
-    from src.db.models.client import Client
-    from src.db.models.document import (
+    from fleetmule_core.models.client import Client
+    from fleetmule_core.models.document import (
         DocumentStatus,
         EntityDocument,
         EntityDocumentFile,
         EntityType,
     )
-    from src.db.models.driver import LifecycleStage, Vehicle
+    from fleetmule_core.models.driver import LifecycleStage, Vehicle
 
     agreement = await EsignAgreement.find(db, agreement_id)
     if agreement is None or agreement.client_id != client.id:
@@ -1720,7 +1720,7 @@ async def link_agreement_to_entity(
         )
 
     # Find the final PDF artifact
-    from src.db.models.esign import EsignArtifact
+    from fleetmule_core.models.esign import EsignArtifact
 
     result = await db.execute(
         select(EsignArtifact).where(

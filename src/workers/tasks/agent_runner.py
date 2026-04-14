@@ -4,8 +4,8 @@ import asyncio
 from datetime import UTC, datetime
 
 import structlog
+from fleetmule_core.models.scheduled_task import ScheduledTaskType  # noqa: F401
 
-from src.db.models.scheduled_task import ScheduledTaskType  # noqa: F401
 from src.services.agents.cron_agent.tool_registry import TOOL_REGISTRY
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -130,12 +130,16 @@ def execute_cron_agent(task_id: int, run_id: int):
 
 
 async def _execute_cron_agent_async(task_id: int, run_id: int):
+    from fleetmule_core.models.client import Client
+    from fleetmule_core.models.scheduled_task import (
+        RunStatus,
+        ScheduledTask,
+        ScheduledTaskRun,
+    )
     from pydantic_ai import Agent
 
     # Import tools module to trigger @register_tool decorators
     import src.services.agents.cron_agent.tools  # noqa: F401
-    from src.db.models.client import Client
-    from src.db.models.scheduled_task import RunStatus, ScheduledTask, ScheduledTaskRun
     from src.services.agents.cron_agent.deps import CronAgentDeps
     from src.services.agents.cron_agent.tool_registry import get_tools_by_names
 

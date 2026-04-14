@@ -3,6 +3,14 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.scheduled_task import (
+    RunStatus,
+    ScheduledTask,
+    ScheduledTaskRun,
+    ScheduledTaskType,
+    TriggeredBy,
+)
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -12,14 +20,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.rbac import PERMISSIONS
-from src.db.models.scheduled_task import (
-    RunStatus,
-    ScheduledTask,
-    ScheduledTaskRun,
-    ScheduledTaskType,
-    TriggeredBy,
-)
 from src.schemas.scheduled_task import (
     AvailableToolRead,
     ScheduledTaskCreate,

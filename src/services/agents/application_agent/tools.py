@@ -3,19 +3,19 @@
 from typing import Any
 
 import structlog
-from pydantic_ai import RunContext
-from sqlmodel import select
-
-from src.db.models.candidate import CandidateActivity
-from src.db.models.client import Activity, AlertSeverity
-from src.db.models.driver import ApplicationStatus, Driver
-from src.db.models.driver_application import (
+from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.client import Activity, AlertSeverity
+from fleetmule_core.models.driver import ApplicationStatus, Driver
+from fleetmule_core.models.driver_application import (
     Accident,
     AddressHistory,
     EmploymentHistory,
     UnemploymentPeriod,
     Violation,
 )
+from pydantic_ai import RunContext
+from sqlmodel import select
+
 from src.schemas.driver_application import (
     AccidentCreate,
     AccidentUpdate,

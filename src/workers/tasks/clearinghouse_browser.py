@@ -57,14 +57,15 @@ def run_clearinghouse_check(
 async def _run_check(driver_id: int, query_type: str, user_id: str | None) -> dict:
     from datetime import UTC, datetime
 
-    from src.db.models.candidate import CandidateActivity
-    from src.db.models.driver import (
+    from fleetmule_core.models.candidate import CandidateActivity
+    from fleetmule_core.models.driver import (
         ClearinghouseQueryType,
         ClearinghouseResult,
         ClearinghouseStatus,
         ClearinghouseSubmissionStatus,
         Driver,
     )
+
     from src.services.clearinghouse_browser import DriverInfo, get_clearinghouse_check
     from src.services.clearinghouse_screenshot_service import (
         upload_clearinghouse_screenshot,
@@ -194,11 +195,12 @@ async def _run_check(driver_id: int, query_type: str, user_id: str | None) -> di
 
 async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) -> None:
     """Mark driver clearinghouse status as error after permanent task failure."""
-    from src.db.models.driver import (
+    from fleetmule_core.models.driver import (
         ClearinghouseQueryType,
         ClearinghouseSubmissionStatus,
         Driver,
     )
+
     from src.workers.async_bridge import get_async_db
 
     async with get_async_db() as db:

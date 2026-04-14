@@ -4,12 +4,12 @@ from authlib.integrations.starlette_client import OAuth
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
+from fleetmule_core.models.user import User
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.core import security
 from src.db.crud.user import sync_user_with_db
-from src.db.models.user import User
 from src.services.rbac_service import sync_user_role
 from src.settings import get_settings
 

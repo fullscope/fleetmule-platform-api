@@ -36,8 +36,8 @@ if str(_repo_root) not in sys.path:
 import structlog  # noqa: E402
 from sqlmodel import delete, func, select  # noqa: E402
 
-from src.db.models.client import Activity, AlertSeverity, Client  # noqa: E402
-from src.db.models.driver import (  # noqa: E402
+from fleetmule_core.models.client import Activity, AlertSeverity, Client  # noqa: E402
+from fleetmule_core.models.driver import (  # noqa: E402
     AssignmentRole,
     AssignmentStatus,
     Driver,
@@ -498,7 +498,7 @@ async def _upsert_activities(db, client_id: int, execute: bool) -> int:
 
 
 async def main(client_name: str, execute: bool, reset: bool) -> None:
-    from src.db.session import AsyncSessionPool  # noqa: PLC0415
+    from fleetmule_core.db.session import AsyncSessionPool  # noqa: PLC0415
 
     async with AsyncSessionPool() as db:
         logger.info(

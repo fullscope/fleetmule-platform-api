@@ -5,14 +5,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import structlog
-
-from src.db.models.document import (
+from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
     EntityDocumentFile,
     EntityType,
 )
-from src.db.models.driver import LifecycleStage
+from fleetmule_core.models.driver import LifecycleStage
 
 logger = structlog.get_logger(__name__)
 

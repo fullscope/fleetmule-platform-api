@@ -4,13 +4,13 @@ from typing import Any
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fleetmule_core.db.session import AsyncSessionPool
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.api.v1.api import api_router
 from src.core.observability import setup_observability
 from src.db import init_db
-from src.db.session import AsyncSessionPool
 from src.middleware import AccessLogMiddleware, RequestIDMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.services.rbac_service import seed_rbac

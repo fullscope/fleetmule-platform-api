@@ -2,12 +2,11 @@ from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Optional
 
 import sqlalchemy as sa
+from fleetmule_core.db.mixins import CRUDMixin, TimestampMixin
 from sqlmodel import Column, Field, Relationship, SQLModel
 
-from src.db.models.base import CRUDMixin, TimestampMixin
-
 if TYPE_CHECKING:
-    from src.db.models.driver import Driver
+    from fleetmule_core.models.driver import Driver
 
 
 class EmploymentHistory(CRUDMixin, TimestampMixin, SQLModel, table=True):

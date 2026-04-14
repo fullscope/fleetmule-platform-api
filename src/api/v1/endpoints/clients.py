@@ -1,6 +1,9 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
 from sqlalchemy import func
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import or_, select
@@ -13,9 +16,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.client import (
     ClientCreate,
     ClientRead,

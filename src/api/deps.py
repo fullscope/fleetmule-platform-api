@@ -7,20 +7,20 @@ import jwt
 import structlog
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
+from fleetmule_core.db.session import get_db
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.credential import ClientCredential
+from fleetmule_core.models.document import EntityDocument
+from fleetmule_core.models.document_template import DocumentTemplate
+from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
+from fleetmule_core.models.insurance_contact import InsuranceContact
+from fleetmule_core.models.task import Task
+from fleetmule_core.models.user import User
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import ADMIN_ROLES
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.credential import ClientCredential
-from src.db.models.document import EntityDocument
-from src.db.models.document_template import DocumentTemplate
-from src.db.models.driver import Driver, Vehicle
-from src.db.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
-from src.db.models.insurance_contact import InsuranceContact
-from src.db.models.task import Task
-from src.db.models.user import User
-from src.db.session import get_db
 from src.mcp.bot_auth_middleware import _verify_mcp_jwt
 from src.services.rbac_service import get_user_permissions
 from src.settings import Settings, get_settings

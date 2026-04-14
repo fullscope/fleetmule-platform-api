@@ -6,7 +6,7 @@ import base64
 
 import pytest
 
-from src.db.models.esign import EsignSigner
+from fleetmule_core.models.esign import EsignSigner
 from src.services.email_service import EmailService
 from src.services.pdf_service import pdf_service
 
@@ -136,7 +136,7 @@ class TestEmailService:
 
     def test_send_application_link_mock(self):
         """Test sending application link email"""
-        from src.db.models.driver import Driver, LifecycleStage
+        from fleetmule_core.models.driver import Driver, LifecycleStage
 
         service = EmailService()
         driver = Driver(
@@ -159,7 +159,7 @@ class TestEmailService:
 
     def test_send_application_reminder_mock(self):
         """Test sending application reminder email"""
-        from src.db.models.driver import Driver, LifecycleStage
+        from fleetmule_core.models.driver import Driver, LifecycleStage
 
         service = EmailService()
         driver = Driver(
@@ -182,7 +182,7 @@ class TestEmailService:
 
     def test_send_consent_request_mock(self):
         """Test sending consent request email"""
-        from src.db.models.driver import Driver, LifecycleStage
+        from fleetmule_core.models.driver import Driver, LifecycleStage
 
         service = EmailService()
         driver = Driver(
@@ -253,8 +253,8 @@ class TestEsignEmailIntegration:
     @pytest.mark.asyncio
     async def test_first_signer_email_on_agreement_creation(self, db):
         """Test that first signer receives email on agreement creation"""
-        from src.db.models.client import Client
-        from src.db.models.esign import EsignAgreement, EsignSigner, EsignTemplate
+        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.esign import EsignAgreement, EsignSigner, EsignTemplate
         from src.services.email_service import get_email_service
 
         test_client = Client(

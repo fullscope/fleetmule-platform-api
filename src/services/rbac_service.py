@@ -3,19 +3,18 @@ RBAC service — seeds permissions/roles on startup, resolves user permissions.
 """
 
 import structlog
-from sqlalchemy import delete
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
-
-from src.db.models.rbac import (
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.rbac import (
     PERMISSION_CATEGORIES,
-    PERMISSIONS,
     Permission,
     Role,
     RolePermission,
     UserRoleAssignment,
 )
+from sqlalchemy import delete
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 logger = structlog.get_logger()
 

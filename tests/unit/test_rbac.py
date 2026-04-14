@@ -7,12 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import get_password_hash
-from src.db.models.rbac import (
+from fleetmule_core.models.rbac import (
     Permission,
     Role,
     RolePermission,
 )
-from src.db.models.user import User, UserRole
+from fleetmule_core.models.user import User, UserRole
 from src.services.rbac_service import (
     get_user_permissions,
     seed_rbac,
