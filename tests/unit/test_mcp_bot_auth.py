@@ -803,7 +803,7 @@ class TestResolveUserBySurface:
 
         mock_db = AsyncMock()
 
-        with patch("src.db.models.user.User.find", AsyncMock(return_value=fake_user)):
+        with patch("fleetmule_core.models.user.User.find", AsyncMock(return_value=fake_user)):
             result = await _resolve_user_by_surface(mock_db, "42", "web_chat")
 
         assert result is fake_user
