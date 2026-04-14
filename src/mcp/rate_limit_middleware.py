@@ -43,6 +43,7 @@ Usage in main.py::
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import time
@@ -50,8 +51,8 @@ from typing import Any, Literal
 
 import structlog
 from limits import RateLimitItem, parse
-from limits.storage import MemoryStorage, RedisStorage, Storage
-from limits.strategies import MovingWindowRateLimiter
+from limits.aio.storage import MemoryStorage, RedisStorage, Storage
+from limits.aio.strategies import MovingWindowRateLimiter
 
 logger = structlog.get_logger(__name__)
 
@@ -85,8 +86,10 @@ def _extract_bearer_sub(scope: dict[str, Any]) -> str | None:
         parts = raw_token.split(".")
         if len(parts) != 3:
             return None
-        # Add padding so base64 doesn't blow up on odd-length inputs.
-        payload_b64 = parts[1] + "=="
+        # Add correct padding — length mod 4, so 0 extra chars when
+        # the segment is already 4-aligned (avoids double-padding).
+        payload_b64 = parts[1]
+        payload_b64 = payload_b64 + "=" * (-len(payload_b64) % 4)
         payload_bytes = base64.urlsafe_b64decode(payload_b64)
         claims = json.loads(payload_bytes)
         return str(claims.get("sub")) if claims.get("sub") is not None else None
@@ -120,25 +123,31 @@ def _build_rate_limit_key(scope: dict[str, Any]) -> tuple[str, bool]:
 
     ``is_authenticated=True`` when the key was derived from a JWT ``sub``
     claim; ``False`` when it fell back to the client IP address.
+
+    Security note: when a bearer token is present we key by ``"{sub}:{ip}"``
+    rather than just ``sub``.  An unauthenticated attacker can forge any
+    ``sub`` claim (the downstream auth will still reject them), but the forged
+    key now consumes the *attacker's own IP budget*, not the victim's.
     """
+    ip = _get_client_ip(scope)
     sub = _extract_bearer_sub(scope)
     if sub is not None:
-        return f"mcp:user:{sub}", True
-    ip = _get_client_ip(scope)
+        return f"mcp:user:{sub}:{ip}", True
     return f"mcp:ip:{ip}", False
 
 
-def _build_storage(redis_url: str | None) -> Storage:
-    """Create a rate-limit storage backend.
+async def _build_storage_async(redis_url: str | None) -> Storage:
+    """Create an async rate-limit storage backend.
 
     Tries Redis first when ``redis_url`` is supplied; falls back to in-process
     ``MemoryStorage`` (safe for single-process deploys, tests, and local dev).
+    The probe is awaited so it does not block the event loop.
     """
     if redis_url:
         try:
             storage = RedisStorage(redis_url)
-            # Probe connectivity; RedisStorage is lazy — trigger a real command.
-            storage.check()
+            # Probe connectivity — async check() sends a real command to Redis.
+            await storage.check()
             logger.info("mcp_rate_limit_storage", backend="redis", url=redis_url)
             return storage
         except Exception as exc:
@@ -207,8 +216,29 @@ class MCPRateLimitMiddleware:
         self._mode = mode
         self._limit: RateLimitItem = parse(limit_string)
         self._limit_string = limit_string
-        _storage = storage if storage is not None else _build_storage(redis_url)
-        self._limiter = MovingWindowRateLimiter(_storage)
+        self._redis_url = redis_url
+        # When a pre-built storage is provided (tests) wire it up immediately.
+        # Otherwise, storage is initialised lazily on the first request so the
+        # async Redis probe does not run at import time.
+        if storage is not None:
+            self._limiter: MovingWindowRateLimiter | None = MovingWindowRateLimiter(
+                storage
+            )
+        else:
+            self._limiter = None
+        self._init_lock: asyncio.Lock = asyncio.Lock()
+
+    async def _get_limiter(self) -> MovingWindowRateLimiter:
+        """Return the limiter, initialising storage on first call."""
+        if self._limiter is not None:
+            return self._limiter
+        async with self._init_lock:
+            # Double-checked locking: another coroutine may have finished init
+            # while we were waiting for the lock.
+            if self._limiter is None:
+                _storage = await _build_storage_async(self._redis_url)
+                self._limiter = MovingWindowRateLimiter(_storage)
+        return self._limiter  # type: ignore[return-value]
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         # Only inspect HTTP requests — pass WebSocket / lifespan through.
@@ -220,8 +250,10 @@ class MCPRateLimitMiddleware:
         path = scope.get("path", "")
         key_type = "user" if is_authenticated else "ip"
 
+        limiter = await self._get_limiter()
+
         # Count the request against the limit.
-        allowed = self._limiter.hit(self._limit, key)
+        allowed = await limiter.hit(self._limit, key)
 
         if allowed:
             logger.debug(
@@ -236,7 +268,7 @@ class MCPRateLimitMiddleware:
             return
 
         # Compute Retry-After from window stats.
-        stats = self._limiter.get_window_stats(self._limit, key)
+        stats = await limiter.get_window_stats(self._limit, key)
         retry_after = max(1, math.ceil(stats.reset_time - time.time()))
 
         log_event = {
