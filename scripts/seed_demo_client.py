@@ -52,7 +52,7 @@ from fleetmule_core.models.driver import (  # noqa: E402
 )
 
 # Import name/vehicle pools from data_seeder — DO NOT redefine.
-from src.services.data_seeder import (  # noqa: E402
+from src.bootstrap.data_seeder import (  # noqa: E402
     FIRST_NAMES,
     LAST_NAMES,
     TRAILER_MAKES,
