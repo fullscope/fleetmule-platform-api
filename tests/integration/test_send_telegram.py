@@ -5,9 +5,6 @@ Integration tests for POST /api/v1/clients/{client_id}/documents/send-telegram
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.document import (
     DocumentStatus,
@@ -17,6 +14,8 @@ from fleetmule_core.models.document import (
 )
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers

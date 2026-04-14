@@ -16,10 +16,6 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from httpx import AsyncClient
-from sqlmodel import select
-
-from src.core.security import create_access_token
 from fleetmule_core.models.client import Client
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -30,6 +26,10 @@ from fleetmule_core.models.esign import (
 )
 from fleetmule_core.models.rbac import Role, UserRoleAssignment
 from fleetmule_core.models.user import User, UserRole
+from httpx import AsyncClient
+from sqlmodel import select
+
+from src.core.security import create_access_token
 from src.services.rbac_service import seed_rbac, sync_user_role
 
 _MINIMAL_PDF = (

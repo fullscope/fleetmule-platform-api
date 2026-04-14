@@ -12,9 +12,6 @@ from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
@@ -27,6 +24,8 @@ from fleetmule_core.models.fmcsa import (
     ViolationType,
 )
 from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers

@@ -6,8 +6,6 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from httpx import AsyncClient
-
 from fleetmule_core.models.client import Client
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.esign import (
@@ -20,6 +18,7 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
 )
 from fleetmule_core.models.pev import PevRequest
+from httpx import AsyncClient
 
 
 class TestPublicSigningDocument:

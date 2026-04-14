@@ -3,16 +3,16 @@ Unit tests for RBAC service and permission handling.
 """
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
-
-from src.core.security import get_password_hash
 from fleetmule_core.models.rbac import (
     Permission,
     Role,
     RolePermission,
 )
 from fleetmule_core.models.user import User, UserRole
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from src.core.security import get_password_hash
 from src.services.rbac_service import (
     get_user_permissions,
     seed_rbac,

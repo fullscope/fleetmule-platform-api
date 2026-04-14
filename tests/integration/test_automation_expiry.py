@@ -6,9 +6,6 @@ _handle_expiration_reminder (automation_runner.py).
 from datetime import datetime, timedelta
 
 import pytest_asyncio
-from sqlalchemy.ext.asyncio import AsyncEngine
-from sqlmodel.ext.asyncio.session import AsyncSession
-
 from fleetmule_core.models.client import Client
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
 from fleetmule_core.models.scheduled_task import (
@@ -16,6 +13,9 @@ from fleetmule_core.models.scheduled_task import (
     ScheduledTaskRun,
     ScheduledTaskType,
 )
+from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlmodel.ext.asyncio.session import AsyncSession
+
 from src.workers.tasks.automation_runner import _handle_expiration_reminder
 
 # ---------------------------------------------------------------------------

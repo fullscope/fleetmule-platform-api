@@ -22,15 +22,17 @@ skips the secondary DB query and the employment_history appears empty.
 """
 
 import pytest
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver_application import (
+    DriverApplication,
+    EmploymentHistory,
+)
+from fleetmule_core.models.pev import PevAttempt, PevRequest, PevRequestStatus
+from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
-
-from fleetmule_core.models.client import Client, UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
-from fleetmule_core.models.driver_application import DriverApplication, EmploymentHistory
-from fleetmule_core.models.pev import PevAttempt, PevRequest, PevRequestStatus
-from fleetmule_core.models.user import User
 
 # ---------------------------------------------------------------------------
 # Shared helpers (self-contained so this file has no import dep on test_pev.py)

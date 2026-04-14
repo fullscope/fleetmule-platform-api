@@ -3,9 +3,8 @@ from datetime import datetime
 from uuid import UUID
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from fleetmule_core.models.user import User, UserRole
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class TestUserModelBasics:

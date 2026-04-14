@@ -3,12 +3,11 @@ Integration tests for ClientCredential CRUD endpoints.
 """
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers

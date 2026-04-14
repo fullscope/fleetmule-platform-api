@@ -17,8 +17,6 @@ Covers:
 """
 
 import pytest
-from httpx import AsyncClient
-
 from fleetmule_core.models.client import Client
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -26,6 +24,8 @@ from fleetmule_core.models.esign import (
     EsignStatus,
     EsignTemplate,
 )
+from httpx import AsyncClient
+
 from src.settings import settings
 
 
