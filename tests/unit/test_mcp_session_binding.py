@@ -481,3 +481,56 @@ class TestMiddlewareLogOnlyMode:
         c = await _drive(mw, scope)
         assert c.status == 200
         assert await store.get("sess-log-fresh") == 5
+
+
+# ---------------------------------------------------------------------------
+# Tests: MCPSessionClientBindingMiddleware — Fix 5: fail-closed on store error
+# ---------------------------------------------------------------------------
+
+
+class TestMiddlewareStoreErrorBehavior:
+    """Fix 5: in enforce mode, a store.get() error → 503 (fail-closed).
+    In log_only / off modes the same error → pass-through (fail-open)."""
+
+    class _ErrorStore:
+        """Store that always raises on get()."""
+
+        async def get(self, session_id: str) -> int | None:
+            raise RuntimeError("Redis unreachable")
+
+        async def set(self, session_id: str, client_id: int, ttl_seconds: int) -> None:
+            pass
+
+    async def test_enforce_mode_returns_503_on_store_error(self):
+        """Fix 5: enforce mode must fail-closed when store.get() raises."""
+        store = self._ErrorStore()
+        mw = MCPSessionClientBindingMiddleware(
+            _passthrough_app, mode="enforce", store=store, session_ttl_seconds=300
+        )
+        # Provide a session header so the binding check is reached.
+        scope = _make_scope(session_id="sess-err", client_id_header=5)
+        collector = await _drive(mw, scope)
+        assert collector.status == 503
+        body = collector.json
+        assert body["detail"] == "session store unavailable"
+
+    async def test_log_only_mode_passes_through_on_store_error(self):
+        """In log_only mode the same store error is treated as fail-open."""
+        store = self._ErrorStore()
+        mw = MCPSessionClientBindingMiddleware(
+            _passthrough_app, mode="log_only", store=store, session_ttl_seconds=300
+        )
+        scope = _make_scope(session_id="sess-err-log", client_id_header=5)
+        collector = await _drive(mw, scope)
+        assert collector.status == 200
+
+    async def test_off_mode_never_reaches_store(self):
+        """In off mode the store is never consulted at all."""
+        store = self._ErrorStore()
+        mw = MCPSessionClientBindingMiddleware(
+            _passthrough_app, mode="off", store=store, session_ttl_seconds=300
+        )
+        scope = _make_scope(session_id="sess-err-off", client_id_header=5)
+        # off mode short-circuits before calling store.get() → no 503.
+        collector = await _drive(mw, scope)
+        assert collector.status == 200
