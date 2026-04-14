@@ -29,6 +29,11 @@ class SecuritySettings(BaseSettings):
     # Set to "" to disable the alias immediately once all external clients
     # have migrated to MCP_PATH ("/mcp").
     MCP_DEPRECATED_PATH: str = "/mcp-9f7b2c4e1a3d"
+    # RFC 8594 Sunset date emitted on every response served through the
+    # deprecated path.  Must be in RFC 1123 format.  Override via
+    # APP_MCP_DEPRECATED_SUNSET_DATE to adjust the migration deadline without
+    # a code deploy.
+    MCP_DEPRECATED_SUNSET_DATE: str = "Wed, 01 Jul 2026 00:00:00 GMT"
     MCP_BASE_URL: str = ""  # Public URL for MCP OAuth callbacks
 
     # MCP JWT token TTL in seconds (default 5 minutes).

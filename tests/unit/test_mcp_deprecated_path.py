@@ -110,13 +110,23 @@ async def _run(
     middleware: DeprecatedPathMiddleware,
     scope: dict,
 ) -> tuple[bool, _CollectingSend]:
-    """Invoke middleware; return (downstream_was_called, send_collector)."""
+    """Invoke middleware; return (downstream_was_called, send_collector).
+
+    A fresh ``_RecordingApp`` is used as the inner app so that each test gets
+    a clean call-count and scope-recording, while all other middleware settings
+    (canonical_path, sunset_date, pre-computed headers) are inherited from the
+    ``middleware`` template instance passed by the caller.
+    """
     downstream = _RecordingApp()
     send = _CollectingSend()
 
-    mw = DeprecatedPathMiddleware.__new__(DeprecatedPathMiddleware)
-    mw._app = downstream
-    mw._canonical_path = middleware._canonical_path
+    # Construct a real instance so __init__ runs and _deprecation_headers is
+    # populated.  Copy canonical_path and sunset_date from the template.
+    mw = DeprecatedPathMiddleware(
+        downstream,
+        canonical_path=middleware._canonical_path,
+        sunset_date=middleware._sunset_date,
+    )
 
     await mw(scope, _noop_receive, send)
     return downstream.called, send
@@ -341,3 +351,122 @@ class TestSecuritySettingsDeprecatedPath:
 
         s = SecuritySettings(MCP_DEPRECATED_PATH="/old-mcp")
         assert s.MCP_DEPRECATED_PATH == "/old-mcp"
+
+    def test_default_sunset_date_is_set(self):
+        from src.settings.security import SecuritySettings
+
+        s = SecuritySettings()
+        assert s.MCP_DEPRECATED_SUNSET_DATE == "Wed, 01 Jul 2026 00:00:00 GMT"
+
+    def test_custom_sunset_date_accepted(self):
+        from src.settings.security import SecuritySettings
+
+        custom = "Sat, 01 Jan 2027 00:00:00 GMT"
+        s = SecuritySettings(MCP_DEPRECATED_SUNSET_DATE=custom)
+        assert s.MCP_DEPRECATED_SUNSET_DATE == custom
+
+
+# ---------------------------------------------------------------------------
+# RFC 8594 Deprecation / Sunset / Link headers
+# ---------------------------------------------------------------------------
+
+
+class TestDeprecatedPathMiddlewareRfc8594Headers:
+    """Middleware injects Deprecation, Sunset, and Link headers on HTTP responses."""
+
+    @pytest.mark.asyncio
+    async def test_deprecation_header_is_true(self):
+        mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
+        _, send = await _run(mw, _make_scope())
+        start = next(
+            e for e in send.events if e.get("type") == "http.response.start"
+        )
+        header_dict = dict(start["headers"])
+        assert header_dict.get(b"deprecation") == b"true"
+
+    @pytest.mark.asyncio
+    async def test_link_header_rel_successor_version(self):
+        mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
+        _, send = await _run(mw, _make_scope())
+        start = next(
+            e for e in send.events if e.get("type") == "http.response.start"
+        )
+        header_dict = dict(start["headers"])
+        link = header_dict.get(b"link", b"").decode()
+        assert 'rel="successor-version"' in link
+        assert "/mcp" in link
+
+    @pytest.mark.asyncio
+    async def test_link_header_uses_canonical_path(self):
+        """Link header path must reflect settings.MCP_PATH, not a hardcoded value."""
+        mw = DeprecatedPathMiddleware(None, canonical_path="/mcp-custom")
+        _, send = await _run(mw, _make_scope())
+        start = next(
+            e for e in send.events if e.get("type") == "http.response.start"
+        )
+        header_dict = dict(start["headers"])
+        link = header_dict.get(b"link", b"").decode()
+        assert "/mcp-custom" in link
+
+    @pytest.mark.asyncio
+    async def test_sunset_header_default_date(self):
+        mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
+        _, send = await _run(mw, _make_scope())
+        start = next(
+            e for e in send.events if e.get("type") == "http.response.start"
+        )
+        header_dict = dict(start["headers"])
+        assert header_dict.get(b"sunset") == b"Wed, 01 Jul 2026 00:00:00 GMT"
+
+    @pytest.mark.asyncio
+    async def test_sunset_header_custom_date(self):
+        custom_date = "Sat, 01 Jan 2027 00:00:00 GMT"
+        mw = DeprecatedPathMiddleware(
+            None, canonical_path="/mcp", sunset_date=custom_date
+        )
+        _, send = await _run(mw, _make_scope())
+        start = next(
+            e for e in send.events if e.get("type") == "http.response.start"
+        )
+        header_dict = dict(start["headers"])
+        assert header_dict.get(b"sunset") == custom_date.encode("latin-1")
+
+    @pytest.mark.asyncio
+    async def test_all_three_rfc8594_headers_present(self):
+        """All three required RFC 8594 headers must appear on every HTTP response."""
+        mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
+        _, send = await _run(mw, _make_scope())
+        start = next(
+            e for e in send.events if e.get("type") == "http.response.start"
+        )
+        header_names = {k.lower() for k, _ in start["headers"]}
+        assert b"deprecation" in header_names
+        assert b"link" in header_names
+        assert b"sunset" in header_names
+
+    @pytest.mark.asyncio
+    async def test_rfc8594_headers_not_injected_on_non_http_scope(self):
+        """RFC 8594 headers must NOT be present for websocket scopes."""
+        mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
+        scope = _make_scope(scope_type="websocket")
+        _, send = await _run(mw, scope)
+        # The _RecordingApp sends http.response.start — but for websocket
+        # the middleware skips injection, so no deprecation headers are added.
+        for event in send.events:
+            if event.get("type") == "http.response.start":
+                header_names = {k.lower() for k, _ in event.get("headers", [])}
+                assert b"deprecation" not in header_names
+
+    @pytest.mark.asyncio
+    async def test_body_passes_through_unchanged_with_rfc8594_headers(self):
+        """Inner app body must be identical even when RFC 8594 headers are injected."""
+        mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
+        _, send = await _run(mw, _make_scope())
+        assert send.body == _DOWNSTREAM_BODY
+
+    @pytest.mark.asyncio
+    async def test_inner_app_status_preserved_with_rfc8594_headers(self):
+        """Inner app status code must be unchanged after header injection."""
+        mw = DeprecatedPathMiddleware(None, canonical_path="/mcp")
+        _, send = await _run(mw, _make_scope())
+        assert send.status == _DOWNSTREAM_STATUS
