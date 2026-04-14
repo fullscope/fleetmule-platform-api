@@ -51,8 +51,54 @@ from src.settings import get_settings
 
 from .events import ChatEvent
 from .prompts import WEB_CHAT_PROMPT_PREFIX
+from .surface_tools import select_conversation_client
 
 logger = structlog.get_logger(__name__)
+
+
+async def _list_accessible_clients(
+    db: AsyncSession, user: User
+) -> list[tuple[int, str]]:
+    """Return a list of ``(client_id, client_name)`` tuples this user can access.
+
+    Admins see every client in the database; non-admins see only clients they
+    have a ``UserClientMembership`` row for.  Returns an empty list if the
+    user has access to zero clients.
+    """
+    if user.is_admin:
+        result = await db.execute(select(Client.id, Client.name).order_by(Client.id))
+    else:
+        result = await db.execute(
+            select(Client.id, Client.name)
+            .join(
+                UserClientMembership,
+                UserClientMembership.client_id == Client.id,
+            )
+            .where(UserClientMembership.user_id == user.id)
+            .order_by(Client.id)
+        )
+    return [(r.id, r.name) for r in result.all()]
+
+
+def _format_clients_preamble(rows: list[tuple[int, str]]) -> str:
+    """Format a list of ``(client_id, client_name)`` rows as a system preamble.
+
+    Returns an empty string when *rows* is empty — callers should skip
+    prepending in that case.
+    """
+    if not rows:
+        return ""
+    listing = ", ".join(f"id={cid} ({name})" for cid, name in rows)
+    return (
+        f"[Context — accessible clients for this user: {listing}]\n\n"
+        "If a tenant-scoped action is requested and no client is bound yet, "
+        "present the accessible clients above as a plain numbered list and "
+        "ask one concise question. Do NOT give the user instructions on how "
+        "to reply (no 'reply with the ID', no example phrasings). Parse any "
+        "natural reply — numeric id, full name, partial name, ordinal, or "
+        "fuzzy match — infer the intended client, and call "
+        "`select_conversation_client` before proceeding.\n\n"
+    )
 
 
 async def _build_user_clients_preamble(db: AsyncSession, user: User) -> str:
@@ -70,30 +116,14 @@ async def _build_user_clients_preamble(db: AsyncSession, user: User) -> str:
     user has access to zero clients — in that case the LLM should ask the
     user or call ``list_clients_api_v1_clients`` itself, and we let the
     natural error path handle it.
+
+    .. note::
+        This function is retained as a thin wrapper around
+        :func:`_list_accessible_clients` and :func:`_format_clients_preamble`
+        for backwards compatibility with existing callers and tests.
     """
-    if user.is_admin:
-        result = await db.execute(select(Client.id, Client.name).order_by(Client.id))
-    else:
-        result = await db.execute(
-            select(Client.id, Client.name)
-            .join(
-                UserClientMembership,
-                UserClientMembership.client_id == Client.id,
-            )
-            .where(UserClientMembership.user_id == user.id)
-            .order_by(Client.id)
-        )
-    rows = result.all()
-    if not rows:
-        return ""
-    listing = ", ".join(f"id={r.id} ({r.name})" for r in rows)
-    return (
-        f"[Context — accessible clients for this user: {listing}]\n\n"
-        "When you call a client-scoped tool, you MUST use one of these "
-        "client_ids exactly. Do NOT guess. If the user did not specify a "
-        "client and there are multiple, ask them which one or call "
-        "list_clients_api_v1_clients to confirm.\n\n"
-    )
+    rows = await _list_accessible_clients(db, user)
+    return _format_clients_preamble(rows)
 
 
 def _build_pydantic_model(spec: str) -> Model:
@@ -283,6 +313,39 @@ class ChatService:
                 db, conversation_id, settings.CHAT_MAX_HISTORY_MESSAGES
             )
 
+            # ── 1.5 Resolve effective client_id ───────────────────────
+            # The route-level client_id takes precedence (client-scoped path).
+            # For global conversations (client_id=None from the route), check
+            # whether the user previously bound a tenant via
+            # select_conversation_client — read it from the DB row so that
+            # the binding survives across HTTP requests / page reloads.
+            if client_id is not None:
+                effective_client_id: int | None = client_id
+            else:
+                conv = await ChatConversation.find(db, conversation_id)
+                effective_client_id = conv.client_id if conv else None
+
+                # Auto-bind when a non-admin user has exactly ONE accessible
+                # client and the conversation has no binding yet.  This avoids
+                # the "which client?" prompt when there is only one option.
+                # Admins are excluded because their client list is the full
+                # tenant directory — a single row there is not a meaningful
+                # "only option" signal for that particular user.
+                if effective_client_id is None and not user.is_admin:
+                    accessible = await _list_accessible_clients(db, user)
+                    if len(accessible) == 1:
+                        auto_client_id = accessible[0][0]
+                        if conv is not None:
+                            conv.client_id = auto_client_id
+                            await conv.save(db)
+                        effective_client_id = auto_client_id
+                        logger.info(
+                            "chat_auto_bound_single_client",
+                            user_id=user.id,
+                            conversation_id=str(conversation_id),
+                            client_id=auto_client_id,
+                        )
+
             # ── 2. Persist user message ────────────────────────────────
             user_msg = ChatMessage(
                 conversation_id=conversation_id,
@@ -296,18 +359,19 @@ class ChatService:
             pydantic_history = _build_pydantic_history(history_msgs)
 
             # ── 3.5 Build accessible-clients preamble (global chat only)
-            # When client_id is None (global web chat), the orchestrator has
-            # no tenant scope bound to the conversation, so it tends to
-            # hallucinate client_ids when calling client-scoped tools. Inject
-            # a system-context preamble listing the ids this user can access
-            # so the LLM picks a real one. Client-scoped chats (client_id set)
-            # skip this — the caller already knows the tenant.
+            # When effective_client_id is None the orchestrator has no tenant
+            # scope bound to the conversation — inject a system-context
+            # preamble listing the ids this user can access so the LLM picks
+            # a real one.  Once the conversation is bound (effective_client_id
+            # is set, either from a prior turn or via auto-bind above) the
+            # preamble is omitted and the binding context comes from
+            # PlatformDeps / inject_client_context instead.
             #
             # Important: only the message passed to orchestrator.iter() is
             # augmented; the persisted ChatMessage.content (saved above) is
             # the raw user input, so history replay on subsequent turns will
             # not accumulate stacking preambles.
-            if client_id is None:
+            if effective_client_id is None:
                 clients_preamble = await _build_user_clients_preamble(db, user)
                 iter_message = (
                     f"{clients_preamble}{message}" if clients_preamble else message
@@ -320,7 +384,7 @@ class ChatService:
                 external_user_id=str(user.id),
                 api_base_url=f"http://localhost:{settings.API_PORT or 8000}",
                 bot_api_key=settings.BOT_API_KEY,
-                client_id=client_id,
+                client_id=effective_client_id,
                 progress_callback=None,
                 metadata={"surface": "web", "conversation_id": str(conversation_id)},
             )
@@ -330,9 +394,13 @@ class ChatService:
             # InProcessMCPTransport that calls FastMCP tools directly,
             # injecting `user` and `db` into the FastAPI dependency-override
             # layer.  No loopback HTTP connection is opened.
+            #
+            # select_conversation_client is a web-surface tool that persists
+            # a tenant selection on a global conversation so that subsequent
+            # turns carry the bound client_id automatically.
             bundle = UserAgentBundle(
                 external_user_id=str(user.id),
-                surface_tools=None,
+                surface_tools=[select_conversation_client],
                 surface="web",
                 system_prompt_prefix=WEB_CHAT_PROMPT_PREFIX,
                 user=user,
