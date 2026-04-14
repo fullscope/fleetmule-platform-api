@@ -76,7 +76,7 @@ fleetmule-core = { path = "../../fleetmule-core", editable = true }
 line-length = 88
 target-version = "py312"
 
-exclude = [".git", ".venv", "venv", "__pycache__", "migrations", "alembic"]
+exclude = [".git", ".venv", "venv", "__pycache__", "migrations"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "C4", "UP"]
