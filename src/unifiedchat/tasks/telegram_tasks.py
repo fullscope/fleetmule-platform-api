@@ -11,12 +11,18 @@ def process_telegram_event(payload: dict):
 
 
 async def _process_telegram_event_async(payload: dict):
-    # Extract chat_id from message or edited_message
+    # Extract chat info from message or edited_message
     message_data = payload.get("message") or payload.get("edited_message") or {}
     chat = message_data.get("chat", {})
     chat_id = str(chat.get("id", ""))
+    chat_type = chat.get("type", "private")
+    chat_title = chat.get("title")
 
-    logger.info("telegram_task_started", chat_id=chat_id)
+    logger.info(
+        "telegram_task_started",
+        chat_id=chat_id,
+        chat_type=chat_type,
+    )
 
     if not chat_id:
         logger.error("telegram_task_no_chat_id")
@@ -36,6 +42,19 @@ async def _process_telegram_event_async(payload: dict):
         TelegramUpdateMessageService,
     )
     from src.unifiedchat.tasks import task_db_session
+
+    # Handle group → supergroup migration
+    migrate_to_chat_id = message_data.get("migrate_to_chat_id")
+    if migrate_to_chat_id:
+        new_chat_id = str(migrate_to_chat_id)
+        logger.info(
+            "telegram_group_migration",
+            old_chat_id=chat_id,
+            new_chat_id=new_chat_id,
+        )
+        async with task_db_session() as (db, _session_factory):
+            await _migrate_group_chat(db, chat_id, new_chat_id, chat_title)
+        return
 
     async with task_db_session() as (db, session_factory):
         # Look up inbox by matching telegram_id
@@ -59,9 +78,101 @@ async def _process_telegram_event_async(payload: dict):
             await service.process(payload["edited_message"])
         elif "message" in payload and payload["message"]:
             service = TelegramIncomingMessageService(
-                db=db, chat_id=chat_id, inbox=inbox, dispatcher=dispatcher
+                db=db,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                chat_title=chat_title,
+                inbox=inbox,
+                dispatcher=dispatcher,
             )
             await service.process(payload["message"])
 
         logger.info("telegram_task_completed", chat_id=chat_id)
         await redis.aclose()
+
+
+async def _migrate_group_chat(
+    db, old_chat_id: str, new_chat_id: str, chat_title: str | None
+):
+    """Update ChannelTelegram and UcConversation records when a Telegram
+    group is upgraded to a supergroup."""
+    from sqlmodel import select
+
+    from src.unifiedchat.models.channels.telegram import ChannelTelegram
+    from src.unifiedchat.models.conversation import UcConversation
+
+    # Update ChannelTelegram
+    result = await db.exec(
+        select(ChannelTelegram).where(ChannelTelegram.chat_id == old_chat_id)
+    )
+    old_channel = result.first()
+
+    result = await db.exec(
+        select(ChannelTelegram).where(ChannelTelegram.chat_id == new_chat_id)
+    )
+    existing_channel = result.first()
+
+    if old_channel and existing_channel:
+        # A channel for the new chat_id already exists (e.g. from a message
+        # that arrived via the supergroup before the migration event).
+        # Delete the stale old-chat-id record to avoid a unique violation.
+        await old_channel.delete(db)
+        logger.info(
+            "telegram_channel_old_deleted",
+            old_chat_id=old_chat_id,
+            new_chat_id=new_chat_id,
+        )
+    elif old_channel:
+        old_channel.chat_id = new_chat_id
+        old_channel.chat_type = "supergroup"
+        if chat_title:
+            old_channel.chat_title = chat_title
+        await old_channel.save(db)
+        logger.info(
+            "telegram_channel_migrated",
+            old_chat_id=old_chat_id,
+            new_chat_id=new_chat_id,
+        )
+
+    # Update conversations that reference the old chat_id
+    result = await db.exec(
+        select(UcConversation).where(UcConversation.identifier == old_chat_id)
+    )
+    old_conversations = result.all()
+
+    # Check if conversations already exist for the new chat_id
+    result = await db.exec(
+        select(UcConversation).where(UcConversation.identifier == new_chat_id)
+    )
+    existing_new = result.all()
+
+    if existing_new:
+        # Conversations for the new chat_id already exist; remove the stale
+        # old-chat-id conversations to avoid duplicate threads.
+        for conv in old_conversations:
+            await conv.delete(db)
+        if old_conversations:
+            logger.info(
+                "telegram_conversations_old_deleted",
+                old_chat_id=old_chat_id,
+                new_chat_id=new_chat_id,
+                count=len(old_conversations),
+            )
+    else:
+        for conv in old_conversations:
+            conv.identifier = new_chat_id
+            conv.telegram_chat_type = "supergroup"
+            if chat_title:
+                conv.telegram_chat_title = chat_title
+            conv.additional_attributes = {
+                **conv.additional_attributes,
+                "telegram_chat_id": new_chat_id,
+            }
+            await conv.save(db)
+        if old_conversations:
+            logger.info(
+                "telegram_conversations_migrated",
+                old_chat_id=old_chat_id,
+                new_chat_id=new_chat_id,
+                count=len(old_conversations),
+            )

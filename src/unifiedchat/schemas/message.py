@@ -36,6 +36,7 @@ class MessageRead(SQLModel):
     # Unified fields across all channels
     subject: str | None = None
     body: str | None = None
+    sender_name: str | None = None
 
     @model_validator(mode="after")
     def _populate_unified_fields(self) -> "MessageRead":

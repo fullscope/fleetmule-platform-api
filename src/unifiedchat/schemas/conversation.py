@@ -44,3 +44,5 @@ class ConversationRead(SQLModel):
     last_message: MessageRead | None = None
     contact: ContactRead | None = None
     inbox: InboxRead | None = None
+    telegram_chat_type: str | None = None
+    telegram_chat_title: str | None = None
