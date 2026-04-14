@@ -4,6 +4,12 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.integrations.fmcsa import (
+    INSPECTION_FACILITY_MAP,
+    decode_crash_condition,
+    get_socrata_service,
+)
+from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
 from fleetmule_core.models.client import Alert, AlertSeverity, AlertStatus
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
@@ -41,12 +47,6 @@ from src.schemas.compliance import (
     ViolationRead,
 )
 from src.services.compliance_service import generate_client_alerts
-from src.services.fmcsa_constants import (
-    INSPECTION_FACILITY_MAP,
-    decode_crash_condition,
-)
-from src.services.fmcsa_service import fmcsa_service_instance
-from src.services.fmcsa_socrata_service import get_socrata_service
 
 logger = structlog.get_logger(__name__)
 
@@ -893,7 +893,11 @@ async def sync_compliance_data(
             )
 
     # Full sync: inspections -> violations -> crashes
-    result = await service.sync_all(client.id, client.usdot_number, db)
+    from src.services.inspection_linking_service import link_inspections_for_client
+
+    result = await service.sync_all(
+        client.id, client.usdot_number, db, link_fn=link_inspections_for_client
+    )
 
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None

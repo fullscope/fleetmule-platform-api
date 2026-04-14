@@ -63,9 +63,10 @@ class TestPublicSigningDocument:
         )
         await signer.save(db)
 
-        response = await client.get(
-            f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
-        )
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+            response = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
+            )
 
         assert response.status_code == 200
         data = response.json()
@@ -316,10 +317,11 @@ class TestPublicSigningDocument:
             "user_agent": "Mozilla/5.0",
         }
 
-        response = await client.post(
-            f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
-            json=signature_data,
-        )
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=signature_data,
+            )
 
         assert response.status_code == 400
         assert "mismatch" in response.json()["detail"].lower()
@@ -379,10 +381,11 @@ class TestPublicSigningDocument:
             "user_agent": "Mozilla/5.0",
         }
 
-        response = await client.post(
-            f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}",
-            json=signature_data,
-        )
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}",
+                json=signature_data,
+            )
 
         assert response.status_code == 400
         assert "not your turn" in response.json()["detail"].lower()
@@ -2081,10 +2084,11 @@ class TestPostSignAlreadySigned:
             "user_agent": "Mozilla/5.0",
         }
 
-        response = await client.post(
-            f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
-            json=payload,
-        )
+        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
 
         assert response.status_code == 400
         assert response.json()["detail"] == "Already signed"

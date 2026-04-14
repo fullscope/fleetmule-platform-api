@@ -68,7 +68,7 @@ async def _poll_clearinghouse_consents() -> None:
     )
     from src.services.notification_service import notify_screening_complete
     # SMS temporarily disabled — uncomment when ready to enable
-    # from src.services.sms_service import get_sms_service
+    # from fleetmule_core.integrations.sms import get_sms_service
 
     now = datetime.now(UTC)
 

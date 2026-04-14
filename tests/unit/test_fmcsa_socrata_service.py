@@ -16,8 +16,8 @@ from fleetmule_core.models.fmcsa import (
     ViolationType,
 )
 
-from src.services.fmcsa_constants import BASIC_CATEGORY_MAP, VIOLATION_CODE_DESCRIPTIONS
-from src.services.fmcsa_socrata_service import (
+from fleetmule_core.integrations.fmcsa import BASIC_CATEGORY_MAP, VIOLATION_CODE_DESCRIPTIONS
+from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
     FMCSASocrataService,
     _parse_date,
     _safe_int,
@@ -172,7 +172,7 @@ class TestFetchSocrata:
     @pytest.mark.asyncio
     async def test_fetch_multiple_pages(self):
         """Returns PAGE_SIZE records on first page → fetches second page."""
-        from src.services.fmcsa_socrata_service import PAGE_SIZE
+        from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import PAGE_SIZE
 
         svc = FMCSASocrataService()
         page1 = [{"id": str(i)} for i in range(PAGE_SIZE)]

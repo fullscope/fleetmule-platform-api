@@ -134,7 +134,7 @@ async def _deliver_email(
         return False
 
     try:
-        from src.services.email_service import get_email_service
+        from fleetmule_core.integrations.email import get_email_service
 
         email_service = get_email_service()
         for recipient in recipients:

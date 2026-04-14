@@ -555,7 +555,7 @@ async def download_pev_pdf(
             detail="PDF artifact not found",
         )
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
 

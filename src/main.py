@@ -170,7 +170,7 @@ async def lifespan(app: FastAPI):
                     )
 
         # Force SMS service init so webhook auto-registration runs at startup
-        from src.services.sms_service import get_sms_service
+        from fleetmule_core.integrations.sms import get_sms_service
 
         get_sms_service()
 

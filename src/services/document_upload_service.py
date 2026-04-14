@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 
 import structlog
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
@@ -17,8 +18,6 @@ from fleetmule_core.models.document import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
-
-from src.services.s3_service import get_s3_service
 
 logger = structlog.get_logger(__name__)
 

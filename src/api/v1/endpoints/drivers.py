@@ -308,7 +308,7 @@ async def terminate_driver(
 
     # Send insurance emails if requested
     if terminate_in.send_insurance_email:
-        from src.services.email_service import get_email_service
+        from fleetmule_core.integrations.email import get_email_service
 
         email_service = get_email_service()
         contacts_stmt = select(InsuranceContact).where(

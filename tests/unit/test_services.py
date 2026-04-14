@@ -7,7 +7,7 @@ import base64
 import pytest
 from fleetmule_core.models.esign import EsignSigner
 
-from src.services.email_service import EmailService
+from fleetmule_core.integrations.email import EmailService
 from src.services.pdf_service import pdf_service
 
 
@@ -221,15 +221,15 @@ class TestEmailService:
         """AgentMail provider must not touch the network during init when mocked."""
         from unittest.mock import MagicMock
 
-        from src.services.email_service.agentmail_provider import (
+        from fleetmule_core.integrations.email.agentmail_provider import (
             AgentMailEmailService,
         )
-        from src.settings.settings import get_settings
+        from fleetmule_core.settings import get_settings
 
         mock_settings = get_settings()
         monkeypatch.setattr(mock_settings, "DEBUG_MOCK_EMAIL_SERVICE", True)
         monkeypatch.setattr(
-            "src.services.email_service.agentmail_provider.get_settings",
+            "fleetmule_core.integrations.email.agentmail_provider.get_settings",
             lambda: mock_settings,
         )
         fake_create = MagicMock(
@@ -238,7 +238,7 @@ class TestEmailService:
         fake_client = MagicMock()
         fake_client.inboxes.create = fake_create
         monkeypatch.setattr(
-            "src.services.email_service.agentmail_provider.AgentMail",
+            "fleetmule_core.integrations.email.agentmail_provider.AgentMail",
             MagicMock(return_value=fake_client),
         )
 
@@ -260,7 +260,7 @@ class TestEsignEmailIntegration:
             EsignTemplate,
         )
 
-        from src.services.email_service import get_email_service
+        from fleetmule_core.integrations.email import get_email_service
 
         test_client = Client(
             name="Email Test Co",
