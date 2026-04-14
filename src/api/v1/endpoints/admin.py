@@ -2,12 +2,19 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.client import Client, UserClientMembership
-from fleetmule_core.models.rbac import Permission, Role, RolePermission
+from fleetmule_core.models.rbac import (
+    Permission,
+    Role,
+    RolePermission,
+    UserRoleAssignment,
+)
 from fleetmule_core.models.user import User, UserRole
+from sqlalchemy import func
 from sqlmodel import delete, select
 
-from src.api.deps import AdminUser, AsyncSessionDep
+from src.api.deps import AdminUser, AsyncSessionDep, require_permission
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import generate_password, get_password_hash
@@ -390,6 +397,44 @@ async def create_role(
     r_dict = role.model_dump()
     r_dict["permissions"] = [p.model_dump() for p in perms]
     return RoleRead(**r_dict)
+
+
+@router.delete(
+    "/roles/{role_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_permission(PERMISSIONS.ROLES_DELETE))],
+)
+async def delete_role(
+    *,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    role_id: int,
+) -> None:
+    role = await db.get(Role, role_id)
+    if not role:
+        raise HTTPException(status_code=404, detail="Role not found")
+
+    if role.is_system:
+        raise HTTPException(
+            status_code=403,
+            detail="System roles cannot be deleted",
+        )
+
+    count_result = await db.execute(
+        select(func.count()).where(UserRoleAssignment.role_id == role_id)
+    )
+    assigned_count = count_result.scalar_one()
+    if assigned_count > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete: {assigned_count} user(s) still assigned this role",
+        )
+
+    # Delete role_permissions rows first (CASCADE also handles this, but explicit is safer)
+    await db.execute(delete(RolePermission).where(RolePermission.role_id == role_id))
+    await db.delete(role)
+    await db.commit()
+    return None
 
 
 # ---------- User-Client Membership ----------
