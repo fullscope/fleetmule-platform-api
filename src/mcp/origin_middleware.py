@@ -99,9 +99,7 @@ class MCPOriginMiddleware:
         self._mode = mode
         self._allowlist: frozenset[str] = frozenset(allowlist or [])
 
-    async def __call__(
-        self, scope: dict[str, Any], receive: Any, send: Any
-    ) -> None:
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         # Only inspect HTTP requests — pass WebSocket / lifespan scopes through.
         if scope["type"] != "http" or self._mode == "off":
             await self._app(scope, receive, send)

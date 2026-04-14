@@ -127,9 +127,7 @@ class DeprecatedPathMiddleware:
             (b"sunset", sunset_date.encode("latin-1")),
         ]
 
-    async def __call__(
-        self, scope: dict[str, Any], receive: Any, send: Any
-    ) -> None:
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         # Only log / inject headers for HTTP requests.
         # Forward WebSocket / lifespan unchanged.
         if scope["type"] != "http":
