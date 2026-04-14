@@ -11,6 +11,7 @@ class PermissionRead(SQLModel):
     name: str
     description: str | None = None
     category: str
+    is_active: bool
 
 
 class RoleRead(SQLModel):
