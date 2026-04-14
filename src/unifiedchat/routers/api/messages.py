@@ -1,8 +1,9 @@
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -14,10 +15,17 @@ from src.unifiedchat.dependencies import (
     get_uc_dispatcher,
 )
 from src.unifiedchat.events.types import EventType
+from src.unifiedchat.models.contact import UcContact
 from src.unifiedchat.models.conversation import UcConversation
 from src.unifiedchat.models.conversation_participant import UcConversationParticipant
 from src.unifiedchat.models.inbox import UcInbox
-from src.unifiedchat.models.message import ChannelType, MessageStatus, UcMessage
+from src.unifiedchat.models.message import (
+    ChannelType,
+    ContentType,
+    MessageStatus,
+    MessageType,
+    UcMessage,
+)
 from src.unifiedchat.schemas.message import MessageCreate, MessageRead
 
 
@@ -165,6 +173,197 @@ async def create_message(
         conversation_id=conversation.id,
         user_id=current_user.id,
         message_type=body.message_type,
+    )
+
+    return MessageRead.model_validate(message)
+
+
+_TELEGRAM_API_BASE = "https://api.telegram.org"
+
+# Map MIME type prefix to (content_type, telegram_method, telegram_field)
+_MIME_TO_TELEGRAM: list[tuple[str, str, str, str]] = [
+    ("image/", ContentType.image, "sendPhoto", "photo"),
+    ("audio/", ContentType.audio, "sendAudio", "audio"),
+    ("video/", ContentType.video, "sendVideo", "video"),
+]
+
+
+def _resolve_telegram_method(
+    mime_type: str,
+) -> tuple[str, str, str]:
+    """Return (content_type, tg_method, tg_field) based on MIME type."""
+    for prefix, ct, method, field in _MIME_TO_TELEGRAM:
+        if mime_type.startswith(prefix):
+            return ct, method, field
+    return ContentType.file, "sendDocument", "document"
+
+
+@router.post("/file", response_model=MessageRead, status_code=status.HTTP_201_CREATED)
+async def create_file_message(
+    conversation_id: int,
+    current_user: UcCurrentUser,
+    account_scope: AccountScope,
+    file: UploadFile = File(...),
+    caption: str = Form(""),
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> Any:
+    """Send a file to a Telegram conversation.
+
+    The file is uploaded directly to the Telegram Bot API without
+    intermediate storage. The resulting Telegram file metadata is stored
+    in the message's content_attributes.
+    """
+    from src.unifiedchat.config import settings
+
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+    if account_scope is not None and conversation.account_id not in account_scope:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
+
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if not inbox or not inbox.telegram_id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Conversation inbox is not a Telegram inbox",
+        )
+
+    bot_token = settings.telegram_bot_token
+    if not bot_token:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Telegram bot not configured"
+        )
+
+    # Resolve the target chat_id
+    contact = await UcContact.find(db, conversation.contact_id)
+    attrs = conversation.additional_attributes or {}
+    telegram_chat_id = attrs.get("telegram_chat_id") or (
+        contact.telegram_id if contact else None
+    )
+    if not telegram_chat_id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Cannot resolve Telegram chat ID for this conversation",
+        )
+
+    # Read file contents and determine Telegram method
+    file_bytes = await file.read()
+    mime_type = file.content_type or "application/octet-stream"
+    file_name = file.filename or "file"
+    content_type, tg_method, tg_field = _resolve_telegram_method(mime_type)
+
+    # Send directly to Telegram Bot API
+    send_url = f"{_TELEGRAM_API_BASE}/bot{bot_token}/{tg_method}"
+    form_data = {"chat_id": telegram_chat_id}
+    if caption:
+        form_data["caption"] = caption
+
+    files_payload = {tg_field: (file_name, file_bytes, mime_type)}
+
+    async with httpx.AsyncClient(timeout=60.0) as http:
+        response = await http.post(send_url, data=form_data, files=files_payload)
+
+    if response.status_code != 200 or not response.json().get("ok"):
+        logger.warning(
+            "telegram_file_send_failed",
+            chat_id=telegram_chat_id,
+            method=tg_method,
+            status_code=response.status_code,
+            response_body=response.text[:300],
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"Telegram API error: {response.text[:200]}",
+        )
+
+    tg_result = response.json()["result"]
+    source_id = str(tg_result["message_id"])
+
+    # Extract Telegram file metadata from the response
+    content_attributes: dict = {
+        "file_name": file_name,
+        "mime_type": mime_type,
+        "file_size": len(file_bytes),
+    }
+    # Telegram returns file info under the media-type key
+    tg_file_info = (
+        tg_result.get("photo", [{}])[-1]
+        if content_type == ContentType.image
+        else tg_result.get("document")
+        or tg_result.get("audio")
+        or tg_result.get("video")
+    )
+    if tg_file_info:
+        content_attributes["telegram_file_id"] = tg_file_info.get("file_id")
+        content_attributes["telegram_file_unique_id"] = tg_file_info.get(
+            "file_unique_id"
+        )
+        if content_type == ContentType.image:
+            content_attributes["image_width"] = tg_file_info.get("width")
+            content_attributes["image_height"] = tg_file_info.get("height")
+
+    # Create the message record
+    builder = MessageBuilder(
+        db=db,
+        account_id=conversation.account_id,
+        conversation_id=conversation.id,
+        inbox_id=conversation.inbox_id,
+    )
+    message = await builder.create(
+        content=caption or file_name,
+        content_type=content_type,
+        message_type=MessageType.outgoing,
+        sender_id=current_user.id,
+        source_id=source_id,
+        channel_type=ChannelType.telegram,
+        content_attributes=content_attributes,
+        status=MessageStatus.sent,
+    )
+
+    # Update sender's last_seen_at
+    stmt = select(UcConversationParticipant).where(
+        UcConversationParticipant.user_id == current_user.id,
+        UcConversationParticipant.conversation_id == conversation_id,
+    )
+    result = await db.exec(stmt)
+    participant = result.first()
+    now = datetime.now(UTC)
+    if participant:
+        participant.last_seen_at = now
+        await participant.save(db)
+    else:
+        participant = UcConversationParticipant(
+            user_id=current_user.id,
+            conversation_id=conversation_id,
+            last_seen_at=now,
+        )
+        await participant.save(db)
+
+    await dispatcher.dispatch(
+        EventType.MESSAGE_CREATED,
+        {
+            "account_id": conversation.account_id,
+            "conversation_id": conversation.id,
+            "message_id": message.id,
+            "event": EventType.MESSAGE_CREATED.value,
+        },
+    )
+    await dispatcher.dispatch(
+        EventType.INBOX_UPDATED,
+        {
+            "account_id": conversation.account_id,
+            "inbox_id": conversation.inbox_id,
+            "event": EventType.INBOX_UPDATED.value,
+        },
+    )
+
+    logger.info(
+        "telegram_file_message_created",
+        message_id=message.id,
+        conversation_id=conversation.id,
+        tg_method=tg_method,
+        source_id=source_id,
     )
 
     return MessageRead.model_validate(message)
