@@ -48,6 +48,7 @@ def test_settings():
 def mock_get_settings(test_settings):
     """Patch get_settings() globally so all code uses test settings"""
     import fleetmule_core.integrations.email.base
+
     import src.core.security
     import src.settings
 
