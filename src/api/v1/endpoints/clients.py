@@ -4,9 +4,10 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
+from fleetmule_core.services.client_service import list_clients_for_user
 from sqlalchemy import func
 from sqlalchemy.orm.attributes import flag_modified
-from sqlmodel import or_, select
+from sqlmodel import select
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -70,25 +71,7 @@ async def list_clients(
     """
     List clients.  Admins see all; others see only clients with a membership row.
     """
-    if current_user.is_admin:
-        stmt = select(Client)
-    else:
-        stmt = (
-            select(Client)
-            .join(
-                UserClientMembership,
-                UserClientMembership.client_id == Client.id,
-            )
-            .where(UserClientMembership.user_id == current_user.id)
-        )
-
-    if search:
-        stmt = stmt.where(
-            or_(
-                Client.name.ilike(f"%{search}%"),
-                Client.usdot_number.ilike(f"%{search}%"),
-            )
-        )
+    stmt = list_clients_for_user(current_user, search=search)
 
     stmt = apply_sorting(
         stmt,
