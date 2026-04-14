@@ -1029,9 +1029,11 @@ async def bulk_document_intake(
 
     from fleetmule_core.services.bulk_intake import process_bulk_intake
 
-    return await process_bulk_intake(
+    result = await process_bulk_intake(
         client_id=client.id,
         files=file_data,
         user_id=current_user.id,
         db=db,
     )
+    await db.commit()
+    return result
