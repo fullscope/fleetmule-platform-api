@@ -18,7 +18,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from limits.storage import MemoryStorage
+from limits.aio.storage import MemoryStorage
 
 from src.mcp.rate_limit_middleware import (
     MCPRateLimitMiddleware,
@@ -145,6 +145,32 @@ class TestExtractBearerSub:
         assert result == "99"
         assert isinstance(result, str)
 
+    def test_padding_correct_for_4aligned_payload(self):
+        """Fix 6: literal '==' padding was wrong for 4-aligned payloads.
+
+        When the base64 segment is already a multiple of 4 characters long,
+        no padding is needed.  The old code always appended '==' which broke
+        decoding for such payloads (base64 would raise an error or decode
+        garbage).  The correct formula is ``"=" * (-len(b64) % 4)``.
+        """
+        import base64 as _b64
+
+        # Craft a payload whose base64 encoding is exactly 4-aligned (mod 4 == 0).
+        # Try sub values until we find one that gives a 4-aligned payload.
+        for sub_val in ["x", "xy", "xyz", "abcd"]:
+            payload_bytes = json.dumps({"sub": sub_val}).encode()
+            encoded = _b64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode()
+            if len(encoded) % 4 == 0:
+                # This sub produces a 4-aligned (no-padding-needed) payload.
+                token = f"Bearer header.{encoded}.sig"
+                scope = _build_scope(auth_header=token)
+                result = _extract_bearer_sub(scope)
+                assert result == sub_val, (
+                    f"4-aligned payload failed: sub={sub_val!r}, "
+                    f"encoded_len={len(encoded)}"
+                )
+                break
+
 
 class TestGetClientIp:
     def test_returns_x_forwarded_for_first(self):
@@ -169,10 +195,11 @@ class TestGetClientIp:
 
 
 class TestBuildRateLimitKey:
-    def test_authenticated_key_uses_user_prefix(self):
-        scope = _build_scope(auth_header=_make_jwt_header("user-7"))
+    def test_authenticated_key_uses_sub_and_ip(self):
+        """Fix 3: authenticated key is keyed by sub:ip to prevent sub forgery."""
+        scope = _build_scope(auth_header=_make_jwt_header("user-7"), client_ip="10.0.0.1")
         key, is_auth = _build_rate_limit_key(scope)
-        assert key == "mcp:user:user-7"
+        assert key == "mcp:user:user-7:10.0.0.1"
         assert is_auth is True
 
     def test_unauthenticated_key_uses_ip_prefix(self):
@@ -180,6 +207,25 @@ class TestBuildRateLimitKey:
         key, is_auth = _build_rate_limit_key(scope)
         assert key == "mcp:ip:9.9.9.9"
         assert is_auth is False
+
+    def test_forged_sub_consumes_attacker_ip_budget_not_victim(self):
+        """Sub forgery only burns the attacker's own IP budget (Fix 3).
+
+        An attacker spoofing sub=victim with IP 1.1.1.1 gets key
+        mcp:user:victim:1.1.1.1, which is distinct from the real victim's
+        key mcp:user:victim:2.2.2.2 — so the victim's budget is unaffected.
+        """
+        victim_scope = _build_scope(
+            auth_header=_make_jwt_header("victim"), client_ip="2.2.2.2"
+        )
+        attacker_scope = _build_scope(
+            auth_header=_make_jwt_header("victim"), client_ip="1.1.1.1"
+        )
+        victim_key, _ = _build_rate_limit_key(victim_scope)
+        attacker_key, _ = _build_rate_limit_key(attacker_scope)
+        assert victim_key != attacker_key
+        assert victim_key == "mcp:user:victim:2.2.2.2"
+        assert attacker_key == "mcp:user:victim:1.1.1.1"
 
 
 # ---------------------------------------------------------------------------
@@ -248,13 +294,23 @@ class TestMCPRateLimitMiddlewareLogOnlyMode:
         for _ in range(2):
             await _run_middleware(mw, scope)
 
-        with patch.object(mw._limiter, "hit", return_value=False):
-            with patch("src.mcp.rate_limit_middleware.logger") as mock_logger:
-                await _run_middleware(mw, scope)
-                # Should have logged a warning with would_block=True
-                mock_logger.warning.assert_called_once()
-                call_kwargs = mock_logger.warning.call_args[1]
-                assert call_kwargs.get("would_block") is True
+        # hit() and get_window_stats() are now async — use AsyncMock.
+        fake_stats = type("WindowStats", (), {"reset_time": time.time() + 30})()
+        with patch.object(
+            mw._limiter, "hit", new_callable=AsyncMock, return_value=False
+        ):
+            with patch.object(
+                mw._limiter,
+                "get_window_stats",
+                new_callable=AsyncMock,
+                return_value=fake_stats,
+            ):
+                with patch("src.mcp.rate_limit_middleware.logger") as mock_logger:
+                    await _run_middleware(mw, scope)
+                    # Should have logged a warning with would_block=True
+                    mock_logger.warning.assert_called_once()
+                    call_kwargs = mock_logger.warning.call_args[1]
+                    assert call_kwargs.get("would_block") is True
 
 
 class TestMCPRateLimitMiddlewareEnforceMode:
