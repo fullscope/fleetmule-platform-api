@@ -96,6 +96,7 @@ class _CollectingSend:
 # Helper to run the middleware against a scope
 # ---------------------------------------------------------------------------
 
+
 async def _run(
     middleware: MCPOriginMiddleware,
     scope: dict,
@@ -313,9 +314,7 @@ class TestEnforceMode:
     @pytest.mark.asyncio
     async def test_enforce_case_sensitive_origin_match(self):
         # Origin comparison is exact/case-sensitive (per RFC 6454).
-        mw = MCPOriginMiddleware(
-            None, mode="enforce", allowlist=["https://Claude.ai"]
-        )
+        mw = MCPOriginMiddleware(None, mode="enforce", allowlist=["https://Claude.ai"])
         called, send = await _run(mw, _make_scope(origin="https://claude.ai"))
         assert called is False
         assert send.status == 403

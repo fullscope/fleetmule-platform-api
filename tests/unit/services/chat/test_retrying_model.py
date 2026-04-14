@@ -80,7 +80,9 @@ class _MockWrapped(Model):
 def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     """Replace asyncio.sleep in retrying_model with a no-op AsyncMock."""
     mock = AsyncMock(return_value=None)
-    monkeypatch.setattr("fleetmule_core.services.chat.retrying_model.asyncio.sleep", mock)
+    monkeypatch.setattr(
+        "fleetmule_core.services.chat.retrying_model.asyncio.sleep", mock
+    )
     return mock
 
 

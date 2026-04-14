@@ -6,6 +6,17 @@ from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fleetmule_core.integrations.fmcsa import (
+    BASIC_CATEGORY_MAP,
+    VIOLATION_CODE_DESCRIPTIONS,
+)
+from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
+    FMCSASocrataService,
+    _parse_date,
+    _safe_int,
+    _violation_type_from_code,
+    get_socrata_service,
+)
 from fleetmule_core.models.fmcsa import (
     FmcsaCrash,
     FmcsaDataType,
@@ -14,15 +25,6 @@ from fleetmule_core.models.fmcsa import (
     FmcsaSyncStatus,
     FmcsaViolation,
     ViolationType,
-)
-
-from fleetmule_core.integrations.fmcsa import BASIC_CATEGORY_MAP, VIOLATION_CODE_DESCRIPTIONS
-from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
-    FMCSASocrataService,
-    _parse_date,
-    _safe_int,
-    _violation_type_from_code,
-    get_socrata_service,
 )
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,6 @@
 import pytest
 from fleetmule_core.models.client import Client
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleType
-
 from fleetmule_core.services.docs.templates import TemplateService
 
 

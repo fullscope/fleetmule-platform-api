@@ -40,7 +40,9 @@ def _make_jwt_header(sub: str) -> str:
     We only need to decode the payload, not verify the signature, because
     _extract_bearer_sub intentionally skips verification.
     """
-    header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode()
+    header = (
+        base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode()
+    )
     payload_bytes = json.dumps({"sub": sub, "surface": "test"}).encode()
     payload = base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode()
     sig = base64.urlsafe_b64encode(b"fakesig").rstrip(b"=").decode()
@@ -197,7 +199,9 @@ class TestGetClientIp:
 class TestBuildRateLimitKey:
     def test_authenticated_key_uses_sub_and_ip(self):
         """Fix 3: authenticated key is keyed by sub:ip to prevent sub forgery."""
-        scope = _build_scope(auth_header=_make_jwt_header("user-7"), client_ip="10.0.0.1")
+        scope = _build_scope(
+            auth_header=_make_jwt_header("user-7"), client_ip="10.0.0.1"
+        )
         key, is_auth = _build_rate_limit_key(scope)
         assert key == "mcp:user:user-7:10.0.0.1"
         assert is_auth is True

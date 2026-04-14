@@ -16,7 +16,6 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 from fleetmule_core.integrations.sms import (
     AgentPhoneSmsService,
     SmsAuthenticationError,

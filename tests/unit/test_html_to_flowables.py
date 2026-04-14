@@ -1,14 +1,13 @@
 """Unit tests for html_to_flowables — background-color and font-size support."""
 
 import pytest
-from reportlab.lib.colors import HexColor, toColor
-from reportlab.lib.styles import ParagraphStyle
-from reportlab.platypus import Paragraph, Table
-
 from fleetmule_core.services.docs.pdf.html_to_flowables import (
     _HTMLToFlowablesParser,
     html_to_flowables,
 )
+from reportlab.lib.colors import HexColor, toColor
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.platypus import Paragraph, Table
 
 # ---------------------------------------------------------------------------
 # Fixtures
