@@ -173,11 +173,16 @@ class TestSendTelegramEndpoint:
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_s3 = MagicMock()
 
         with (
             patch(
                 "src.api.v1.endpoints.documents.get_settings",
                 return_value=mock_settings,
+            ),
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
             ),
             patch(
                 "src.services.telegram_share_service.TelegramShareService.send_document",
@@ -515,11 +520,16 @@ class TestSendDriverDocumentsToTelegram:
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_s3 = MagicMock()
 
         with (
             patch(
                 "src.api.v1.endpoints.documents.get_settings",
                 return_value=mock_settings,
+            ),
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
             ),
             patch(
                 "src.services.telegram_share_service.TelegramShareService.send_document",
@@ -722,11 +732,16 @@ class TestSendVehicleDocumentsToTelegram:
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_s3 = MagicMock()
 
         with (
             patch(
                 "src.api.v1.endpoints.documents.get_settings",
                 return_value=mock_settings,
+            ),
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
             ),
             patch(
                 "src.services.telegram_share_service.TelegramShareService.send_document",

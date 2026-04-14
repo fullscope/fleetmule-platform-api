@@ -2,10 +2,10 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
 
 from src.api.deps import CurrentUser, require_permission
 from src.schemas.research import CarrierDossier
-from src.services.fmcsa_service import fmcsa_service_instance
 
 router = APIRouter()
 

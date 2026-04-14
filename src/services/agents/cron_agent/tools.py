@@ -946,7 +946,7 @@ async def send_email_report(
     if not recipients:
         return "Email delivery skipped: no recipients configured for this task."
 
-    from src.services.email_service import get_email_service
+    from fleetmule_core.integrations.email import get_email_service
 
     email_service = get_email_service()
     sent = []

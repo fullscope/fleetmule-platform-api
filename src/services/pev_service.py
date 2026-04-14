@@ -225,13 +225,12 @@ class PevService:
         ``esign_agreement_id`` is None).  Logs a PevAttempt and updates
         retry scheduling after each call.
         """
+        from fleetmule_core.integrations.email import get_email_service
         from fleetmule_core.models.driver import Driver
         from fleetmule_core.models.driver_application import (
             DriverApplication,
             EmploymentHistory,
         )
-
-        from src.services.email_service import get_email_service
 
         # Ensure we have an email address
         if not pev_request.employer_email:

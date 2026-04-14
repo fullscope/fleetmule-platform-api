@@ -134,7 +134,7 @@ async def invite_client_user(
         # Send invite email in background
         async def _send_invite() -> None:
             try:
-                from src.services.email_service import get_email_service
+                from fleetmule_core.integrations.email import get_email_service
 
                 get_email_service().send_user_invite(
                     to_email=user.email,

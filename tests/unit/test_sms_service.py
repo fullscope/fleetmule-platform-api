@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.services.sms_service import (
+from fleetmule_core.integrations.sms import (
     AgentPhoneSmsService,
     SmsAuthenticationError,
     SmsDeliveryError,
@@ -27,7 +27,7 @@ from src.services.sms_service import (
     TwilioSmsService,
     get_sms_service,
 )
-from src.services.sms_service.base import BaseSmsService
+from fleetmule_core.integrations.sms.base import BaseSmsService
 
 # ---------------------------------------------------------------------------
 # TestPhoneFormatting
@@ -234,7 +234,7 @@ class TestTwilioSmsService:
         phone: str = "+15550001111",
     ) -> TwilioSmsService:
         with patch(
-            "src.services.sms_service.twilio_provider.get_settings"
+            "fleetmule_core.integrations.sms.twilio_provider.get_settings"
         ) as mock_settings:
             mock_settings.return_value.DEBUG_MOCK_SMS_SERVICE = False
             mock_settings.return_value.TWILIO_ACCOUNT_SID = sid
@@ -348,7 +348,7 @@ class TestAgentPhoneSmsService:
         webhook_secret: str = "",
     ) -> AgentPhoneSmsService:
         with patch(
-            "src.services.sms_service.agentphone_provider.get_settings"
+            "fleetmule_core.integrations.sms.agentphone_provider.get_settings"
         ) as mock_settings:
             mock_settings.return_value.DEBUG_MOCK_SMS_SERVICE = False
             mock_settings.return_value.agentphone_sms.api_key = api_key
@@ -403,7 +403,8 @@ class TestAgentPhoneSmsService:
         mock_ctor.return_value.__aexit__ = AsyncMock(return_value=False)
 
         return patch(
-            "src.services.sms_service.agentphone_provider.httpx.AsyncClient", mock_ctor
+            "fleetmule_core.integrations.sms.agentphone_provider.httpx.AsyncClient",
+            mock_ctor,
         )
 
     @pytest.mark.asyncio
@@ -494,15 +495,15 @@ class TestSmsServiceFactory:
         ms.return_value.agentphone_sms.webhook_secret = ""
 
     def test_default_provider_is_agentphone(self):
-        with patch("src.services.sms_service.settings") as mock_settings:
+        with patch("fleetmule_core.integrations.sms.settings") as mock_settings:
             mock_settings.sms_default_provider = "agentphone"
-            import src.services.sms_service as sms_pkg
+            import fleetmule_core.integrations.sms as sms_pkg
 
             original = sms_pkg._agentphone_instance
             sms_pkg._agentphone_instance = None
             try:
                 with patch(
-                    "src.services.sms_service.agentphone_provider.get_settings"
+                    "fleetmule_core.integrations.sms.agentphone_provider.get_settings"
                 ) as ms:
                     self._make_agentphone_settings_mock(ms)
                     svc = get_sms_service()
@@ -511,22 +512,22 @@ class TestSmsServiceFactory:
                 sms_pkg._agentphone_instance = original
 
     def test_twilio_provider_returned_when_configured(self):
-        with patch("src.services.sms_service.settings") as mock_settings:
+        with patch("fleetmule_core.integrations.sms.settings") as mock_settings:
             mock_settings.sms_default_provider = "twilio"
             svc = get_sms_service()
         assert isinstance(svc, TwilioSmsService)
 
     def test_agentphone_provider_returned_when_configured(self):
-        with patch("src.services.sms_service.settings") as mock_settings:
+        with patch("fleetmule_core.integrations.sms.settings") as mock_settings:
             mock_settings.sms_default_provider = "agentphone"
             # Reset singleton so a fresh one is created
-            import src.services.sms_service as sms_pkg
+            import fleetmule_core.integrations.sms as sms_pkg
 
             original = sms_pkg._agentphone_instance
             sms_pkg._agentphone_instance = None
             try:
                 with patch(
-                    "src.services.sms_service.agentphone_provider.get_settings"
+                    "fleetmule_core.integrations.sms.agentphone_provider.get_settings"
                 ) as ms:
                     self._make_agentphone_settings_mock(ms)
                     svc = get_sms_service()
@@ -536,7 +537,7 @@ class TestSmsServiceFactory:
 
     def test_unknown_provider_falls_back_to_twilio(self):
         """Any unrecognised provider string falls back to Twilio (safe default)."""
-        with patch("src.services.sms_service.settings") as mock_settings:
+        with patch("fleetmule_core.integrations.sms.settings") as mock_settings:
             mock_settings.sms_default_provider = "fax_machine"
             svc = get_sms_service()
         assert isinstance(svc, TwilioSmsService)
@@ -547,7 +548,7 @@ class TestSmsServiceFactory:
 
     def test_backward_compat_imports(self):
         """All historically importable names must still be importable from the package."""
-        from src.services.sms_service import (  # noqa: F401
+        from fleetmule_core.integrations.sms import (  # noqa: F401
             SmsAuthenticationError,
             SmsDeliveryError,
             SmsInvalidNumberError,
@@ -574,7 +575,7 @@ class TestAgentPhoneWebhookRegistration:
         webhook_secret: str = "",
     ) -> AgentPhoneSmsService:
         with patch(
-            "src.services.sms_service.agentphone_provider.get_settings"
+            "fleetmule_core.integrations.sms.agentphone_provider.get_settings"
         ) as mock_settings:
             mock_settings.return_value.DEBUG_MOCK_SMS_SERVICE = False
             mock_settings.return_value.agentphone_sms.api_key = api_key

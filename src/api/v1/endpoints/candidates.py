@@ -17,6 +17,14 @@ from fastapi import (
 )
 from fastapi.responses import Response
 from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.integrations.email import get_email_service
+from fleetmule_core.integrations.sms import (
+    SmsAuthenticationError,
+    SmsDeliveryError,
+    SmsInvalidNumberError,
+    SmsNotConfiguredError,
+    get_sms_service,
+)
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.client import Activity
 from fleetmule_core.models.document import EntityDocument, EntityType
@@ -89,14 +97,6 @@ from src.schemas.driver_application import (
     EmploymentHistoryCreate,
     UnemploymentPeriodCreate,
     ViolationCreate,
-)
-from src.services.email_service import get_email_service
-from src.services.sms_service import (
-    SmsAuthenticationError,
-    SmsDeliveryError,
-    SmsInvalidNumberError,
-    SmsNotConfiguredError,
-    get_sms_service,
 )
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
@@ -1284,7 +1284,7 @@ async def run_background_check(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Initiate a background check."""
-    from src.services.checkr_service import get_checkr_service
+    from fleetmule_core.integrations.checkr import get_checkr_service
 
     if not candidate.license_number or not candidate.license_state:
         raise HTTPException(

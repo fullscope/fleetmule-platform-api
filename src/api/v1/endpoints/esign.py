@@ -211,7 +211,7 @@ async def upload_global_template_pdf(
     """Upload a PDF file for use as a global eSign template base document."""
     from uuid import uuid4
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(
@@ -459,7 +459,7 @@ async def preview_pdf(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Invalid PDF reference.",
                 )
-            from src.services.s3_service import get_s3_service
+            from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
@@ -728,7 +728,7 @@ async def download_template(
             status_code=404, detail="Template has no downloadable PDF file"
         )
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
 
@@ -1371,7 +1371,8 @@ async def create_agreement(
     client: ClientDep,
 ) -> Any:
     """Create and send an agreement for signing."""
-    from src.services.email_service import get_email_service
+    from fleetmule_core.integrations.email import get_email_service
+
     from src.settings.settings import get_settings
 
     # ── Throttle guard: prevent duplicate sends within 2 minutes ──
@@ -1656,7 +1657,7 @@ async def download_agreement(
             status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
         )
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
 
@@ -1988,7 +1989,8 @@ async def create_package(
     client: ClientDep,
 ) -> Any:
     """Create and send an eSign package (multiple documents in one signing session)."""
-    from src.services.email_service import get_email_service
+    from fleetmule_core.integrations.email import get_email_service
+
     from src.settings.settings import get_settings
 
     # Reject ambiguous input: caller must pick one input mode, not both.

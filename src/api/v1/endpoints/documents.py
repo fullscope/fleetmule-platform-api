@@ -3,6 +3,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.client import Client
 from fleetmule_core.models.document import (
     DocumentStatus,
@@ -41,7 +42,6 @@ from src.schemas.document import (
     PresignedUrlResponse,
     TelegramShareResponse,
 )
-from src.services.s3_service import get_s3_service
 from src.services.telegram_share_service import TelegramShareService
 from src.settings import get_settings
 

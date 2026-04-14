@@ -1388,7 +1388,7 @@ class ClearinghouseCheckService:
             screenshot_bytes = await page.screenshot(full_page=True, type="png")
             from datetime import UTC, datetime
 
-            from src.services.s3_service import get_s3_service
+            from fleetmule_core.integrations.s3 import get_s3_service
 
             timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
             if client_id and driver_id:

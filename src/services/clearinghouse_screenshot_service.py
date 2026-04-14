@@ -38,7 +38,7 @@ async def upload_clearinghouse_screenshot(
 
     Returns the S3 key so the caller can persist it on the driver record.
     """
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     now = datetime.now(UTC)
     timestamp = now.strftime("%Y%m%d_%H%M%S")

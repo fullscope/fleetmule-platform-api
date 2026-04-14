@@ -18,6 +18,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.client import Activity, AlertSeverity
@@ -59,7 +60,6 @@ from src.schemas.driver_application import (
 )
 from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
 from src.schemas.research import CarrierSuggestion
-from src.services.fmcsa_service import fmcsa_service_instance
 from src.utils.address import build_client_full_address
 
 router = APIRouter()
@@ -336,7 +336,8 @@ async def patch_consents(
             app_email = body.send_copy_email
             if not app_email:
                 return
-            from src.services.email_service import get_email_service
+            from fleetmule_core.integrations.email import get_email_service
+
             from src.services.pdf_service import pdf_service
 
             try:
@@ -1140,7 +1141,8 @@ async def sign_application(
             app_email = signature_in.send_copy_email
             if not app_email:
                 return
-            from src.services.email_service import get_email_service
+            from fleetmule_core.integrations.email import get_email_service
+
             from src.services.pdf_service import pdf_service
 
             try:
@@ -1597,7 +1599,7 @@ async def _generate_signed_document_pdf(
         # Download base PDF from S3 if template has s3_key
         base_pdf_bytes = None
         if template.s3_key:
-            from src.services.s3_service import get_s3_service
+            from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
@@ -1686,10 +1688,10 @@ async def _generate_pdf_type_signed_document(
     import asyncio
     from io import BytesIO
 
+    from fleetmule_core.integrations.s3 import get_s3_service
     from pypdf import PdfReader, PdfWriter
 
     from src.services.pdf_service import pdf_service
-    from src.services.s3_service import get_s3_service
 
     s3_service = get_s3_service()
 
@@ -1784,7 +1786,7 @@ async def get_esign_document(
         )
         await event.save(db)
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
     download_url = None
@@ -1950,7 +1952,7 @@ async def preview_esign_pdf(
         # Download base PDF from S3 if template has s3_key
         base_pdf_bytes = None
         if template.s3_key:
-            from src.services.s3_service import get_s3_service
+            from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
@@ -2119,12 +2121,13 @@ async def sign_esign_document(
     import asyncio
     from functools import partial
 
+    from fleetmule_core.integrations.email import get_email_service
+    from fleetmule_core.integrations.s3 import get_s3_service
+
     # Imports inside function just to avoid circular dependencies for now
     from fleetmule_core.models.client import Client
 
-    from src.services.email_service import get_email_service
     from src.services.pdf_service import pdf_service
-    from src.services.s3_service import get_s3_service
     from src.settings.settings import get_settings
 
     settings = get_settings()

@@ -115,7 +115,7 @@ def _upload_seed_placeholder(
     Returns True on success, False otherwise (caller ignores the result).
     """
     try:
-        from src.services.s3_service import get_s3_service  # noqa: PLC0415
+        from fleetmule_core.integrations.s3 import get_s3_service  # noqa: PLC0415
 
         s3 = get_s3_service()
         return s3.upload_file(_SEED_PLACEHOLDER_PDF, s3_key, content_type)

@@ -26,8 +26,9 @@ async def extract_document_data(db: AsyncSession, document_id: int) -> dict:
     Raises:
         ValueError: if the document has no files, S3 download fails, or extraction fails.
     """
+    from fleetmule_core.integrations.s3 import get_s3_service
+
     from src.services.document_processor import process_document
-    from src.services.s3_service import get_s3_service
 
     # Load document with files eagerly
     stmt = (

@@ -5,6 +5,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.document_template import (
     DocumentTemplate,
     DocumentTemplateCategory,
@@ -27,7 +28,6 @@ from src.schemas.document_template import (
     DocumentTemplateUpdate,
     GenerateDocumentRequest,
 )
-from src.services.s3_service import get_s3_service
 from src.services.template_service import template_service
 
 logger = structlog.get_logger()

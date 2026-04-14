@@ -614,7 +614,7 @@ class TestSendSmsEndpoint:
         admin_token: str,
     ):
         """SmsNotConfiguredError from send_hiring_sms maps to HTTP 503."""
-        from src.services.sms_service import SmsNotConfiguredError
+        from fleetmule_core.integrations.sms import SmsNotConfiguredError
 
         c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100002")
         candidate = await _make_candidate_with_phone(db, c.id)
@@ -642,7 +642,7 @@ class TestSendSmsEndpoint:
         admin_token: str,
     ):
         """SmsInvalidNumberError from send_hiring_sms maps to HTTP 422."""
-        from src.services.sms_service import SmsInvalidNumberError
+        from fleetmule_core.integrations.sms import SmsInvalidNumberError
 
         c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100003")
         candidate = await _make_candidate_with_phone(db, c.id)
@@ -670,7 +670,7 @@ class TestSendSmsEndpoint:
         admin_token: str,
     ):
         """SmsAuthenticationError from send_hiring_sms maps to HTTP 502."""
-        from src.services.sms_service import SmsAuthenticationError
+        from fleetmule_core.integrations.sms import SmsAuthenticationError
 
         c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100004")
         candidate = await _make_candidate_with_phone(db, c.id)
@@ -698,7 +698,7 @@ class TestSendSmsEndpoint:
         admin_token: str,
     ):
         """SmsDeliveryError from send_hiring_sms maps to HTTP 502 with sanitized message."""
-        from src.services.sms_service import SmsDeliveryError
+        from fleetmule_core.integrations.sms import SmsDeliveryError
 
         c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100005")
         candidate = await _make_candidate_with_phone(db, c.id)

@@ -749,9 +749,10 @@ async def _handle_missing_documents_check(db, task, _run):
 
 async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
+    from fleetmule_core.integrations.fmcsa import get_socrata_service
     from fleetmule_core.models.client import Client
 
-    from src.services.fmcsa_socrata_service import get_socrata_service
+    from src.services.inspection_linking_service import link_inspections_for_client
 
     client_obj = await Client.find(db, task.client_id)
     if not client_obj or not client_obj.usdot_number:
@@ -761,7 +762,12 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
         }
 
     service = get_socrata_service()
-    result = await service.sync_all(task.client_id, client_obj.usdot_number, db)
+    result = await service.sync_all(
+        task.client_id,
+        client_obj.usdot_number,
+        db,
+        link_fn=link_inspections_for_client,
+    )
 
     # Build summary
     insp_count = result.get("inspections", {}).get("records_upserted", 0)

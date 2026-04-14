@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
@@ -9,8 +10,6 @@ from fleetmule_core.models.document import (
     EntityType,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.services.s3_service import get_s3_service
 
 
 def _upload_to_s3(

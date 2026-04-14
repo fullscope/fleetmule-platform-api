@@ -1337,20 +1337,36 @@ name = "fleetmule-core"
 version = "0.1.0"
 source = { editable = "../../fleetmule-core" }
 dependencies = [
+    { name = "agentmail" },
+    { name = "agentphone" },
     { name = "asyncpg" },
+    { name = "boto3" },
+    { name = "botocore" },
+    { name = "httpx" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "resend" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "sqlmodel" },
+    { name = "structlog" },
+    { name = "twilio" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "agentmail", specifier = ">=0.1" },
+    { name = "agentphone", specifier = ">=0.2" },
     { name = "asyncpg", specifier = ">=0.31" },
+    { name = "boto3", specifier = ">=1.35" },
+    { name = "botocore", specifier = ">=1.35" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2.0,<3.0" },
     { name = "pydantic-settings", specifier = ">=2.0" },
+    { name = "resend", specifier = ">=2.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
     { name = "sqlmodel", specifier = ">=0.0.34" },
+    { name = "structlog", specifier = ">=24.0" },
+    { name = "twilio", specifier = ">=9.0" },
 ]
 
 [package.metadata.requires-dev]
