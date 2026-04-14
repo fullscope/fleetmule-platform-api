@@ -70,7 +70,9 @@ def _send_401(send: Send):
     """Coroutine that sends a minimal HTTP 401 response."""
 
     async def _inner():
-        body = b'{"error":"invalid_token","error_description":"Token audience mismatch"}'
+        body = (
+            b'{"error":"invalid_token","error_description":"Token audience mismatch"}'
+        )
         await send(
             {
                 "type": "http.response.start",
@@ -134,7 +136,7 @@ class AudBindingMiddleware:
             await self._app(scope, receive, send)
             return
 
-        raw_token = auth_header[len("bearer "):].strip()
+        raw_token = auth_header[len("bearer ") :].strip()
         claims = _decode_jwt_payload_unverified(raw_token)
 
         observed_aud: str | None = None

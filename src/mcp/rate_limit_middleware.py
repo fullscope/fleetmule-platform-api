@@ -78,7 +78,7 @@ def _extract_bearer_sub(scope: dict[str, Any]) -> str | None:
     if not auth_value or not auth_value.startswith("Bearer "):
         return None
 
-    raw_token = auth_value[len("Bearer "):]
+    raw_token = auth_value[len("Bearer ") :]
     try:
         import base64
 
