@@ -115,4 +115,9 @@ pythonVersion = "3.12"
 venvPath = "."
 venv = ".venv"
 include = ["src"]
+# fleetmule-core is installed as an editable path dep via a `.pth` import
+# hook that Pyright cannot follow. Point Pyright at the source directly so
+# import resolution works during Phase 1. Remove once P1.7 follow-up (#31)
+# switches the source to git+tag.
+extraPaths = ["../../fleetmule-core/src"]
 typeCheckingMode = "off"
