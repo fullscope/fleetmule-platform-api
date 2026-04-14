@@ -70,7 +70,7 @@ fleetmule-agents = { git = "https://github.com/fleetmule/fleetmule-agents.git", 
 # Follow-up: publish fleetmule-core to git and switch to `{ git = "...", tag = "v0.1.0" }`
 # before this branch is merged to main. Docker/CI builds will not work on this
 # branch until that swap happens. Tracked in task #31 (Phase 1 follow-up).
-fleetmule-core = { path = "../../fleetmule-core", editable = true }
+fleetmule-core = { path = "../fleetmule-core", editable = true }
 
 [tool.ruff]
 line-length = 88
