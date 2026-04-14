@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fleetmule-agents",
+    "fleetmule-core",
     "agentmail>=0.2.21",
     "agentphone[async]>=0.1.0",
     "alembic>=1.18.4",
@@ -65,6 +66,7 @@ dev = [
 #     fleetmule-agents = { path = "../fleetmule-agents", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
 fleetmule-agents = { git = "https://github.com/fleetmule/fleetmule-agents.git", tag = "v0.2.11" }
+fleetmule-core = { path = "../../fleetmule-core", editable = true }
 
 [tool.ruff]
 line-length = 88
