@@ -341,7 +341,56 @@ _mcp_http_app_with_bot_auth = BotApiKeyAuthMiddleware(
     legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
     token_ttl_seconds=settings.MCP_TOKEN_TTL_SECONDS,
 )
-app.mount(settings.MCP_PATH, _mcp_http_app_with_bot_auth)
+
+# P5.2 — Origin header validation (DNS-rebinding / CSRF protection).
+# Wraps the bot-auth layer so that the Origin is checked after the bot-auth
+# synthetic JWT injection but before audience/session checks.  Mode is
+# controlled by MCP_VALIDATE_ORIGIN (off | log_only | enforce).  Default is
+# log_only — observe real Origin values for 48 h, then enforce.
+from src.mcp.origin_middleware import MCPOriginMiddleware  # noqa: E402
+
+_mcp_http_app_with_origin = MCPOriginMiddleware(
+    _mcp_http_app_with_bot_auth,
+    mode=settings.MCP_VALIDATE_ORIGIN,
+    allowlist=settings.MCP_ORIGIN_ALLOWLIST,
+)
+
+# P5.3 — RFC 8707 audience binding.
+# Validates the ``aud`` claim on incoming bearer tokens against
+# MCP_EXPECTED_AUD to prevent cross-resource token replay.  Mode is
+# controlled by MCP_STRICT_AUD (off | log_only | enforce).  Default is
+# log_only — observe 48 h, then set MCP_EXPECTED_AUD and flip to enforce.
+from src.mcp.aud_binding_middleware import AudBindingMiddleware  # noqa: E402
+from src.mcp.rate_limit_middleware import MCPRateLimitMiddleware  # noqa: E402
+
+_mcp_http_app_with_aud = AudBindingMiddleware(
+    _mcp_http_app_with_origin,
+    mode=settings.MCP_STRICT_AUD,
+    expected_aud=settings.MCP_EXPECTED_AUD,
+)
+
+# P5.5 — Session → client_id binding (lateral tenant movement prevention).
+# Each Mcp-Session-Id is bound to a single client_id on first use; subsequent
+# requests with a different client_id are rejected (enforce) or logged
+# (log_only) depending on MCP_SESSION_CLIENT_BINDING.
+from src.mcp.session_binding import MCPSessionClientBindingMiddleware  # noqa: E402
+
+_mcp_http_app_with_session_binding = MCPSessionClientBindingMiddleware(
+    _mcp_http_app_with_aud,
+    mode=settings.MCP_SESSION_CLIENT_BINDING,
+    session_ttl_seconds=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+)
+
+# P5.6 — Rate limiting on the MCP sub-app (outermost layer so that it fires
+# before auth, counting unauthenticated requests by IP as a defence against
+# pre-auth flooding while still keying authenticated requests by user_id).
+_mcp_http_app_with_rate_limit = MCPRateLimitMiddleware(
+    _mcp_http_app_with_session_binding,
+    mode=settings.MCP_RATE_LIMIT_MODE,
+    limit_string=settings.MCP_RATE_LIMIT,
+    redis_url=settings.REDIS_URL,
+)
+app.mount(settings.MCP_PATH, _mcp_http_app_with_rate_limit)
 
 # RFC 9728 / RFC 8414: OAuth discovery routes (/.well-known/*) must be served at the
 # root of the domain, not inside the mounted sub-app.  FastMCP provides a helper that

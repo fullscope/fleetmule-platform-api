@@ -1,4 +1,5 @@
 import os
+from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
@@ -33,6 +34,33 @@ class SecuritySettings(BaseSettings):
     # 30 seconds covers typical NTP drift between containers / AZs without
     # burning an unreasonable fraction of the 5-minute token lifetime.
     MCP_JWT_LEEWAY_SECONDS: int = 30
+
+    # Phase 5 — External MCP hardening.
+    #
+    # All three observation flags follow the Claude-safety rollout pattern:
+    # ship behind ``log_only`` mode → observe 48h → flip to ``enforce``.
+
+    # P5.1 — Strict first-use-per-session JTI enforcement (fail-closed when
+    # the Redis JTI cache is unavailable). When False, a soft-fail mode is
+    # used which logs but permits the request.
+    MCP_STRICT_JTI: bool = False
+
+    # P5.2 — ``Origin`` header validation mode.
+    MCP_VALIDATE_ORIGIN: Literal["off", "log_only", "enforce"] = "log_only"
+    # Allowlist of valid MCP ``Origin`` headers (exact match).
+    MCP_ORIGIN_ALLOWLIST: list[str] = Field(default_factory=list)
+
+    # P5.3 — RFC 8707 ``resource``/``aud`` binding for Google OAuth tokens.
+    MCP_STRICT_AUD: Literal["off", "log_only", "enforce"] = "log_only"
+    # Expected audience value for MCP OAuth tokens (e.g. the MCP base URL).
+    MCP_EXPECTED_AUD: str | None = None
+
+    # P5.5 — Session → client_id binding mode.
+    MCP_SESSION_CLIENT_BINDING: Literal["off", "log_only", "enforce"] = "log_only"
+
+    # P5.6 — Per-user rate limit for the MCP sub-app (slowapi syntax).
+    MCP_RATE_LIMIT_MODE: Literal["off", "log_only", "enforce"] = "log_only"
+    MCP_RATE_LIMIT: str = "100/minute"
 
     # When True (default for this release), the legacy ``bot:<id>:<hmac>``
     # token format and the ``X-Telegram-User-Id`` header are still accepted.
