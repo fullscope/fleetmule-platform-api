@@ -1470,7 +1470,9 @@ requires-dist = [
     { name = "sqlmodel", specifier = ">=0.0.34" },
     { name = "structlog", specifier = ">=24.0" },
     { name = "twilio", specifier = ">=9.0" },
+    { name = "weasyprint", marker = "extra == 'pdf-html'", specifier = ">=65.1" },
 ]
+provides-extras = ["pdf-html"]
 
 [package.metadata.requires-dev]
 dev = [

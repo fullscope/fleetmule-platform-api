@@ -5,6 +5,7 @@ Integration tests for the compliance alert generation system.
 from datetime import UTC, datetime, timedelta
 
 import pytest_asyncio
+from fleetmule_core.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
 from fleetmule_core.models.client import (
     CDL_CATEGORY,
     Alert,
@@ -15,11 +16,6 @@ from fleetmule_core.models.client import (
 )
 from fleetmule_core.models.document import DocumentStatus, EntityDocument
 from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
-from sqlalchemy.ext.asyncio import AsyncEngine
-from sqlmodel import select
-from sqlmodel.ext.asyncio.session import AsyncSession
-
-from fleetmule_core.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
 from fleetmule_core.services.compliance_service import (
     _auto_resolve_stale_alerts,
     _check_cdl_expiry,
@@ -28,6 +24,9 @@ from fleetmule_core.services.compliance_service import (
     _upsert_alert,
     generate_client_alerts,
 )
+from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Fixtures

@@ -282,9 +282,13 @@ async def restore_candidate(
     """Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."""
     candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client.id)
     try:
-        return await hiring_service.restore_candidate(db, actor=current_user, candidate=candidate)
+        return await hiring_service.restore_candidate(
+            db, actor=current_user, candidate=candidate
+        )
     except DomainValidationError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
 
 
 @router.post(
@@ -1335,7 +1339,9 @@ async def refresh_mvr_status(
 ) -> Any:
     """Poll the MVR provider for the latest order status and update the DB."""
     try:
-        return await hiring_service.refresh_mvr_status(db, actor=current_user, candidate=candidate)
+        return await hiring_service.refresh_mvr_status(
+            db, actor=current_user, candidate=candidate
+        )
     except DomainValidationError as exc:
         msg = str(exc)
         code = 502 if "Unable to fetch" in msg else 400
@@ -1796,7 +1802,10 @@ async def scan_cdl(
                         setattr(cdl_data, field, getattr(back_data, field))
             except Exception:
                 import structlog as _structlog
-                _structlog.get_logger().warning("cdl_back_extraction_failed", exc_info=True)
+
+                _structlog.get_logger().warning(
+                    "cdl_back_extraction_failed", exc_info=True
+                )
 
     exp = cdl_data.expiration_date
     return CDLScanResult(
