@@ -19,8 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
-from src.services.compliance_service import (
+from fleetmule_core.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
+from fleetmule_core.services.compliance_service import (
     _auto_resolve_stale_alerts,
     _check_cdl_expiry,
     _check_document_expiry,

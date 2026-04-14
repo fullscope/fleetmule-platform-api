@@ -53,6 +53,10 @@ def poll_clearinghouse_consents():
 async def _poll_clearinghouse_consents() -> None:
     from datetime import UTC, datetime, timedelta
 
+    from fleetmule_core.integrations.clearinghouse import get_clearinghouse_check
+    from fleetmule_core.integrations.clearinghouse.screenshot import (
+        upload_clearinghouse_screenshot,
+    )
     from fleetmule_core.models.candidate import CandidateActivity
     from fleetmule_core.models.driver import (
         ClearinghouseResult,
@@ -62,11 +66,6 @@ async def _poll_clearinghouse_consents() -> None:
     )
     from fleetmule_core.services.notification_service import notify_screening_complete
     from sqlmodel import select
-
-    from src.services.clearinghouse_browser import get_clearinghouse_check
-    from src.services.clearinghouse_screenshot_service import (
-        upload_clearinghouse_screenshot,
-    )
     # SMS temporarily disabled — uncomment when ready to enable
     # from fleetmule_core.integrations.sms import get_sms_service
 

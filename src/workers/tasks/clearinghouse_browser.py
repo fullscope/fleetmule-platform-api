@@ -57,6 +57,13 @@ def run_clearinghouse_check(
 async def _run_check(driver_id: int, query_type: str, user_id: str | None) -> dict:
     from datetime import UTC, datetime
 
+    from fleetmule_core.integrations.clearinghouse import (
+        DriverInfo,
+        get_clearinghouse_check,
+    )
+    from fleetmule_core.integrations.clearinghouse.screenshot import (
+        upload_clearinghouse_screenshot,
+    )
     from fleetmule_core.models.candidate import CandidateActivity
     from fleetmule_core.models.driver import (
         ClearinghouseQueryType,
@@ -66,10 +73,6 @@ async def _run_check(driver_id: int, query_type: str, user_id: str | None) -> di
         Driver,
     )
 
-    from src.services.clearinghouse_browser import DriverInfo, get_clearinghouse_check
-    from src.services.clearinghouse_screenshot_service import (
-        upload_clearinghouse_screenshot,
-    )
     from src.workers.async_bridge import get_async_db
 
     async with get_async_db() as db:
