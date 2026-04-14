@@ -266,3 +266,79 @@ class TestTagFilterBeforeAfterParity:
             f"  legacy: {legacy_hidden}\n"
             f"  new:    {new_hidden}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Integration-style test: TagFilter applied the same way main.py wires it.
+#
+# Builds a minimal FastMCP server with tools tagged exactly as the production
+# app tags them (some with "mcp_exclude", some without), applies TagFilter via
+# the same call site pattern used in src/main.py, and asserts the expected
+# tool visibility.  This validates the wiring itself, not just the Transform
+# logic in isolation.
+# ---------------------------------------------------------------------------
+
+
+class TestTagFilterProductionWiring:
+    """Simulate the wiring in src/main.py and verify tool visibility."""
+
+    def _build_production_facsimile(self) -> FastMCP:
+        """Return a FastMCP server that mirrors the tag distribution in production.
+
+        Tag groups present in the real app:
+          - "mcp_exclude" only        → should be hidden
+          - another domain tag only   → should be visible
+          - both domain + mcp_exclude → should be hidden (deny wins)
+        """
+        server = FastMCP("production-facsimile")
+
+        # Mirrors endpoints tagged only mcp_exclude (e.g. auth routes).
+        @server.tool(tags={"auth", "mcp_exclude"})
+        def login(x: int) -> int:
+            return x
+
+        # Mirrors endpoints with no mcp_exclude (e.g. drivers list).
+        @server.tool(tags={"drivers"})
+        def list_drivers(x: int) -> int:
+            return x
+
+        # Mirrors endpoints that carry mcp_exclude alongside a domain tag.
+        @server.tool(tags={"documents", "mcp_exclude"})
+        def upload_document(x: int) -> int:
+            return x
+
+        # A tool with no tags at all — must remain visible.
+        @server.tool()
+        def ping(x: int) -> int:
+            return x
+
+        return server
+
+    def test_mcp_exclude_tools_hidden_after_wiring(self):
+        """Tools tagged mcp_exclude must not appear in the server's tool list."""
+        server = self._build_production_facsimile()
+
+        # Exact call pattern used in src/main.py after this commit.
+        TagFilter(deny_tags={"mcp_exclude"}).apply_to_server(server)
+
+        visible = _tool_names(server)
+        assert "login" not in visible, "auth/mcp_exclude tool must be hidden"
+        assert "upload_document" not in visible, "documents/mcp_exclude tool must be hidden"
+
+    def test_non_excluded_tools_visible_after_wiring(self):
+        """Tools without mcp_exclude must remain accessible."""
+        server = self._build_production_facsimile()
+
+        TagFilter(deny_tags={"mcp_exclude"}).apply_to_server(server)
+
+        visible = _tool_names(server)
+        assert "list_drivers" in visible, "drivers tool must be visible"
+        assert "ping" in visible, "untagged tool must be visible"
+
+    def test_exact_visible_set(self):
+        """Comprehensive assertion: visible set is exactly the non-excluded tools."""
+        server = self._build_production_facsimile()
+
+        TagFilter(deny_tags={"mcp_exclude"}).apply_to_server(server)
+
+        assert _tool_names(server) == {"list_drivers", "ping"}

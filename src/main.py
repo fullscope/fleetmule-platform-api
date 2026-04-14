@@ -322,9 +322,10 @@ _mcp_server = FastMCP.from_fastapi(
 )
 
 from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
+from src.mcp.tag_filter import TagFilter  # noqa: E402
 
 _mcp_server.add_middleware(ToolCallLoggingMiddleware())
-_mcp_server.disable(tags={"mcp_exclude"})
+TagFilter(deny_tags={"mcp_exclude"}).apply_to_server(_mcp_server)
 # path="/" places the Streamable HTTP endpoint at the root of the mounted sub-app.
 # Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that
 # MCPServerStreamableHTTP clients can connect to just settings.MCP_SERVER_URL.
