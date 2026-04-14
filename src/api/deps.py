@@ -8,6 +8,7 @@ import structlog
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from fleetmule_core.db.session import get_db
+from fleetmule_core.exceptions import InactiveUser, NotFound
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.credential import ClientCredential
 from fleetmule_core.models.document import EntityDocument
@@ -17,6 +18,7 @@ from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, Work
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.task import Task
 from fleetmule_core.models.user import User
+from fleetmule_core.services import user_service
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -139,7 +141,7 @@ async def get_current_user(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Inproc identity missing user id",
             )
-        user = await User.find(db, id=int(injected_id))
+        user = await user_service.find_by_id(db, int(injected_id))
         if user is None or not user.is_active:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -170,7 +172,7 @@ async def get_current_user(
         except Exception:
             raise credentials_exception from None
 
-        user = await User.find(db, id=int(user_id))
+        user = await user_service.find_by_id(db, int(user_id))
 
         if user is None:
             raise credentials_exception
@@ -254,8 +256,7 @@ async def get_current_user(
             # OAuth path (Claude Desktop / Google): use email claim.
             email = mcp_token.claims.get("email")
             if email:
-                result = await db.execute(select(User).where(User.email == email))
-                user = result.scalars().first()
+                user = await user_service.find_by_email(db, email)
                 if user and user.is_active:
                     structlog.contextvars.bind_contextvars(
                         user_id=user.id,
@@ -289,10 +290,7 @@ async def _resolve_user_by_surface(
     a web user.id will NOT resolve to the wrong user.
     """
     if surface in ("tgbot", "tgbot_legacy"):
-        result = await db.execute(
-            select(User).where(User.telegram_chat_id == user_id_str)
-        )
-        return result.scalars().first()
+        return await user_service.find_by_telegram_id(db, user_id_str)
 
     # All other surfaces: user_id_str must be an integer PK.
     if not user_id_str.isdigit():
@@ -302,7 +300,7 @@ async def _resolve_user_by_surface(
             user_id=user_id_str,
         )
         return None
-    return await User.find(db, id=int(user_id_str))
+    return await user_service.find_by_id(db, int(user_id_str))
 
 
 async def get_current_active_user(
@@ -311,17 +309,25 @@ async def get_current_active_user(
     """
     Ensures the user is not only authenticated but also active.
 
-    Raises 401 Unauthorized (not 400) so frontend auth interceptors treat
-    deactivation the same as an expired/invalid token — clearing the cached
-    session and redirecting to the login screen on the victim's next request.
+    Delegates to user_service.require_active and translates InactiveUser →
+    HTTP 401 so frontend auth interceptors treat deactivation the same as
+    an expired/invalid token — clearing the cached session and redirecting
+    to the login screen on the victim's next request.
     """
-    if not current_user.is_active:
+    try:
+        return await user_service.require_active(current_user)
+    except InactiveUser as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Inactive user",
             headers={"WWW-Authenticate": "Bearer"},
-        )
-    return current_user
+        ) from exc
+    except NotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Inactive user",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
 
 
 async def get_current_inactive_user(
