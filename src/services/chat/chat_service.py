@@ -50,6 +50,7 @@ from src.db.models.user import User
 from src.settings import get_settings
 
 from .events import ChatEvent
+from .prompts import WEB_CHAT_PROMPT_PREFIX
 
 logger = structlog.get_logger(__name__)
 
@@ -326,6 +327,7 @@ class ChatService:
                 external_user_id=str(user.id),
                 surface_tools=None,
                 surface="web",
+                system_prompt_prefix=WEB_CHAT_PROMPT_PREFIX,
                 user=user,
                 db=db,
             )
