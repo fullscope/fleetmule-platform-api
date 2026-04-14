@@ -11,7 +11,7 @@ from fleetmule_core.models.rbac import (
     RolePermission,
     UserRoleAssignment,
 )
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -480,15 +480,39 @@ async def seed_rbac(db: AsyncSession) -> None:
     """
     logger.info("rbac_seed_start")
 
+    # Compute the set of keys that should be active
+    expected_keys: set[str] = {perm_def["key"] for perm_def in PERMISSION_DEFINITIONS}
+
     # Get existing permission keys first
     result = await db.exec(select(Permission.key))
     existing_keys = set(result.all())
 
-    # Only insert missing ones
+    # Insert missing permissions (always active)
     for perm_def in PERMISSION_DEFINITIONS:
         if perm_def["key"] not in existing_keys:
-            db.add(Permission(**perm_def))
+            db.add(Permission(**perm_def, is_active=True))
             logger.info("rbac_permission_created", key=perm_def["key"])
+
+    # Re-activate any expected permission that was previously marked inactive
+    keys_to_reactivate = expected_keys & existing_keys
+    if keys_to_reactivate:
+        await db.exec(
+            update(Permission)
+            .where(Permission.key.in_(keys_to_reactivate))
+            .where(Permission.is_active == False)  # noqa: E712
+            .values(is_active=True)
+        )
+
+    # Soft-retire any permission whose key is no longer in expected_keys
+    stale_keys = existing_keys - expected_keys
+    if stale_keys:
+        await db.exec(
+            update(Permission)
+            .where(Permission.key.in_(stale_keys))
+            .where(Permission.is_active == True)  # noqa: E712
+            .values(is_active=False)
+        )
+        logger.info("rbac_permissions_retired", keys=sorted(stale_keys))
 
     try:
         await db.commit()
