@@ -142,7 +142,7 @@ class ChatSettings(BaseSettings):
     CHAT_MAX_HISTORY_TOKENS: int = 16000
 
     # ── MCP connectivity ──────────────────────────────────────────────────
-    CHAT_MCP_SERVER_URL: str = "http://localhost:8000/mcp-9f7b2c4e1a3d/"
+    CHAT_MCP_SERVER_URL: str = "http://localhost:8000/mcp/"
 
     # ── Fallback chain for Molly web chat (ticket 48) ────────────────────────
     # Ordered list of model specs tried for every Molly chat request.

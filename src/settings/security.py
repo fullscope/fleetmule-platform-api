@@ -24,7 +24,11 @@ class SecuritySettings(BaseSettings):
 
     BOT_API_KEY: str = ""
 
-    MCP_PATH: str = "/mcp-9f7b2c4e1a3d"
+    MCP_PATH: str = "/mcp"
+    # Deprecated alias served during the one-release migration window.
+    # Set to "" to disable the alias immediately once all external clients
+    # have migrated to MCP_PATH ("/mcp").
+    MCP_DEPRECATED_PATH: str = "/mcp-9f7b2c4e1a3d"
     MCP_BASE_URL: str = ""  # Public URL for MCP OAuth callbacks
 
     # MCP JWT token TTL in seconds (default 5 minutes).
