@@ -3,6 +3,7 @@ Integration tests for role-based restrictions on admin user management endpoints
 """
 
 import pytest
+from fleetmule_core.models.rbac import Permission, Role, RolePermission
 from fleetmule_core.models.user import User, UserRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -705,3 +706,179 @@ class TestHardDeleteUserEndpoint:
 
         assert response.status_code == 404
         assert "User not found" in response.json()["detail"]
+
+
+class TestListPermissionsActiveFilter:
+    """Test GET /api/v1/admin/permissions is_active filtering."""
+
+    @pytest.mark.asyncio
+    async def test_list_permissions_excludes_inactive_by_default(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Default call must not return permissions where is_active=False."""
+        active_perm = Permission(
+            key="filter.active",
+            name="Filter Active",
+            description="Active permission for filter test",
+            category="test",
+            is_active=True,
+        )
+        inactive_perm = Permission(
+            key="filter.inactive",
+            name="Filter Inactive",
+            description="Inactive permission for filter test",
+            category="test",
+            is_active=False,
+        )
+        await active_perm.save(db)
+        await inactive_perm.save(db)
+
+        response = await client.get(
+            "/api/v1/admin/permissions",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        all_keys = [p["key"] for perms in data.values() for p in perms]
+        assert "filter.active" in all_keys
+        assert "filter.inactive" not in all_keys
+
+    @pytest.mark.asyncio
+    async def test_list_permissions_with_include_inactive_returns_all(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """?include_inactive=true must return both active and inactive permissions."""
+        active_perm = Permission(
+            key="inclall.active",
+            name="InclAll Active",
+            description="Active permission for inclall test",
+            category="test",
+            is_active=True,
+        )
+        inactive_perm = Permission(
+            key="inclall.inactive",
+            name="InclAll Inactive",
+            description="Inactive permission for inclall test",
+            category="test",
+            is_active=False,
+        )
+        await active_perm.save(db)
+        await inactive_perm.save(db)
+
+        response = await client.get(
+            "/api/v1/admin/permissions?include_inactive=true",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        all_keys = [p["key"] for perms in data.values() for p in perms]
+        assert "inclall.active" in all_keys
+        assert "inclall.inactive" in all_keys
+
+    @pytest.mark.asyncio
+    async def test_list_permissions_response_includes_is_active_field(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Each permission in the response must expose the is_active field."""
+        perm = Permission(
+            key="schema.check",
+            name="Schema Check",
+            description="Permission for schema field verification",
+            category="test",
+            is_active=True,
+        )
+        await perm.save(db)
+
+        response = await client.get(
+            "/api/v1/admin/permissions?include_inactive=true",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        all_perms = [p for perms in data.values() for p in perms]
+        matched = [p for p in all_perms if p["key"] == "schema.check"]
+        assert len(matched) == 1
+        assert "is_active" in matched[0]
+        assert matched[0]["is_active"] is True
+
+
+class TestSystemRolePermissionMutationGuard:
+    """Test PUT /api/v1/admin/roles/{role_id}/permissions system-role guard."""
+
+    @pytest.mark.asyncio
+    async def test_put_system_role_permissions_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Mutating permissions on a system role must return 403."""
+        system_role = Role(
+            key="super_admin_test",
+            name="Super Admin Test",
+            description="System role for guard test",
+            is_system=True,
+        )
+        await system_role.save(db)
+
+        response = await client.put(
+            f"/api/v1/admin/roles/{system_role.id}/permissions",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"permission_ids": []},
+        )
+
+        assert response.status_code == 403
+        assert "System roles" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_put_custom_role_permissions_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Mutating permissions on a non-system role must succeed."""
+        custom_role = Role(
+            key="custom_role_test",
+            name="Custom Role Test",
+            description="Non-system role for guard test",
+            is_system=False,
+        )
+        await custom_role.save(db)
+
+        perm = Permission(
+            key="test.permission",
+            name="Test Permission",
+            description="A permission for guard tests",
+            category="test",
+        )
+        await perm.save(db)
+
+        response = await client.put(
+            f"/api/v1/admin/roles/{custom_role.id}/permissions",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"permission_ids": [perm.id]},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == custom_role.id
+        perm_keys = [p["key"] for p in data["permissions"]]
+        assert "test.permission" in perm_keys

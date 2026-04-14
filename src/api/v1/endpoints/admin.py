@@ -1,7 +1,7 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.rbac import Permission, Role, RolePermission
 from fleetmule_core.models.user import User, UserRole
@@ -292,11 +292,22 @@ async def list_roles(db: AsyncSessionDep, current_user: AdminUser) -> Any:
 
 
 @router.get("/permissions", response_model=dict[str, list[PermissionRead]])
-async def list_permissions(db: AsyncSessionDep, current_user: AdminUser) -> Any:
-    result = await db.execute(select(Permission))
+async def list_permissions(
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    include_inactive: bool = Query(
+        False,
+        description="Include soft-retired permissions in the response",
+    ),
+) -> Any:
+    stmt = select(Permission)
+    if not include_inactive:
+        stmt = stmt.where(Permission.is_active == True)  # noqa: E712
+
+    result = await db.execute(stmt)
     perms = result.scalars().all()
 
-    grouped = {}
+    grouped: dict[str, list[PermissionRead]] = {}
     for p in perms:
         cat = p.category
         if cat not in grouped:
@@ -316,6 +327,12 @@ async def update_role_permissions(
     role = await db.get(Role, role_id)
     if not role:
         raise HTTPException(status_code=404, detail="Role not found")
+
+    if role.is_system:
+        raise HTTPException(
+            status_code=403,
+            detail="System roles cannot have their permissions modified",
+        )
 
     stmt = select(RolePermission).where(RolePermission.role_id == role_id)
     result = await db.execute(stmt)
