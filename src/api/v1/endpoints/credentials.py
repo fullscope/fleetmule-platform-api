@@ -3,6 +3,8 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 from sqlmodel import select
 
 from src.api.deps import (
@@ -13,8 +15,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.credential import ClientCredential, CredentialStatus
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.credential import (
     ClientCredentialCreate,
     ClientCredentialDetailRead,

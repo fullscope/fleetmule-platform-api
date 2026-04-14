@@ -4,15 +4,14 @@ import json
 from pathlib import Path
 
 import structlog
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
-
-from src.db.models.esign import (
+from fleetmule_core.models.esign import (
     EsignCategory,
     EsignStatus,
     EsignTemplate,
     RendererType,
 )
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 logger = structlog.get_logger(__name__)
 

@@ -4,21 +4,9 @@ from math import floor
 import httpx
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
-from sqlmodel import func, select
-
-from src.api.deps import (
-    AsyncSessionDep,
-    ClientDep,
-    CurrentUser,
-    DVIRReportDep,
-    PMScheduleDep,
-    VehicleDep,
-    WorkOrderDep,
-    require_permission,
-)
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.driver import Vehicle
-from src.db.models.fleet_maintenance import (
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.driver import Vehicle
+from fleetmule_core.models.fleet_maintenance import (
     DEFAULT_SERVICE_TYPES,
     DVIRDefect,
     DVIRDefectStatus,
@@ -40,7 +28,19 @@ from src.db.models.fleet_maintenance import (
     WorkOrderStatus,
     WorkOrderStatusEvent,
 )
-from src.db.models.rbac import PERMISSIONS
+from sqlmodel import func, select
+
+from src.api.deps import (
+    AsyncSessionDep,
+    ClientDep,
+    CurrentUser,
+    DVIRReportDep,
+    PMScheduleDep,
+    VehicleDep,
+    WorkOrderDep,
+    require_permission,
+)
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.schemas.fleet_maintenance import (
     DVIRDefectRead,
     DVIRDefectUpdate,

@@ -3,8 +3,8 @@
 from datetime import UTC, datetime, timedelta
 
 import structlog
+from fleetmule_core.models.scheduled_task import ScheduledTaskType
 
-from src.db.models.scheduled_task import ScheduledTaskType
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
@@ -27,7 +27,7 @@ def execute_automation(task_id: int, run_id: int):
 
 
 async def _execute_automation_async(task_id: int, run_id: int):
-    from src.db.models.scheduled_task import (
+    from fleetmule_core.models.scheduled_task import (
         RunStatus,
         ScheduledTask,
         ScheduledTaskRun,
@@ -137,9 +137,8 @@ async def _compliance_scan_system(db, task):
 
 async def _compliance_scan_report(db, task):
     """Custom task: read existing alerts and build a report for delivery."""
+    from fleetmule_core.models.client import Alert, AlertStatus
     from sqlmodel import select
-
-    from src.db.models.client import Alert, AlertStatus
 
     stmt = select(Alert).where(
         Alert.client_id == task.client_id,
@@ -219,11 +218,14 @@ async def _compliance_scan_report(db, task):
 
 async def _handle_expiration_reminder(db, task, _run):
     """Scan all expiry date fields across drivers, vehicles, and documents."""
+    from fleetmule_core.models.client import Client
+    from fleetmule_core.models.document import (
+        DocumentStatus,
+        EntityDocument,
+        EntityType,
+    )
+    from fleetmule_core.models.driver import Driver, Vehicle
     from sqlmodel import select
-
-    from src.db.models.client import Client
-    from src.db.models.document import DocumentStatus, EntityDocument, EntityType
-    from src.db.models.driver import Driver, Vehicle
 
     config = task.config or {}
     days_ahead = config.get("days_ahead", 30)
@@ -422,10 +424,9 @@ async def _handle_expiration_reminder(db, task, _run):
 
 async def _handle_inactive_candidate_followup(db, task, _run):
     """Find candidates with no recent activity and optionally auto-archive stale ones."""
+    from fleetmule_core.models.client import Activity
+    from fleetmule_core.models.driver import Driver, LifecycleStage
     from sqlmodel import func, select
-
-    from src.db.models.client import Activity
-    from src.db.models.driver import Driver, LifecycleStage
 
     config = task.config or {}
     inactive_hours = config.get("inactive_hours", 24)
@@ -549,11 +550,10 @@ async def _handle_inactive_candidate_followup(db, task, _run):
 
 async def _handle_weekly_kpi_report(db, task, _run):
     """Aggregate fleet KPIs over the configured rolling period."""
+    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.models.driver import Driver, LifecycleStage
+    from fleetmule_core.models.driver_application import DriverApplication
     from sqlmodel import func, select
-
-    from src.db.models.document import EntityDocument
-    from src.db.models.driver import Driver, LifecycleStage
-    from src.db.models.driver_application import DriverApplication
 
     config = task.config or {}
     days = config.get("days", 7)
@@ -651,10 +651,13 @@ async def _handle_weekly_kpi_report(db, task, _run):
 
 async def _handle_missing_documents_check(db, task, _run):
     """Find active drivers and vehicles missing required document types."""
+    from fleetmule_core.models.document import (
+        DocumentStatus,
+        EntityDocument,
+        EntityType,
+    )
+    from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
     from sqlmodel import select
-
-    from src.db.models.document import DocumentStatus, EntityDocument, EntityType
-    from src.db.models.driver import Driver, LifecycleStage, Vehicle
 
     # Required document types per entity class
     REQUIRED_DRIVER_DOCS = ["CDL", "Medical Card"]
@@ -746,7 +749,8 @@ async def _handle_missing_documents_check(db, task, _run):
 
 async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
-    from src.db.models.client import Client
+    from fleetmule_core.models.client import Client
+
     from src.services.fmcsa_socrata_service import get_socrata_service
 
     client_obj = await Client.find(db, task.client_id)

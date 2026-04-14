@@ -3,10 +3,9 @@
 import base64
 from io import BytesIO
 
+from fleetmule_core.models.esign import EsignSigner
 from reportlab.lib.units import inch
 from reportlab.platypus import Image, Paragraph, Spacer
-
-from src.db.models.esign import EsignSigner
 
 from .base import PDFBase
 from .utils import format_value

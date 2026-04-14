@@ -16,10 +16,10 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.driver_application import DriverApplication, EmploymentHistory
-from src.db.models.esign import (
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver_application import DriverApplication, EmploymentHistory
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementEntityType,
     EsignAgreementStatus,
@@ -29,8 +29,8 @@ from src.db.models.esign import (
     EsignSigner,
     EsignTemplate,
 )
-from src.db.models.pev import PevAttempt, PevRequest, PevRequestStatus
-from src.db.models.user import User
+from fleetmule_core.models.pev import PevAttempt, PevRequest, PevRequestStatus
+from fleetmule_core.models.user import User
 
 # ---------------------------------------------------------------------------
 # Test data helpers

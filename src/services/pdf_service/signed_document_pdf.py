@@ -4,10 +4,9 @@ import base64
 from io import BytesIO
 from pathlib import Path
 
+from fleetmule_core.models.esign import EsignSigner
 from reportlab.lib.units import inch
 from reportlab.platypus import HRFlowable, Image, Paragraph, Spacer, Table, TableStyle
-
-from src.db.models.esign import EsignSigner
 
 from .base import PDFBase
 from .html_to_flowables import html_to_flowables

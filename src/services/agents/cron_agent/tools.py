@@ -23,9 +23,8 @@ logger = structlog.get_logger(__name__)
 )
 async def list_drivers(ctx: RunContext[CronAgentDeps]) -> str:
     """List all non-archived drivers for the client."""
+    from fleetmule_core.models.driver import Driver
     from sqlmodel import select
-
-    from src.db.models.driver import Driver
 
     stmt = select(Driver).where(
         Driver.client_id == ctx.deps.client_id,
@@ -59,9 +58,8 @@ async def list_drivers(ctx: RunContext[CronAgentDeps]) -> str:
 )
 async def list_vehicles(ctx: RunContext[CronAgentDeps]) -> str:
     """List all non-archived vehicles for the client."""
+    from fleetmule_core.models.driver import Vehicle
     from sqlmodel import select
-
-    from src.db.models.driver import Vehicle
 
     stmt = select(Vehicle).where(
         Vehicle.client_id == ctx.deps.client_id,
@@ -92,7 +90,7 @@ async def list_vehicles(ctx: RunContext[CronAgentDeps]) -> str:
 )
 async def get_driver_details(ctx: RunContext[CronAgentDeps], driver_id: int) -> str:
     """Return full details for a single driver scoped to the client."""
-    from src.db.models.driver import Driver
+    from fleetmule_core.models.driver import Driver
 
     driver = await ctx.deps.db.get(Driver, driver_id)
     if not driver or driver.client_id != ctx.deps.client_id:
@@ -131,9 +129,8 @@ async def get_expiring_documents(
     """Return documents expiring within days_ahead days for the client."""
     from datetime import UTC, datetime, timedelta
 
+    from fleetmule_core.models.document import EntityDocument
     from sqlmodel import select
-
-    from src.db.models.document import EntityDocument
 
     now = datetime.now(UTC)
     cutoff = now + timedelta(days=days_ahead)
@@ -171,9 +168,8 @@ async def get_expiring_documents(
 )
 async def get_active_alerts(ctx: RunContext[CronAgentDeps]) -> str:
     """Return all alerts with status=active for the client."""
+    from fleetmule_core.models.client import Alert, AlertStatus
     from sqlmodel import select
-
-    from src.db.models.client import Alert, AlertStatus
 
     stmt = select(Alert).where(
         Alert.client_id == ctx.deps.client_id,
@@ -204,9 +200,8 @@ async def get_candidates_by_stage(ctx: RunContext[CronAgentDeps]) -> str:
     """Return driver counts grouped by lifecycle_stage."""
     from collections import defaultdict
 
+    from fleetmule_core.models.driver import Driver
     from sqlmodel import select
-
-    from src.db.models.driver import Driver
 
     stmt = select(Driver).where(
         Driver.client_id == ctx.deps.client_id,
@@ -242,9 +237,8 @@ async def get_inactive_candidates(
     """Return drivers in early pipeline stages with no recent updates."""
     from datetime import UTC, datetime, timedelta
 
+    from fleetmule_core.models.driver import Driver, LifecycleStage
     from sqlmodel import select
-
-    from src.db.models.driver import Driver, LifecycleStage
 
     now = datetime.now(UTC)
     cutoff = now - timedelta(hours=inactive_hours)
@@ -308,9 +302,8 @@ async def get_hiring_kpis(ctx: RunContext[CronAgentDeps], days: int = 7) -> str:
     """Return aggregate hiring metrics for the rolling period."""
     from datetime import UTC, datetime, timedelta
 
+    from fleetmule_core.models.driver import Driver, LifecycleStage
     from sqlmodel import func, select
-
-    from src.db.models.driver import Driver, LifecycleStage
 
     now = datetime.now(UTC)
     period_start = now - timedelta(days=days)
@@ -388,9 +381,8 @@ async def get_hiring_kpis(ctx: RunContext[CronAgentDeps], days: int = 7) -> str:
 )
 async def get_vehicle_maintenance_due(ctx: RunContext[CronAgentDeps]) -> str:
     """Return PM schedules with status due_soon or overdue for the client."""
+    from fleetmule_core.models.fleet_maintenance import PMSchedule, PMScheduleStatus
     from sqlmodel import select
-
-    from src.db.models.fleet_maintenance import PMSchedule, PMScheduleStatus
 
     stmt = select(PMSchedule).where(
         PMSchedule.client_id == ctx.deps.client_id,
@@ -424,9 +416,8 @@ async def get_vehicle_maintenance_due(ctx: RunContext[CronAgentDeps]) -> str:
 )
 async def get_open_work_orders(ctx: RunContext[CronAgentDeps]) -> str:
     """Return work orders with status open or in_progress for the client."""
+    from fleetmule_core.models.fleet_maintenance import WorkOrder, WorkOrderStatus
     from sqlmodel import select
-
-    from src.db.models.fleet_maintenance import WorkOrder, WorkOrderStatus
 
     stmt = select(WorkOrder).where(
         WorkOrder.client_id == ctx.deps.client_id,
@@ -462,9 +453,12 @@ async def get_dvir_reports(
     """Return recent DVIR reports for the client with defect counts."""
     from datetime import UTC, datetime, timedelta
 
+    from fleetmule_core.models.fleet_maintenance import (
+        DVIRDefect,
+        DVIRReport,
+        DVIRStatus,
+    )
     from sqlmodel import func, select
-
-    from src.db.models.fleet_maintenance import DVIRDefect, DVIRReport, DVIRStatus
 
     cutoff = datetime.now(UTC) - timedelta(days=days)
 
@@ -532,13 +526,12 @@ async def get_dvir_open_defects(
     severity_filter: str | None = None,
 ) -> str:
     """Return open DVIR defects for the client."""
-    from sqlmodel import select
-
-    from src.db.models.fleet_maintenance import (
+    from fleetmule_core.models.fleet_maintenance import (
         DVIRDefect,
         DVIRDefectSeverity,
         DVIRDefectStatus,
     )
+    from sqlmodel import select
 
     stmt = select(DVIRDefect).where(
         DVIRDefect.client_id == ctx.deps.client_id,
@@ -606,9 +599,8 @@ async def get_fmcsa_inspections(
     """Return FMCSA inspection records for the client."""
     from datetime import date, timedelta
 
+    from fleetmule_core.models.fmcsa import FmcsaInspection
     from sqlmodel import select
-
-    from src.db.models.fmcsa import FmcsaInspection
 
     cutoff = date.today() - timedelta(days=days)
 
@@ -663,9 +655,8 @@ async def get_fmcsa_violations(
     """Return FMCSA violation records for the client (joined through inspections)."""
     from datetime import date, timedelta
 
+    from fleetmule_core.models.fmcsa import FmcsaInspection, FmcsaViolation
     from sqlmodel import col, select
-
-    from src.db.models.fmcsa import FmcsaInspection, FmcsaViolation
 
     cutoff = date.today() - timedelta(days=days)
 
@@ -759,9 +750,8 @@ async def read_document_content(
     offset: int = 0,
 ) -> str:
     """Return documents with their AI-extracted content, paginated."""
+    from fleetmule_core.models.document import EntityDocument
     from sqlmodel import col, func, select
-
-    from src.db.models.document import EntityDocument
 
     # Cap limit
     limit = min(limit, 50)
@@ -830,7 +820,8 @@ async def extract_document(
     document_id: int,
 ) -> str:
     """Run AI extraction on a single document and return the extracted data."""
-    from src.db.models.document import EntityDocument
+    from fleetmule_core.models.document import EntityDocument
+
     from src.services.document_extraction_service import extract_document_data
 
     # Validate document belongs to this client
@@ -920,7 +911,11 @@ async def create_notification(
     ctx: RunContext[CronAgentDeps], title: str, message: str
 ) -> str:
     """Create an in-app notification for all client users."""
-    from src.db.models.notification import NotificationPriority, NotificationType
+    from fleetmule_core.models.notification import (
+        NotificationPriority,
+        NotificationType,
+    )
+
     from src.services.notification_service import notify_client_users
 
     notifications = await notify_client_users(

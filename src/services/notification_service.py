@@ -6,16 +6,15 @@ Notifications are delivered to all users who are members of the relevant client
 """
 
 import structlog
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
-
-from src.db.models.client import UserClientMembership
-from src.db.models.notification import (
+from fleetmule_core.models.client import UserClientMembership
+from fleetmule_core.models.notification import (
     NotificationPriority,
     NotificationType,
     UserNotification,
 )
-from src.db.models.user import User, UserRole
+from fleetmule_core.models.user import User, UserRole
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 logger = structlog.get_logger()
 

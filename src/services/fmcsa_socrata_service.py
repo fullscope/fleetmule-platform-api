@@ -10,10 +10,7 @@ from datetime import UTC, date, datetime
 
 import httpx
 import structlog
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
-
-from src.db.models.fmcsa import (
+from fleetmule_core.models.fmcsa import (
     FmcsaCarrierProfile,
     FmcsaCrash,
     FmcsaDataType,
@@ -24,6 +21,9 @@ from src.db.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
 from src.services.fmcsa_constants import (
     BASIC_CATEGORY_MAP,
     DRIVER_CFR_PARTS,

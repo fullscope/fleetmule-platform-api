@@ -22,7 +22,7 @@ async def main():
         ClearinghouseCheckService,
         DriverInfo,
     )
-    from src.db.models.driver import ClearinghouseQueryType
+    from fleetmule_core.models.driver import ClearinghouseQueryType
 
     service = ClearinghouseCheckService()
 

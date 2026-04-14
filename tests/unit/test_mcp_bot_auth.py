@@ -727,7 +727,7 @@ class TestResolveUserBySurface:
         from unittest.mock import AsyncMock, MagicMock
 
         from src.api.deps import _resolve_user_by_surface
-        from src.db.models.user import User
+        from fleetmule_core.models.user import User
 
         fake_user = MagicMock(spec=User)
         fake_user.id = 99
@@ -749,7 +749,7 @@ class TestResolveUserBySurface:
         from unittest.mock import AsyncMock, MagicMock
 
         from src.api.deps import _resolve_user_by_surface
-        from src.db.models.user import User
+        from fleetmule_core.models.user import User
 
         fake_user = MagicMock(spec=User)
         mock_result = MagicMock()
@@ -794,7 +794,7 @@ class TestResolveUserBySurface:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from src.api.deps import _resolve_user_by_surface
-        from src.db.models.user import User
+        from fleetmule_core.models.user import User
 
         fake_user = MagicMock(spec=User)
 

@@ -53,15 +53,15 @@ def poll_clearinghouse_consents():
 async def _poll_clearinghouse_consents() -> None:
     from datetime import UTC, datetime, timedelta
 
-    from sqlmodel import select
-
-    from src.db.models.candidate import CandidateActivity
-    from src.db.models.driver import (
+    from fleetmule_core.models.candidate import CandidateActivity
+    from fleetmule_core.models.driver import (
         ClearinghouseResult,
         ClearinghouseStatus,
         ClearinghouseSubmissionStatus,
         Driver,
     )
+    from sqlmodel import select
+
     from src.services.clearinghouse_browser import get_clearinghouse_check
     from src.services.clearinghouse_screenshot_service import (
         upload_clearinghouse_screenshot,

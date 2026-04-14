@@ -14,7 +14,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
-from src.db.models.user import User, UserRole
+from fleetmule_core.models.user import User, UserRole
 from src.main import app
 from src.settings import Settings, get_settings
 

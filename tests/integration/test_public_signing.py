@@ -8,9 +8,9 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient
 
-from src.db.models.client import Client
-from src.db.models.driver import Driver
-from src.db.models.esign import (
+from fleetmule_core.models.client import Client
+from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementStatus,
     EsignArtifact,
@@ -19,7 +19,7 @@ from src.db.models.esign import (
     EsignStatus,
     EsignTemplate,
 )
-from src.db.models.pev import PevRequest
+from fleetmule_core.models.pev import PevRequest
 
 
 class TestPublicSigningDocument:
@@ -2282,7 +2282,7 @@ class TestLinkDocumentOnSigning:
     @pytest.mark.asyncio
     async def test_pev_upload_uses_candidate_entity_type(self, client: AsyncClient, db):
         """PEV document is linked with entity_type=candidate."""
-        from src.db.models.document import EntityType as DocEntityType
+        from fleetmule_core.models.document import EntityType as DocEntityType
 
         (
             test_client,

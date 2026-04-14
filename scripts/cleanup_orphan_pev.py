@@ -43,8 +43,8 @@ if str(_repo_root) not in sys.path:
 
 from sqlmodel import select  # noqa: E402
 
-from src.db.models.driver_application import EmploymentHistory  # noqa: E402
-from src.db.models.pev import PevRequest, PevRequestStatus  # noqa: E402
+from fleetmule_core.models.driver_application import EmploymentHistory  # noqa: E402
+from fleetmule_core.models.pev import PevRequest, PevRequestStatus  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Core selection logic (factored out for testability)
@@ -215,7 +215,7 @@ async def main(
     include_non_pending: bool,
     execute: bool,
 ) -> None:
-    from src.db.session import AsyncSessionPool
+    from fleetmule_core.db.session import AsyncSessionPool
 
     async with AsyncSessionPool() as db:
         found = await find_orphan_pev_rows(

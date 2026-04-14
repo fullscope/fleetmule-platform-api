@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import structlog
+from fleetmule_core.models.document import EntityDocument
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
-
-from src.db.models.document import EntityDocument
 
 logger = structlog.get_logger(__name__)
 

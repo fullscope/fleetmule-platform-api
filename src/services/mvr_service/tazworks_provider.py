@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import httpx
 import structlog
+from fleetmule_core.models.driver import Driver
 
-from src.db.models.driver import Driver
 from src.services.mvr_service.base import BaseMVRService, MvrOrderResult
 from src.settings.settings import get_settings
 

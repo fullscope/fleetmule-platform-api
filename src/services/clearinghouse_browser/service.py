@@ -29,13 +29,13 @@ from dataclasses import dataclass
 
 import pyotp
 import structlog
-from playwright.async_api import Page, async_playwright
-
-from src.db.models.driver import (
+from fleetmule_core.models.driver import (
     ClearinghouseQueryType,
     ClearinghouseResult,
     ClearinghouseSubmissionStatus,
 )
+from playwright.async_api import Page, async_playwright
+
 from src.settings.settings import get_settings
 
 logger = structlog.get_logger()

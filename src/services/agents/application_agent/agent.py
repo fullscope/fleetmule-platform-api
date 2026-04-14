@@ -3,6 +3,7 @@
 from functools import partial
 
 import structlog
+from fleetmule_core.models.driver_application import DriverApplication
 from pydantic import TypeAdapter
 from pydantic_ai import Agent, ModelRequest, ModelResponse, RunContext
 from pydantic_ai.messages import ModelMessage
@@ -11,7 +12,6 @@ from pydantic_ai.providers.google import GoogleProvider
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.db.models.driver_application import DriverApplication
 from src.settings import get_settings
 
 from ..utils import trim_message_history
@@ -284,9 +284,8 @@ class ApplicationAgent:
         display_message: str | None = None,
     ) -> tuple[str, DriverApplication]:
         # Load DriverApplication via Driver model
+        from fleetmule_core.models.driver import Driver
         from sqlalchemy.orm import selectinload
-
-        from src.db.models.driver import Driver
 
         driver_stmt = (
             select(Driver)
@@ -366,7 +365,7 @@ class ApplicationAgent:
 
         # Calculate new progress and update driver
         progress, _, _ = app.get_progress()
-        from src.db.models.driver import Driver
+        from fleetmule_core.models.driver import Driver
 
         driver_stmt = select(Driver).where(Driver.id == driver_id)
         driver_result = await db.execute(driver_stmt)

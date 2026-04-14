@@ -1,14 +1,14 @@
 from datetime import datetime
 
-from pydantic import ConfigDict, field_validator
-from sqlmodel import SQLModel
-
-from src.db.models.driver import (
+from fleetmule_core.models.driver import (
     AssignmentRole,
     AssignmentStatus,
     VehicleStatus,
     VehicleType,
 )
+from pydantic import ConfigDict, field_validator
+from sqlmodel import SQLModel
+
 from src.schemas.driver import DriverRead
 
 

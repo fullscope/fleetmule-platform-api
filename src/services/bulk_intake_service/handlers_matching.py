@@ -1,8 +1,8 @@
 """Handlers that attempt to match documents to existing entities (no entity creation)."""
 
+from fleetmule_core.models.document import DocumentStatus, EntityType
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.document import DocumentStatus, EntityType
 from src.services.document_processor import extract_medical_card_data
 
 from .finders import (

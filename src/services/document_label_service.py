@@ -82,8 +82,8 @@ async def load_entity_context(
 
     Returns ``None`` when nothing useful could be loaded.
     """
-    from src.db.models.client import Client
-    from src.db.models.driver import Driver, Vehicle
+    from fleetmule_core.models.client import Client
+    from fleetmule_core.models.driver import Driver, Vehicle
 
     context: dict = {}
 

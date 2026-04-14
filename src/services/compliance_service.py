@@ -7,11 +7,7 @@ import asyncio
 from datetime import UTC, datetime
 
 import structlog
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import func, select
-
-from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
-from src.db.models.client import (
+from fleetmule_core.models.client import (
     CDL_CATEGORY,
     DOC_CATEGORY_PREFIX,
     Alert,
@@ -20,8 +16,12 @@ from src.db.models.client import (
     Client,
     doc_category,
 )
-from src.db.models.document import DocumentStatus, EntityDocument
-from src.db.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
+from fleetmule_core.models.document import DocumentStatus, EntityDocument
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import func, select
+
+from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
 
 logger = structlog.get_logger()
 
@@ -460,7 +460,7 @@ async def ensure_compliance_scan_task(db: AsyncSession, client_id: int) -> None:
     """Ensure a system compliance_scan ScheduledTask exists for the client.
     Idempotent — skips if one already exists.
     """
-    from src.db.models.scheduled_task import (
+    from fleetmule_core.models.scheduled_task import (
         ScheduledTask,
         ScheduledTaskStatus,
         ScheduledTaskType,
@@ -499,7 +499,7 @@ async def ensure_fmcsa_auto_sync_task(db: AsyncSession, client_id: int) -> None:
     """Ensure a system fmcsa_auto_sync ScheduledTask exists for the client.
     Idempotent -- skips if one already exists.
     """
-    from src.db.models.scheduled_task import (
+    from fleetmule_core.models.scheduled_task import (
         ScheduledTask,
         ScheduledTaskStatus,
         ScheduledTaskType,

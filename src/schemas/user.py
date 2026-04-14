@@ -1,9 +1,8 @@
 from uuid import UUID
 
+from fleetmule_core.models.user import UserBase, UserRole
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
-
-from src.db.models.user import UserBase, UserRole
 
 
 class UserClientMembershipRead(SQLModel):

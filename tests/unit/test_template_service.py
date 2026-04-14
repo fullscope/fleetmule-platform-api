@@ -2,8 +2,8 @@
 
 import pytest
 
-from src.db.models.client import Client
-from src.db.models.driver import Driver, LifecycleStage, Vehicle, VehicleType
+from fleetmule_core.models.client import Client
+from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleType
 from src.services.template_service import TemplateService
 
 

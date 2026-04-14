@@ -2,12 +2,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.client import Client, UserClientMembership
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.core.security import ADMIN_ROLES, get_password_hash, verify_password
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.user import UserPublic, UserUpdate
 from src.services.rbac_service import get_user_permissions
 

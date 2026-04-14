@@ -48,7 +48,8 @@ def take_clearinghouse_result_screenshot(self, driver_id: int) -> None:
 
 
 async def _take_screenshot(driver_id: int) -> None:
-    from src.db.models.driver import Driver
+    from fleetmule_core.models.driver import Driver
+
     from src.services.clearinghouse_browser import get_clearinghouse_check
     from src.services.clearinghouse_screenshot_service import (
         upload_clearinghouse_screenshot,

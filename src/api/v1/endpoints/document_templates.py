@@ -4,6 +4,12 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.document_template import (
+    DocumentTemplate,
+    DocumentTemplateCategory,
+    DocumentTemplateStatus,
+)
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
@@ -15,12 +21,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.document_template import (
-    DocumentTemplate,
-    DocumentTemplateCategory,
-    DocumentTemplateStatus,
-)
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.document import EntityDocumentRead
 from src.schemas.document_template import (
     DocumentTemplateRead,
@@ -239,7 +239,7 @@ async def generate_document(
         ) from exc
 
     # Reload with the files relationship to satisfy response_model
-    from src.db.models.document import EntityDocument
+    from fleetmule_core.models.document import EntityDocument
 
     result = await db.execute(
         select(EntityDocument)

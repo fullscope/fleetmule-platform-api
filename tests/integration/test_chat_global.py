@@ -25,8 +25,8 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.chat import ChatConversation, ChatMessage
-from src.db.models.user import User
+from fleetmule_core.models.chat import ChatConversation, ChatMessage
+from fleetmule_core.models.user import User
 from src.services.chat.events import ChatEvent
 
 # ---------------------------------------------------------------------------
@@ -348,7 +348,7 @@ class TestGetGlobalConversation:
         test_settings,
     ):
         """A client-scoped conversation is not visible via the global endpoint."""
-        from src.db.models.client import Client  # noqa: PLC0415
+        from fleetmule_core.models.client import Client  # noqa: PLC0415
 
         _chat_enabled_settings(test_settings)
 

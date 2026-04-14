@@ -9,12 +9,12 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.db.models.candidate import CandidateActivity
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.document import DocumentStatus, EntityDocument, EntityType
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.driver_application import DriverApplication, EmploymentHistory
-from src.db.models.user import User
+from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver_application import DriverApplication, EmploymentHistory
+from fleetmule_core.models.user import User
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1119,7 +1119,7 @@ class TestClearinghouseCheckEndpoints:
         admin_token: str,
     ):
         """400 when driver has error status but missing required fields."""
-        from src.db.models.driver import ClearinghouseSubmissionStatus
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300002")
         candidate = await _make_clearinghouse_candidate(
@@ -1147,7 +1147,7 @@ class TestClearinghouseCheckEndpoints:
         """503 when credentials are not configured."""
         from unittest.mock import MagicMock
 
-        from src.db.models.driver import ClearinghouseSubmissionStatus
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300003")
         candidate = await _make_clearinghouse_candidate(db, c.id)
@@ -1180,7 +1180,7 @@ class TestClearinghouseCheckEndpoints:
         """Happy path: driver in error state gets a new check dispatched (202)."""
         from unittest.mock import MagicMock
 
-        from src.db.models.driver import ClearinghouseSubmissionStatus
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300004")
         candidate = await _make_clearinghouse_candidate(db, c.id)
@@ -1225,7 +1225,7 @@ class TestClearinghouseCheckEndpoints:
         from datetime import UTC, datetime, timedelta
         from unittest.mock import MagicMock
 
-        from src.db.models.driver import (
+        from fleetmule_core.models.driver import (
             ClearinghouseStatus,
             ClearinghouseSubmissionStatus,
         )

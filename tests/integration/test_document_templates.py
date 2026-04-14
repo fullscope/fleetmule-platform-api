@@ -8,15 +8,15 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.document import EntityDocument, EntityDocumentFile, EntityType
-from src.db.models.document_template import (
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.document import EntityDocument, EntityDocumentFile, EntityType
+from fleetmule_core.models.document_template import (
     DocumentTemplate,
     DocumentTemplateCategory,
     DocumentTemplateStatus,
 )
-from src.db.models.driver import Driver, LifecycleStage, Vehicle
-from src.db.models.user import User
+from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.user import User
 
 # ---------------------------------------------------------------------------
 # Helpers

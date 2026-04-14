@@ -12,8 +12,8 @@ Covers:
 
 from datetime import UTC, date, datetime
 
-from src.db.models.client import Client
-from src.db.models.driver import (
+from fleetmule_core.models.client import Client
+from fleetmule_core.models.driver import (
     AssignmentRole,
     AssignmentStatus,
     Driver,
@@ -21,7 +21,7 @@ from src.db.models.driver import (
     Vehicle,
     VehicleAssignment,
 )
-from src.db.models.fmcsa import FmcsaInspection
+from fleetmule_core.models.fmcsa import FmcsaInspection
 from src.services.inspection_linking_service import (
     _build_cdl_map,
     _build_vin_map,
@@ -389,7 +389,7 @@ class TestLinkInspectionsForClient:
         # Reload — must be untouched
         from sqlmodel import select as sqlmodel_select
 
-        from src.db.models.fmcsa import FmcsaInspection as FI
+        from fleetmule_core.models.fmcsa import FmcsaInspection as FI
 
         refreshed = (
             (await db.execute(sqlmodel_select(FI).where(FI.id == insp.id)))
@@ -420,7 +420,7 @@ class TestLinkInspectionsForClient:
 
         from sqlmodel import select as sqlmodel_select
 
-        from src.db.models.fmcsa import FmcsaInspection as FI
+        from fleetmule_core.models.fmcsa import FmcsaInspection as FI
 
         refreshed = (
             (await db.execute(sqlmodel_select(FI).where(FI.id == insp.id)))
@@ -459,7 +459,7 @@ class TestLinkInspectionsForClient:
 
         from sqlmodel import select as sqlmodel_select
 
-        from src.db.models.fmcsa import FmcsaInspection as FI
+        from fleetmule_core.models.fmcsa import FmcsaInspection as FI
 
         refreshed = (
             (await db.execute(sqlmodel_select(FI).where(FI.id == insp.id)))

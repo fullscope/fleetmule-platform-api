@@ -2,11 +2,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.models.notification import UserNotification
 from sqlmodel import func, select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.notification import UserNotification
 from src.schemas.notification import (
     BulkReadResponse,
     NotificationRead,

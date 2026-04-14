@@ -16,11 +16,15 @@ from datetime import UTC, date, datetime
 
 import sqlalchemy as sa
 import structlog
+from fleetmule_core.models.driver import (
+    Driver,
+    DriverStatus,
+    Vehicle,
+    VehicleAssignment,
+)
+from fleetmule_core.models.fmcsa import FmcsaInspection
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
-
-from src.db.models.driver import Driver, DriverStatus, Vehicle, VehicleAssignment
-from src.db.models.fmcsa import FmcsaInspection
 
 logger = structlog.get_logger(__name__)
 

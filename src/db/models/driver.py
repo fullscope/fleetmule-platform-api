@@ -359,9 +359,8 @@ class Driver(DriverBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
     async def get_application(
         self, db: "sa.ext.asyncio.AsyncSession"
     ) -> "DriverApplication":
+        from fleetmule_core.models.driver_application import DriverApplication
         from sqlmodel import select
-
-        from src.db.models.driver_application import DriverApplication
 
         stmt = select(DriverApplication).where(DriverApplication.driver_id == self.id)
         result = await db.execute(stmt)

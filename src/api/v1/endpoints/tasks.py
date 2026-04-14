@@ -2,6 +2,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from sqlmodel import select
 
 from src.api.deps import (
@@ -12,8 +14,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.rbac import PERMISSIONS
-from src.db.models.task import Task, TaskPriority, TaskStatus
 from src.schemas.task import TaskCreate, TaskRead, TaskUpdate
 
 router = APIRouter()

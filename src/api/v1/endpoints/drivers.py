@@ -3,6 +3,16 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.client import Activity
+from fleetmule_core.models.driver import (
+    AssignmentStatus,
+    Driver,
+    DriverStatus,
+    LifecycleStage,
+    VehicleAssignment,
+)
+from fleetmule_core.models.insurance_contact import InsuranceContact
 from sqlalchemy import func
 from sqlmodel import or_, select
 
@@ -14,16 +24,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.client import Activity
-from src.db.models.driver import (
-    AssignmentStatus,
-    Driver,
-    DriverStatus,
-    LifecycleStage,
-    VehicleAssignment,
-)
-from src.db.models.insurance_contact import InsuranceContact
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.driver import (
     CDLScanResult,
     DriverCreate,

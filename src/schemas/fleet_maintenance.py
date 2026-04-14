@@ -1,10 +1,7 @@
 from datetime import date, datetime
 from typing import Any
 
-from pydantic import ConfigDict
-from sqlmodel import SQLModel
-
-from src.db.models.fleet_maintenance import (
+from fleetmule_core.models.fleet_maintenance import (
     DVIRDefectCategory,
     DVIRDefectSeverity,
     DVIRDefectStatus,
@@ -21,6 +18,8 @@ from src.db.models.fleet_maintenance import (
     WorkOrderSource,
     WorkOrderStatus,
 )
+from pydantic import ConfigDict
+from sqlmodel import SQLModel
 
 # ──────────────────────────────────────────────
 # Odometer Event

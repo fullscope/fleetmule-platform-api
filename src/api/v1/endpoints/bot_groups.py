@@ -1,11 +1,11 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser, require_permission
-from src.db.models.bot_allowed_group import BotAllowedGroup
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.bot_allowed_group import (
     BotAllowedGroupCreate,
     BotAllowedGroupRead,

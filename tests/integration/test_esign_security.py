@@ -20,16 +20,16 @@ from httpx import AsyncClient
 from sqlmodel import select
 
 from src.core.security import create_access_token
-from src.db.models.client import Client
-from src.db.models.esign import (
+from fleetmule_core.models.client import Client
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignPackage,
     EsignSigner,
     EsignStatus,
     EsignTemplate,
 )
-from src.db.models.rbac import Role, UserRoleAssignment
-from src.db.models.user import User, UserRole
+from fleetmule_core.models.rbac import Role, UserRoleAssignment
+from fleetmule_core.models.user import User, UserRole
 from src.services.rbac_service import seed_rbac, sync_user_role
 
 _MINIMAL_PDF = (

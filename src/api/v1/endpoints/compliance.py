@@ -3,6 +3,16 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.client import Alert, AlertSeverity, AlertStatus
+from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.fmcsa import (
+    FmcsaCarrierProfile,
+    FmcsaCrash,
+    FmcsaInspection,
+    FmcsaInsurance,
+    FmcsaViolation,
+)
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -12,16 +22,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.client import Alert, AlertSeverity, AlertStatus
-from src.db.models.driver import Driver, Vehicle
-from src.db.models.fmcsa import (
-    FmcsaCarrierProfile,
-    FmcsaCrash,
-    FmcsaInspection,
-    FmcsaInsurance,
-    FmcsaViolation,
-)
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.compliance import (
     AlertGenerateResponse,
     AlertRead,

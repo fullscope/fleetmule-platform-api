@@ -4,13 +4,13 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.scheduled_task import (
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.scheduled_task import (
     ScheduledTask,
     ScheduledTaskStatus,
     ScheduledTaskType,
 )
-from src.db.models.user import User
+from fleetmule_core.models.user import User
 
 # Base URL pattern: /api/v1/clients/{client_id}/scheduled-tasks
 

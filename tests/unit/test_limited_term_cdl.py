@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.db.models.candidate import FlagType, HiringFlag
+from fleetmule_core.models.candidate import FlagType, HiringFlag
 from src.schemas.driver import CDLScanResult
 from src.services.document_processor import ExtractedCDLData
 

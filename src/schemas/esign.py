@@ -1,11 +1,8 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import ConfigDict, EmailStr, field_validator
-from sqlmodel import SQLModel
-
-from src.db.models.document import EntityType
-from src.db.models.esign import (
+from fleetmule_core.models.document import EntityType
+from fleetmule_core.models.esign import (
     EsignAgreementEntityType,
     EsignAgreementStatus,
     EsignCategory,
@@ -15,6 +12,8 @@ from src.db.models.esign import (
     EsignStatus,
     RendererType,
 )
+from pydantic import ConfigDict, EmailStr, field_validator
+from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
 # Template Package schemas

@@ -2,6 +2,16 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.client import Client
+from fleetmule_core.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
+from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.fmcsa import FmcsaInspection
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
@@ -16,16 +26,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.client import Client
-from src.db.models.document import (
-    DocumentStatus,
-    EntityDocument,
-    EntityDocumentFile,
-    EntityType,
-)
-from src.db.models.driver import Driver, LifecycleStage, Vehicle
-from src.db.models.fmcsa import FmcsaInspection
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
@@ -243,7 +243,7 @@ async def upload_document(
     extraction succeeds.
     """
     # Validate entity_type
-    from src.db.models.document import EntityType as ET
+    from fleetmule_core.models.document import EntityType as ET
 
     try:
         et = ET(entity_type)

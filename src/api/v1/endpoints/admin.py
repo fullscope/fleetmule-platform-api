@@ -2,14 +2,14 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.rbac import Permission, Role, RolePermission
+from fleetmule_core.models.user import User, UserRole
 from sqlmodel import delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.rbac import Permission, Role, RolePermission
-from src.db.models.user import User, UserRole
 from src.schemas.admin import (
     PasswordReset,
     PermissionRead,

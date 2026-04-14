@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import structlog
+from fleetmule_core.models.notification import NotificationType
+from fleetmule_core.models.scheduled_task import ScheduledTask, ScheduledTaskRun
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.notification import NotificationType
-from src.db.models.scheduled_task import ScheduledTask, ScheduledTaskRun
 from src.settings import get_settings
 
 logger = structlog.get_logger()

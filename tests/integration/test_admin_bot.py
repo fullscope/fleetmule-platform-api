@@ -12,10 +12,10 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.bot_allowed_dm import BotAllowedDM
-from src.db.models.bot_allowed_group import BotAllowedGroup
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.user import User
+from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
+from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.user import User
 from src.mcp.bot_auth_middleware import mint_mcp_jwt
 
 TEST_BOT_API_KEY = "test-admin-bot-api-key-secret"

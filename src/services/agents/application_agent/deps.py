@@ -2,9 +2,8 @@
 
 from dataclasses import dataclass
 
+from fleetmule_core.models.driver_application import DriverApplication
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.driver_application import DriverApplication
 
 
 @dataclass

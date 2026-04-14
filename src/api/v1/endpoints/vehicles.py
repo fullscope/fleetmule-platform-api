@@ -2,6 +2,16 @@ from datetime import UTC, datetime
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
+from fleetmule_core.auth.permissions import PERMISSIONS
+from fleetmule_core.models.driver import (
+    AssignmentRole,
+    AssignmentStatus,
+    Driver,
+    Vehicle,
+    VehicleAssignment,
+    VehicleStatus,
+    VehicleType,
+)
 from pydantic import BaseModel
 from sqlmodel import select
 
@@ -13,16 +23,6 @@ from src.api.deps import (
     require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.driver import (
-    AssignmentRole,
-    AssignmentStatus,
-    Driver,
-    Vehicle,
-    VehicleAssignment,
-    VehicleStatus,
-    VehicleType,
-)
-from src.db.models.rbac import PERMISSIONS
 from src.schemas.vehicle import (
     VehicleAssignmentCreate,
     VehicleAssignmentRead,
