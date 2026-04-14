@@ -330,62 +330,82 @@ _mcp_server.disable(tags={"mcp_exclude"})
 # MCPServerStreamableHTTP clients can connect to just settings.MCP_SERVER_URL.
 _mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lifespan
 
-# Wrap the MCP ASGI app with BotApiKeyAuthMiddleware so that the Telegram
-# agent-tgbot can authenticate with X-Bot-Api-Key + X-Telegram-User-Id
-# headers even when OAuth 2.1 is enabled for Claude Desktop users.
-# The middleware converts valid bot headers into signed synthetic bearer
-# tokens that BotTokenVerifier (registered in MultiAuth above) then accepts.
-_mcp_http_app_with_bot_auth = BotApiKeyAuthMiddleware(
-    _mcp_http_app,
-    bot_api_key=settings.BOT_API_KEY,
-    legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
-    token_ttl_seconds=settings.MCP_TOKEN_TTL_SECONDS,
-)
+# ---------------------------------------------------------------------------
+# MCP middleware stack — correct ordering (outermost → innermost):
+#
+#   rate_limit → origin → aud → bot_auth → session_binding → mcp_app
+#
+# Rationale:
+#   rate_limit  — outermost: blocks pre-auth flooding by IP/sub before any
+#                 expensive work is done.
+#   origin      — browsers cannot manipulate headers; reject bad Origin early.
+#   aud         — inspects the *real* incoming Authorization header before
+#                 bot_auth has had a chance to replace it with a synthetic JWT,
+#                 so the aud check sees the original Google OAuth token.
+#   bot_auth    — mints a synthetic JWT for legacy/bot header paths.
+#   session_binding — now sees the synthetic JWT's sub when needed, and runs
+#                     inside bot_auth so it always operates on a normalised
+#                     bearer token.
+#   mcp_app     — innermost: FastMCP's Starlette app with BearerAuthBackend.
+# ---------------------------------------------------------------------------
 
-# P5.2 — Origin header validation (DNS-rebinding / CSRF protection).
-# Wraps the bot-auth layer so that the Origin is checked after the bot-auth
-# synthetic JWT injection but before audience/session checks.  Mode is
-# controlled by MCP_VALIDATE_ORIGIN (off | log_only | enforce).  Default is
-# log_only — observe real Origin values for 48 h, then enforce.
-from src.mcp.origin_middleware import MCPOriginMiddleware  # noqa: E402
-
-_mcp_http_app_with_origin = MCPOriginMiddleware(
-    _mcp_http_app_with_bot_auth,
-    mode=settings.MCP_VALIDATE_ORIGIN,
-    allowlist=settings.MCP_ORIGIN_ALLOWLIST,
-)
-
-# P5.3 — RFC 8707 audience binding.
-# Validates the ``aud`` claim on incoming bearer tokens against
-# MCP_EXPECTED_AUD to prevent cross-resource token replay.  Mode is
-# controlled by MCP_STRICT_AUD (off | log_only | enforce).  Default is
-# log_only — observe 48 h, then set MCP_EXPECTED_AUD and flip to enforce.
-from src.mcp.aud_binding_middleware import AudBindingMiddleware  # noqa: E402
-from src.mcp.rate_limit_middleware import MCPRateLimitMiddleware  # noqa: E402
-
-_mcp_http_app_with_aud = AudBindingMiddleware(
-    _mcp_http_app_with_origin,
-    mode=settings.MCP_STRICT_AUD,
-    expected_aud=settings.MCP_EXPECTED_AUD,
-)
-
-# P5.5 — Session → client_id binding (lateral tenant movement prevention).
+# P5.5 — Session → client_id binding (innermost auth layer).
 # Each Mcp-Session-Id is bound to a single client_id on first use; subsequent
 # requests with a different client_id are rejected (enforce) or logged
 # (log_only) depending on MCP_SESSION_CLIENT_BINDING.
 from src.mcp.session_binding import MCPSessionClientBindingMiddleware  # noqa: E402
 
 _mcp_http_app_with_session_binding = MCPSessionClientBindingMiddleware(
-    _mcp_http_app_with_aud,
+    _mcp_http_app,
     mode=settings.MCP_SESSION_CLIENT_BINDING,
     session_ttl_seconds=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+)
+
+# Wrap the MCP ASGI app with BotApiKeyAuthMiddleware so that the Telegram
+# agent-tgbot can authenticate with X-Bot-Api-Key + X-Telegram-User-Id
+# headers even when OAuth 2.1 is enabled for Claude Desktop users.
+# The middleware converts valid bot headers into signed synthetic bearer
+# tokens that BotTokenVerifier (registered in MultiAuth above) then accepts.
+# bot_auth sits *outside* session_binding so the synthetic JWT is visible to
+# session_binding on the inward pass.
+_mcp_http_app_with_bot_auth = BotApiKeyAuthMiddleware(
+    _mcp_http_app_with_session_binding,
+    bot_api_key=settings.BOT_API_KEY,
+    legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
+    token_ttl_seconds=settings.MCP_TOKEN_TTL_SECONDS,
+)
+
+# P5.3 — RFC 8707 audience binding.
+# Validates the ``aud`` claim on the *real* incoming Authorization header —
+# must sit *outside* bot_auth so it sees the original token, not the synthetic
+# JWT minted by BotApiKeyAuthMiddleware.  Mode is controlled by MCP_STRICT_AUD
+# (off | log_only | enforce).  Default is log_only.
+from src.mcp.aud_binding_middleware import AudBindingMiddleware  # noqa: E402
+
+_mcp_http_app_with_aud = AudBindingMiddleware(
+    _mcp_http_app_with_bot_auth,
+    mode=settings.MCP_STRICT_AUD,
+    expected_aud=settings.MCP_EXPECTED_AUD,
+)
+
+# P5.2 — Origin header validation (DNS-rebinding / CSRF protection).
+# Browsers cannot forge Origin — reject early before any auth work.  Mode is
+# controlled by MCP_VALIDATE_ORIGIN (off | log_only | enforce).  Default is
+# log_only — observe real Origin values for 48 h, then enforce.
+from src.mcp.origin_middleware import MCPOriginMiddleware  # noqa: E402
+from src.mcp.rate_limit_middleware import MCPRateLimitMiddleware  # noqa: E402
+
+_mcp_http_app_with_origin = MCPOriginMiddleware(
+    _mcp_http_app_with_aud,
+    mode=settings.MCP_VALIDATE_ORIGIN,
+    allowlist=settings.MCP_ORIGIN_ALLOWLIST,
 )
 
 # P5.6 — Rate limiting on the MCP sub-app (outermost layer so that it fires
 # before auth, counting unauthenticated requests by IP as a defence against
 # pre-auth flooding while still keying authenticated requests by user_id).
 _mcp_http_app_with_rate_limit = MCPRateLimitMiddleware(
-    _mcp_http_app_with_session_binding,
+    _mcp_http_app_with_origin,
     mode=settings.MCP_RATE_LIMIT_MODE,
     limit_string=settings.MCP_RATE_LIMIT,
     redis_url=settings.REDIS_URL,
