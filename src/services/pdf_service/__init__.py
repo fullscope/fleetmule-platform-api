@@ -1,29 +1,8 @@
-"""PDF generation service with support for applications, electronic signatures, and consents."""
+"""PDF generation service.
 
-from .application_pdf import ApplicationPDFMixin
-from .base import PDFBase
-from .consent_pdf import ConsentPDFMixin
-from .esign_pdf import EsignPDFMixin
-from .overlay_pdf import OverlayPDFMixin
-from .signed_document_pdf import SignedDocumentPDFMixin
-from .weasyprint_pdf import WeasyPrintPDFMixin
+Thin shim — all logic lives in fleetmule_core.services.docs.pdf.
+"""
 
-
-class PDFService(
-    ApplicationPDFMixin,
-    EsignPDFMixin,
-    ConsentPDFMixin,
-    SignedDocumentPDFMixin,
-    OverlayPDFMixin,
-    WeasyPrintPDFMixin,
-    PDFBase,
-):
-    """Composed PDF service with application, esign, consent, overlay, weasyprint, and signed document capabilities."""
-
-    pass
-
-
-# Singleton instance
-pdf_service = PDFService()
+from fleetmule_core.services.docs.pdf import PDFService, pdf_service  # noqa: F401
 
 __all__ = ["PDFService", "pdf_service"]
