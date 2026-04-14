@@ -1,4 +1,3 @@
-import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -30,6 +29,13 @@ from fleetmule_core.models.esign import (
     EsignTemplatePackage,
     EsignTemplatePackageItem,
     RendererType,
+)
+from fleetmule_core.services.docs.esign import (
+    build_sample_values,
+    compile_esign_html,
+    preprocess_overlay_field_values,
+    resolve_auto_fill_values,
+    validate_sender_required_fields,
 )
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.orm import selectinload
@@ -79,22 +85,6 @@ logger = structlog.get_logger()
 global_router = APIRouter()
 
 
-def _normalize_checkbox_value(value: str | bool | None) -> str:
-    """Convert a checkbox field value to a visual text representation.
-
-    Truthy values (True, "true", "yes", "1", "on", "x", "[X]", "[x]") → "[X]"
-    Falsy values (False, "false", "no", "0", "off", "", "[ ]", None) → "[ ]"
-    """
-    if isinstance(value, bool):
-        return "[X]" if value else "[ ]"
-    if value is None:
-        return "[ ]"
-    v = str(value).strip().lower()
-    if v in ("true", "yes", "1", "on", "x", "[x]"):
-        return "[X]"
-    return "[ ]"
-
-
 class EsignTemplatePreviewRequest(SQLModel):
     """Optional override values for template preview."""
 
@@ -106,95 +96,6 @@ class EsignTemplatePreviewResponse(SQLModel):
 
     html: str
     fields: list[dict]
-
-
-def _build_sample_values(fields_definition: dict | None) -> dict[str, str]:
-    """Build sample placeholder values from fields_definition.
-
-    If a field has a ``sample_value`` key, that value is used directly.
-    Otherwise a sensible default is generated from the field type and label.
-    """
-    if not fields_definition:
-        return {}
-
-    samples = {}
-    sections = fields_definition.get("sections", [])
-    for section in sections:
-        for field in section.get("fields", []):
-            field_id = field.get("id", "")
-            field_type = field.get("type", "text")
-            label = field.get("label", field_id)
-
-            # Prefer explicit sample_value when provided
-            sample_value = field.get("sample_value")
-            if sample_value:
-                samples[field_id] = sample_value
-            elif field_type == "date":
-                samples[field_id] = "03/07/2026"
-            elif field_type == "signature":
-                samples[field_id] = f"<br/><hr/><i>{label}</i>"
-            elif field_type == "checkbox":
-                samples[field_id] = "[X]"
-            else:
-                samples[field_id] = label
-    return samples
-
-
-def _compile_esign_html(content_html: str, values: dict[str, str]) -> str:
-    """Replace {{field_id}} placeholders with values."""
-
-    def replacer(match: re.Match) -> str:
-        key = match.group(1)
-        return values.get(key, match.group(0))
-
-    return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
-
-
-def _resolve_auto_fill_values(
-    fields_definition: dict | None,
-    auto_fill_context: dict,
-) -> dict[str, str]:
-    """Walk template fields and resolve auto_fill values from context."""
-    pre_filled: dict[str, str] = {}
-    if not fields_definition or not auto_fill_context:
-        return pre_filled
-    for section in fields_definition.get("sections", []):
-        for field in section.get("fields", []):
-            af_key = field.get("auto_fill")
-            if not af_key:
-                continue
-            category, _, field_name = af_key.partition(".")
-            if not field_name:
-                continue
-            category_ctx = auto_fill_context.get(category)
-            if not isinstance(category_ctx, dict):
-                continue
-            value = category_ctx.get(field_name)
-            if value:
-                pre_filled[field["id"]] = value
-    return pre_filled
-
-
-def _validate_sender_required_fields(
-    fields_definition: dict | None,
-    field_values: dict[str, str],
-) -> list[dict]:
-    """Return list of missing required sender fields. Empty = valid."""
-    missing: list[dict] = []
-    if not fields_definition:
-        return missing
-    for section in fields_definition.get("sections", []):
-        for field in section.get("fields", []):
-            if field.get("filled_by") == "sender" and field.get("required"):
-                if not field_values.get(field["id"]):
-                    missing.append(
-                        {
-                            "field_id": field["id"],
-                            "label": field.get("label", field["id"]),
-                            "type": field.get("type", "text"),
-                        }
-                    )
-    return missing
 
 
 router = APIRouter()
@@ -399,8 +300,8 @@ async def preview_pdf(
     )
 
     # Build sample values and compile HTML
-    sample_values = _build_sample_values(request.fields_definition)
-    compiled_html = _compile_esign_html(request.content_html, sample_values)
+    sample_values = build_sample_values(request.fields_definition)
+    compiled_html = compile_esign_html(request.content_html, sample_values)
 
     # Replace any remaining unfilled placeholders with readable labels
     def _label_replacer(m: _re.Match) -> str:
@@ -430,7 +331,6 @@ async def preview_pdf(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="overlay_config is required for pdf_overlay renderer",
             )
-        from src.api.v1.endpoints.public import _preprocess_overlay_field_values
         from src.services.pdf_service.signed_document_pdf import EXAMPLE_SIGNATURE_B64
 
         # Inject sample signature into overlay signature fields for preview
@@ -440,7 +340,7 @@ async def preview_pdf(
                 if field_id not in sample_values:
                     sample_values[field_id] = EXAMPLE_SIGNATURE_B64
 
-        preprocessed_values = _preprocess_overlay_field_values(
+        preprocessed_values = preprocess_overlay_field_values(
             sample_values, request.overlay_config
         )
 
@@ -790,11 +690,11 @@ async def preview_template(
         all_fields.extend(section.get("fields", []))
 
     # Build sample values, then apply any caller-supplied overrides
-    sample_values = _build_sample_values(fields_definition)
+    sample_values = build_sample_values(fields_definition)
     if preview_in and preview_in.custom_values:
         sample_values.update(preview_in.custom_values)
 
-    compiled_html = _compile_esign_html(template.content_html, sample_values)
+    compiled_html = compile_esign_html(template.content_html, sample_values)
 
     return EsignTemplatePreviewResponse(html=compiled_html, fields=all_fields)
 
@@ -869,7 +769,7 @@ async def send_preview(
     )
 
     # 3. Resolve auto-fill values
-    auto_fill_values = _resolve_auto_fill_values(
+    auto_fill_values = resolve_auto_fill_values(
         template.fields_definition,
         auto_fill_context,
     )
@@ -1431,7 +1331,7 @@ async def create_agreement(
         and not template_for_autofill.is_global
     ):
         raise HTTPException(status_code=404, detail="Template not found")
-    pre_filled_values: dict[str, str] = _resolve_auto_fill_values(
+    pre_filled_values: dict[str, str] = resolve_auto_fill_values(
         template_for_autofill.fields_definition if template_for_autofill else None,
         auto_fill_context,
     )
@@ -1441,7 +1341,7 @@ async def create_agreement(
         pre_filled_values.update(agreement_in.field_values)
 
     # Validate that all required sender fields have been supplied
-    missing = _validate_sender_required_fields(
+    missing = validate_sender_required_fields(
         template_for_autofill.fields_definition if template_for_autofill else None,
         pre_filled_values,
     )
@@ -2137,7 +2037,7 @@ async def create_package(
         template_id = template_for_autofill.id
 
         # Resolve auto-fill field values for this template
-        pre_filled_values: dict[str, str] = _resolve_auto_fill_values(
+        pre_filled_values: dict[str, str] = resolve_auto_fill_values(
             template_for_autofill.fields_definition,
             auto_fill_context,
         )
@@ -2149,7 +2049,7 @@ async def create_package(
                 pre_filled_values.update(template_field_vals)
 
         # Validate that all required sender fields have been supplied
-        missing = _validate_sender_required_fields(
+        missing = validate_sender_required_fields(
             template_for_autofill.fields_definition,
             pre_filled_values,
         )
