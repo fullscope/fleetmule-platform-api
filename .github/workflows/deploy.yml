@@ -25,12 +25,12 @@ env:
   ECR_REPOSITORY_CLEARINGHOUSE: fleetmule-platform-clearinghouse
 
 jobs:
-  build-and-push:
-    # Native ARM64 runner — eliminates QEMU cross-compilation overhead (~10x faster)
-    runs-on: ubuntu-24.04-arm
+  # ── Preflight ──────────────────────────────────────────────────────────────
+  # Fast: detect clearinghouse changes + ensure ECR repos exist (once, not 2x).
+  check:
+    runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
     outputs:
-      image_tag: ${{ github.sha }}
       has_clearinghouse_changes: ${{ steps.check-clearinghouse.outputs.changed }}
 
     steps:
@@ -78,10 +78,6 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Login to ECR
-        id: ecr-login
-        uses: aws-actions/amazon-ecr-login@v2
-
       - name: Ensure ECR repositories exist
         run: |
           for REPO in "${{ env.ECR_REPOSITORY }}" "${{ env.ECR_REPOSITORY_CLEARINGHOUSE }}"; do
@@ -91,6 +87,26 @@ jobs:
               --image-scanning-configuration scanOnPush=true \
               --tags Key=Project,Value=fleetmule-platform Key=ManagedBy,Value=github-actions
           done
+
+  # ── Build API image ────────────────────────────────────────────────────────
+  # Runs in parallel with build-clearinghouse.
+  build-api:
+    needs: check
+    runs-on: ubuntu-24.04-arm
+    environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -107,8 +123,32 @@ jobs:
           cache-from: type=gha,scope=fleetmule-platform-api
           cache-to: type=gha,mode=max,scope=fleetmule-platform-api
 
+  # ── Build Clearinghouse image ──────────────────────────────────────────────
+  # Runs in parallel with build-api. Skipped when no clearinghouse files changed
+  # or on staging (clearinghouse is production-only).
+  build-clearinghouse:
+    needs: check
+    if: needs.check.outputs.has_clearinghouse_changes == 'true' && github.ref_name == 'production'
+    runs-on: ubuntu-24.04-arm
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build and push Clearinghouse image
-        if: steps.check-clearinghouse.outputs.changed == 'true' && github.ref_name == 'production'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -120,8 +160,10 @@ jobs:
           cache-from: type=gha,scope=fleetmule-platform-clearinghouse
           cache-to: type=gha,mode=max,scope=fleetmule-platform-clearinghouse
 
+  # ── Run DB migrations ──────────────────────────────────────────────────────
+  # Starts as soon as the API image is ready — does not wait for clearinghouse.
   migrate:
-    needs: build-and-push
+    needs: build-api
     runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
 
@@ -216,11 +258,15 @@ jobs:
 
           echo "Migration completed successfully"
 
+  # ── Deploy services ────────────────────────────────────────────────────────
+  # Waits for both builds and migrations. build-clearinghouse may be skipped
+  # (no clearinghouse changes or staging) — that is not a failure.
   deploy:
-    needs: [build-and-push, migrate]
+    needs: [build-api, build-clearinghouse, migrate]
     if: >-
-      needs.build-and-push.result == 'success' &&
-      needs.migrate.result == 'success'
+      needs.build-api.result == 'success' &&
+      needs.migrate.result == 'success' &&
+      (needs.build-clearinghouse.result == 'success' || needs.build-clearinghouse.result == 'skipped')
     runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
     timeout-minutes: 20
@@ -297,8 +343,8 @@ jobs:
           echo "Celery task definition: ${CELERY_TASK_DEF_ARN}"
 
           # --- Register Clearinghouse task definition (production only, and only if image was rebuilt) ---
-          HAS_CH_CHANGES="${{ needs.build-and-push.outputs.has_clearinghouse_changes }}"
-          if [ "$HAS_CH_CHANGES" == "true" ] && [ "$DEPLOY_ENV" == "production" ]; then
+          HAS_CH_CHANGES="${{ needs.build-clearinghouse.result == 'success' && 'true' || 'false' }}"
+          if [ "$HAS_CH_CHANGES" == "true" ]; then
             # Uses its own Docker image (Chromium) from a separate ECR repo.
             # Single container — no sidecars. CMD from Dockerfile, no command override.
             aws ecs describe-task-definition \
@@ -336,7 +382,7 @@ jobs:
             --desired-count 1 \
             --force-new-deployment
 
-          if [ "$HAS_CH_CHANGES" == "true" ] && [ "$DEPLOY_ENV" == "production" ]; then
+          if [ "$HAS_CH_CHANGES" == "true" ]; then
             aws ecs update-service \
               --cluster $CLUSTER \
               --service $CLEARINGHOUSE_SERVICE \
@@ -359,7 +405,7 @@ jobs:
           wait $API_PID || API_OK=1
           wait $CELERY_PID || CELERY_OK=1
 
-          if [ "$HAS_CH_CHANGES" == "true" ] && [ "$DEPLOY_ENV" == "production" ]; then
+          if [ "$HAS_CH_CHANGES" == "true" ]; then
             aws ecs wait services-stable --cluster $CLUSTER --services $CLEARINGHOUSE_SERVICE &
             CLEARINGHOUSE_PID=$!
             CLEARINGHOUSE_OK=0
@@ -370,6 +416,6 @@ jobs:
           if [ "$API_OK" -ne 0 ]; then echo "API service failed to stabilize"; fi
           if [ "$CELERY_OK" -ne 0 ]; then echo "Celery service failed to stabilize"; fi
           if [ "$API_OK" -ne 0 ] || [ "$CELERY_OK" -ne 0 ]; then exit 1; fi
-          if [ "$HAS_CH_CHANGES" == "true" ] && [ "$DEPLOY_ENV" == "production" ] && [ "${CLEARINGHOUSE_OK:-0}" -ne 0 ]; then exit 1; fi
+          if [ "$HAS_CH_CHANGES" == "true" ] && [ "${CLEARINGHOUSE_OK:-0}" -ne 0 ]; then exit 1; fi
 
           echo "All services deployed successfully!"
