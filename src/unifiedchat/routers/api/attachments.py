@@ -36,8 +36,11 @@ async def _require_auth(request: Request, token: str | None):
     db = await db_gen.__anext__()
     try:
         user = await get_current_user(
-            db=db, token=resolved_token, settings=app_settings,
-            x_telegram_user_id=None, x_bot_api_key=None,
+            db=db,
+            token=resolved_token,
+            settings=app_settings,
+            x_telegram_user_id=None,
+            x_bot_api_key=None,
         )
         return await get_current_active_user(current_user=user)
     except Exception:
@@ -141,7 +144,9 @@ async def proxy_telegram_file(
 
         # Prefer the stored mime_type from the Telegram webhook payload;
         # Telegram's file-download API often returns application/octet-stream.
-        tg_content_type = file_resp.headers.get("content-type", "application/octet-stream")
+        tg_content_type = file_resp.headers.get(
+            "content-type", "application/octet-stream"
+        )
         content_type = stored_mime or tg_content_type
 
         # Serve inline so PDFs / images render in the browser instead of
@@ -160,9 +165,7 @@ async def proxy_telegram_file(
         )
 
 
-async def _persist_file_path(
-    db: AsyncSession, file_id: str, file_path: str
-) -> None:
+async def _persist_file_path(db: AsyncSession, file_id: str, file_path: str) -> None:
     """Update the cached telegram_file_path in the message content_attributes."""
     result = await db.exec(
         select(UcMessage).where(
