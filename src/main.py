@@ -96,6 +96,7 @@ def _configure_agents() -> None:
                 mcp_server_url=s.CHAT_MCP_SERVER_URL,
                 api_base_url=f"http://localhost:{s.API_PORT or 8000}",
                 bot_api_key=s.BOT_API_KEY,
+                redis_url=s.REDIS_URL or None,
                 transport="inproc",
                 mcp_server=_mcp_server,
                 inproc_context_hook=set_inproc_identity,
