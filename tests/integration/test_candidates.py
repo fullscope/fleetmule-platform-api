@@ -592,7 +592,7 @@ class TestSendSmsEndpoint:
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -620,7 +620,7 @@ class TestSendSmsEndpoint:
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
             side_effect=SmsNotConfiguredError("Twilio not configured"),
         ):
@@ -648,7 +648,7 @@ class TestSendSmsEndpoint:
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
             side_effect=SmsInvalidNumberError("Invalid phone number"),
         ):
@@ -676,7 +676,7 @@ class TestSendSmsEndpoint:
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
             side_effect=SmsAuthenticationError("Invalid credentials"),
         ):
@@ -704,7 +704,7 @@ class TestSendSmsEndpoint:
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
             side_effect=SmsDeliveryError(
                 "Twilio delivery error: Account SID AC123 internal metadata xyz"

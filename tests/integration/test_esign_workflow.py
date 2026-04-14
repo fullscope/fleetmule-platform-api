@@ -217,7 +217,7 @@ class TestEsignAgreementDownload:
         await artifact.save(db)
 
         with (
-            patch("src.services.s3_service.get_s3_service") as mock_get_s3,
+            patch("fleetmule_core.integrations.s3.get_s3_service") as mock_get_s3,
         ):
             mock_s3 = mock_get_s3.return_value
             mock_s3.object_exists.return_value = True

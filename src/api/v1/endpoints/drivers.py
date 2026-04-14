@@ -1,20 +1,11 @@
-from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fleetmule_core.auth.permissions import PERMISSIONS
-from fleetmule_core.models.client import Activity
-from fleetmule_core.models.driver import (
-    AssignmentStatus,
-    Driver,
-    DriverStatus,
-    LifecycleStage,
-    VehicleAssignment,
-)
-from fleetmule_core.models.insurance_contact import InsuranceContact
-from sqlalchemy import func
-from sqlmodel import or_, select
+from fleetmule_core.exceptions import NotFound as DomainNotFound
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.services import driver_service
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -31,7 +22,6 @@ from src.schemas.driver import (
     DriverTerminateRequest,
     DriverUpdate,
 )
-from src.services.compliance_service import generate_client_alerts
 
 logger = structlog.get_logger()
 
@@ -45,8 +35,8 @@ async def list_drivers(
     client: ClientDep,
     sort: SortParams = Depends(),
     search: str | None = None,
-    lifecycle_stage: LifecycleStage | None = None,
-    driver_status: DriverStatus | None = None,
+    lifecycle_stage: str | None = None,
+    driver_status: str | None = None,
     include_archived: bool = False,
     archived_only: bool = False,
     driver_type: str | None = None,
@@ -57,44 +47,21 @@ async def list_drivers(
     Pass ``archived_only=true`` to return only archived drivers, or
     ``include_archived=true`` to return all drivers regardless of archive status.
     """
-    stmt = select(Driver).where(Driver.client_id == client.id)
+    from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
 
-    if archived_only:
-        stmt = stmt.where(Driver.archived_at.is_not(None))
-    elif not include_archived:
-        stmt = stmt.where(Driver.archived_at.is_(None))
+    stage_enum = LifecycleStage(lifecycle_stage) if lifecycle_stage else None
+    status_enum = DriverStatus(driver_status) if driver_status else None
 
-    if lifecycle_stage:
-        stmt = stmt.where(Driver.lifecycle_stage == lifecycle_stage)
-    else:
-        # Default filter: only show "hired" drivers, not "leads"
-        stmt = stmt.where(
-            Driver.lifecycle_stage.in_(
-                [
-                    LifecycleStage.active,
-                    LifecycleStage.inactive,
-                    LifecycleStage.terminated,
-                ]
-            )
-        )
-
-    if driver_status:
-        stmt = stmt.where(Driver.status == driver_status)
-
-    if search:
-        pattern = f"%{search}%"
-        full_name = func.concat(Driver.first_name, " ", Driver.last_name)
-        stmt = stmt.where(
-            or_(
-                Driver.first_name.ilike(pattern),
-                Driver.last_name.ilike(pattern),
-                full_name.ilike(pattern),
-            )
-        )
-
-    if driver_type:
-        stmt = stmt.where(Driver.driver_type == driver_type)
-
+    stmt = await driver_service.list_for_client(
+        db,
+        client_id=client.id,
+        search=search,
+        lifecycle_stage=stage_enum,
+        driver_status=status_enum,
+        include_archived=include_archived,
+        archived_only=archived_only,
+        driver_type=driver_type,
+    )
     stmt = apply_sorting(
         stmt,
         sort,
@@ -106,7 +73,6 @@ async def list_drivers(
         },
         default_column=Driver.created_at,
     )
-
     return await paginate(db, stmt)
 
 
@@ -123,18 +89,12 @@ async def create_driver(
     client: ClientDep,
 ) -> Any:
     """Create a new driver under this client."""
-    driver = Driver(client_id=client.id, **driver_in.model_dump())
-    await driver.save(db)
-
-    # Auto-trigger compliance scan (fire-and-forget)
-    try:
-        await generate_client_alerts(client.id, db)
-    except Exception:
-        logger.warning(
-            "compliance_auto_scan_failed", client_id=client.id, exc_info=True
-        )
-
-    return driver
+    return await driver_service.create_driver(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        data=driver_in.model_dump(),
+    )
 
 
 @router.get("/{driver_id}", response_model=DriverRead)
@@ -159,46 +119,12 @@ async def update_driver(
     driver: DriverDep,
 ) -> Any:
     """Update a driver."""
-    update_data = driver_in.model_dump(exclude_unset=True)
-
-    # Track if compliance-relevant fields changed
-    compliance_fields = {
-        "license_expiry",
-        "license_number",
-        "license_state",
-        "license_class",
-        "status",
-        "drug_test_status",
-    }
-    compliance_changed = bool(compliance_fields & update_data.keys())
-
-    for field, value in update_data.items():
-        setattr(driver, field, value)
-
-    await driver.save(db)
-
-    # Auto-trigger compliance scan if relevant fields changed
-    if compliance_changed:
-        try:
-            await generate_client_alerts(driver.client_id, db)
-        except Exception:
-            logger.warning(
-                "compliance_auto_scan_failed",
-                client_id=driver.client_id,
-                exc_info=True,
-            )
-
-    # Re-link inspections if CDL fields changed
-    cdl_fields = {"license_number", "license_state"}
-    if cdl_fields & set(update_data.keys()):
-        from src.services.inspection_linking_service import link_inspections_for_client
-
-        try:
-            await link_inspections_for_client(client_id=driver.client_id, db=db)
-        except Exception as exc:
-            logger.warning("inspection_relink_on_cdl_change_failed", error=str(exc))
-
-    return driver
+    return await driver_service.update_driver(
+        db,
+        actor=current_user,
+        driver=driver,
+        data=driver_in.model_dump(exclude_unset=True),
+    )
 
 
 @router.post(
@@ -211,11 +137,8 @@ async def archive_driver_post(
     current_user: CurrentUser,
     driver: DriverDep,
 ) -> None:
-    """
-    Soft-delete via POST: sets ``archived_at = utcnow()``.
-    """
-    driver.archived_at = datetime.now(UTC)
-    await driver.save(db)
+    """Soft-delete via POST: sets ``archived_at = utcnow()``."""
+    await driver_service.archive_driver(db, actor=current_user, driver=driver)
 
 
 @router.delete(
@@ -228,11 +151,8 @@ async def archive_driver(
     current_user: CurrentUser,
     driver: DriverDep,
 ) -> None:
-    """
-    Soft-delete via DELETE: sets ``archived_at = utcnow()``.
-    """
-    driver.archived_at = datetime.now(UTC)
-    await driver.save(db)
+    """Soft-delete via DELETE: sets ``archived_at = utcnow()``."""
+    await driver_service.archive_driver(db, actor=current_user, driver=driver)
 
 
 @router.post(
@@ -247,20 +167,15 @@ async def restore_driver(
     driver_id: int,
 ) -> Any:
     """Restore an archived driver by clearing ``archived_at`` and ``archived_reason``."""
-    driver = await Driver.find(db, driver_id)
-    if driver is None or driver.client_id != client.id:
-        raise HTTPException(status_code=404, detail="Driver not found")
-
-    if driver.archived_at is None:
+    try:
+        driver = await driver_service.find_by_id_for_client(db, driver_id, client.id)
+        return await driver_service.restore_driver(db, actor=current_user, driver=driver)
+    except DomainNotFound as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except DomainValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Driver is not archived",
-        )
-
-    driver.archived_at = None
-    driver.archived_reason = None
-    await driver.save(db)
-    return driver
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
 
 
 @router.post(
@@ -277,87 +192,18 @@ async def terminate_driver(
 ) -> Any:
     """Terminate a driver: update status/lifecycle, end active vehicle assignments,
     optionally send insurance emails, and log activity."""
-    if driver.status == DriverStatus.terminated:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Driver is already terminated",
+    try:
+        return await driver_service.terminate_driver(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            driver=driver,
+            termination_date=terminate_in.termination_date,
+            reason=terminate_in.reason,
+            send_insurance_email=terminate_in.send_insurance_email,
         )
-
-    # Update driver status and lifecycle
-    driver.status = DriverStatus.terminated
-    driver.lifecycle_stage = LifecycleStage.terminated
-    await driver.save(db)
-
-    # End all active vehicle assignments for this driver
-    assignments_stmt = select(VehicleAssignment).where(
-        VehicleAssignment.driver_id == driver.id,
-        VehicleAssignment.status == AssignmentStatus.active,
-    )
-    assignments_result = await db.execute(assignments_stmt)
-    active_assignments = assignments_result.scalars().all()
-
-    termination_datetime = datetime.combine(
-        terminate_in.termination_date, datetime.min.time()
-    ).replace(tzinfo=UTC)
-
-    for assignment in active_assignments:
-        assignment.status = AssignmentStatus.ended
-        assignment.end_date = termination_datetime
-        assignment.ended_by_user_id = current_user.id
-        await assignment.save(db)
-
-    # Send insurance emails if requested
-    if terminate_in.send_insurance_email:
-        from fleetmule_core.integrations.email import get_email_service
-
-        email_service = get_email_service()
-        contacts_stmt = select(InsuranceContact).where(
-            InsuranceContact.client_id == client.id
-        )
-        contacts_result = await db.execute(contacts_stmt)
-        insurance_contacts = contacts_result.scalars().all()
-
-        driver_full_name = f"{driver.first_name} {driver.last_name}"
-        for contact in insurance_contacts:
-            try:
-                email_service.send_driver_termination_notice(
-                    to_email=contact.agent_email,
-                    company_name=client.name,
-                    usdot_number=client.usdot_number,
-                    driver_full_name=driver_full_name,
-                    cdl_number=driver.license_number,
-                    cdl_state=driver.license_state,
-                    termination_date=terminate_in.termination_date,
-                    reason=terminate_in.reason,
-                )
-            except Exception:
-                logger.error(
-                    "termination_email_failed",
-                    driver_id=driver.id,
-                    contact_email=contact.agent_email,
-                    exc_info=True,
-                )
-
-    # Log activity
-    driver_full_name = f"{driver.first_name} {driver.last_name}"
-    activity = Activity(
-        client_id=client.id,
-        type="driver_terminated",
-        text=f"Driver {driver_full_name} terminated",
-        entity_type="driver",
-        entity_id=driver.id,
-        entity_name=driver_full_name,
-        actor_id=str(current_user.id),
-        actor_name=f"{current_user.first_name} {current_user.last_name}",
-        metadata_={
-            "termination_date": str(terminate_in.termination_date),
-            "reason": terminate_in.reason,
-            "assignments_ended": len(active_assignments),
-        },
-    )
-    await activity.save(db)
-
-    return driver
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.post(

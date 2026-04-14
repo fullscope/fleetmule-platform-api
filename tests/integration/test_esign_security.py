@@ -300,10 +300,10 @@ class TestSignerNameCaseInsensitiveMatching:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()),
             patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):

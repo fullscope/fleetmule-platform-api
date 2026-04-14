@@ -1040,7 +1040,7 @@ class TestPevDownloadEndpoint:
         )
 
         with patch(
-            "src.services.s3_service.get_s3_service",
+            "fleetmule_core.integrations.s3.get_s3_service",
             return_value=mock_s3,
         ):
             resp = await client.get(
