@@ -89,7 +89,7 @@ async def _execute_automation_async(task_id: int, run_id: int):
         # Deliver output if successful
         if run.status == RunStatus.success:
             try:
-                from src.services.scheduled_task_delivery import deliver_output
+                from fleetmule_core.services.tasks_service import deliver_output
 
                 await deliver_output(db, task, run)
             except Exception:

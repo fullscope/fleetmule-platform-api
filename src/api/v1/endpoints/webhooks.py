@@ -45,7 +45,9 @@ async def checkr_webhook(
         await driver.save(db)
 
         # In-app notification for background check result
-        from src.services.notification_service import notify_screening_complete
+        from fleetmule_core.services.notification_service import (
+            notify_screening_complete,
+        )
 
         await notify_screening_complete(
             client_id=driver.client_id,
@@ -91,7 +93,9 @@ async def checkr_webhook(
         await driver.save(db)
 
         # In-app notification for MVR result
-        from src.services.notification_service import notify_screening_complete
+        from fleetmule_core.services.notification_service import (
+            notify_screening_complete,
+        )
 
         await notify_screening_complete(
             client_id=driver.client_id,
@@ -210,7 +214,9 @@ async def tazworks_webhook(
         passed = normalized_status == "clear"
 
         # In-app notification
-        from src.services.notification_service import notify_screening_complete
+        from fleetmule_core.services.notification_service import (
+            notify_screening_complete,
+        )
 
         await notify_screening_complete(
             client_id=driver.client_id,
