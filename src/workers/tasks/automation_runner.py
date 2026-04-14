@@ -119,7 +119,7 @@ async def _handle_compliance_scan(db, task, _run):
 
 async def _compliance_scan_system(db, task):
     """System task: run the compliance scan engine."""
-    from src.services.compliance_service import generate_client_alerts
+    from fleetmule_core.services.compliance_service import generate_client_alerts
 
     scan_result = await generate_client_alerts(task.client_id, db)
 
@@ -751,8 +751,7 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
     from fleetmule_core.integrations.fmcsa import get_socrata_service
     from fleetmule_core.models.client import Client
-
-    from src.services.inspection_linking_service import link_inspections_for_client
+    from fleetmule_core.services import fleet_service
 
     client_obj = await Client.find(db, task.client_id)
     if not client_obj or not client_obj.usdot_number:
@@ -766,7 +765,7 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
         task.client_id,
         client_obj.usdot_number,
         db,
-        link_fn=link_inspections_for_client,
+        link_fn=fleet_service.link_inspections_for_client,
     )
 
     # Build summary

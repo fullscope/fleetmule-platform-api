@@ -119,16 +119,11 @@ async def update_driver(
     driver: DriverDep,
 ) -> Any:
     """Update a driver."""
-    from src.services.compliance_service import generate_client_alerts
-    from src.services.inspection_linking_service import link_inspections_for_client
-
     return await driver_service.update_driver(
         db,
         actor=current_user,
         driver=driver,
         data=driver_in.model_dump(exclude_unset=True),
-        alerts_fn=generate_client_alerts,
-        link_fn=link_inspections_for_client,
     )
 
 
@@ -174,9 +169,13 @@ async def restore_driver(
     """Restore an archived driver by clearing ``archived_at`` and ``archived_reason``."""
     try:
         driver = await driver_service.find_by_id_for_client(db, driver_id, client.id)
-        return await driver_service.restore_driver(db, actor=current_user, driver=driver)
+        return await driver_service.restore_driver(
+            db, actor=current_user, driver=driver
+        )
     except DomainNotFound as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
     except DomainValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
@@ -208,7 +207,9 @@ async def terminate_driver(
             send_insurance_email=terminate_in.send_insurance_email,
         )
     except DomainValidationError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
 
 
 @router.post(

@@ -1,19 +1,10 @@
-from datetime import UTC, datetime
-
-import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from fleetmule_core.auth.permissions import PERMISSIONS
-from fleetmule_core.models.driver import (
-    AssignmentRole,
-    AssignmentStatus,
-    Driver,
-    Vehicle,
-    VehicleAssignment,
-    VehicleStatus,
-    VehicleType,
-)
+from fleetmule_core.exceptions import NotFound as DomainNotFound
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.models.driver import VehicleStatus, VehicleType
+from fleetmule_core.services import fleet_service
 from pydantic import BaseModel
-from sqlmodel import select
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -31,7 +22,6 @@ from src.schemas.vehicle import (
     VehicleUpdate,
 )
 
-logger = structlog.get_logger()
 router = APIRouter()
 
 
@@ -62,24 +52,15 @@ async def list_vehicles(
     search: str | None = None,
     archived_only: bool = False,
 ):
-    stmt = select(Vehicle).where(Vehicle.client_id == client.id)
+    from fleetmule_core.models.driver import Vehicle
 
-    if archived_only:
-        stmt = stmt.where(Vehicle.archived_at.is_not(None))
-    else:
-        stmt = stmt.where(Vehicle.archived_at.is_(None))
-
-    if type:
-        stmt = stmt.where(Vehicle.type == type)
-    if status is not None:
-        stmt = stmt.where(Vehicle.status == status)
-    if search:
-        # Assuming search by unit_number or vin
-        stmt = stmt.where(
-            (Vehicle.unit_number.ilike(f"%{search}%"))
-            | (Vehicle.vin.ilike(f"%{search}%"))
-        )
-
+    stmt = await fleet_service.list_vehicles_stmt(
+        client_id=client.id,
+        type=type,
+        status=status,
+        search=search,
+        archived_only=archived_only,
+    )
     stmt = apply_sorting(
         stmt,
         sort,
@@ -91,7 +72,6 @@ async def list_vehicles(
         },
         default_column=Vehicle.created_at,
     )
-
     return await paginate(db, stmt)
 
 
@@ -102,25 +82,19 @@ async def list_vehicles(
 )
 async def create_vehicle(
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     vehicle_in: VehicleCreate,
 ):
-    # Check uniqueness of unit_number per client_id
-    stmt = select(Vehicle).where(
-        Vehicle.client_id == client.id, Vehicle.unit_number == vehicle_in.unit_number
-    )
-    result = await db.execute(stmt)
-    if result.scalar_one_or_none():
-        raise HTTPException(
-            status_code=400,
-            detail=f"Vehicle with unit number '{vehicle_in.unit_number}' already exists.",
+    try:
+        return await fleet_service.create_vehicle(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            data=vehicle_in.model_dump(),
         )
-
-    vehicle = Vehicle(client_id=client.id, **vehicle_in.model_dump())
-    db.add(vehicle)
-    await db.commit()
-    await db.refresh(vehicle)
-    return vehicle
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get(
@@ -132,22 +106,7 @@ async def get_vehicle_detail(
     vehicle: VehicleDep,
     db: AsyncSessionDep,
 ):
-    # Query current driver
-    stmt = (
-        select(Driver)
-        .join(VehicleAssignment, VehicleAssignment.driver_id == Driver.id)
-        .where(
-            VehicleAssignment.vehicle_id == vehicle.id,
-            VehicleAssignment.status == AssignmentStatus.active,
-            VehicleAssignment.role == AssignmentRole.primary,
-        )
-    )
-    result = await db.execute(stmt)
-    current_driver = result.scalar_one_or_none()
-
-    # We construct a VehicleRead response manually
-    response_data = vehicle.model_dump()
-    response_data["current_driver"] = current_driver
+    response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
     return VehicleRead.model_validate(response_data)
 
 
@@ -158,32 +117,19 @@ async def get_vehicle_detail(
 )
 async def update_vehicle(
     vehicle: VehicleDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     vehicle_in: VehicleUpdate,
 ):
-    update_data = vehicle_in.model_dump(exclude_unset=True)
-    if (
-        "unit_number" in update_data
-        and update_data["unit_number"] != vehicle.unit_number
-    ):
-        stmt = select(Vehicle).where(
-            Vehicle.client_id == vehicle.client_id,
-            Vehicle.unit_number == update_data["unit_number"],
+    try:
+        return await fleet_service.update_vehicle(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            data=vehicle_in.model_dump(exclude_unset=True),
         )
-        result = await db.execute(stmt)
-        if result.scalar_one_or_none():
-            raise HTTPException(
-                status_code=400,
-                detail=f"Vehicle with unit number '{update_data['unit_number']}' already exists.",
-            )
-
-    for key, value in update_data.items():
-        setattr(vehicle, key, value)
-
-    db.add(vehicle)
-    await db.commit()
-    await db.refresh(vehicle)
-    return vehicle
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post(
@@ -193,15 +139,16 @@ async def update_vehicle(
 )
 async def archive_vehicle(
     vehicle: VehicleDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: ArchiveReason,
 ):
-    vehicle.archived_at = datetime.now(UTC)
-    vehicle.archived_reason = data.reason
-    db.add(vehicle)
-    await db.commit()
-    await db.refresh(vehicle)
-    return vehicle
+    return await fleet_service.archive_vehicle(
+        db,
+        actor=current_user,
+        vehicle=vehicle,
+        reason=data.reason,
+    )
 
 
 @router.post(
@@ -212,18 +159,18 @@ async def archive_vehicle(
 async def restore_vehicle(
     client: ClientDep,
     vehicle_id: int,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
 ):
-    vehicle = await Vehicle.find(db, vehicle_id)
-    if vehicle is None or vehicle.client_id != client.id:
-        raise HTTPException(status_code=404, detail="Vehicle not found")
-
-    vehicle.archived_at = None
-    vehicle.archived_reason = None
-    db.add(vehicle)
-    await db.commit()
-    await db.refresh(vehicle)
-    return vehicle
+    try:
+        vehicle = await fleet_service.find_vehicle_for_client(db, vehicle_id, client.id)
+        return await fleet_service.restore_vehicle(
+            db, actor=current_user, vehicle=vehicle
+        )
+    except DomainNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.patch(
@@ -233,14 +180,19 @@ async def restore_vehicle(
 )
 async def update_odometer(
     vehicle: VehicleDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: OdometerUpdate,
 ):
-    vehicle.odometer_miles = data.miles
-    db.add(vehicle)
-    await db.commit()
-    await db.refresh(vehicle)
-    return vehicle
+    try:
+        return await fleet_service.update_odometer(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            miles=data.miles,
+        )
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # Driver Assignments
@@ -255,24 +207,8 @@ async def list_assignments(
     vehicle: VehicleDep,
     db: AsyncSessionDep,
 ):
-    stmt = (
-        select(VehicleAssignment, Driver, Vehicle)
-        .join(Driver, VehicleAssignment.driver_id == Driver.id)
-        .join(Vehicle, VehicleAssignment.vehicle_id == Vehicle.id)
-        .where(VehicleAssignment.vehicle_id == vehicle.id)
-        .order_by(VehicleAssignment.start_date.desc())
-    )
-    result = await db.execute(stmt)
-
-    assignments = []
-    for assignment, driver_obj, vehicle_obj in result.all():
-        data = assignment.model_dump()
-        data["driver_first_name"] = driver_obj.first_name
-        data["driver_last_name"] = driver_obj.last_name
-        data["vehicle_unit_number"] = vehicle_obj.unit_number
-        assignments.append(VehicleAssignmentRead.model_validate(data))
-
-    return assignments
+    rows = await fleet_service.list_assignments(db, vehicle)
+    return [VehicleAssignmentRead.model_validate(r) for r in rows]
 
 
 @router.post(
@@ -282,78 +218,23 @@ async def list_assignments(
 )
 async def assign_driver(
     vehicle: VehicleDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: VehicleAssignmentCreate,
 ):
-    driver = await Driver.find(db, data.driver_id)
-    if not driver or driver.client_id != vehicle.client_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Driver not found or doesn't belong to the same client.",
+    try:
+        row = await fleet_service.assign_driver(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            driver_id=data.driver_id,
+            role=data.role,
         )
-
-    # Check if driver is already assigned to a DIFFERENT vehicle actively
-    stmt = (
-        select(VehicleAssignment, Vehicle)
-        .join(Vehicle, VehicleAssignment.vehicle_id == Vehicle.id)
-        .where(
-            VehicleAssignment.driver_id == data.driver_id,
-            VehicleAssignment.status == AssignmentStatus.active,
-            VehicleAssignment.vehicle_id != vehicle.id,
-        )
-    )
-    result = await db.execute(stmt)
-    other_assignment = result.first()
-    if other_assignment:
-        other_vehicle = other_assignment[1]
-        raise HTTPException(
-            status_code=400,
-            detail=f"Driver is already assigned to unit {other_vehicle.unit_number}",
-        )
-
-    # End any existing active assignment for the SAME role on THIS vehicle
-    stmt = select(VehicleAssignment).where(
-        VehicleAssignment.vehicle_id == vehicle.id,
-        VehicleAssignment.status == AssignmentStatus.active,
-        VehicleAssignment.role == data.role,
-    )
-    result = await db.execute(stmt)
-    existing_assignment = result.scalar_one_or_none()
-
-    if existing_assignment:
-        # End it
-        existing_assignment.status = AssignmentStatus.ended
-        existing_assignment.end_date = datetime.now(UTC)
-        db.add(existing_assignment)
-
-    new_assignment = VehicleAssignment(
-        vehicle_id=vehicle.id,
-        driver_id=data.driver_id,
-        client_id=vehicle.client_id,
-        role=data.role,
-        status=AssignmentStatus.active,
-        start_date=datetime.now(UTC),
-    )
-    db.add(new_assignment)
-    await db.commit()
-    await db.refresh(new_assignment)
-
-    # Re-fetch with join to populate VehicleAssignmentRead driver names and vehicle number
-    stmt = (
-        select(VehicleAssignment, Driver, Vehicle)
-        .join(Driver, VehicleAssignment.driver_id == Driver.id)
-        .join(Vehicle, VehicleAssignment.vehicle_id == Vehicle.id)
-        .where(VehicleAssignment.id == new_assignment.id)
-    )
-    result = await db.execute(stmt)
-    row = result.first()
-
-    ret_data = row[0].model_dump()
-    ret_data["driver_first_name"] = row[1].first_name
-    ret_data["driver_last_name"] = row[1].last_name
-    ret_data["vehicle_unit_number"] = row[2].unit_number
-
-    return VehicleAssignmentRead.model_validate(ret_data)
+        return VehicleAssignmentRead.model_validate(row)
+    except DomainNotFound as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post(
@@ -367,41 +248,14 @@ async def unassign_driver(
     db: AsyncSessionDep,
     data: UnassignDriver,
 ):
-    stmt = select(VehicleAssignment).where(
-        VehicleAssignment.vehicle_id == vehicle.id,
-        VehicleAssignment.driver_id == data.driver_id,
-        VehicleAssignment.status == AssignmentStatus.active,
-    )
-    result = await db.execute(stmt)
-    assignment = result.scalar_one_or_none()
-
-    if not assignment:
-        raise HTTPException(
-            status_code=404,
-            detail="Active assignment not found.",
+    try:
+        row = await fleet_service.unassign_driver(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            driver_id=data.driver_id,
+            notes=data.notes,
         )
-
-    assignment.status = AssignmentStatus.ended
-    assignment.end_date = datetime.now(UTC)
-    assignment.notes = data.notes
-    assignment.ended_by_user_id = current_user.id
-    db.add(assignment)
-    await db.commit()
-    await db.refresh(assignment)
-
-    # Populate read model
-    stmt = (
-        select(VehicleAssignment, Driver, Vehicle)
-        .join(Driver, VehicleAssignment.driver_id == Driver.id)
-        .join(Vehicle, VehicleAssignment.vehicle_id == Vehicle.id)
-        .where(VehicleAssignment.id == assignment.id)
-    )
-    result = await db.execute(stmt)
-    row = result.first()
-
-    ret_data = row[0].model_dump()
-    ret_data["driver_first_name"] = row[1].first_name
-    ret_data["driver_last_name"] = row[1].last_name
-    ret_data["vehicle_unit_number"] = row[2].unit_number
-
-    return VehicleAssignmentRead.model_validate(ret_data)
+        return VehicleAssignmentRead.model_validate(row)
+    except DomainNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

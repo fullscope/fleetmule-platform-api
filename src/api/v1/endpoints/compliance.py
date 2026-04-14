@@ -19,6 +19,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaInsurance,
     FmcsaViolation,
 )
+from fleetmule_core.services.compliance_service import generate_client_alerts
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -46,7 +47,6 @@ from src.schemas.compliance import (
     SyncStatusRead,
     ViolationRead,
 )
-from src.services.compliance_service import generate_client_alerts
 
 logger = structlog.get_logger(__name__)
 
@@ -651,10 +651,10 @@ async def relink_inspection(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
-    from src.services.inspection_linking_service import link_inspections_for_client
+    from fleetmule_core.services import fleet_service
 
-    return await link_inspections_for_client(
-        client_id=client.id, db=db, inspection_ids=[inspection_id]
+    return await fleet_service.link_inspections_for_client(
+        db, client_id=client.id, inspection_ids=[inspection_id]
     )
 
 
@@ -893,10 +893,13 @@ async def sync_compliance_data(
             )
 
     # Full sync: inspections -> violations -> crashes
-    from src.services.inspection_linking_service import link_inspections_for_client
+    from fleetmule_core.services import fleet_service
 
     result = await service.sync_all(
-        client.id, client.usdot_number, db, link_fn=link_inspections_for_client
+        client.id,
+        client.usdot_number,
+        db,
+        link_fn=fleet_service.link_inspections_for_client,
     )
 
     # Also refresh FMCSA BASIC scores cache
