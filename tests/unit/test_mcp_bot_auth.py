@@ -593,19 +593,18 @@ class TestBotApiKeyAuthMiddleware:
         assert len(auth_headers) == 1
 
     async def test_legacy_telegram_user_id_ignored_when_flag_off(self):
-        """With no X-Fleetmule-User-Id and legacy off, the request passes through
-        without any bot auth injection (it may carry an OAuth token)."""
+        """With legacy off, the presence of X-Bot-Api-Key triggers an immediate
+        401 deprecation rejection — the middleware never reaches user-id resolution.
+        P5.4: flag-off gate fires before any legacy header processing."""
         headers = [
             (b"x-bot-api-key", TEST_BOT_API_KEY.encode()),
             (b"x-telegram-user-id", TEST_TELEGRAM_USER_ID.encode()),
         ]
         scope, events = await self._call_middleware(headers, legacy_accepted=False)
-        # Middleware treats the combined headers as non-bot when effective_user_id
-        # is absent (legacy header ignored), so it passes through without injecting auth.
-        # No error response and no injected Authorization header.
-        assert events == []
-        auth_headers = [v for k, v in scope.get("headers", []) if k == b"authorization"]
-        assert auth_headers == []
+        # The downstream app must NOT have been called.
+        assert scope == {}
+        # A 401 deprecation response must have been sent.
+        assert any(e.get("status") == 401 for e in events)
 
     # --- missing X-Fleetmule-Surface ---
 
@@ -634,7 +633,9 @@ class TestBotApiKeyAuthMiddleware:
         assert access_token.claims["surface"] == "tgbot_legacy"
 
     async def test_missing_surface_rejected_when_flag_off(self):
-        """When X-Fleetmule-Surface is absent and legacy is disabled, a 400 is returned."""
+        """When legacy is disabled, X-Bot-Api-Key triggers a 401 deprecation
+        rejection before the surface header is inspected — so the response is
+        401 (not 400 bad_request). P5.4: gate fires first."""
         headers = [
             (b"x-bot-api-key", TEST_BOT_API_KEY.encode()),
             (b"x-fleetmule-user-id", TEST_TELEGRAM_USER_ID.encode()),
@@ -643,8 +644,8 @@ class TestBotApiKeyAuthMiddleware:
         scope, events = await self._call_middleware(headers, legacy_accepted=False)
         # app was NOT called (scope empty)
         assert scope == {}
-        # 400 response was sent
-        assert any(e.get("status") == 400 for e in events)
+        # 401 deprecation response was sent (flag-off gate fires before surface check)
+        assert any(e.get("status") == 401 for e in events)
 
     # --- invalid API key ---
 
