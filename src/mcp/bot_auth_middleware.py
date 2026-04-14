@@ -460,6 +460,26 @@ class BotApiKeyAuthMiddleware:
             headers: dict[bytes, bytes] = dict(scope.get("headers", []))
             api_key = headers.get(b"x-bot-api-key", b"").decode()
 
+            # Gate the entire legacy header path behind the feature flag.
+            # When the flag is off and a caller still presents X-Bot-Api-Key,
+            # reject immediately with a structured deprecation error so that
+            # operators can identify stale callers without ambiguity.
+            if api_key and not self._legacy_accepted:
+                logger.warning(
+                    "mcp.legacy_bot_token.rejected",
+                    reason="MCP_LEGACY_BOT_TOKEN_ACCEPTED=False",
+                    deprecated_header="X-Bot-Api-Key",
+                )
+                await _send_error(
+                    send,
+                    401,
+                    "legacy_auth_disabled",
+                    "X-Bot-Api-Key is no longer accepted. "
+                    "Migrate to signed JWT (Authorization: Bearer <jwt>). "
+                    "See MCP_LEGACY_BOT_TOKEN_ACCEPTED setting.",
+                )
+                return
+
             # Prefer new header name; fall back to deprecated alias when legacy mode
             user_id = headers.get(b"x-fleetmule-user-id", b"").decode()
             legacy_user_id_header = False
