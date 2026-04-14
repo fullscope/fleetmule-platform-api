@@ -563,14 +563,18 @@ class BotApiKeyAuthMiddleware:
 
 async def _send_error(send: Send, status: int, error: str, description: str) -> None:
     body = f'{{"error":"{error}","error_description":"{description}"}}'.encode()
+    headers: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode()),
+    ]
+    # RFC 7235 §4.1: 401 responses MUST include WWW-Authenticate.
+    if status == 401:
+        headers.append((b"www-authenticate", b'Bearer error="invalid_token"'))
     await send(
         {
             "type": "http.response.start",
             "status": status,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode()),
-            ],
+            "headers": headers,
         }
     )
     await send({"type": "http.response.body", "body": body})

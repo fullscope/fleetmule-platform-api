@@ -708,6 +708,42 @@ class TestBotApiKeyAuthMiddleware:
         auth_headers = [v for k, v in scope.get("headers", []) if k == b"authorization"]
         assert auth_headers == []
 
+    # --- Fix 4: RFC 7235 WWW-Authenticate on 401 responses ---
+
+    async def test_legacy_disabled_401_has_www_authenticate_header(self):
+        """Fix 4: 401 responses from the bot-auth middleware must include
+        WWW-Authenticate per RFC 7235 §4.1."""
+        headers = [
+            (b"x-bot-api-key", TEST_BOT_API_KEY.encode()),
+            (b"x-fleetmule-user-id", TEST_TELEGRAM_USER_ID.encode()),
+        ]
+        _, events = await self._call_middleware(headers, legacy_accepted=False)
+
+        start_events = [e for e in events if e.get("type") == "http.response.start"]
+        assert len(start_events) == 1
+        assert start_events[0]["status"] == 401
+
+        header_names = {k.lower() for k, _ in start_events[0].get("headers", [])}
+        assert b"www-authenticate" in header_names, (
+            "RFC 7235: 401 must include a WWW-Authenticate header"
+        )
+
+    async def test_403_does_not_have_www_authenticate_header(self):
+        """Only 401 requires WWW-Authenticate — 403 must not include it."""
+        headers = [
+            (b"x-bot-api-key", b"wrong-key"),
+            (b"x-fleetmule-user-id", TEST_TELEGRAM_USER_ID.encode()),
+            (b"x-fleetmule-surface", b"tgbot"),
+        ]
+        _, events = await self._call_middleware(headers)
+
+        start_events = [e for e in events if e.get("type") == "http.response.start"]
+        assert len(start_events) == 1
+        assert start_events[0]["status"] == 403
+
+        header_names = {k.lower() for k, _ in start_events[0].get("headers", [])}
+        assert b"www-authenticate" not in header_names
+
 
 # ===========================================================================
 # _resolve_user_by_surface — user lookup routing (no isdigit fallback)
