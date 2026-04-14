@@ -62,10 +62,14 @@ dev = [
 [tool.uv.sources]
 # Production: pin to a tagged release so deployments are reproducible and the
 # Docker build in CI does not need access to a local sibling directory.
-# For local development against unreleased fleetmule-agents changes, swap to
-#     fleetmule-agents = { path = "../fleetmule-agents", editable = true }
+# For local development against unreleased sibling-package changes, swap to
+#     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
 fleetmule-agents = { git = "https://github.com/fleetmule/fleetmule-agents.git", tag = "v0.2.11" }
+# fleetmule-core path source is TEMPORARY — Phase 1 migration only.
+# Follow-up: publish fleetmule-core to git and switch to `{ git = "...", tag = "v0.1.0" }`
+# before this branch is merged to main. Docker/CI builds will not work on this
+# branch until that swap happens. Tracked in task #31 (Phase 1 follow-up).
 fleetmule-core = { path = "../../fleetmule-core", editable = true }
 
 [tool.ruff]
