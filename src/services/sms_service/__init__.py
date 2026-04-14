@@ -23,8 +23,10 @@ settings = get_settings()
 
 # Backwards-compat alias — test mocks patch
 # ``src.services.sms_service.SmsService.send_hiring_sms``.
-# Points to whichever provider class is the current default.
-SmsService = AgentPhoneSmsService
+# MUST stay in sync with the default returned by get_sms_service() (controlled
+# by settings.sms_default_provider, default "twilio"). If the default changes,
+# update this alias in the same commit or test-level mocks go stale silently.
+SmsService = TwilioSmsService
 
 # ------------------------------------------------------------------
 # Singletons

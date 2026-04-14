@@ -544,7 +544,7 @@ class TestSmsServiceFactory:
 
     def test_sms_service_alias_is_twilio(self):
         """SmsService backward-compat alias must point to TwilioSmsService."""
-        assert SmsService is AgentPhoneSmsService
+        assert SmsService is TwilioSmsService
 
     def test_backward_compat_imports(self):
         """All historically importable names must still be importable from the package."""
