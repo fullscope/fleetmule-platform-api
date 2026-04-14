@@ -8,8 +8,8 @@ from src.unifiedchat.builders.message_builder import MessageBuilder
 from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.channels.telegram import ChannelTelegram
-from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.conversation import ConversationStatus
+from src.unifiedchat.models.inbox import UcInbox
 from src.unifiedchat.models.message import ChannelType, ContentType
 
 logger = structlog.get_logger(__name__)
