@@ -265,8 +265,24 @@ class TelegramIncomingMessageService:
                 if file_path:
                     media_attrs["telegram_file_path"] = file_path
             return caption or None, ContentType.image, media_attrs
-        if message_data.get("document"):
-            return message_data.get("caption", "Document"), ContentType.file, None
+        if doc := message_data.get("document"):
+            file_id = doc.get("file_id")
+            media_attrs = {
+                "telegram_file_id": file_id,
+                "telegram_file_unique_id": doc.get("file_unique_id"),
+                "file_name": doc.get("file_name"),
+                "file_size": doc.get("file_size"),
+                "mime_type": doc.get("mime_type"),
+            }
+            if file_id:
+                file_path = await self._resolve_telegram_file_path(file_id)
+                if file_path:
+                    media_attrs["telegram_file_path"] = file_path
+            return (
+                message_data.get("caption") or doc.get("file_name", "Document"),
+                ContentType.file,
+                media_attrs,
+            )
         if message_data.get("audio"):
             return message_data.get("caption", "Audio"), ContentType.audio, None
         if message_data.get("video"):

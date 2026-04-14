@@ -49,8 +49,13 @@ async def _require_auth(request: Request, token: str | None):
             pass
 
 
-async def _lookup_cached_file_path(db: AsyncSession, file_id: str) -> str | None:
-    """Look up a cached telegram_file_path from the message content_attributes."""
+async def _lookup_cached_file_info(
+    db: AsyncSession, file_id: str
+) -> tuple[str | None, str | None, str | None]:
+    """Look up cached file info from the message content_attributes.
+
+    Returns ``(telegram_file_path, mime_type, file_name)``.
+    """
     result = await db.exec(
         select(UcMessage).where(
             UcMessage.content_attributes["telegram_file_id"].as_string() == file_id
@@ -58,8 +63,13 @@ async def _lookup_cached_file_path(db: AsyncSession, file_id: str) -> str | None
     )
     msg = result.first()
     if msg:
-        return (msg.content_attributes or {}).get("telegram_file_path")
-    return None
+        attrs = msg.content_attributes or {}
+        return (
+            attrs.get("telegram_file_path"),
+            attrs.get("mime_type"),
+            attrs.get("file_name"),
+        )
+    return None, None, None
 
 
 async def _resolve_file_path(
@@ -104,7 +114,7 @@ async def proxy_telegram_file(
         )
 
     # Try the DB cache first
-    file_path = await _lookup_cached_file_path(db, file_id)
+    file_path, stored_mime, stored_name = await _lookup_cached_file_info(db, file_id)
 
     async with httpx.AsyncClient(timeout=30.0) as http:
         if not file_path:
@@ -129,11 +139,24 @@ async def proxy_telegram_file(
                 detail="Failed to download file from Telegram",
             )
 
-        content_type = file_resp.headers.get("content-type", "application/octet-stream")
+        # Prefer the stored mime_type from the Telegram webhook payload;
+        # Telegram's file-download API often returns application/octet-stream.
+        tg_content_type = file_resp.headers.get("content-type", "application/octet-stream")
+        content_type = stored_mime or tg_content_type
+
+        # Serve inline so PDFs / images render in the browser instead of
+        # triggering a download.
+        disposition = "inline"
+        if stored_name:
+            disposition = f'inline; filename="{stored_name}"'
+
         return Response(
             content=file_resp.content,
             media_type=content_type,
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "Content-Disposition": disposition,
+            },
         )
 
 
