@@ -63,7 +63,9 @@ async def get_required_document_types(
     Returns client-specific overrides if configured, otherwise
     falls back to the global defaults.
     """
-    from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
+    from fleetmule_core.constants.required_documents import (
+        DEFAULT_REQUIRED_DOCUMENTS,
+    )
 
     if client.settings and "required_documents" in client.settings:
         custom = client.settings["required_documents"]

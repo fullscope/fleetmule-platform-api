@@ -1,0 +1,495 @@
+"""
+Integration tests for Vehicle CRUD endpoints under clients.
+
+Covers: list, create, get detail, update, archive, restore, assign driver,
+unassign driver — all routed under /api/v1/clients/{client_id}/vehicles.
+"""
+
+from datetime import UTC, datetime
+
+import pytest
+from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.driver import (
+    AssignmentRole,
+    AssignmentStatus,
+    Driver,
+    LifecycleStage,
+    Vehicle,
+    VehicleAssignment,
+)
+from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_client(db: AsyncSession, usdot: str, name: str) -> Client:
+    c = Client(name=name, usdot_number=usdot, driver_count=0, vehicle_count=0)
+    await c.save(db)
+    return c
+
+
+async def _add_membership(db: AsyncSession, user: User, client: Client) -> None:
+    m = UserClientMembership(
+        user_id=user.id, client_id=client.id, access_scope="full"
+    )
+    await m.save(db)
+
+
+async def _make_vehicle(
+    db: AsyncSession,
+    client_id: int,
+    unit_number: str = "UNIT-1",
+    vin: str | None = None,
+    archived: bool = False,
+) -> Vehicle:
+    v = Vehicle(
+        client_id=client_id,
+        unit_number=unit_number,
+        type="tractor",
+        status="active",
+        vin=vin,
+    )
+    if archived:
+        v.archived_at = datetime.now(UTC)
+        v.archived_reason = "test archive"
+    await v.save(db)
+    return v
+
+
+async def _make_driver(
+    db: AsyncSession, client_id: int, first_name: str = "Test", email: str = "d@x.com"
+) -> Driver:
+    d = Driver(
+        client_id=client_id,
+        first_name=first_name,
+        last_name="Driver",
+        email=email,
+        status="active",
+        driver_type="company",
+        lifecycle_stage=LifecycleStage.active,
+    )
+    await d.save(db)
+    return d
+
+
+# ---------------------------------------------------------------------------
+# TestVehiclesListEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestVehiclesListEndpoint:
+    """GET /api/v1/clients/{client_id}/vehicles/"""
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_happy_path(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """Returns vehicles belonging to the client."""
+        tc = await _make_client(db, "VL111111", "List Vehicles Happy")
+        await _add_membership(db, test_user, tc)
+        await _make_vehicle(db, tc.id, "T-001")
+        await _make_vehicle(db, tc.id, "T-002")
+
+        response = await client.get(
+            f"/api/v1/clients/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "items" in data
+        unit_numbers = [v["unit_number"] for v in data["items"]]
+        assert "T-001" in unit_numbers
+        assert "T-002" in unit_numbers
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_pagination(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """Pagination params limit the result set."""
+        tc = await _make_client(db, "VL222222", "List Vehicles Pagination")
+        await _add_membership(db, test_user, tc)
+        for i in range(5):
+            await _make_vehicle(db, tc.id, f"PAG-{i}")
+
+        response = await client.get(
+            f"/api/v1/clients/{tc.id}/vehicles/",
+            params={"limit": 2, "offset": 0},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["items"]) == 2
+        assert data["total"] >= 5
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_tenant_isolation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Vehicles from another client do not appear in the list."""
+        tc_mine = await _make_client(db, "VL333333", "Mine")
+        tc_other = await _make_client(db, "VL444444", "Other")
+        await _add_membership(db, test_user, tc_mine)
+
+        await _make_vehicle(db, tc_mine.id, "MINE-1")
+        await _make_vehicle(db, tc_other.id, "OTHER-1")
+
+        response = await client.get(
+            f"/api/v1/clients/{tc_mine.id}/vehicles/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        unit_numbers = [v["unit_number"] for v in response.json()["items"]]
+        assert "MINE-1" in unit_numbers
+        assert "OTHER-1" not in unit_numbers
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_default_excludes_archived(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """Default listing must not include archived vehicles."""
+        tc = await _make_client(db, "VL555555", "Archived Exclusion")
+        await _add_membership(db, test_user, tc)
+        await _make_vehicle(db, tc.id, "ACTIVE-V")
+        await _make_vehicle(db, tc.id, "ARCH-V", archived=True)
+
+        response = await client.get(
+            f"/api/v1/clients/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        unit_numbers = [v["unit_number"] for v in response.json()["items"]]
+        assert "ACTIVE-V" in unit_numbers
+        assert "ARCH-V" not in unit_numbers
+
+
+# ---------------------------------------------------------------------------
+# TestVehiclesCreateEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestVehiclesCreateEndpoint:
+    """POST /api/v1/clients/{client_id}/vehicles/"""
+
+    @pytest.mark.asyncio
+    async def test_create_vehicle_happy_path(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Admin can create a vehicle and gets the created resource back."""
+        tc = await _make_client(db, "VC111111", "Create Vehicle Happy")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.post(
+            f"/api/v1/clients/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "unit_number": "NEW-001",
+                "vin": "1FTFW1ET0EKE12345",
+                "type": "tractor",
+                "status": "active",
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["unit_number"] == "NEW-001"
+        assert data["vin"] == "1FTFW1ET0EKE12345"
+        assert data["client_id"] == tc.id
+
+    @pytest.mark.asyncio
+    async def test_create_vehicle_missing_unit_number_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """unit_number is required; omitting it must return 422."""
+        tc = await _make_client(db, "VC222222", "Create Vehicle Validation")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.post(
+            f"/api/v1/clients/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vin": "NOUNITNUMBER12345"},
+        )
+
+        assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# TestVehiclesGetEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestVehiclesGetEndpoint:
+    """GET /api/v1/clients/{client_id}/vehicles/{vehicle_id}"""
+
+    @pytest.mark.asyncio
+    async def test_get_vehicle_happy_path(
+        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+    ):
+        """Fetching an existing vehicle returns the full resource."""
+        tc = await _make_client(db, "VG111111", "Get Vehicle Happy")
+        await _add_membership(db, test_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "GET-001", vin="GETVIN0000000001")
+
+        response = await client.get(
+            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == vehicle.id
+        assert data["unit_number"] == "GET-001"
+        assert data["vin"] == "GETVIN0000000001"
+
+    @pytest.mark.asyncio
+    async def test_get_vehicle_other_tenant_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """A vehicle that belongs to another client must return 404."""
+        tc_mine = await _make_client(db, "VG222222", "Get Mine")
+        tc_other = await _make_client(db, "VG333333", "Get Other")
+        await _add_membership(db, test_user, tc_mine)
+
+        other_vehicle = await _make_vehicle(db, tc_other.id, "OTHER-GET-001")
+
+        response = await client.get(
+            f"/api/v1/clients/{tc_mine.id}/vehicles/{other_vehicle.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# TestVehiclesUpdateEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestVehiclesUpdateEndpoint:
+    """PATCH /api/v1/clients/{client_id}/vehicles/{vehicle_id}"""
+
+    @pytest.mark.asyncio
+    async def test_update_vehicle_success(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Partial update changes only the supplied fields."""
+        tc = await _make_client(db, "VU111111", "Update Vehicle")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UPD-001")
+
+        response = await client.patch(
+            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"unit_number": "UPD-002", "notes": "updated note"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["unit_number"] == "UPD-002"
+        assert data["notes"] == "updated note"
+
+
+# ---------------------------------------------------------------------------
+# TestVehiclesArchiveEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestVehiclesArchiveEndpoint:
+    """POST /api/v1/clients/{client_id}/vehicles/{vehicle_id}/archive"""
+
+    @pytest.mark.asyncio
+    async def test_archive_vehicle_success(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Archiving a vehicle sets archived_at and returns the updated resource."""
+        tc = await _make_client(db, "VA111111", "Archive Vehicle")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "ARCH-001")
+
+        response = await client.post(
+            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/archive",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"reason": "decommissioned"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["archived_at"] is not None
+        assert data["archived_reason"] == "decommissioned"
+
+
+# ---------------------------------------------------------------------------
+# TestVehiclesRestoreEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestVehiclesRestoreEndpoint:
+    """POST /api/v1/clients/{client_id}/vehicles/{vehicle_id}/restore"""
+
+    @pytest.mark.asyncio
+    async def test_restore_vehicle_success(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Restoring an archived vehicle clears archived_at."""
+        tc = await _make_client(db, "VR111111", "Restore Vehicle")
+        await _add_membership(db, admin_user, tc)
+        # Insert an archived vehicle directly — bypass VehicleDep which rejects archived
+        archived = Vehicle(
+            client_id=tc.id,
+            unit_number="RESTORE-001",
+            type="tractor",
+            status="active",
+            archived_at=datetime.now(UTC),
+            archived_reason="was broken",
+        )
+        await archived.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{tc.id}/vehicles/{archived.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["archived_at"] is None
+        assert data["archived_reason"] is None
+
+    @pytest.mark.asyncio
+    async def test_restore_vehicle_not_found_returns_404(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Restoring a non-existent vehicle returns 404."""
+        tc = await _make_client(db, "VR222222", "Restore 404")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.post(
+            f"/api/v1/clients/{tc.id}/vehicles/99999/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# TestVehiclesAssignEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestVehiclesAssignEndpoint:
+    """POST /api/v1/clients/{client_id}/vehicles/{vehicle_id}/assign"""
+
+    @pytest.mark.asyncio
+    async def test_assign_driver_success(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Assigning a driver to a vehicle creates an active assignment."""
+        tc = await _make_client(db, "ASG111111", "Assign Driver")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "ASG-V001")
+        driver = await _make_driver(db, tc.id, "Assign", "assign@example.com")
+
+        response = await client.post(
+            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/assign",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"driver_id": driver.id, "role": "primary"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["driver_id"] == driver.id
+        assert data["vehicle_id"] == vehicle.id
+        assert data["status"] == "active"
+        assert data["role"] == "primary"
+
+    @pytest.mark.asyncio
+    async def test_assign_driver_not_found_returns_400(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Assigning a non-existent driver returns 400 (DomainNotFound mapped to 400)."""
+        tc = await _make_client(db, "ASG222222", "Assign 400")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "ASG-V002")
+
+        response = await client.post(
+            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/assign",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"driver_id": 99999, "role": "primary"},
+        )
+
+        assert response.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# TestVehiclesUnassignEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestVehiclesUnassignEndpoint:
+    """POST /api/v1/clients/{client_id}/vehicles/{vehicle_id}/unassign"""
+
+    @pytest.mark.asyncio
+    async def test_unassign_driver_success(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Unassigning a driver ends the active assignment."""
+        tc = await _make_client(db, "UNA111111", "Unassign Driver")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UNA-V001")
+        driver = await _make_driver(db, tc.id, "Unassign", "unassign@example.com")
+
+        # Create an active assignment directly
+        assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=driver.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/unassign",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"driver_id": driver.id, "notes": "driver left"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["driver_id"] == driver.id
+        assert data["status"] == "ended"
+        assert data["notes"] == "driver left"
+
+    @pytest.mark.asyncio
+    async def test_unassign_driver_not_assigned_returns_404(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Unassigning a driver with no active assignment returns 404."""
+        tc = await _make_client(db, "UNA222222", "Unassign 404")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UNA-V002")
+        driver = await _make_driver(db, tc.id, "NoAssign", "noassign@example.com")
+
+        response = await client.post(
+            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/unassign",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"driver_id": driver.id},
+        )
+
+        assert response.status_code == 404
