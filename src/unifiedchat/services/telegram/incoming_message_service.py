@@ -1,3 +1,4 @@
+import httpx
 import structlog
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -5,6 +6,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.unifiedchat.builders.contact_inbox_builder import ContactInboxBuilder
 from src.unifiedchat.builders.conversation_builder import ConversationBuilder
 from src.unifiedchat.builders.message_builder import MessageBuilder
+from src.unifiedchat.config import settings as uc_settings
 from src.unifiedchat.events.dispatcher import EventDispatcher
 from src.unifiedchat.events.types import EventType
 from src.unifiedchat.models.channels.telegram import ChannelTelegram
@@ -88,7 +90,7 @@ class TelegramIncomingMessageService:
         await self._ensure_channel_telegram()
 
         # Step 4: create message
-        content, content_type = self._extract_content(message_data)
+        content, content_type, media_attrs = await self._extract_content(message_data)
         message_id = str(message_data.get("message_id", ""))
 
         # For group chats, resolve sender name and store extra info
@@ -103,6 +105,45 @@ class TelegramIncomingMessageService:
             sender_name = " ".join(p for p in sender_name_parts if p) or None
             content_attributes["sender_username"] = sender.get("username")
             content_attributes["sender_telegram_id"] = sender_id_str
+
+        # Merge media attributes (photo file_id, etc.)
+        if media_attrs:
+            content_attributes.update(media_attrs)
+
+        # Extract reply-to and quote data from Telegram message
+        reply_to = message_data.get("reply_to_message")
+        if reply_to:
+            reply_sender = reply_to.get("from", {})
+            reply_name_parts = [
+                reply_sender.get("first_name", ""),
+                reply_sender.get("last_name", ""),
+            ]
+            # Resolve the best available text from the replied-to message:
+            # text > caption (photo/video replies) > forum topic name
+            reply_text = reply_to.get("text")
+            if not reply_text:
+                reply_text = reply_to.get("caption")
+            if not reply_text and reply_to.get("forum_topic_created"):
+                topic = reply_to["forum_topic_created"]
+                reply_text = f"Topic: {topic.get('name', '')}"
+
+            reply_attrs: dict = {
+                "message_id": reply_to.get("message_id"),
+                "sender_name": " ".join(p for p in reply_name_parts if p) or None,
+                "text": reply_text,
+            }
+            # Flag if the replied-to message had a photo
+            if reply_to.get("photo"):
+                reply_attrs["has_photo"] = True
+            content_attributes["reply_to_message"] = reply_attrs
+
+        quote_data = message_data.get("quote")
+        if quote_data:
+            content_attributes["quote"] = {
+                "text": quote_data.get("text"),
+                "position": quote_data.get("position"),
+                "is_manual": quote_data.get("is_manual", False),
+            }
 
         builder = MessageBuilder(
             db=self.db,
@@ -201,28 +242,82 @@ class TelegramIncomingMessageService:
             )
             await channel.save(self.db)
 
-    def _extract_content(self, message_data: dict) -> tuple[str | None, ContentType]:
-        """Extract content and content_type from Telegram message."""
+    async def _extract_content(
+        self, message_data: dict
+    ) -> tuple[str | None, ContentType, dict | None]:
+        """Extract content, content_type, and optional media attributes."""
         if text := message_data.get("text"):
-            return text, ContentType.text
-        if message_data.get("photo"):
+            return text, ContentType.text, None
+        if photos := message_data.get("photo"):
             caption = message_data.get("caption", "")
-            return caption or "Photo", ContentType.image
-        if message_data.get("document"):
-            return message_data.get("caption", "Document"), ContentType.file
+            # Pick the largest photo (last in the array) for display
+            largest = photos[-1] if photos else {}
+            file_id = largest.get("file_id")
+            media_attrs: dict = {
+                "telegram_file_id": file_id,
+                "telegram_file_unique_id": largest.get("file_unique_id"),
+                "image_width": largest.get("width"),
+                "image_height": largest.get("height"),
+            }
+            # Eagerly resolve file_path so the proxy can skip getFile later
+            if file_id:
+                file_path = await self._resolve_telegram_file_path(file_id)
+                if file_path:
+                    media_attrs["telegram_file_path"] = file_path
+            return caption or None, ContentType.image, media_attrs
+        if doc := message_data.get("document"):
+            file_id = doc.get("file_id")
+            media_attrs = {
+                "telegram_file_id": file_id,
+                "telegram_file_unique_id": doc.get("file_unique_id"),
+                "file_name": doc.get("file_name"),
+                "file_size": doc.get("file_size"),
+                "mime_type": doc.get("mime_type"),
+            }
+            if file_id:
+                file_path = await self._resolve_telegram_file_path(file_id)
+                if file_path:
+                    media_attrs["telegram_file_path"] = file_path
+            return (
+                message_data.get("caption") or doc.get("file_name", "Document"),
+                ContentType.file,
+                media_attrs,
+            )
         if message_data.get("audio"):
-            return message_data.get("caption", "Audio"), ContentType.audio
+            return message_data.get("caption", "Audio"), ContentType.audio, None
         if message_data.get("video"):
-            return message_data.get("caption", "Video"), ContentType.video
+            return message_data.get("caption", "Video"), ContentType.video, None
         if message_data.get("voice"):
-            return "Voice message", ContentType.audio
+            return "Voice message", ContentType.audio, None
         if message_data.get("sticker"):
             emoji = message_data["sticker"].get("emoji", "Sticker")
-            return emoji, ContentType.sticker
+            return emoji, ContentType.sticker, None
         if message_data.get("contact"):
             contact = message_data["contact"]
-            return contact.get("phone_number", "Contact"), ContentType.contact
+            return contact.get("phone_number", "Contact"), ContentType.contact, None
         if message_data.get("location"):
             loc = message_data["location"]
-            return f"{loc.get('latitude')},{loc.get('longitude')}", ContentType.location
-        return None, ContentType.text
+            return (
+                f"{loc.get('latitude')},{loc.get('longitude')}",
+                ContentType.location,
+                None,
+            )
+        return None, ContentType.text, None
+
+    @staticmethod
+    async def _resolve_telegram_file_path(file_id: str) -> str | None:
+        """Call Telegram getFile to resolve a file_id into a file_path."""
+        bot_token = uc_settings.telegram_bot_token
+        if not bot_token:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as http:
+                resp = await http.get(
+                    f"https://api.telegram.org/bot{bot_token}/getFile",
+                    params={"file_id": file_id},
+                )
+                if resp.status_code == 200 and resp.json().get("ok"):
+                    return resp.json()["result"]["file_path"]
+        except Exception:
+            logger.warning("telegram_resolve_file_path_failed", file_id=file_id)
+        return None

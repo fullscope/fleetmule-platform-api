@@ -44,8 +44,8 @@ async def on_channel_delivery_event(payload: dict, ctx: EventContext):
         # Only deliver outgoing messages that haven't been sourced yet
         if message.message_type != MessageType.outgoing:
             return
-        # if message.source_id:
-        #     return
+        if message.status == MessageStatus.sent:
+            return
         # if message.private:
         #     return
 

@@ -570,71 +570,71 @@ class TestTelegramExtractContent:
             dispatcher=_mock_dispatcher(),
         )
 
-    def test_text_message(self):
+    async def test_text_message(self):
         svc = self._service()
-        content, ct = svc._extract_content({"text": "hello world"})
+        content, ct, _attrs = await svc._extract_content({"text": "hello world"})
         assert content == "hello world"
         assert ct == ContentType.text
 
-    def test_photo_with_caption(self):
+    async def test_photo_with_caption(self):
         svc = self._service()
-        content, ct = svc._extract_content({"photo": [{}], "caption": "sunset"})
+        content, ct, _attrs = await svc._extract_content({"photo": [{}], "caption": "sunset"})
         assert content == "sunset"
         assert ct == ContentType.image
 
-    def test_photo_without_caption(self):
+    async def test_photo_without_caption(self):
         svc = self._service()
-        content, ct = svc._extract_content({"photo": [{}]})
-        assert content == "Photo"
+        content, ct, _attrs = await svc._extract_content({"photo": [{}]})
+        assert content is None
         assert ct == ContentType.image
 
-    def test_document(self):
+    async def test_document(self):
         svc = self._service()
-        content, ct = svc._extract_content({"document": {"file_id": "x"}})
+        content, ct, _attrs = await svc._extract_content({"document": {"file_id": "x"}})
         assert content == "Document"
         assert ct == ContentType.file
 
-    def test_audio(self):
+    async def test_audio(self):
         svc = self._service()
-        content, ct = svc._extract_content({"audio": {"file_id": "x"}})
+        content, ct, _attrs = await svc._extract_content({"audio": {"file_id": "x"}})
         assert content == "Audio"
         assert ct == ContentType.audio
 
-    def test_video(self):
+    async def test_video(self):
         svc = self._service()
-        content, ct = svc._extract_content({"video": {"file_id": "x"}})
+        content, ct, _attrs = await svc._extract_content({"video": {"file_id": "x"}})
         assert content == "Video"
         assert ct == ContentType.video
 
-    def test_voice(self):
+    async def test_voice(self):
         svc = self._service()
-        content, ct = svc._extract_content({"voice": {"file_id": "x"}})
+        content, ct, _attrs = await svc._extract_content({"voice": {"file_id": "x"}})
         assert content == "Voice message"
         assert ct == ContentType.audio
 
-    def test_sticker(self):
+    async def test_sticker(self):
         svc = self._service()
-        content, ct = svc._extract_content({"sticker": {"emoji": "😀"}})
+        content, ct, _attrs = await svc._extract_content({"sticker": {"emoji": "😀"}})
         assert content == "😀"
         assert ct == ContentType.sticker
 
-    def test_contact(self):
+    async def test_contact(self):
         svc = self._service()
-        content, ct = svc._extract_content({"contact": {"phone_number": "+123"}})
+        content, ct, _attrs = await svc._extract_content({"contact": {"phone_number": "+123"}})
         assert content == "+123"
         assert ct == ContentType.contact
 
-    def test_location(self):
+    async def test_location(self):
         svc = self._service()
-        content, ct = svc._extract_content(
+        content, ct, _attrs = await svc._extract_content(
             {"location": {"latitude": 40.7, "longitude": -74.0}}
         )
         assert content == "40.7,-74.0"
         assert ct == ContentType.location
 
-    def test_empty_message_defaults_to_text(self):
+    async def test_empty_message_defaults_to_text(self):
         svc = self._service()
-        content, ct = svc._extract_content({})
+        content, ct, _attrs = await svc._extract_content({})
         assert content is None
         assert ct == ContentType.text
 

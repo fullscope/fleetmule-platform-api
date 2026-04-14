@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from .api.attachments import router as attachments_router
 from .api.calls import router as calls_router
 from .api.contacts import router as contacts_router
 from .api.conversations import router as conversations_router
@@ -44,6 +45,11 @@ def build_router() -> APIRouter:
         calls_router,
         prefix="/api/v1/contacts/{contact_id}/call",
         tags=["unifiedchat-calls"],
+    )
+    router.include_router(
+        attachments_router,
+        prefix="/api/v1/attachments",
+        tags=["unifiedchat-attachments"],
     )
 
     # Webhook routes
