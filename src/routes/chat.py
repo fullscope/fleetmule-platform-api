@@ -31,6 +31,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
 from fleetmule_core.models.user_chat_preference import UserChatPreference
+from fleetmule_core.services.chat.chat_service import ChatService
+from fleetmule_core.services.chat.models_registry import get_model_info
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,8 +41,6 @@ from sqlmodel import select
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.core.security import ADMIN_ROLES
-from src.services.chat.chat_service import ChatService
-from src.services.chat.models_registry import get_model_info
 
 logger = structlog.get_logger(__name__)
 

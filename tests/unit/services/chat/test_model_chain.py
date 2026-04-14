@@ -15,16 +15,15 @@ from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import pytest
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
-from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.settings import ModelSettings
-
-from src.services.chat.model_chain import (
+from fleetmule_core.services.chat.model_chain import (
     build_chat_model_chain,
     get_chat_model_chain,
     reset_chat_model_chain,
 )
-from src.services.chat.retrying_model import RetryingModel
+from fleetmule_core.services.chat.retrying_model import RetryingModel
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.settings import ModelSettings
 
 # ---------------------------------------------------------------------------
 # Stub helpers
@@ -90,8 +89,8 @@ def _clear_cache():
 # Patch targets — both symbols are imported inside build_chat_model_chain()
 _PATCH_BUILD = "fleetmule_agents.core.model_factory._build_single_model"
 _PATCH_CFG = "fleetmule_agents.core.config._current_config"
-_PATCH_SETTINGS = "src.services.chat.model_chain.get_settings"
-_PATCH_LOGGER = "src.services.chat.model_chain.logger"
+_PATCH_SETTINGS = "fleetmule_core.services.chat.model_chain.get_settings"
+_PATCH_LOGGER = "fleetmule_core.services.chat.model_chain.logger"
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -132,7 +131,7 @@ class TestGetChatModelChainCaching:
             patch(_PATCH_SETTINGS, return_value=fake_settings),
             patch(_PATCH_LOGGER),
             patch(
-                "src.services.chat.model_chain.build_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.build_chat_model_chain",
                 wraps=build_chat_model_chain,
             ) as mock_builder,
         ):

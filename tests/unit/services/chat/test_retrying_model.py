@@ -18,12 +18,11 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import pytest
+from fleetmule_core.services.chat.retrying_model import RetryingModel
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.settings import ModelSettings
-
-from src.services.chat.retrying_model import RetryingModel
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -81,14 +80,14 @@ class _MockWrapped(Model):
 def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     """Replace asyncio.sleep in retrying_model with a no-op AsyncMock."""
     mock = AsyncMock(return_value=None)
-    monkeypatch.setattr("src.services.chat.retrying_model.asyncio.sleep", mock)
+    monkeypatch.setattr("fleetmule_core.services.chat.retrying_model.asyncio.sleep", mock)
     return mock
 
 
 @pytest.fixture()
 def mock_logger() -> MagicMock:
     """Patch the module-level structlog logger in retrying_model."""
-    with patch("src.services.chat.retrying_model.logger") as m:
+    with patch("fleetmule_core.services.chat.retrying_model.logger") as m:
         yield m
 
 

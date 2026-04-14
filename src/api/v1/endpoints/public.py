@@ -2773,7 +2773,8 @@ async def chat_with_agent(
     files: list[UploadFile] = File(default=[]),
 ) -> Any:
     """Chat with the Application Agent."""
-    from src.services.agents.application_agent import application_agent
+    from fleetmule_core.services.agents.application_agent import application_agent
+
     from src.services.document_processor import process_document
 
     result = await db.execute(select(Driver).where(Driver.application_token == token))
