@@ -6,12 +6,15 @@ import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fleetmule_core.db.session import AsyncSessionPool
+from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.services.docs.system_templates import sync_system_templates
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.api.v1.api import api_router
-from src.bootstrap.rbac_service import seed_rbac
+from src.bootstrap.rbac_service import (
+    seed_rbac,  # noqa: F401 — kept for one release (RBV2.7 removes)
+)
 from src.core.observability import setup_observability
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RequestIDMiddleware
@@ -148,7 +151,7 @@ async def lifespan(app: FastAPI):
 
         # Seed RBAC permissions and roles (idempotent)
         async with AsyncSessionPool() as db:
-            await seed_rbac(db)
+            await seed_rbac_v2(db)
             _templates_dir = Path(__file__).parent / "templates" / "system"
             await sync_system_templates(db, templates_dir=_templates_dir)
 
