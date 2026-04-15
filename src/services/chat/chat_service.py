@@ -334,7 +334,9 @@ class ChatService:
             if not _HAS_AGENTS:
                 yield ChatEvent(
                     type="error",
-                    data={"message": "Chat is unavailable (agents package not installed)."},
+                    data={
+                        "message": "Chat is unavailable (agents package not installed)."
+                    },
                 )
                 return
 

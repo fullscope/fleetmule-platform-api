@@ -369,9 +369,7 @@ async def _create_email_file_message(
             attachments=attachment_payload,
             in_reply_to=in_reply_to,
         )
-        source_id = (
-            getattr(result, "message_id", None) or getattr(result, "id", None)
-        )
+        source_id = getattr(result, "message_id", None) or getattr(result, "id", None)
         msg_status = MessageStatus.sent
     except Exception:
         logger.exception(

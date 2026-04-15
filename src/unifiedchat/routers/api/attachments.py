@@ -313,9 +313,8 @@ async def proxy_email_attachment(
                 detail="Failed to download attachment",
             )
 
-        content_type = (
-            att_meta.get("content_type")
-            or file_resp.headers.get("content-type", "application/octet-stream")
+        content_type = att_meta.get("content_type") or file_resp.headers.get(
+            "content-type", "application/octet-stream"
         )
         filename = att_meta.get("filename", "attachment")
         disposition = f'inline; filename="{filename}"'

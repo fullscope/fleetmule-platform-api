@@ -87,10 +87,15 @@ class SendTelegramService:
         # Extract reply_to_message_id from content_attributes for threaded replies
         attrs = message.content_attributes or {}
         reply_to = attrs.get("reply_to_message")
-        reply_msg_id = reply_to.get("message_id") if isinstance(reply_to, dict) else None
+        reply_msg_id = (
+            reply_to.get("message_id") if isinstance(reply_to, dict) else None
+        )
 
         source_id = await self._call_telegram_api(
-            send_url, chat_id, message.content or "", "Markdown",
+            send_url,
+            chat_id,
+            message.content or "",
+            "Markdown",
             reply_to_message_id=reply_msg_id,
         )
         if source_id is None:
