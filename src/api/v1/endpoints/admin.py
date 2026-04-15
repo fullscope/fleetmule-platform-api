@@ -99,14 +99,15 @@ async def create_user(
         email=user_in.email,
         first_name=user_in.first_name,
         last_name=user_in.last_name,
-        role=user_in.role,
+        # DP.7a: stop-write — do not set users.role; junction only.
+        # role=user_in.role,
         hashed_password=hashed_pwd,
     )
     db.add(user)
     await db.commit()
     await db.refresh(user)
 
-    await sync_user_role(db, user.id, user.role.value)
+    await sync_user_role(db, user.id, user_in.role.value)
 
     async def _send_invite() -> None:
         try:
@@ -174,8 +175,11 @@ async def update_user(
         raise HTTPException(status_code=403, detail="Cannot deactivate super_admin")
 
     role_changed = False
+    new_role = None
     if user_in.role is not None and user_in.role != user.role:
-        user.role = user_in.role
+        # DP.7a: stop-write — do not set users.role; junction only.
+        # user.role = user_in.role
+        new_role = user_in.role
         role_changed = True
 
     if user_in.is_active is not None:
@@ -189,8 +193,8 @@ async def update_user(
     await db.commit()
     await db.refresh(user)
 
-    if role_changed:
-        await sync_user_role(db, user.id, user.role.value)
+    if role_changed and new_role is not None:
+        await sync_user_role(db, user.id, new_role.value)
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
