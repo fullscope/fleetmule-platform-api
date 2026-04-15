@@ -39,7 +39,7 @@ Resource-specific dependencies (`DriverDep`, `VehicleDep`, `DocumentDep`, `TaskD
 
 ### App Lifespan (src/main.py)
 
-Startup sequence: `init_db()` (verify connectivity only) → `seed_rbac(db)` (idempotent permissions/roles) → conditional dev data seeding (`DEBUG_SEED_DEV_DUMMY_DATA=true`) → background compliance scan task.
+Startup sequence: `init_db()` (verify connectivity only) → `seed_rbac_v2(db)` (idempotent permissions/roles) → conditional dev data seeding (`DEBUG_SEED_DEV_DUMMY_DATA=true`) → background compliance scan task.
 
 ### Settings (src/settings/)
 

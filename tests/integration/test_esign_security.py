@@ -25,12 +25,43 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
 )
 from fleetmule_core.models.rbac import Role, UserRoleAssignment
-from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
 from httpx import AsyncClient
 from sqlmodel import select
 
-from src.bootstrap.rbac_service import seed_rbac, sync_user_role
+from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import create_access_token
+
+
+async def _seed_legacy_roles(db) -> None:
+    """Seed the legacy ``roles`` table with rows for all known role key values.
+
+    Covers both the legacy ``UserRole`` enum values and the new v2 system role
+    names (e.g. ``"user"``) so that ``sync_user_role`` can resolve any key.
+    """
+    from fleetmule_core.models.rbac import Role
+    from sqlmodel import select
+
+    existing_result = await db.exec(select(Role.key))
+    existing_keys: set[str] = set(existing_result.all())
+
+    # Legacy UserRole enum values
+    all_keys = {v.value for v in UserRole}
+    # v2 system role names not present in the legacy enum
+    all_keys |= {"user"}
+
+    for key in all_keys:
+        if key not in existing_keys:
+            db.add(
+                Role(
+                    key=key,
+                    name=key.replace("_", " ").title(),
+                    description=f"Role for {key}",
+                    is_system=True,
+                )
+            )
+    await db.commit()
+
 
 _MINIMAL_PDF = (
     b"%PDF-1.4\n"
@@ -521,7 +552,7 @@ class TestStaleRoleAssignmentDoesNotEscalate:
         self, db, client: AsyncClient
     ):
         # Populate roles/permissions tables.
-        await seed_rbac(db)
+        await _seed_legacy_roles(db)
 
         # 1. Create user as super_admin.
         user = User(
@@ -547,15 +578,16 @@ class TestStaleRoleAssignmentDoesNotEscalate:
             f"Expected ['super_admin'] after promote, got {sorted(roles_after_promote)}"
         )
 
-        # 4. Demote: update role enum, then sync to client.
-        user.role = UserRole.client
+        # 4. Demote: update system role to "user" (the new system-tier non-admin
+        #    equivalent), then sync the legacy role junction to "user" key.
+        user.role = SystemRoleEnum.user
         await user.save(db)
-        await sync_user_role(db, user.id, "client")
+        await sync_user_role(db, user.id, "user")
 
-        # 5. Re-query — must see ONLY client, NOT both.
+        # 5. Re-query — must see ONLY user, NOT both.
         roles_after_demote = (await db.execute(stmt)).scalars().all()
-        assert sorted(roles_after_demote) == ["client"], (
-            f"Expected ['client'] after demote, got {sorted(roles_after_demote)}. "
+        assert sorted(roles_after_demote) == ["user"], (
+            f"Expected ['user'] after demote, got {sorted(roles_after_demote)}. "
             "Stale super_admin row was not cleaned up — ruzimboy bug reproduced."
         )
 
@@ -582,7 +614,7 @@ class TestGlobalEsignTemplatesAdminOnly:
     async def test_non_admin_role_cannot_list_global_templates(
         self, db, client: AsyncClient, role: UserRole
     ):
-        await seed_rbac(db)
+        await _seed_legacy_roles(db)
 
         user = User(
             email=f"nonadmin-{role.value}@example.com",
@@ -607,7 +639,7 @@ class TestGlobalEsignTemplatesAdminOnly:
     async def test_non_admin_role_cannot_get_global_template_by_id(
         self, db, client: AsyncClient, role: UserRole
     ):
-        await seed_rbac(db)
+        await _seed_legacy_roles(db)
 
         user = User(
             email=f"nonadmin-get-{role.value}@example.com",
@@ -635,7 +667,7 @@ class TestGlobalEsignTemplatesAdminOnly:
     async def test_non_admin_role_cannot_create_global_template(
         self, db, client: AsyncClient, role: UserRole
     ):
-        await seed_rbac(db)
+        await _seed_legacy_roles(db)
 
         user = User(
             email=f"nonadmin-post-{role.value}@example.com",
@@ -664,7 +696,7 @@ class TestGlobalEsignTemplatesAdminOnly:
     async def test_non_admin_role_cannot_patch_global_template(
         self, db, client: AsyncClient, role: UserRole
     ):
-        await seed_rbac(db)
+        await _seed_legacy_roles(db)
 
         user = User(
             email=f"nonadmin-patch-{role.value}@example.com",
@@ -693,7 +725,7 @@ class TestGlobalEsignTemplatesAdminOnly:
     async def test_non_admin_role_cannot_delete_global_template(
         self, db, client: AsyncClient, role: UserRole
     ):
-        await seed_rbac(db)
+        await _seed_legacy_roles(db)
 
         user = User(
             email=f"nonadmin-delete-{role.value}@example.com",
@@ -721,7 +753,7 @@ class TestGlobalEsignTemplatesAdminOnly:
     async def test_non_admin_role_cannot_upload_global_template(
         self, db, client: AsyncClient, role: UserRole
     ):
-        await seed_rbac(db)
+        await _seed_legacy_roles(db)
 
         user = User(
             email=f"nonadmin-upload-{role.value}@example.com",
@@ -751,7 +783,7 @@ class TestGlobalEsignTemplatesAdminOnly:
     async def test_non_admin_role_cannot_preview_pdf(
         self, db, client: AsyncClient, role: UserRole
     ):
-        await seed_rbac(db)
+        await _seed_legacy_roles(db)
 
         user = User(
             email=f"nonadmin-preview-{role.value}@example.com",

@@ -10,13 +10,34 @@ This test seeds TWO super-admin users, hits both endpoints, and asserts 200
 import pytest
 import pytest_asyncio
 from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.rbac import Role
 from fleetmule_core.models.user import User
 from fleetmule_core.services import user_service
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
-from src.bootstrap.rbac_service import seed_rbac
 from src.core.security import create_access_token, get_password_hash
+
+
+async def _seed_legacy_roles(db: AsyncSession) -> None:
+    """Seed the legacy ``roles`` table with one row per UserRole value."""
+    from fleetmule_core.models.user import UserRole
+
+    existing_result = await db.exec(select(Role.key))
+    existing_keys: set[str] = set(existing_result.all())
+
+    for role_value in UserRole:
+        if role_value.value not in existing_keys:
+            db.add(
+                Role(
+                    key=role_value.value,
+                    name=role_value.value.replace("_", " ").title(),
+                    description=f"Legacy role for {role_value.value}",
+                    is_system=True,
+                )
+            )
+    await db.commit()
 
 
 class TestNoAdminCountExplosion:
@@ -25,7 +46,7 @@ class TestNoAdminCountExplosion:
     @pytest_asyncio.fixture()
     async def _seed_roles(self, db: AsyncSession) -> None:
         """Ensure roles exist in DB."""
-        await seed_rbac(db)
+        await _seed_legacy_roles(db)
 
     @pytest_asyncio.fixture()
     async def two_super_admins(
