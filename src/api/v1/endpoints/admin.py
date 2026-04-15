@@ -11,6 +11,7 @@ from fleetmule_core.models.rbac import (
     UserRoleAssignment,
 )
 from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.services import user_service
 from sqlalchemy import func
 from sqlmodel import delete, select
 
@@ -43,8 +44,17 @@ async def list_users(
     sort: SortParams = Depends(),
 ) -> Any:
     stmt = select(User)
-    if current_user.role != UserRole.super_admin:
-        stmt = stmt.where(User.role != UserRole.super_admin)
+    # Non-super-admins cannot see super_admin users.
+    # DP.7b: read super_admin status from junction table.
+    if not await user_service.has_super_admin_role(db, current_user):
+        # Exclude users who have the super_admin role in the junction
+        super_admin_subquery = (
+            select(UserRoleAssignment.user_id)
+            .join(Role, Role.id == UserRoleAssignment.role_id)
+            .where(Role.key == "super_admin")
+            .scalar_subquery()
+        )
+        stmt = stmt.where(User.id.not_in(super_admin_subquery))
 
     stmt = apply_sorting(
         stmt,
@@ -58,10 +68,30 @@ async def list_users(
     )
 
     async def transform(items: list) -> list:
+        # DP.7b: resolve role from junction in one batch query.
+        user_ids = [u.id for u in items]
+        role_map: dict[int, str] = {}
+        if user_ids:
+            role_rows = await db.execute(
+                select(UserRoleAssignment.user_id, Role.key)
+                .join(Role, Role.id == UserRoleAssignment.role_id)
+                .where(UserRoleAssignment.user_id.in_(user_ids))
+            )
+            for uid, rkey in role_rows.all():
+                # sync_user_role enforces one role per user; first wins.
+                if uid not in role_map:
+                    role_map[uid] = rkey
+
         ret = []
         for u in items:
             u_dict = u.model_dump()
             u_dict["has_google_login"] = u.google_id is not None
+            # Override role with junction-read value when available.
+            if u.id in role_map:
+                try:
+                    u_dict["role"] = UserRole(role_map[u.id])
+                except ValueError:
+                    pass
             ret.append(UserAdminRead(**u_dict))
         return ret
 
@@ -84,7 +114,8 @@ async def create_user(
         )
 
     # Prevent admin from creating admin or super_admin users
-    if current_user.role != UserRole.super_admin and user_in.role in {
+    # DP.7b: read super_admin status from junction table.
+    if not await user_service.has_super_admin_role(db, current_user) and user_in.role in {
         UserRole.super_admin,
         UserRole.admin,
     }:
@@ -125,6 +156,8 @@ async def create_user(
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
+    # DP.7b: override role in response with junction-read value.
+    u_dict["role"] = user_in.role
     return UserAdminRead(**u_dict)
 
 
@@ -140,29 +173,29 @@ async def update_user(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    # DP.7b: read role data from junction table.
+    current_user_is_super_admin = await user_service.has_super_admin_role(db, current_user)
+    current_user_is_admin = await user_service.has_admin_role(db, current_user)
+    target_user_is_admin = await user_service.has_admin_role(db, user)
+    target_user_is_super_admin = await user_service.has_super_admin_role(db, user)
+
     # Admin cannot modify admin-level users (except themselves for non-role fields)
-    if current_user.role == UserRole.admin:
-        if (
-            user.role in {UserRole.admin, UserRole.super_admin}
-            and user.id != current_user.id
-        ):
+    if current_user_is_admin and not current_user_is_super_admin:
+        if target_user_is_admin and user.id != current_user.id:
             raise HTTPException(
                 status_code=403,
                 detail="Admins cannot modify other admin-level users",
             )
 
     # Only super_admin can promote to super_admin
-    if (
-        user_in.role == UserRole.super_admin
-        and current_user.role != UserRole.super_admin
-    ):
+    if user_in.role == UserRole.super_admin and not current_user_is_super_admin:
         raise HTTPException(
             status_code=403,
             detail="Only super_admin can assign super_admin role",
         )
 
     # Admin cannot promote to admin
-    if user_in.role == UserRole.admin and current_user.role != UserRole.super_admin:
+    if user_in.role == UserRole.admin and not current_user_is_super_admin:
         raise HTTPException(
             status_code=403,
             detail="Only super_admin can assign admin role",
@@ -171,12 +204,12 @@ async def update_user(
     if user_in.role is not None and user_id == current_user.id:
         raise HTTPException(status_code=403, detail="Cannot change your own role")
 
-    if user.role == UserRole.super_admin and user_in.is_active is False:
+    if target_user_is_super_admin and user_in.is_active is False:
         raise HTTPException(status_code=403, detail="Cannot deactivate super_admin")
 
     role_changed = False
     new_role = None
-    if user_in.role is not None and user_in.role != user.role:
+    if user_in.role is not None:
         # DP.7a: stop-write — do not set users.role; junction only.
         # user.role = user_in.role
         new_role = user_in.role
@@ -198,6 +231,16 @@ async def update_user(
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
+    # DP.7b: populate role in response from the junction table (users.role may be NULL).
+    role_keys = await user_service.get_user_role_keys(db, user)
+    if role_keys:
+        # Return the first role key — single-role-per-user is the invariant enforced
+        # by sync_user_role. Prefer the most-specific known role.
+        primary_role_key = next(iter(role_keys))
+        try:
+            u_dict["role"] = UserRole(primary_role_key)
+        except ValueError:
+            pass  # unknown role key — leave model default
     return UserAdminRead(**u_dict)
 
 
@@ -212,13 +255,15 @@ async def delete_user(
     if user_id == current_user.id:
         raise HTTPException(status_code=403, detail="Cannot delete yourself")
 
-    if user.role == UserRole.super_admin:
+    # DP.7b: read role data from junction table.
+    target_is_super_admin = await user_service.has_super_admin_role(db, user)
+    target_is_admin = await user_service.has_admin_role(db, user)
+    current_is_super_admin = await user_service.has_super_admin_role(db, current_user)
+
+    if target_is_super_admin:
         raise HTTPException(status_code=403, detail="Cannot delete super_admin")
 
-    if current_user.role == UserRole.admin and user.role in {
-        UserRole.admin,
-        UserRole.super_admin,
-    }:
+    if not current_is_super_admin and target_is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admins cannot deactivate admin-level users",
@@ -234,8 +279,8 @@ async def delete_user(
 async def hard_delete_user(
     *, db: AsyncSessionDep, current_user: AdminUser, user_id: int
 ) -> Any:
-    # Only super_admin can permanently delete
-    if current_user.role != UserRole.super_admin:
+    # Only super_admin can permanently delete (DP.7b: junction read)
+    if not await user_service.has_super_admin_role(db, current_user):
         raise HTTPException(
             status_code=403, detail="Only super admins can permanently delete users"
         )
@@ -245,7 +290,7 @@ async def hard_delete_user(
         raise HTTPException(status_code=404, detail="User not found")
     if user_id == current_user.id:
         raise HTTPException(status_code=403, detail="Cannot delete yourself")
-    if user.role == UserRole.super_admin:
+    if await user_service.has_super_admin_role(db, user):
         raise HTTPException(status_code=403, detail="Cannot delete super_admin users")
 
     # Delete client memberships manually (FK has no ondelete clause)
@@ -266,10 +311,10 @@ async def reset_password(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    if current_user.role == UserRole.admin and user.role in {
-        UserRole.admin,
-        UserRole.super_admin,
-    }:
+    # DP.7b: read role data from junction table.
+    current_is_super_admin = await user_service.has_super_admin_role(db, current_user)
+    target_is_admin = await user_service.has_admin_role(db, user)
+    if not current_is_super_admin and target_is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admins cannot reset admin-level passwords",

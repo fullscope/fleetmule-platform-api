@@ -413,7 +413,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
         created_users[email] = user
         logger.info("seed_user_created", email=user.email, role=role_key)
         print(
-            f"[DEV SEED] Created user {user.email} ({user.role.value}) — password: {password}"
+            f"[DEV SEED] Created user {user.email} ({role_key}) — password: {password}"
         )  # noqa: T201
 
     # 2. Create Clients (4 total)

@@ -8,7 +8,6 @@ from fleetmule_core.models.user import User
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
-from src.bootstrap.rbac_service import sync_user_role
 from src.core import security
 from src.db.crud.user import sync_user_with_db
 from src.settings import get_settings
@@ -46,9 +45,7 @@ async def login(
 
     assert user.id is not None  # persisted user always has a PK
 
-    # Ensure RBAC role assignment exists so permission checks work
-    await sync_user_role(db, user.id, user.role.value)
-
+    # DP.7b: junction is the authoritative role source. No sync needed at login.
     access_token = security.create_access_token(subject=user.id)
 
     return {"access_token": access_token, "token_type": "bearer"}

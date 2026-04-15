@@ -5,6 +5,7 @@ from datetime import timedelta
 import pytest
 import pytest_asyncio
 from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.services import user_service
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.bootstrap.rbac_service import seed_rbac
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.main import app
@@ -76,6 +78,12 @@ async def engine(test_settings: Settings):
     )
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
+
+    # Seed RBAC roles/permissions once for the session so that
+    # admin_user / super_admin_user fixtures can add junction entries.
+    # This runs OUTSIDE the per-test transaction so the seeded data persists.
+    async with AsyncSession(bind=engine, expire_on_commit=False) as seed_session:
+        await seed_rbac(seed_session)
 
     yield engine
 
@@ -142,7 +150,7 @@ async def test_user(db: AsyncSession):
 
 @pytest_asyncio.fixture
 async def admin_user(db: AsyncSession):
-    """Create a test admin user"""
+    """Create a test admin user with a junction role assignment (DP.7b)."""
     admin = User(
         email="admin@example.com",
         first_name="Admin",
@@ -152,12 +160,14 @@ async def admin_user(db: AsyncSession):
         is_active=True,
     )
     await admin.save(db)
+    # DP.7b: also assign via junction so admin checks work.
+    await user_service.assign_role(db, admin, "admin")
     return admin
 
 
 @pytest_asyncio.fixture
 async def super_admin_user(db: AsyncSession):
-    """Create a test super admin user"""
+    """Create a test super admin user with a junction role assignment (DP.7b)."""
     super_admin = User(
         email="superadmin@example.com",
         first_name="Super",
@@ -167,6 +177,8 @@ async def super_admin_user(db: AsyncSession):
         is_active=True,
     )
     await super_admin.save(db)
+    # DP.7b: also assign via junction so super_admin checks work.
+    await user_service.assign_role(db, super_admin, "super_admin")
     return super_admin
 
 

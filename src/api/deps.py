@@ -22,7 +22,6 @@ from fleetmule_core.services import client_service, user_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.bootstrap.rbac_service import get_user_permissions
-from src.core.security import ADMIN_ROLES
 from src.mcp.bot_auth_middleware import _verify_mcp_jwt
 from src.settings import Settings, get_settings
 
@@ -355,15 +354,15 @@ CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 def require_permission(permission: str) -> Callable:
     """
     Dependency factory that enforces a specific permission.
-    Admin/super_admin roles bypass entirely.
+    Admin/super_admin roles (junction-checked) bypass entirely.
     """
 
     async def _check(
         current_user: CurrentUser,
         db: AsyncSessionDep,
     ) -> User:
-        # Admin bypass
-        if current_user.role.value in ADMIN_ROLES:
+        # Admin bypass — reads from UserRoleAssignment junction (DP.7b)
+        if await user_service.has_admin_role(db, current_user):
             return current_user
 
         user_perms = await get_user_permissions(db, current_user.id)
@@ -377,11 +376,12 @@ def require_permission(permission: str) -> Callable:
     return _check
 
 
-async def get_admin_user(current_user: CurrentUser) -> User:
+async def get_admin_user(current_user: CurrentUser, db: AsyncSessionDep) -> User:
     """
     Dependency that ensures the user is an admin or super_admin.
+    Reads from the UserRoleAssignment junction table (DP.7b).
     """
-    if current_user.role.value not in ADMIN_ROLES:
+    if not await user_service.has_admin_role(db, current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin access required",

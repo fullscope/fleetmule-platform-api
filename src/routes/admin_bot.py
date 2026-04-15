@@ -12,7 +12,7 @@ them as agent tools.
 import structlog
 from fastapi import APIRouter, Depends
 from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
-from sqlmodel import or_, select
+from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, require_signed_bot_token
 
@@ -33,13 +33,17 @@ async def check_dm_allowed(
     2. The telegram_user_id is explicitly whitelisted in bot_allowed_dms for any client.
     """
     from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
-    from fleetmule_core.models.user import User, UserRole
+    from fleetmule_core.models.rbac import Role, UserRoleAssignment
+    from fleetmule_core.models.user import User
 
-    # 1. Admin / super_admin bypass
+    # 1. Admin / super_admin bypass — DP.7b: read from junction table.
     admin_result = await db.execute(
-        select(User).where(
+        select(User)
+        .join(UserRoleAssignment, UserRoleAssignment.user_id == User.id)
+        .join(Role, Role.id == UserRoleAssignment.role_id)
+        .where(
             User.telegram_chat_id == telegram_user_id,
-            or_(User.role == UserRole.admin, User.role == UserRole.super_admin),
+            Role.key.in_(["admin", "super_admin"]),
             User.is_active == True,  # noqa: E712
         )
     )
