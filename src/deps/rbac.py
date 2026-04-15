@@ -16,7 +16,7 @@ here because the service functions already consult/populate the cache.
 from collections.abc import Callable
 
 import structlog
-from fastapi import HTTPException, Path, status
+from fastapi import HTTPException, Request, status
 from fleetmule_core.models.client import Client
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.rbac.system_role_service import has_system_permission
@@ -88,24 +88,44 @@ def require_carrier_permission(permission_key: str) -> Callable:
     async def _check(
         current_user: CurrentUser,
         db: AsyncSessionDep,
-        carrier_id: int = Path(...),
+        request: Request,
     ) -> None:
+        # Resolve carrier id from path params — accept either ``carrier_id``
+        # (canonical routes at /carriers/{carrier_id}/…) or ``client_id``
+        # (BC shim routes at /clients/{client_id}/…).  Using Request.path_params
+        # avoids declaring a duplicate FastAPI Path(...) parameter which would
+        # collide with the handler's own declaration.
+        path_params = request.path_params
+        raw = path_params.get("carrier_id") or path_params.get("client_id")
+        if raw is None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="require_carrier_permission: no carrier_id/client_id in path",
+            )
+        try:
+            resolved = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid carrier id in path",
+            ) from exc
+
         # Verify carrier exists (404 before any permission check).
-        carrier = await Client.find(db, carrier_id)
+        carrier = await Client.find(db, resolved)
         if carrier is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Carrier with id={carrier_id} not found",
+                detail=f"Carrier with id={resolved} not found",
             )
 
         allowed = await has_carrier_permission(
-            db, current_user, carrier_id, permission_key
+            db, current_user, resolved, permission_key
         )
         if not allowed:
             log.warning(
                 "rbac.carrier_permission_denied",
                 user_id=current_user.id,
-                carrier_id=carrier_id,
+                carrier_id=resolved,
                 permission=permission_key,
             )
             raise HTTPException(

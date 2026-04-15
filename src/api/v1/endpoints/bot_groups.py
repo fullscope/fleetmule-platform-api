@@ -1,11 +1,11 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from sqlmodel import select
 
-from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser, require_permission
+from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.deps.rbac import require_carrier_permission
 from src.schemas.bot_allowed_group import (
     BotAllowedGroupCreate,
     BotAllowedGroupRead,
@@ -18,7 +18,7 @@ router = APIRouter()
 @router.get(
     "/",
     response_model=list[BotAllowedGroupRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("clients.view"))],
 )
 async def list_bot_groups(
     db: AsyncSessionDep,
@@ -39,7 +39,7 @@ async def list_bot_groups(
     "/",
     response_model=BotAllowedGroupRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("clients.edit"))],
 )
 async def add_bot_group(
     db: AsyncSessionDep,
@@ -73,7 +73,7 @@ async def add_bot_group(
 @router.patch(
     "/{group_id}",
     response_model=BotAllowedGroupRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("clients.edit"))],
 )
 async def update_bot_group(
     db: AsyncSessionDep,
@@ -101,7 +101,7 @@ async def update_bot_group(
 @router.delete(
     "/{group_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("clients.edit"))],
 )
 async def delete_bot_group(
     db: AsyncSessionDep,

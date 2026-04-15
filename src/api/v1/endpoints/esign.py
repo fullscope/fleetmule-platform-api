@@ -12,7 +12,6 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models import Driver
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -46,9 +45,9 @@ from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_permission, require_system_permission
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.esign import (
     EsignAgreementCreate,
@@ -103,7 +102,7 @@ router = APIRouter()
 
 @global_router.post(
     "/global-templates/upload",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def upload_global_template_pdf(
     current_user: CurrentUser,
@@ -149,7 +148,7 @@ async def upload_global_template_pdf(
 @global_router.get(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_global_template(
     db: AsyncSessionDep,
@@ -169,7 +168,7 @@ async def get_global_template(
     "/global-templates",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def create_global_template(
     db: AsyncSessionDep,
@@ -198,7 +197,7 @@ async def create_global_template(
 @global_router.patch(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def update_global_template(
     db: AsyncSessionDep,
@@ -220,7 +219,7 @@ async def update_global_template(
 
 @global_router.delete(
     "/global-templates/{template_id}",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def delete_global_template(
     db: AsyncSessionDep,
@@ -241,7 +240,7 @@ async def delete_global_template(
 @global_router.get(
     "/global-templates",
     response_model=list[EsignTemplateListRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def list_global_templates(
     db: AsyncSessionDep,
@@ -270,7 +269,7 @@ async def list_global_templates(
 
 @global_router.post(
     "/preview-pdf",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def preview_pdf(
     request: EsignPreviewPdfRequest,
@@ -560,7 +559,7 @@ async def get_template(
     "/templates",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template(
     db: AsyncSessionDep,
@@ -590,7 +589,7 @@ async def create_template(
 @router.patch(
     "/templates/{template_id}",
     response_model=EsignTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template(
     db: AsyncSessionDep,
@@ -658,7 +657,7 @@ async def download_template(
 @router.post(
     "/templates/{template_id}/preview",
     response_model=EsignTemplatePreviewResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def preview_template(
     db: AsyncSessionDep,
@@ -704,7 +703,7 @@ async def preview_template(
 @router.delete(
     "/templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_template(
     db: AsyncSessionDep,
@@ -726,7 +725,7 @@ async def delete_template(
 @router.get(
     "/templates/{template_id}/send-preview",
     response_model=EsignSendPreview,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def send_preview(
     db: AsyncSessionDep,
@@ -835,7 +834,7 @@ async def send_preview(
     "/templates/import/{global_template_id}",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def import_global_template(
     db: AsyncSessionDep,
@@ -996,7 +995,7 @@ async def _validate_template_ids_for_client(
     "/template-packages",
     response_model=EsignTemplatePackageRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template_package(
     db: AsyncSessionDep,
@@ -1035,7 +1034,7 @@ async def create_template_package(
 @router.get(
     "/template-packages",
     response_model=FleetPage[EsignTemplatePackageListRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_template_packages(
     db: AsyncSessionDep,
@@ -1076,7 +1075,7 @@ async def list_template_packages(
 @router.get(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_template_package(
     db: AsyncSessionDep,
@@ -1099,7 +1098,7 @@ async def get_template_package(
 @router.patch(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template_package(
     db: AsyncSessionDep,
@@ -1154,7 +1153,7 @@ async def update_template_package(
 @router.delete(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_template_package(
     db: AsyncSessionDep,
@@ -1184,7 +1183,7 @@ async def archive_template_package(
 @router.get(
     "/agreements",
     response_model=FleetPage[EsignAgreementListRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_agreements(
     db: AsyncSessionDep,
@@ -1264,7 +1263,7 @@ async def list_agreements(
     "/agreements",
     response_model=EsignAgreementRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_agreement(
     db: AsyncSessionDep,
@@ -1442,7 +1441,7 @@ async def create_agreement(
 @router.get(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_agreement(
     db: AsyncSessionDep,
@@ -1476,7 +1475,7 @@ async def get_agreement(
 @router.post(
     "/agreements/{agreement_id}/void",
     response_model=EsignAgreementRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_agreement(
     db: AsyncSessionDep,
@@ -1523,7 +1522,7 @@ async def void_agreement(
 @router.get(
     "/agreements/{agreement_id}/download",
     response_model=DownloadUrlResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def download_agreement(
     db: AsyncSessionDep,
@@ -1587,7 +1586,7 @@ async def download_agreement(
 @router.post(
     "/agreements/{agreement_id}/link-to-entity",
     response_model=EsignLinkToEntityResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_agreement_to_entity(
     db: AsyncSessionDep,
@@ -1739,7 +1738,7 @@ async def link_agreement_to_entity(
 
 @router.delete(
     "/agreements/{agreement_id}",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_agreement(
     db: AsyncSessionDep,
@@ -1760,7 +1759,7 @@ async def delete_agreement(
 
 @router.post(
     "/agreements/{agreement_id}/archive",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_agreement(
     db: AsyncSessionDep,
@@ -1786,7 +1785,7 @@ async def archive_agreement(
 
 @router.post(
     "/agreements/{agreement_id}/restore",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_agreement(
     db: AsyncSessionDep,
@@ -1813,7 +1812,7 @@ async def restore_agreement(
 @router.patch(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_agreement(
     db: AsyncSessionDep,
@@ -1882,7 +1881,7 @@ def _build_package_read(package: EsignPackage) -> dict:
     "/packages",
     response_model=EsignPackageRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_package(
     db: AsyncSessionDep,
@@ -2133,7 +2132,7 @@ async def create_package(
 @router.get(
     "/packages",
     response_model=FleetPage[EsignPackageListRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_packages(
     db: AsyncSessionDep,
@@ -2185,7 +2184,7 @@ async def list_packages(
 @router.get(
     "/packages/{package_id}",
     response_model=EsignPackageListRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package(
     db: AsyncSessionDep,
@@ -2212,7 +2211,7 @@ async def get_package(
 @router.get(
     "/packages/{package_id}/signing-link",
     response_model=EsignSigningLinkResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package_signing_link(
     db: AsyncSessionDep,
@@ -2260,7 +2259,7 @@ async def get_package_signing_link(
 @router.post(
     "/packages/{package_id}/void",
     response_model=EsignPackageListRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_package(
     db: AsyncSessionDep,
@@ -2301,7 +2300,7 @@ async def void_package(
 
 @router.delete(
     "/packages/{package_id}",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_package(
     db: AsyncSessionDep,
@@ -2327,7 +2326,7 @@ async def delete_package(
 
 @router.post(
     "/packages/{package_id}/archive",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_package(
     db: AsyncSessionDep,
@@ -2366,7 +2365,7 @@ async def archive_package(
 
 @router.post(
     "/packages/{package_id}/restore",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_package(
     db: AsyncSessionDep,

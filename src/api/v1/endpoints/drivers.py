@@ -2,7 +2,6 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.services import driver_service
@@ -12,9 +11,9 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DriverDep,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_permission
 from src.schemas.driver import (
     CDLScanResult,
     DriverCreate,
@@ -80,7 +79,7 @@ async def list_drivers(
     "/",
     response_model=DriverRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_CREATE))],
+    dependencies=[Depends(require_carrier_permission("drivers.create"))],
 )
 async def create_driver(
     db: AsyncSessionDep,
@@ -110,7 +109,7 @@ async def get_driver(
 @router.patch(
     "/{driver_id}",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("drivers.edit"))],
 )
 async def update_driver(
     db: AsyncSessionDep,
@@ -130,7 +129,7 @@ async def update_driver(
 @router.post(
     "/{driver_id}/archive",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_DELETE))],
+    dependencies=[Depends(require_carrier_permission("drivers.delete"))],
 )
 async def archive_driver_post(
     db: AsyncSessionDep,
@@ -144,7 +143,7 @@ async def archive_driver_post(
 @router.delete(
     "/{driver_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_DELETE))],
+    dependencies=[Depends(require_carrier_permission("drivers.delete"))],
 )
 async def archive_driver(
     db: AsyncSessionDep,
@@ -158,7 +157,7 @@ async def archive_driver(
 @router.post(
     "/{driver_id}/restore",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_DELETE))],
+    dependencies=[Depends(require_carrier_permission("drivers.delete"))],
 )
 async def restore_driver(
     db: AsyncSessionDep,
@@ -185,7 +184,7 @@ async def restore_driver(
 @router.post(
     "/{driver_id}/terminate",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("drivers.edit"))],
 )
 async def terminate_driver(
     db: AsyncSessionDep,
@@ -215,7 +214,7 @@ async def terminate_driver(
 @router.post(
     "/scan-cdl",
     response_model=CDLScanResult,
-    dependencies=[Depends(require_permission(PERMISSIONS.DRIVERS_CREATE))],
+    dependencies=[Depends(require_carrier_permission("drivers.create"))],
 )
 async def scan_cdl(
     current_user: CurrentUser,
