@@ -17,7 +17,7 @@ from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.task import Task
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services import client_service, user_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -354,15 +354,15 @@ CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 def require_permission(permission: str) -> Callable:
     """
     Dependency factory that enforces a specific permission.
-    Admin/super_admin roles (junction-checked) bypass entirely.
+    Admin/super_admin system roles bypass all permission checks.
     """
 
     async def _check(
         current_user: CurrentUser,
         db: AsyncSessionDep,
     ) -> User:
-        # Admin bypass — reads from UserRoleAssignment junction (DP.7b)
-        if await user_service.has_admin_role(db, current_user):
+        # Admin bypass — reads from the denormalized system_role column.
+        if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
             return current_user
 
         user_perms = await get_user_permissions(db, current_user.id)
@@ -379,9 +379,9 @@ def require_permission(permission: str) -> Callable:
 async def get_admin_user(current_user: CurrentUser, db: AsyncSessionDep) -> User:
     """
     Dependency that ensures the user is an admin or super_admin.
-    Reads from the UserRoleAssignment junction table (DP.7b).
+    Reads from the denormalized system_role column.
     """
-    if not await user_service.has_admin_role(db, current_user):
+    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin access required",

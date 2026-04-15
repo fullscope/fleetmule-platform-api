@@ -9,7 +9,7 @@ from fleetmule_core.models.rbac import (
     RolePermission,
     UserRoleAssignment,
 )
-from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
 from fleetmule_core.services import user_service
 from sqlalchemy import func
 from sqlmodel import delete, select
@@ -49,8 +49,7 @@ async def list_users(
 ) -> Any:
     stmt = select(User)
     # Non-super-admins cannot see super_admin users.
-    # DP.7b: read super_admin status from junction table.
-    if not await user_service.has_super_admin_role(db, current_user):
+    if current_user.role != SystemRoleEnum.super_admin:
         # Exclude users who have the super_admin role in the junction.
         # Use a plain subquery (not scalar_subquery) so multiple rows are allowed.
         super_admin_user_ids = (
@@ -121,10 +120,7 @@ async def create_user(
         )
 
     # Prevent admin from creating admin or super_admin users
-    # DP.7b: read super_admin status from junction table.
-    if not await user_service.has_super_admin_role(
-        db, current_user
-    ) and user_in.role in {
+    if current_user.role != SystemRoleEnum.super_admin and user_in.role in {
         UserRole.super_admin,
         UserRole.admin,
     }:
@@ -190,13 +186,16 @@ async def update_user(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    # DP.7b: read role data from junction table.
-    current_user_is_super_admin = await user_service.has_super_admin_role(
-        db, current_user
+    current_user_is_super_admin = current_user.role == SystemRoleEnum.super_admin
+    current_user_is_admin = current_user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
     )
-    current_user_is_admin = await user_service.has_admin_role(db, current_user)
-    target_user_is_admin = await user_service.has_admin_role(db, user)
-    target_user_is_super_admin = await user_service.has_super_admin_role(db, user)
+    target_user_is_admin = user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
+    target_user_is_super_admin = user.role == SystemRoleEnum.super_admin
 
     # Admin cannot modify admin-level users (except themselves for non-role fields)
     if current_user_is_admin and not current_user_is_super_admin:
@@ -276,10 +275,9 @@ async def delete_user(
     if user_id == current_user.id:
         raise HTTPException(status_code=403, detail="Cannot delete yourself")
 
-    # DP.7b: read role data from junction table.
-    target_is_super_admin = await user_service.has_super_admin_role(db, user)
-    target_is_admin = await user_service.has_admin_role(db, user)
-    current_is_super_admin = await user_service.has_super_admin_role(db, current_user)
+    target_is_super_admin = user.role == SystemRoleEnum.super_admin
+    target_is_admin = user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    current_is_super_admin = current_user.role == SystemRoleEnum.super_admin
 
     if target_is_super_admin:
         raise HTTPException(status_code=403, detail="Cannot delete super_admin")
@@ -300,8 +298,8 @@ async def delete_user(
 async def hard_delete_user(
     *, db: AsyncSessionDep, current_user: AdminUser, user_id: int
 ) -> Any:
-    # Only super_admin can permanently delete (DP.7b: junction read)
-    if not await user_service.has_super_admin_role(db, current_user):
+    # Only super_admin can permanently delete
+    if current_user.role != SystemRoleEnum.super_admin:
         raise HTTPException(
             status_code=403, detail="Only super admins can permanently delete users"
         )
@@ -311,7 +309,7 @@ async def hard_delete_user(
         raise HTTPException(status_code=404, detail="User not found")
     if user_id == current_user.id:
         raise HTTPException(status_code=403, detail="Cannot delete yourself")
-    if await user_service.has_super_admin_role(db, user):
+    if user.role == SystemRoleEnum.super_admin:
         raise HTTPException(status_code=403, detail="Cannot delete super_admin users")
 
     # Delete client memberships manually (FK has no ondelete clause)
@@ -332,9 +330,8 @@ async def reset_password(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    # DP.7b: read role data from junction table.
-    current_is_super_admin = await user_service.has_super_admin_role(db, current_user)
-    target_is_admin = await user_service.has_admin_role(db, user)
+    current_is_super_admin = current_user.role == SystemRoleEnum.super_admin
+    target_is_admin = user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
     if not current_is_super_admin and target_is_admin:
         raise HTTPException(
             status_code=403,

@@ -52,16 +52,16 @@ class TestUserModelBasics:
         assert isinstance(user.uuid, UUID)
 
     def test_user_is_authenticated_property_exists(self):
-        """DP.7b: User.is_admin sync property was removed — admin check is now
-        async via user_service.has_admin_role(db, user).
-        Verify the User model still has is_authenticated (unrelated to admin check).
+        """RBV2.7: User.is_admin sync property was removed. Admin check is now
+        an inline SystemRoleEnum comparison: user.role in (SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin). Verify the User model still has is_authenticated.
         """
         user = User(
             email="check@example.com",
             first_name="Check",
             hashed_password="pwd",
         )
-        # is_admin sync property is gone (DP.7b) — replaced by junction-based async check.
+        # is_admin sync property is gone — use inline SystemRoleEnum check instead.
         assert not hasattr(user.__class__, "is_admin") or callable(
             getattr(user.__class__, "is_admin", None)
         ), "User.is_admin should not be a plain sync property anymore"

@@ -1,11 +1,10 @@
-"""Carriers router — canonical RBAC v2 endpoints (RBV2.4).
+"""Carriers router — canonical RBAC v2 endpoints (RBV2.4, cleaned up RBV2.7).
 
 Mounted at:
-- ``/api/v1/carriers``          — canonical (no deprecation headers)
-- ``/api/v1/clients``           — BC shim (emits Deprecation + Sunset headers)
+- ``/api/v1/carriers``  — sole canonical path (RBV2.7: BC ``/clients`` shim removed)
 
 Handler functions use ``carrier_id`` path parameters. Service-layer kwargs
-still use ``client_id=`` naming per policy §8 (renamed in RBV2.7).
+still use ``client_id=`` naming (DB column rename deferred to RBV2.8).
 """
 
 from typing import Any
@@ -14,7 +13,7 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, status
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
@@ -22,7 +21,6 @@ from fleetmule_core.rbac.carrier_role_service import (
     revoke_carrier_role,
 )
 from fleetmule_core.rbac.errors import PermissionDenied, RoleNotFound
-from fleetmule_core.services import user_service
 from fleetmule_core.services.client_service import list_clients_for_user
 from sqlalchemy import func
 from sqlalchemy.orm.attributes import flag_modified
@@ -106,7 +104,7 @@ async def list_carriers(
     search: str | None = None,
 ) -> Any:
     """List carriers. Admins see all; others see only carriers they belong to."""
-    is_admin = await user_service.has_admin_role(db, current_user)
+    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
     stmt = list_clients_for_user(current_user, is_admin=is_admin, search=search)
 
     stmt = apply_sorting(

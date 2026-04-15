@@ -30,8 +30,8 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
+from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_chat_preference import UserChatPreference
-from fleetmule_core.services import user_service
 from fleetmule_core.services.chat.chat_service import ChatService
 from fleetmule_core.services.chat.models_registry import get_model_info
 from pydantic import BaseModel, Field
@@ -423,8 +423,7 @@ async def create_global_conversation(
     attempt to specify a different ``user_id``.
     """
     assert current_user.id is not None
-    # DP.7b: read admin status from junction table.
-    is_admin = await user_service.has_admin_role(db, current_user)
+    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
     if body.user_id is not None and body.user_id != current_user.id and not is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
