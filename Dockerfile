@@ -11,8 +11,8 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 # Install build dependencies:
 # - pycairo build stack (required by xhtml2pdf -> svglib -> rlpycairo -> pycairo)
 # - WeasyPrint runtime (Pango/GObject for HTML+CSS→PDF rendering)
-# - git: required at build time for uv sync to clone the fleetmule-agents
-#   package from its GitHub repository (pinned via [tool.uv.sources]).
+# - git: required at build time for uv sync to clone fleetmule-agents and
+#   fleetmule-core from their GitHub repositories (pinned via [tool.uv.sources]).
 RUN apt-get update && apt-get install -y --no-install-recommends \
   gcc \
   git \
@@ -36,8 +36,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY pyproject.toml uv.lock ./
 
 COPY src/ ./src
-COPY alembic/ ./alembic
-COPY alembic.ini ./
 
 RUN --mount=type=cache,target=/root/.cache/uv \
   --mount=type=bind,source=uv.lock,target=uv.lock \
