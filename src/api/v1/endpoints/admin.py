@@ -47,14 +47,14 @@ async def list_users(
     # Non-super-admins cannot see super_admin users.
     # DP.7b: read super_admin status from junction table.
     if not await user_service.has_super_admin_role(db, current_user):
-        # Exclude users who have the super_admin role in the junction
-        super_admin_subquery = (
+        # Exclude users who have the super_admin role in the junction.
+        # Use a plain subquery (not scalar_subquery) so multiple rows are allowed.
+        super_admin_user_ids = (
             select(UserRoleAssignment.user_id)
             .join(Role, Role.id == UserRoleAssignment.role_id)
             .where(Role.key == "super_admin")
-            .scalar_subquery()
         )
-        stmt = stmt.where(User.id.not_in(super_admin_subquery))
+        stmt = stmt.where(User.id.not_in(super_admin_user_ids))
 
     stmt = apply_sorting(
         stmt,
@@ -115,7 +115,9 @@ async def create_user(
 
     # Prevent admin from creating admin or super_admin users
     # DP.7b: read super_admin status from junction table.
-    if not await user_service.has_super_admin_role(db, current_user) and user_in.role in {
+    if not await user_service.has_super_admin_role(
+        db, current_user
+    ) and user_in.role in {
         UserRole.super_admin,
         UserRole.admin,
     }:
@@ -156,8 +158,16 @@ async def create_user(
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
-    # DP.7b: override role in response with junction-read value.
-    u_dict["role"] = user_in.role
+    # DP.7b: override role in response with junction-read value (user.role may be None).
+    role_keys = await user_service.get_user_role_keys(db, user)
+    if role_keys:
+        primary_role_key = next(iter(role_keys))
+        try:
+            u_dict["role"] = UserRole(primary_role_key)
+        except ValueError:
+            u_dict["role"] = user_in.role
+    else:
+        u_dict["role"] = user_in.role
     return UserAdminRead(**u_dict)
 
 
@@ -174,7 +184,9 @@ async def update_user(
         raise HTTPException(status_code=404, detail="User not found")
 
     # DP.7b: read role data from junction table.
-    current_user_is_super_admin = await user_service.has_super_admin_role(db, current_user)
+    current_user_is_super_admin = await user_service.has_super_admin_role(
+        db, current_user
+    )
     current_user_is_admin = await user_service.has_admin_role(db, current_user)
     target_user_is_admin = await user_service.has_admin_role(db, user)
     target_user_is_super_admin = await user_service.has_super_admin_role(db, user)
