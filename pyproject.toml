@@ -67,11 +67,7 @@ dev = [
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
 fleetmule-agents = { git = "https://github.com/fleetmule/fleetmule-agents.git", tag = "v0.2.11" }
-# fleetmule-core path source is TEMPORARY — Phase 1 migration only.
-# Follow-up: publish fleetmule-core to git and switch to `{ git = "...", tag = "v0.1.0" }`
-# before this branch is merged to main. Docker/CI builds will not work on this
-# branch until that swap happens. Tracked in task #31 (Phase 1 follow-up).
-fleetmule-core = { path = "../fleetmule-core", editable = true }
+fleetmule-core = { git = "https://github.com/fleetmule/fleetmule-core.git", tag = "v0.2.0" }
 
 [tool.ruff]
 line-length = 88
@@ -116,9 +112,4 @@ pythonVersion = "3.12"
 venvPath = "."
 venv = ".venv"
 include = ["src"]
-# fleetmule-core is installed as an editable path dep via a `.pth` import
-# hook that Pyright cannot follow. Point Pyright at the source directly so
-# import resolution works during Phase 1. Remove once P1.7 follow-up (#31)
-# switches the source to git+tag.
-extraPaths = ["../../fleetmule-core/src"]
 typeCheckingMode = "off"
