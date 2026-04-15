@@ -240,6 +240,8 @@ async def update_user(
         user.first_name = user_in.first_name
     if user_in.last_name is not None:
         user.last_name = user_in.last_name
+    if "whatsapp_phone" in user_in.model_fields_set:
+        user.whatsapp_phone = user_in.whatsapp_phone
 
     db.add(user)
     await db.commit()
