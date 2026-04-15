@@ -2,7 +2,8 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.rbac import (
     Permission,
     Role,

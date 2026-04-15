@@ -1600,7 +1600,7 @@ async def link_agreement_to_entity(
     Creates an EntityDocument + EntityDocumentFile record referencing the
     agreement's final PDF artifact so it appears in the entity's documents tab.
     """
-    from fleetmule_core.models.client import Client
+    from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.document import (
         DocumentStatus,
         EntityDocument,

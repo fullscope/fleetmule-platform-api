@@ -7,7 +7,7 @@ POST /api/v1/clients/{client_id}/users/invite
 from datetime import timedelta
 
 import pytest
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.user import User, UserRole
 from fleetmule_core.services import user_service
 from httpx import AsyncClient

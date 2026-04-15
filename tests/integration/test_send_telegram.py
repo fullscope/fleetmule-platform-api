@@ -5,7 +5,7 @@ Integration tests for POST /api/v1/clients/{client_id}/documents/send-telegram
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,

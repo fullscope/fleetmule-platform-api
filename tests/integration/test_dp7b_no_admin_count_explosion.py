@@ -9,7 +9,7 @@ This test seeds TWO super-admin users, hits both endpoints, and asserts 200
 
 import pytest
 import pytest_asyncio
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.rbac import Role
 from fleetmule_core.models.user import User
 from fleetmule_core.services import user_service

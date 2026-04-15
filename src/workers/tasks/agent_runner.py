@@ -132,7 +132,7 @@ def execute_cron_agent(task_id: int, run_id: int):
 async def _execute_cron_agent_async(task_id: int, run_id: int):
     # Import tools module to trigger @register_tool decorators
     import fleetmule_core.services.agents.cron_agent.tools  # noqa: F401
-    from fleetmule_core.models.client import Client
+    from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.scheduled_task import (
         RunStatus,
         ScheduledTask,

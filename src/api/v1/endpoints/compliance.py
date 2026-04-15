@@ -9,7 +9,7 @@ from fleetmule_core.integrations.fmcsa import (
     get_socrata_service,
 )
 from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
-from fleetmule_core.models.client import Alert, AlertSeverity, AlertStatus
+from fleetmule_core.models.carrier import Alert, AlertSeverity, AlertStatus
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
     FmcsaCarrierProfile,

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from fleetmule_core.models.client import AuthorityStatus
+from fleetmule_core.models.carrier import AuthorityStatus
 from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 

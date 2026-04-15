@@ -26,7 +26,7 @@ alembic upgrade head                             # Apply migrations
 
 ### Multi-Tenant Design
 
-All resources are scoped to a `client_id` (carrier/fleet company). `ClientDep` dependency enforces tenant isolation automatically — admins bypass, non-admins must have a `UserClientMembership`. Nested routes follow `/api/v1/clients/{client_id}/...` pattern.
+All resources are scoped to a `carrier_id` (on a still-renamed `client_id` DB column — see RBV2.9 for column rename). `ClientDep` dependency enforces tenant isolation automatically — admins bypass, non-admins must have a `UserClientMembership`. Nested routes follow `/api/v1/clients/{client_id}/...` pattern. The DB table was renamed `clients` → `carriers` in RBV2.8; the Python model `Client` is a deprecated alias for `Carrier`.
 
 Resource-specific dependencies (`DriverDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s.
 

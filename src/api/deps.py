@@ -9,7 +9,7 @@ from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from fleetmule_core.db.session import get_db
 from fleetmule_core.exceptions import InactiveUser, NotFound, PermissionDenied
-from fleetmule_core.models.client import Client
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.credential import ClientCredential
 from fleetmule_core.models.document import EntityDocument
 from fleetmule_core.models.document_template import DocumentTemplate

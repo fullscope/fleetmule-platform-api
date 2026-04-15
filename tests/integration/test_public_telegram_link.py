@@ -11,7 +11,7 @@ Endpoints covered:
 """
 
 import pytest
-from fleetmule_core.models.client import Client
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.driver_application import DriverApplication
 from httpx import AsyncClient

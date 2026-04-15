@@ -3,7 +3,8 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
 from fleetmule_core.auth.permissions import PERMISSIONS
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.services import user_service
 from sqlmodel import select

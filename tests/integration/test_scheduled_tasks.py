@@ -1,7 +1,7 @@
 """Integration tests for the scheduled tasks (automations) endpoints."""
 
 import pytest
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.scheduled_task import (
     ScheduledTask,
     ScheduledTaskStatus,

@@ -3,7 +3,7 @@ End-to-end tests for complete workflows.
 """
 
 import pytest
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.user import User, UserRole
 from httpx import AsyncClient

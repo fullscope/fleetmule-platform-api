@@ -3,7 +3,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fleetmule_core.integrations.s3 import get_s3_service
-from fleetmule_core.models.client import Client
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,

@@ -13,7 +13,7 @@ Covers:
 from datetime import timedelta
 
 import pytest
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -590,7 +590,7 @@ class TestCreateCarrierAtomicity:
         import uuid
         from unittest.mock import AsyncMock, patch
 
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
         from sqlmodel import select
 
         user = await _make_user(
@@ -645,7 +645,7 @@ class TestCreateCarrierAtomicity:
         """A successful POST /carriers creates exactly one carrier row that persists."""
         import uuid
 
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
         from sqlmodel import select
 
         user = await _make_user(
