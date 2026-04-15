@@ -15,7 +15,8 @@ class UserPublic(UserBase):
     id: int
     uuid: UUID
     google_picture: str | None
-    role: UserRole
+    # DP.7c: role may be NULL once users.role column is dropped.
+    role: UserRole | None = None
     permissions: list[str] = []
     telegram_chat_id: str | None = None
     client_memberships: list[UserClientMembershipRead] = []

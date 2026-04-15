@@ -4,8 +4,9 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fleetmule_core.models.client import UserClientMembership
 from fleetmule_core.models.rbac import Role, UserRoleAssignment
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import User, UserRole
 from fleetmule_core.services import user_service
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
@@ -20,6 +21,22 @@ router = APIRouter()
 
 # Non-admin role keys allowed to invite users at the client level (admins always allowed)
 _NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS = {"manager", "client"}
+
+
+async def _build_client_user_read(db: AsyncSession, user: User) -> ClientUserRead:
+    """Build a ClientUserRead response enriched with junction-read role fields."""
+    role_keys = await user_service.get_user_role_keys(db, user)
+    sorted_roles = sorted(role_keys)
+    is_admin = bool({"admin", "super_admin"} & role_keys)
+    u_dict = user.model_dump()
+    u_dict["roles"] = sorted_roles
+    u_dict["is_admin"] = is_admin
+    if sorted_roles:
+        try:
+            u_dict["role"] = UserRole(sorted_roles[0])
+        except ValueError:
+            pass
+    return ClientUserRead(**u_dict)
 
 
 @router.get("/", response_model=FleetPage[ClientUserRead])
@@ -45,13 +62,13 @@ async def list_client_users(
     )
     if not include_admins:
         # DP.7b: exclude users who have admin/super_admin in the junction table.
-        admin_user_ids_subquery = (
+        # Use a plain subquery (not scalar_subquery) so multiple admin rows are allowed.
+        admin_user_ids = (
             select(UserRoleAssignment.user_id)
             .join(Role, Role.id == UserRoleAssignment.role_id)
             .where(Role.key.in_(["admin", "super_admin"]))
-            .scalar_subquery()
         )
-        stmt = stmt.where(User.id.not_in(admin_user_ids_subquery))
+        stmt = stmt.where(User.id.not_in(admin_user_ids))
 
     stmt = apply_sorting(
         stmt,
@@ -60,7 +77,35 @@ async def list_client_users(
         default_column=User.created_at,
     )
 
-    return await paginate(db, stmt)
+    async def transform(items: list) -> list:
+        # DP.7b: resolve roles from junction in one batch query; inject into response.
+        user_ids = [u.id for u in items]
+        role_map: dict[int, list[str]] = {}
+        if user_ids:
+            role_rows = await db.execute(
+                select(UserRoleAssignment.user_id, Role.key)
+                .join(Role, Role.id == UserRoleAssignment.role_id)
+                .where(UserRoleAssignment.user_id.in_(user_ids))
+            )
+            for uid, rkey in role_rows.all():
+                role_map.setdefault(uid, []).append(rkey)
+
+        ret = []
+        for u in items:
+            u_dict = u.model_dump()
+            user_roles = sorted(role_map.get(u.id, []))
+            u_dict["roles"] = user_roles
+            u_dict["is_admin"] = bool({"admin", "super_admin"} & set(user_roles))
+            # Override legacy role field with junction-read primary role when available.
+            if user_roles:
+                try:
+                    u_dict["role"] = UserRole(user_roles[0])
+                except ValueError:
+                    pass
+            ret.append(ClientUserRead(**u_dict))
+        return ret
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post(
@@ -79,7 +124,9 @@ async def invite_client_user(
     # DP.7b: read roles from the junction table.
     caller_role_keys = await user_service.get_user_role_keys(db, current_user)
     caller_is_admin = bool(caller_role_keys & {"admin", "super_admin"})
-    caller_has_invite_role = bool(caller_role_keys & _NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS)
+    caller_has_invite_role = bool(
+        caller_role_keys & _NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS
+    )
     if not caller_is_admin and not caller_has_invite_role:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -112,7 +159,8 @@ async def invite_client_user(
         )
         db.add(membership)
         await db.commit()
-        return existing_user
+        # DP.7b: inject junction-read role fields into response.
+        return await _build_client_user_read(db, existing_user)
     else:
         # Create new user + membership
         raw_password = generate_password()
@@ -128,7 +176,8 @@ async def invite_client_user(
         await db.commit()
         await db.refresh(user)
 
-        await sync_user_role(db, user.id, user.role.value)
+        # C1: use data.role (the input) — post-DP.7c, user.role may be None.
+        await sync_user_role(db, user.id, data.role.value)
 
         # Create membership
         membership = UserClientMembership(
@@ -154,4 +203,5 @@ async def invite_client_user(
 
         background_tasks.add_task(_send_invite)
         await db.refresh(user)
-        return user
+        # DP.7b: inject junction-read role fields into response.
+        return await _build_client_user_read(db, user)
