@@ -136,11 +136,19 @@ async def create_carrier(
     current_user: CurrentUser,
     carrier_in: CarrierCreate,
 ) -> Any:
-    """Create a new carrier and auto-assign the creator as carrier_owner."""
+    """Create a new carrier and auto-assign the creator as carrier_owner.
+
+    The entire operation is a single atomic transaction: if any step after the
+    initial carrier insert fails (role assignment, membership, compliance tasks),
+    the carrier row is rolled back and no orphan is left in the DB.
+    """
+    # Use db.add + db.flush so carrier.id is populated without committing.
     carrier = Client(**carrier_in.model_dump())
-    await carrier.save(db)
+    db.add(carrier)
+    await db.flush()  # populates carrier.id without committing
 
     # Auto-assign the creating user as carrier_owner (idempotent).
+    # Runs in the same uncommitted transaction — any failure rolls back carrier.
     await auto_assign_carrier_owner(db, user=current_user, carrier=carrier)
 
     # Also create legacy membership row for backward compat with ClientDep.
@@ -149,7 +157,7 @@ async def create_carrier(
         client_id=carrier.id,
         access_scope="full",
     )
-    await membership.save(db)
+    db.add(membership)
 
     # Seed system automations for the new carrier (idempotent).
     from fleetmule_core.services.compliance_service import (
@@ -159,7 +167,11 @@ async def create_carrier(
 
     await ensure_compliance_scan_task(db, carrier.id)
     await ensure_fmcsa_auto_sync_task(db, carrier.id)
+
+    # Single commit — if anything above raised, the exception propagates and
+    # FastAPI's session teardown rolls back the transaction automatically.
     await db.commit()
+    await db.refresh(carrier)
 
     return await _build_carrier_read(db, carrier)
 
@@ -340,7 +352,6 @@ async def invite_member(
     carrier: CarrierDep,
     data: CarrierMemberInvite,
     background_tasks: BackgroundTasks,
-    carrier_id: int = Path(...),
 ) -> Any:
     """Invite a user to the carrier with the specified carrier role.
 
@@ -409,7 +420,7 @@ async def invite_member(
         await assign_carrier_role(
             db,
             user=target_user,
-            carrier_id=carrier_id,  # service kwargs keep client_id name in RBV2.7
+            carrier_id=carrier.id,  # service kwargs keep client_id name in RBV2.7
             role_name=data.carrier_role_name,
             actor=current_user,
         )
@@ -428,7 +439,7 @@ async def invite_member(
     await db.refresh(target_user)
 
     # Build response.
-    members = await list_carrier_members(db, carrier_id)
+    members = await list_carrier_members(db, carrier.id)
     for member_user, member_roles in members:
         if member_user.id == target_user.id:
             return CarrierMemberRead(

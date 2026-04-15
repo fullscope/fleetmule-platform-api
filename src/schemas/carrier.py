@@ -44,8 +44,6 @@ class CarrierRead(SQLModel):
     state: str | None = None
     zip_code: str | None = None
     authority_status: AuthorityStatus
-    driver_count: int
-    vehicle_count: int
     active_driver_count: int = 0
     active_vehicle_count: int = 0
     client_since_date: datetime | None = None
