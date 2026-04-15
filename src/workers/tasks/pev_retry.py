@@ -8,7 +8,15 @@ from src.workers.celery_app import app
 logger = structlog.get_logger()
 
 
-@app.task(name="src.workers.tasks.pev_retry.process_pev_retries")
+@app.task(
+    name="src.workers.tasks.pev_retry.process_pev_retries",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
 def process_pev_retries():
     """Poll for PEV requests due for retry and send follow-up emails."""
     run_async(_process_pev_retries())

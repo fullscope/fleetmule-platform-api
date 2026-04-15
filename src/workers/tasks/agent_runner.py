@@ -123,6 +123,12 @@ async def _run_agent_with_retry(agent, prompt: str, *, deps):
     name="src.workers.tasks.agent_runner.execute_cron_agent",
     soft_time_limit=240,
     time_limit=300,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def execute_cron_agent(task_id: int, run_id: int):
     """Execute an AI-powered cron agent."""
@@ -143,12 +149,54 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         get_tools_by_names,
     )
     from pydantic_ai import Agent
+    from sqlalchemy import text
 
     async with get_async_db() as db:
         task = await db.get(ScheduledTask, task_id)
-        run = await db.get(ScheduledTaskRun, run_id)
 
-        if not task or not run:
+        if not task:
+            logger.error("cron_agent_missing_records", task_id=task_id, run_id=run_id)
+            return
+
+        # Idempotency guard — use SELECT FOR UPDATE SKIP LOCKED to prevent
+        # a redelivered Celery task from re-executing an already-running or
+        # completed run (e.g. after SIGTERM on a rolling deploy).
+        try:
+            row = await db.execute(
+                text(
+                    "SELECT status FROM scheduledtaskrun "
+                    "WHERE id = :run_id FOR UPDATE SKIP LOCKED"
+                ),
+                {"run_id": run_id},
+            )
+            result_row = row.fetchone()
+        except Exception:
+            # SQLite (tests) doesn't support FOR UPDATE SKIP LOCKED — fall back
+            # to a plain read so tests still exercise the rest of the function.
+            run_obj = await db.get(ScheduledTaskRun, run_id)
+            result_row = (run_obj.status,) if run_obj else None
+
+        if result_row is None:
+            # Row is locked by another worker or doesn't exist — skip
+            logger.info(
+                "cron_agent_run_locked_or_missing",
+                task_id=task_id,
+                run_id=run_id,
+            )
+            return
+
+        current_status = result_row[0]
+        if current_status in (RunStatus.running, RunStatus.success):
+            logger.info(
+                "cron_agent_run_already_processed",
+                task_id=task_id,
+                run_id=run_id,
+                status=current_status,
+            )
+            return
+
+        run = await db.get(ScheduledTaskRun, run_id)
+        if not run:
             logger.error("cron_agent_missing_records", task_id=task_id, run_id=run_id)
             return
 
