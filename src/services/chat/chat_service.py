@@ -22,9 +22,26 @@ from collections.abc import AsyncIterator
 from uuid import UUID
 
 import structlog
-from fleetmule_agents import MCPSessionStaleError
-from fleetmule_agents.core.bundle import UserAgentBundle
-from fleetmule_agents.core.deps import PlatformDeps
+
+# from fleetmule_agents import MCPSessionStaleError
+# from fleetmule_agents.core.bundle import UserAgentBundle
+# from fleetmule_agents.core.deps import PlatformDeps
+
+try:
+    from fleetmule_agents import MCPSessionStaleError
+    from fleetmule_agents.core.bundle import UserAgentBundle
+    from fleetmule_agents.core.deps import PlatformDeps
+
+    _HAS_AGENTS = True
+except ImportError:
+
+    class MCPSessionStaleError(Exception):  # type: ignore[no-redef]
+        pass
+
+    UserAgentBundle = None  # type: ignore[assignment,misc]
+    PlatformDeps = None  # type: ignore[assignment,misc]
+    _HAS_AGENTS = False
+
 from pydantic_ai import (
     Agent,
     FunctionToolResultEvent,
@@ -126,6 +143,12 @@ def _build_pydantic_model(spec: str) -> Model:
         ValueError: The spec is malformed or uses an unknown provider prefix.
         ModelFactoryError: The required API key for the provider is not set.
     """
+    # from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
+    # from fleetmule_agents.core.model_factory import _build_single_model  # noqa: PLC0415
+
+    if not _HAS_AGENTS:
+        raise RuntimeError("fleetmule_agents is not installed")
+
     from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
     from fleetmule_agents.core.model_factory import _build_single_model  # noqa: PLC0415
 
@@ -308,6 +331,15 @@ class ChatService:
                 iter_message = message
 
             # ── 4. Build PlatformDeps ──────────────────────────────────
+            if not _HAS_AGENTS:
+                yield ChatEvent(
+                    type="error",
+                    data={
+                        "message": "Chat is unavailable (agents package not installed)."
+                    },
+                )
+                return
+
             platform_deps = PlatformDeps(
                 external_user_id=str(user.id),
                 api_base_url=f"http://localhost:{settings.API_PORT or 8000}",

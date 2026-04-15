@@ -218,7 +218,7 @@ async def proxy_email_attachment(
             break
 
     # Check for a cached download_url that hasn't expired yet
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
 
     cached_url = att_meta.get("cached_download_url")
     cached_expires = att_meta.get("cached_expires_at")
@@ -228,9 +228,9 @@ async def proxy_email_attachment(
         try:
             expires_at = datetime.fromisoformat(cached_expires)
             # Use the cached URL if it expires more than 5 minutes from now
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
+                expires_at = expires_at.replace(tzinfo=UTC)
             if expires_at > now + timedelta(minutes=5):
                 download_url = cached_url
         except (ValueError, TypeError):
@@ -262,7 +262,7 @@ async def proxy_email_attachment(
                 updated_attrs = {**attrs, "attachments": attachments_list}
                 msg.content_attributes = updated_attrs
                 await msg.save(db)
-        except Exception:
+        except Exception as exc:
             logger.warning(
                 "agentmail_get_attachment_failed",
                 attachment_id=attachment_id,
@@ -271,7 +271,7 @@ async def proxy_email_attachment(
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Failed to retrieve attachment from AgentMail",
-            )
+            ) from exc
 
     # Download the file from the (possibly cached) presigned URL
     async with httpx.AsyncClient(timeout=30.0) as http:
@@ -313,9 +313,8 @@ async def proxy_email_attachment(
                 detail="Failed to download attachment",
             )
 
-        content_type = (
-            att_meta.get("content_type")
-            or file_resp.headers.get("content-type", "application/octet-stream")
+        content_type = att_meta.get("content_type") or file_resp.headers.get(
+            "content-type", "application/octet-stream"
         )
         filename = att_meta.get("filename", "attachment")
         disposition = f'inline; filename="{filename}"'

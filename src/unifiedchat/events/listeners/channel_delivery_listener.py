@@ -157,7 +157,9 @@ async def _deliver_telegram(
     # Extract reply_to_message_id from content_attributes for threaded replies
     attrs = message.content_attributes or {}
     reply_to = attrs.get("reply_to_message")
-    reply_to_message_id = reply_to.get("message_id") if isinstance(reply_to, dict) else None
+    reply_to_message_id = (
+        reply_to.get("message_id") if isinstance(reply_to, dict) else None
+    )
 
     try:
         async with httpx.AsyncClient(timeout=30.0) as http:

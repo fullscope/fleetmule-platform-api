@@ -92,7 +92,11 @@ async def _process_inbound_email_async(raw_payload: dict):
     logger.info("email_task_started", to_address=to_address)
 
     # Fetch body from body_url when inline body is missing
-    if not payload["body_text"] and not payload["body_html"] and payload.get("body_url"):
+    if (
+        not payload["body_text"]
+        and not payload["body_html"]
+        and payload.get("body_url")
+    ):
         body_text, body_html = await _fetch_body_from_url(payload["body_url"])
         payload["body_text"] = body_text
         payload["body_html"] = body_html
