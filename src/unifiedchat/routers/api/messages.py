@@ -46,6 +46,14 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 
+def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
+    """Return (sender_name, sender_email) from the authenticated user."""
+    parts = [getattr(user, "first_name", None), getattr(user, "last_name", None)]
+    name = " ".join(p for p in parts if p) or None
+    email = getattr(user, "email", None)
+    return name, email
+
+
 @router.get("/", response_model=list[MessageRead])
 async def list_messages(
     conversation_id: int,
@@ -117,6 +125,11 @@ async def create_message(
         conversation_id=conversation.id,
         inbox_id=inbox_id,
     )
+    # Resolve sender name/email: prefer values from request body, fall back to current user
+    fallback_name, fallback_email = _resolve_sender_info(current_user)
+    sender_name = body.sender_name or fallback_name
+    sender_email = body.sender_email or fallback_email
+
     message = await builder.create(
         content=body.content,
         content_type=body.content_type,
@@ -126,6 +139,8 @@ async def create_message(
         sender_id=current_user.id,
         channel_type=channel_type,
         status=MessageStatus.pending,
+        sender_name=sender_name,
+        sender_email=sender_email,
     )
 
     # Update sender's last_seen_at so their own message doesn't count as unread
@@ -390,6 +405,7 @@ async def _create_email_file_message(
         conversation_id=conversation.id,
         inbox_id=conversation.inbox_id,
     )
+    file_sender_name, file_sender_email = _resolve_sender_info(current_user)
     message = await builder.create(
         content=caption or file_name,
         content_type=content_type,
@@ -399,6 +415,8 @@ async def _create_email_file_message(
         channel_type=ChannelType.email,
         content_attributes=content_attributes,
         status=msg_status,
+        sender_name=file_sender_name,
+        sender_email=file_sender_email,
     )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
@@ -513,6 +531,7 @@ async def _create_telegram_file_message(
         conversation_id=conversation.id,
         inbox_id=conversation.inbox_id,
     )
+    tg_sender_name, tg_sender_email = _resolve_sender_info(current_user)
     message = await builder.create(
         content=caption or file_name,
         content_type=content_type,
@@ -522,6 +541,8 @@ async def _create_telegram_file_message(
         channel_type=ChannelType.telegram,
         content_attributes=content_attributes,
         status=MessageStatus.sent,
+        sender_name=tg_sender_name,
+        sender_email=tg_sender_email,
     )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
