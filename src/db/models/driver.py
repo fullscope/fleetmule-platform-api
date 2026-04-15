@@ -449,11 +449,15 @@ class Vehicle(VehicleBase, TimestampMixin, CRUDMixin, SQLModel, table=True):
 class VehicleAssignment(TimestampMixin, CRUDMixin, SQLModel, table=True):
     __tablename__ = "vehicle_assignments"
     __table_args__ = (
-        sa.UniqueConstraint(
+        # Partial unique index: only one ACTIVE assignment per (driver, vehicle).
+        # Historical ended rows are unrestricted — a driver may be re-assigned
+        # to the same vehicle after a prior assignment has ended.
+        sa.Index(
+            "uq_active_driver_vehicle",
             "driver_id",
             "vehicle_id",
-            "status",
-            name="uq_active_driver_vehicle",
+            unique=True,
+            postgresql_where=sa.text("status = 'active'"),
         ),
     )
 
