@@ -34,6 +34,10 @@ from src.schemas.admin import (
 
 log = structlog.get_logger()
 
+# Role hierarchy rank — higher value = more privileged. Used to deterministically
+# pick the primary role when a user appears in multiple junction rows.
+_ROLE_RANK = {"super_admin": 4, "admin": 3, "manager": 2, "recruiter": 1, "user": 0}
+
 router = APIRouter()
 
 
@@ -77,10 +81,15 @@ async def list_users(
                 .join(Role, Role.id == UserRoleAssignment.role_id)
                 .where(UserRoleAssignment.user_id.in_(user_ids))
             )
+            # Collect all roles per user, then pick the highest-ranked one
+            # so the result is deterministic regardless of DB row order.
+            roles_by_user: dict[int, list[str]] = {}
             for uid, rkey in role_rows.all():
-                # sync_user_role enforces one role per user; first wins.
-                if uid not in role_map:
-                    role_map[uid] = rkey
+                roles_by_user.setdefault(uid, []).append(rkey)
+            for uid, roles_for_user in roles_by_user.items():
+                role_map[uid] = max(
+                    roles_for_user, key=lambda r: _ROLE_RANK.get(r, -1)
+                )
 
         ret = []
         for u in items:

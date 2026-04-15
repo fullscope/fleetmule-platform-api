@@ -124,6 +124,12 @@ class TestNoAdminCountExplosion:
         result_emails = {u["email"] for u in data["items"]}
         assert "sa1_explosion@example.com" not in result_emails
         assert "sa2_explosion@example.com" not in result_emails
+        # Verify exclusion count: 3 users seeded (2 super-admins + 1 admin_caller),
+        # both super-admin rows must be excluded → exactly 1 item returned.
+        assert len(data["items"]) == 1, (
+            f"Expected 1 item (admin_caller only), got {len(data['items'])}: "
+            f"{[u['email'] for u in data['items']]}"
+        )
 
     @pytest.mark.asyncio
     async def test_client_users_list_with_two_admins_returns_200(
@@ -165,14 +171,11 @@ class TestNoAdminCountExplosion:
     ) -> None:
         """ClientUserRead response includes is_admin and roles junction fields."""
         # Add a recruiter to the client
-        from fleetmule_core.models.user import UserRole
-
         recruiter = User(
             email="recruiter_explosion@example.com",
             first_name="Rec",
             last_name="Test",
             hashed_password=get_password_hash("recpass"),
-            role=UserRole.recruiter,
             is_active=True,
         )
         db.add(recruiter)
