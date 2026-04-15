@@ -16,11 +16,11 @@ import pytest
 
 # from fleetmule_agents import AgentsConfig, configure
 # from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.models.openai import OpenAIChatModel
+# from pydantic_ai.models.google import GoogleModel
+# from pydantic_ai.models.openai import OpenAIChatModel
 
-from src.services.chat.chat_service import _build_pydantic_model
-from src.settings.chat import ChatSettings
+# from src.services.chat.chat_service import _build_pydantic_model
+# from src.settings.chat import ChatSettings
 
 # ---------------------------------------------------------------------------
 # Fixtures
