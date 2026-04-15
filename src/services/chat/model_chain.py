@@ -65,11 +65,13 @@ def build_chat_model_chain() -> FallbackModel:
     # from fleetmule_agents.core.model_factory import _build_single_model  # noqa: PLC0415
     try:
         from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
-        from fleetmule_agents.core.model_factory import _build_single_model  # noqa: PLC0415
-    except ImportError:
+        from fleetmule_agents.core.model_factory import (
+            _build_single_model,  # noqa: PLC0415
+        )
+    except ImportError as err:
         raise RuntimeError(
             "fleetmule_agents is not installed — chat fallback chain cannot be built"
-        )
+        ) from err
 
     settings = get_settings()
     cfg = _current_config()
