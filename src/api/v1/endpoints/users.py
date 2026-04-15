@@ -4,6 +4,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, status
 from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.services import user_service
 from sqlmodel import select
 
@@ -24,8 +25,7 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     current_user.last_active_at = datetime.now(UTC)
     await current_user.save(db)
 
-    # DP.7b: read admin status and role keys from the junction table.
-    is_admin = await user_service.has_admin_role(db, current_user)
+    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
     role_keys = await user_service.get_user_role_keys(db, current_user)
 
     if is_admin:
@@ -84,8 +84,7 @@ async def update_user_me(
 
     await current_user.save(db)
 
-    # DP.7b: read admin status and role keys from the junction table.
-    is_admin = await user_service.has_admin_role(db, current_user)
+    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
     role_keys = await user_service.get_user_role_keys(db, current_user)
 
     if is_admin:

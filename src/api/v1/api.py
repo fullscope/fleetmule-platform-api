@@ -62,21 +62,14 @@ api_router.include_router(
 api_router.include_router(admin.router, prefix="/admin", tags=["admin", "mcp_exclude"])
 
 # Core Entities
-# ── Carriers router — dual mount (RBV2.4) ────────────────────────────────────
-# The canonical path is /carriers; /clients is a BC shim for one release.
-# The SAME router object is mounted at both prefixes so all handlers are shared.
-# Deprecation headers on /clients/* responses are injected by the
-# ClientsDeprecationMiddleware wired in src/main.py.
+# ── Carriers router (RBV2.7: BC /clients shim removed) ───────────────────────
+# The canonical path /carriers is the sole mount as of RBV2.7.
+# The /clients BC shim (added in RBV2.4, removed in RBV2.7) is gone.
 # NOTE: clients.router is intentionally omitted — carriers.router supersedes it.
 api_router.include_router(
     carriers.router,
     prefix="/carriers",
     tags=["carriers", "mcp_exclude"],
-)
-api_router.include_router(
-    carriers.router,
-    prefix="/clients",
-    tags=["clients", "mcp_exclude"],
 )
 
 # Nested under Client

@@ -90,17 +90,17 @@ def require_carrier_permission(permission_key: str) -> Callable:
         db: AsyncSessionDep,
         request: Request,
     ) -> None:
-        # Resolve carrier id from path params — accept either ``carrier_id``
-        # (canonical routes at /carriers/{carrier_id}/…) or ``client_id``
-        # (BC shim routes at /clients/{client_id}/…).  Using Request.path_params
-        # avoids declaring a duplicate FastAPI Path(...) parameter which would
-        # collide with the handler's own declaration.
+        # Resolve carrier id from path params — ``carrier_id`` is the sole
+        # canonical param as of RBV2.7 (the /clients BC shim is removed).
+        # Using Request.path_params avoids declaring a duplicate FastAPI
+        # Path(...) parameter which would collide with the handler's own
+        # declaration.
         path_params = request.path_params
-        raw = path_params.get("carrier_id") or path_params.get("client_id")
+        raw = path_params.get("carrier_id")
         if raw is None:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="require_carrier_permission: no carrier_id/client_id in path",
+                detail="require_carrier_permission: no carrier_id in path",
             )
         try:
             resolved = int(raw)

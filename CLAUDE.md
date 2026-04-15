@@ -87,16 +87,20 @@ Deep-nested: `/clients/{client_id}/vehicles/{vehicle_id}/pm-schedules`
 - Update schemas use `ConfigDict(extra="ignore")` to silently drop unknown fields
 - Keep separate from SQLModel table models
 
-### RBAC
+### RBAC v2
 
-**RBAC v2 is in progress.** RBAC is two-tier: system roles live on `users.system_role`; carrier roles live in the `user_carrier_roles` junction table. Only `super_admin` and `admin` system roles bypass carrier-permission checks. See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy.
+**System tier:** System roles (`super_admin`, `admin`, `manager`, `user`) are stored denormalized on `users.system_role` (the `user.role` attribute). Only `super_admin` and `admin` bypass all carrier-permission checks — use inline `user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)` checks; do NOT call `user_service.has_admin_role()` (dropped in RBV2.7).
 
-Current (pre-v2) conventions below — these apply until RBV2.1 lands:
+**Carrier tier:** Carrier roles (`carrier_owner`, `carrier_admin`, `recruiter`, `driver_ops`, `fleet_manager`, `viewer`) are rows in `user_carrier_roles` and govern per-carrier access via `require_carrier_permission("key")`.
 
-- Permission keys: `"domain.action"` (e.g., `"clients.view"`, `"drivers.create"`)
-- `PERMISSIONS` class in `src/db/models/rbac.py` — static string constants
-- To add a new permission: add constant to `PERMISSIONS`, add entry to `PERMISSION_DEFINITIONS` list, add to appropriate role in `seed_rbac()`
-- Admin/super_admin bypass all permission checks
+See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy including permission namespaces, migration map, and cache contract.
+
+**How to add a new permission:**
+1. Add the permission key to `_CARRIER_PERMISSIONS` or `_SYSTEM_PERMISSIONS` in `fleetmule-core/src/fleetmule_core/rbac/seed.py`.
+2. Assign it to the appropriate roles in `_CARRIER_ROLE_PERMISSIONS` or `_SYSTEM_ROLE_PERMISSIONS` in the same file.
+3. Gate the endpoint: `dependencies=[Depends(require_carrier_permission("key"))]` or `require_system_permission("system.key")`.
+4. Add an integration test asserting 403 for unpermissioned roles and success for the expected roles.
+5. Update `docs/rbac-v2/policy.md` if the new key introduces a new namespace.
 
 ### Logging
 - Use `structlog.get_logger()` throughout — JSON in prod, colored console in dev
