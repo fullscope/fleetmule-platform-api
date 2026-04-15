@@ -208,14 +208,12 @@ async def create_file_message(
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Send a file to a Telegram conversation.
+    """Send a file/photo to a conversation.
 
-    The file is uploaded directly to the Telegram Bot API without
-    intermediate storage. The resulting Telegram file metadata is stored
-    in the message's content_attributes.
+    Routes to the appropriate channel (Telegram or Email) based on the
+    conversation's inbox type. The file is sent directly without
+    intermediate storage.
     """
-    from src.unifiedchat.config import settings
-
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
@@ -223,7 +221,212 @@ async def create_file_message(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
 
     inbox = await UcInbox.find(db, conversation.inbox_id)
-    if not inbox or not inbox.telegram_id:
+    if not inbox:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
+
+    channel_type = _resolve_channel_type(inbox)
+    if channel_type == ChannelType.email:
+        return await _create_email_file_message(
+            conversation, inbox, current_user, file, caption, db, dispatcher
+        )
+    if channel_type == ChannelType.telegram:
+        return await _create_telegram_file_message(
+            conversation, inbox, current_user, file, caption, db, dispatcher
+        )
+
+    raise HTTPException(
+        status.HTTP_400_BAD_REQUEST,
+        "File upload is not supported for this channel type",
+    )
+
+
+async def _update_sender_last_seen(
+    db: AsyncSession, user_id: int, conversation_id: int
+):
+    """Update or create the sender's last_seen_at timestamp."""
+    stmt = select(UcConversationParticipant).where(
+        UcConversationParticipant.user_id == user_id,
+        UcConversationParticipant.conversation_id == conversation_id,
+    )
+    result = await db.exec(stmt)
+    participant = result.first()
+    now = datetime.now(UTC)
+    if participant:
+        participant.last_seen_at = now
+        await participant.save(db)
+    else:
+        participant = UcConversationParticipant(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            last_seen_at=now,
+        )
+        await participant.save(db)
+
+
+async def _dispatch_file_message_events(dispatcher, conversation, message):
+    """Dispatch MESSAGE_CREATED and INBOX_UPDATED events."""
+    await dispatcher.dispatch(
+        EventType.MESSAGE_CREATED,
+        {
+            "account_id": conversation.account_id,
+            "conversation_id": conversation.id,
+            "message_id": message.id,
+            "event": EventType.MESSAGE_CREATED.value,
+        },
+    )
+    await dispatcher.dispatch(
+        EventType.INBOX_UPDATED,
+        {
+            "account_id": conversation.account_id,
+            "inbox_id": conversation.inbox_id,
+            "event": EventType.INBOX_UPDATED.value,
+        },
+    )
+
+
+async def _create_email_file_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    file: UploadFile,
+    caption: str,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send a file as an email attachment via AgentMail."""
+    import base64
+
+    from src.unifiedchat.services.email.agentmail_client import send_email
+
+    contact = await UcContact.find(db, conversation.contact_id)
+    if not contact or not contact.email:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Cannot resolve email address for this conversation",
+        )
+
+    mailbox_id = inbox.agentmail_mailbox_id
+    if not mailbox_id:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Email inbox is not configured",
+        )
+
+    file_bytes = await file.read()
+    mime_type = file.content_type or "application/octet-stream"
+    file_name = file.filename or "attachment"
+
+    # Determine content_type for the message record
+    if mime_type.startswith("image/"):
+        content_type = ContentType.image
+    elif mime_type.startswith("audio/"):
+        content_type = ContentType.audio
+    elif mime_type.startswith("video/"):
+        content_type = ContentType.video
+    else:
+        content_type = ContentType.file
+
+    attachment_payload = [
+        {
+            "content": base64.b64encode(file_bytes).decode(),
+            "filename": file_name,
+            "content_type": mime_type,
+        }
+    ]
+
+    # Build the email — use caption as subject if provided, otherwise
+    # fall back to the last conversation subject or the filename.
+    conv_attrs = conversation.additional_attributes or {}
+    subject = caption or conv_attrs.get("last_subject") or file_name
+
+    # Preserve reply threading
+    last_msg_attrs = conv_attrs.get("last_message_attributes") or {}
+    in_reply_to = last_msg_attrs.get("message_id_header") or last_msg_attrs.get(
+        "in_reply_to"
+    )
+
+    try:
+        result = await send_email(
+            mailbox_id=mailbox_id,
+            to=contact.email,
+            subject=subject,
+            body_html=caption or "",
+            attachments=attachment_payload,
+            in_reply_to=in_reply_to,
+        )
+        source_id = (
+            getattr(result, "message_id", None) or getattr(result, "id", None)
+        )
+        msg_status = MessageStatus.sent
+    except Exception:
+        logger.exception(
+            "email_file_send_failed",
+            conversation_id=conversation.id,
+            to=contact.email,
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            "Failed to send email with attachment",
+        ) from None
+
+    content_attributes: dict = {
+        "file_name": file_name,
+        "mime_type": mime_type,
+        "file_size": len(file_bytes),
+        "subject": subject,
+        "body_html": caption or "",
+        "attachments": [
+            {
+                "filename": file_name,
+                "content_type": mime_type,
+                "size": len(file_bytes),
+            }
+        ],
+    }
+
+    builder = MessageBuilder(
+        db=db,
+        account_id=conversation.account_id,
+        conversation_id=conversation.id,
+        inbox_id=conversation.inbox_id,
+    )
+    message = await builder.create(
+        content=caption or file_name,
+        content_type=content_type,
+        message_type=MessageType.outgoing,
+        sender_id=current_user.id,
+        source_id=str(source_id) if source_id else None,
+        channel_type=ChannelType.email,
+        content_attributes=content_attributes,
+        status=msg_status,
+    )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_file_message_events(dispatcher, conversation, message)
+
+    logger.info(
+        "email_file_message_created",
+        message_id=message.id,
+        conversation_id=conversation.id,
+        file_name=file_name,
+    )
+
+    return MessageRead.model_validate(message)
+
+
+async def _create_telegram_file_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    file: UploadFile,
+    caption: str,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send a file to Telegram via the Bot API."""
+    from src.unifiedchat.config import settings
+
+    if not inbox.telegram_id:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             "Conversation inbox is not a Telegram inbox",
@@ -321,42 +524,8 @@ async def create_file_message(
         status=MessageStatus.sent,
     )
 
-    # Update sender's last_seen_at
-    stmt = select(UcConversationParticipant).where(
-        UcConversationParticipant.user_id == current_user.id,
-        UcConversationParticipant.conversation_id == conversation_id,
-    )
-    result = await db.exec(stmt)
-    participant = result.first()
-    now = datetime.now(UTC)
-    if participant:
-        participant.last_seen_at = now
-        await participant.save(db)
-    else:
-        participant = UcConversationParticipant(
-            user_id=current_user.id,
-            conversation_id=conversation_id,
-            last_seen_at=now,
-        )
-        await participant.save(db)
-
-    await dispatcher.dispatch(
-        EventType.MESSAGE_CREATED,
-        {
-            "account_id": conversation.account_id,
-            "conversation_id": conversation.id,
-            "message_id": message.id,
-            "event": EventType.MESSAGE_CREATED.value,
-        },
-    )
-    await dispatcher.dispatch(
-        EventType.INBOX_UPDATED,
-        {
-            "account_id": conversation.account_id,
-            "inbox_id": conversation.inbox_id,
-            "event": EventType.INBOX_UPDATED.value,
-        },
-    )
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_file_message_events(dispatcher, conversation, message)
 
     logger.info(
         "telegram_file_message_created",

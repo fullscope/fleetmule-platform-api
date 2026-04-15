@@ -66,6 +66,10 @@ class IncomingEmailService:
             content_attributes["in_reply_to"] = in_reply_to
         if payload.get("attachments"):
             content_attributes["attachments"] = payload["attachments"]
+            # Store agentmail identifiers so the attachment proxy can
+            # call AgentMail's get_attachment API later.
+            content_attributes["agentmail_inbox_id"] = payload.get("inbox_id") or ""
+            content_attributes["agentmail_message_id"] = message_id
 
         message = await msg_builder.create(
             content=content,
