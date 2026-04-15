@@ -165,11 +165,14 @@ async def invite_client_user(
         # Create new user + membership
         raw_password = generate_password()
         hashed_pwd = get_password_hash(raw_password)
+        # DP.7a stop-write invariant: do NOT set users.role on the constructor.
+        # The role is recorded via sync_user_role() into the UserRoleAssignment
+        # junction table below. Once DP.7c drops the column, this constructor
+        # would error if `role=...` were passed.
         user = User(
             email=data.email,
             first_name=data.first_name,
             last_name=data.last_name,
-            role=data.role,
             hashed_password=hashed_pwd,
         )
         db.add(user)
