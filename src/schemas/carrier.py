@@ -11,7 +11,7 @@ support the new member-management endpoints.
 from datetime import datetime
 
 from fleetmule_core.models.client import AuthorityStatus
-from pydantic import ConfigDict
+from pydantic import BaseModel, ConfigDict
 from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
@@ -69,7 +69,7 @@ class CarrierMemberRead(SQLModel):
     carrier_roles: list[str]
 
 
-class CarrierMemberAssignRole(SQLModel):
+class CarrierMemberAssignRole(BaseModel):
     """Body for POST /carriers/{carrier_id}/members/{user_id}/roles."""
 
     model_config = ConfigDict(extra="ignore")
@@ -77,7 +77,7 @@ class CarrierMemberAssignRole(SQLModel):
     carrier_role_name: str
 
 
-class CarrierMemberInvite(SQLModel):
+class CarrierMemberInvite(BaseModel):
     """Body for POST /carriers/{carrier_id}/members/invite."""
 
     model_config = ConfigDict(extra="ignore")
