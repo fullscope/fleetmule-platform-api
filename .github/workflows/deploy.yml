@@ -264,6 +264,7 @@ jobs:
   deploy:
     needs: [build-api, build-clearinghouse, migrate]
     if: >-
+      always() &&
       needs.build-api.result == 'success' &&
       needs.migrate.result == 'success' &&
       (needs.build-clearinghouse.result == 'success' || needs.build-clearinghouse.result == 'skipped')
