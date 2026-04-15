@@ -48,16 +48,9 @@ async def list_users(
     sort: SortParams = Depends(),
 ) -> Any:
     stmt = select(User)
-    # Non-super-admins cannot see super_admin users.
+    # Non-super-admins cannot see super_admin users (RBV2.7: filter via users.role column).
     if current_user.role != SystemRoleEnum.super_admin:
-        # Exclude users who have the super_admin role in the junction.
-        # Use a plain subquery (not scalar_subquery) so multiple rows are allowed.
-        super_admin_user_ids = (
-            select(UserRoleAssignment.user_id)
-            .join(Role, Role.id == UserRoleAssignment.role_id)
-            .where(Role.key == "super_admin")
-        )
-        stmt = stmt.where(User.id.not_in(super_admin_user_ids))
+        stmt = stmt.where(User.role != SystemRoleEnum.super_admin)
 
     stmt = apply_sorting(
         stmt,
@@ -71,33 +64,11 @@ async def list_users(
     )
 
     async def transform(items: list) -> list:
-        # DP.7b: resolve role from junction in one batch query.
-        user_ids = [u.id for u in items]
-        role_map: dict[int, str] = {}
-        if user_ids:
-            role_rows = await db.execute(
-                select(UserRoleAssignment.user_id, Role.key)
-                .join(Role, Role.id == UserRoleAssignment.role_id)
-                .where(UserRoleAssignment.user_id.in_(user_ids))
-            )
-            # Collect all roles per user, then pick the highest-ranked one
-            # so the result is deterministic regardless of DB row order.
-            roles_by_user: dict[int, list[str]] = {}
-            for uid, rkey in role_rows.all():
-                roles_by_user.setdefault(uid, []).append(rkey)
-            for uid, roles_for_user in roles_by_user.items():
-                role_map[uid] = max(roles_for_user, key=lambda r: _ROLE_RANK.get(r, -1))
-
+        # RBV2.7: role is authoritative on users.role (system_role column).
         ret = []
         for u in items:
             u_dict = u.model_dump()
             u_dict["has_google_login"] = u.google_id is not None
-            # Override role with junction-read value when available.
-            if u.id in role_map:
-                try:
-                    u_dict["role"] = UserRole(role_map[u.id])
-                except ValueError:
-                    pass
             ret.append(UserAdminRead(**u_dict))
         return ret
 
