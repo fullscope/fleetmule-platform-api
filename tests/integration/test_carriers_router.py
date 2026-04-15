@@ -13,9 +13,13 @@ Covers:
 from datetime import timedelta
 
 import pytest
-from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum, User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -599,7 +603,9 @@ class TestCreateCarrierAtomicity:
         await db.commit()
 
         unique_usdot = f"ATOMIC-{uuid.uuid4().hex[:6]}"
-        carrier_data = Client(name="Orphan Carrier Should Not Exist", usdot_number=unique_usdot)
+        carrier_data = Client(
+            name="Orphan Carrier Should Not Exist", usdot_number=unique_usdot
+        )
 
         with patch(
             "fleetmule_core.rbac.carrier_role_service.auto_assign_carrier_owner",
@@ -671,3 +677,141 @@ class TestCreateCarrierAtomicity:
         saved = result.scalar_one_or_none()
         assert saved is not None, "Carrier was not persisted after successful create."
         assert saved.name == "Durable Carrier"
+
+
+# ---------------------------------------------------------------------------
+# Class: PATCH /carriers/{id} — carriers.edit permission gate
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateCarrierPermission:
+    """PATCH /api/v1/carriers/{id} requires carriers.edit.
+
+    carrier_owner and carrier_admin must receive 200.
+    recruiter, driver_ops, fleet_manager, viewer must receive 403.
+    super_admin and admin (system role bypass) must receive 200.
+    """
+
+    # Roles that must be denied (don't have carriers.edit)
+    _DENIED_ROLES = ["recruiter", "driver_ops", "fleet_manager", "viewer"]
+
+    @pytest.mark.asyncio
+    async def test_patch_carrier_as_carrier_owner_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """carrier_owner has carriers.edit → PATCH succeeds."""
+        owner = await _make_user(db, email="co_patch@example.com")
+        carrier = await _make_carrier(db, name="Owner Patch Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await db.commit()
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}",
+            json={"name": "Updated By Owner"},
+            headers={"Authorization": f"Bearer {_token_for(owner)}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["name"] == "Updated By Owner"
+
+    @pytest.mark.asyncio
+    async def test_patch_carrier_as_carrier_admin_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """carrier_admin has carriers.edit → PATCH succeeds."""
+        owner = await _make_user(db, email="ca_owner_patch@example.com")
+        admin_member = await _make_user(db, email="ca_admin_patch@example.com")
+        carrier = await _make_carrier(db, name="Admin Patch Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await _give_membership(db, admin_member, carrier)
+        await assign_carrier_role(
+            db,
+            user=admin_member,
+            carrier_id=carrier.id,
+            role_name="carrier_admin",
+            actor=owner,
+        )
+        await db.commit()
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}",
+            json={"name": "Updated By Carrier Admin"},
+            headers={"Authorization": f"Bearer {_token_for(admin_member)}"},
+        )
+        assert response.status_code == 200
+
+    @pytest.mark.parametrize("role_name", _DENIED_ROLES)
+    @pytest.mark.asyncio
+    async def test_patch_carrier_as_unpermissioned_role_returns_403(
+        self,
+        role_name: str,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Roles without carriers.edit get 403 on PATCH /carriers/{id}."""
+        owner = await _make_user(db, email=f"owner_deny_{role_name}@example.com")
+        member = await _make_user(db, email=f"member_deny_{role_name}@example.com")
+        carrier = await _make_carrier(db, name=f"Deny Patch Carrier {role_name}")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await _give_membership(db, member, carrier)
+        await assign_carrier_role(
+            db,
+            user=member,
+            carrier_id=carrier.id,
+            role_name=role_name,
+            actor=owner,
+        )
+        await db.commit()
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}",
+            json={"name": "Should Not Update"},
+            headers={"Authorization": f"Bearer {_token_for(member)}"},
+        )
+        assert response.status_code == 403, (
+            f"Expected 403 for role={role_name!r}, got {response.status_code}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_patch_carrier_as_super_admin_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """super_admin bypasses all carrier-permission checks → PATCH succeeds."""
+        carrier = await _make_carrier(db, name="SA Patch Carrier")
+        await db.commit()
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}",
+            json={"name": "Updated By Super Admin"},
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_patch_carrier_as_admin_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """admin bypasses all carrier-permission checks → PATCH succeeds."""
+        carrier = await _make_carrier(db, name="Admin Patch Carrier")
+        await db.commit()
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}",
+            json={"name": "Updated By Admin"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
