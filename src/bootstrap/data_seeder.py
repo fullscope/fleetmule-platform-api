@@ -10,11 +10,13 @@ from fleetmule_core.models.candidate import (
     FlagType,
     HiringFlag,
 )
-from fleetmule_core.models.client import (
+from fleetmule_core.models.carrier import (
     Activity,
     AlertSeverity,
-    Client,
     UserClientMembership,
+)
+from fleetmule_core.models.carrier import (
+    Carrier as Client,
 )
 from fleetmule_core.models.document import (
     DocumentStatus,

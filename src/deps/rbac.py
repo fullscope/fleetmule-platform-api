@@ -17,7 +17,7 @@ from collections.abc import Callable
 
 import structlog
 from fastapi import HTTPException, Request, status
-from fleetmule_core.models.client import Client
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.rbac.system_role_service import has_system_permission
 

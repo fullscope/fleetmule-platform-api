@@ -11,7 +11,7 @@ Authentication: signed MCP JWT with surface="tgbot".
 import pytest
 from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
 from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from fleetmule_core.models.client import Client
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.esign import (
     EsignAgreement,

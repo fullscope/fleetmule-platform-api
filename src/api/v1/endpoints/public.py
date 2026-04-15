@@ -21,7 +21,7 @@ from fastapi import (
 from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
-from fleetmule_core.models.client import Activity, AlertSeverity
+from fleetmule_core.models.carrier import Activity, AlertSeverity
 from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
@@ -2122,7 +2122,7 @@ async def sign_esign_document(
     from fleetmule_core.integrations.s3 import get_s3_service
 
     # Imports inside function just to avoid circular dependencies for now
-    from fleetmule_core.models.client import Client
+    from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.services.docs.pdf import pdf_service
 
     from src.settings.settings import get_settings

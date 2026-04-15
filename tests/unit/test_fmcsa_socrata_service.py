@@ -266,7 +266,7 @@ class TestSyncInspections:
     @pytest.mark.asyncio
     async def test_sync_inspections_inserts_new_records(self, db):
         """sync_inspections should insert new inspection records into the DB."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Test Carrier", usdot_number="1234567", driver_count=5, vehicle_count=5
@@ -320,7 +320,7 @@ class TestSyncInspections:
     async def test_sync_inspections_merges_sms_and_vif(self, db):
         """When the same report_number appears in both datasets, SMS fields
         should win and the VIF inspection_id should be preserved."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Merge Carrier",
@@ -380,7 +380,7 @@ class TestSyncInspections:
     @pytest.mark.asyncio
     async def test_sync_inspections_updates_existing_record(self, db):
         """Calling sync_inspections a second time should update existing rows."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Update Carrier",
@@ -438,7 +438,7 @@ class TestSyncInspections:
     @pytest.mark.asyncio
     async def test_sync_inspections_skips_record_without_date(self, db):
         """Records with no parseable insp_date should be skipped gracefully."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Skip Carrier", usdot_number="5555551", driver_count=1, vehicle_count=1
@@ -473,7 +473,7 @@ class TestSyncInspections:
     @pytest.mark.asyncio
     async def test_sync_inspections_writes_sync_log(self, db):
         """sync_inspections should create/update a FmcsaSyncLog entry."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
         from sqlmodel import select
 
         client = Client(
@@ -507,7 +507,7 @@ class TestSyncViolations:
     @pytest.mark.asyncio
     async def test_sync_violations_inserts_records(self, db):
         """sync_violations should fetch and store violation records."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Viol Carrier", usdot_number="2222221", driver_count=1, vehicle_count=1
@@ -564,7 +564,7 @@ class TestSyncViolations:
     @pytest.mark.asyncio
     async def test_sync_violations_replaces_existing(self, db):
         """A second sync_violations call should delete old records and insert fresh ones."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Replace Carrier",
@@ -635,7 +635,7 @@ class TestSyncViolations:
     @pytest.mark.asyncio
     async def test_sync_violations_skips_inspection_without_fmcsa_id(self, db):
         """Inspections without fmcsa_inspection_id should not trigger API calls."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="NoID Carrier", usdot_number="6666661", driver_count=1, vehicle_count=1
@@ -663,7 +663,7 @@ class TestSyncViolations:
     @pytest.mark.asyncio
     async def test_sync_violations_maps_violation_type_correctly(self, db):
         """Driver CFR parts should map to ViolationType.driver."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Type Carrier", usdot_number="8888881", driver_count=1, vehicle_count=1
@@ -723,7 +723,7 @@ class TestSyncCrashes:
     @pytest.mark.asyncio
     async def test_sync_crashes_inserts_new_records(self, db):
         """sync_crashes should insert new crash records."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Crash Carrier",
@@ -773,7 +773,7 @@ class TestSyncCrashes:
     @pytest.mark.asyncio
     async def test_sync_crashes_updates_existing_record(self, db):
         """sync_crashes should update an existing crash on second sync."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="CrashUpdate Carrier",
@@ -827,7 +827,7 @@ class TestSyncCrashes:
     @pytest.mark.asyncio
     async def test_sync_crashes_skips_record_without_date(self, db):
         """Crash records without a parseable date are skipped."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="NoDate Carrier",
@@ -860,7 +860,7 @@ class TestSyncCrashes:
     @pytest.mark.asyncio
     async def test_sync_crashes_skips_record_without_report_number(self, db):
         """Crash records without a report_number are skipped."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="NoRN Carrier", usdot_number="4444412", driver_count=1, vehicle_count=1
@@ -897,7 +897,7 @@ class TestSyncAll:
     @pytest.mark.asyncio
     async def test_sync_all_returns_combined_result(self, db):
         """sync_all should call all three sub-syncs and combine results."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="All Carrier", usdot_number="5555512", driver_count=1, vehicle_count=1
@@ -931,7 +931,7 @@ class TestSyncAll:
     @pytest.mark.asyncio
     async def test_sync_all_continues_after_inspections_error(self, db):
         """If sync_inspections fails, sync_violations and sync_crashes still run."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Partial Carrier",
@@ -968,7 +968,7 @@ class TestGetSyncStatus:
     @pytest.mark.asyncio
     async def test_get_sync_status_returns_log_entries(self, db):
         """get_sync_status should return serialized FmcsaSyncLog entries."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Status Carrier",
@@ -1002,7 +1002,7 @@ class TestGetSyncStatus:
     @pytest.mark.asyncio
     async def test_get_sync_status_returns_empty_for_no_logs(self, db):
         """get_sync_status returns empty list when no logs exist."""
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client = Client(
             name="Empty Carrier",

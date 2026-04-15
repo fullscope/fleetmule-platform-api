@@ -1,7 +1,7 @@
 """Integration tests for the Tasks CRUD endpoints."""
 
 import pytest
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import User
 from httpx import AsyncClient

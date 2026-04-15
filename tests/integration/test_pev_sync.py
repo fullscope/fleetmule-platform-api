@@ -22,7 +22,7 @@ skips the secondary DB query and the employment_history appears empty.
 """
 
 import pytest
-from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.driver_application import (
     DriverApplication,

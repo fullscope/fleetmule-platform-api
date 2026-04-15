@@ -6,7 +6,7 @@ _handle_expiration_reminder (automation_runner.py).
 from datetime import datetime, timedelta
 
 import pytest_asyncio
-from fleetmule_core.models.client import Client
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
 from fleetmule_core.models.scheduled_task import (
     ScheduledTask,

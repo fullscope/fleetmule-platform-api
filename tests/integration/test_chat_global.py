@@ -347,7 +347,7 @@ class TestGetGlobalConversation:
         test_settings,
     ):
         """A client-scoped conversation is not visible via the global endpoint."""
-        from fleetmule_core.models.client import Client  # noqa: PLC0415
+        from fleetmule_core.models.carrier import Carrier as Client  # noqa: PLC0415
 
         _chat_enabled_settings(test_settings)
 

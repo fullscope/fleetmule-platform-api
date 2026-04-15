@@ -137,7 +137,7 @@ async def _compliance_scan_system(db, task):
 
 async def _compliance_scan_report(db, task):
     """Custom task: read existing alerts and build a report for delivery."""
-    from fleetmule_core.models.client import Alert, AlertStatus
+    from fleetmule_core.models.carrier import Alert, AlertStatus
     from sqlmodel import select
 
     stmt = select(Alert).where(
@@ -218,7 +218,7 @@ async def _compliance_scan_report(db, task):
 
 async def _handle_expiration_reminder(db, task, _run):
     """Scan all expiry date fields across drivers, vehicles, and documents."""
-    from fleetmule_core.models.client import Client
+    from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.document import (
         DocumentStatus,
         EntityDocument,
@@ -424,7 +424,7 @@ async def _handle_expiration_reminder(db, task, _run):
 
 async def _handle_inactive_candidate_followup(db, task, _run):
     """Find candidates with no recent activity and optionally auto-archive stale ones."""
-    from fleetmule_core.models.client import Activity
+    from fleetmule_core.models.carrier import Activity
     from fleetmule_core.models.driver import Driver, LifecycleStage
     from sqlmodel import func, select
 
@@ -750,7 +750,7 @@ async def _handle_missing_documents_check(db, task, _run):
 async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
     from fleetmule_core.integrations.fmcsa import get_socrata_service
-    from fleetmule_core.models.client import Client
+    from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.services import fleet_service
 
     client_obj = await Client.find(db, task.client_id)

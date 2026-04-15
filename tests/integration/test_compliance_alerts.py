@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest_asyncio
 from fleetmule_core.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
-from fleetmule_core.models.client import (
+from fleetmule_core.models.carrier import (
     CDL_CATEGORY,
     Alert,
     AlertSeverity,

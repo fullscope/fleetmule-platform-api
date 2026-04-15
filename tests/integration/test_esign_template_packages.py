@@ -12,7 +12,7 @@ flow on `POST /api/v1/clients/{client_id}/esign/packages`:
 """
 
 import pytest
-from fleetmule_core.models.client import Client
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignStatus,

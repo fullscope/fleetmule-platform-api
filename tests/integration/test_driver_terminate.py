@@ -5,7 +5,7 @@ Integration tests for the POST /{driver_id}/terminate endpoint.
 from datetime import date
 
 import pytest
-from fleetmule_core.models.client import Activity, Client, UserClientMembership
+from fleetmule_core.models.carrier import Activity, Carrier as Client, UserClientMembership
 from fleetmule_core.models.driver import (
     AssignmentStatus,
     Driver,

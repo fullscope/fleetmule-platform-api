@@ -17,7 +17,7 @@ Covers:
 """
 
 import pytest
-from fleetmule_core.models.client import Client
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignPackage,

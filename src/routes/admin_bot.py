@@ -81,7 +81,7 @@ async def check_group_allowed(
     group = result.scalars().first()
 
     if group:
-        from fleetmule_core.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client_obj = await Client.find(db, group.client_id)
         read_all = False
