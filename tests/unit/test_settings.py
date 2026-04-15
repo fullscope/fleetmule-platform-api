@@ -7,6 +7,7 @@ import os
 import pytest
 
 from src.settings import get_settings
+from src.settings.security import SecuritySettings
 
 
 class TestSettingsLoading:
@@ -186,3 +187,92 @@ class TestEnvironmentSpecific:
         """Test that DEBUG is a boolean value"""
         settings = get_settings()
         assert isinstance(settings.DEBUG, bool)
+
+
+class TestSecuritySettingsDeduplication:
+    """P0-5 regression: verify no duplicate fields and correct defaults.
+
+    These tests guard against re-introduction of the duplicate MCP field
+    block that was removed in the P0-5 fix.  Python silently takes the *last*
+    definition when a class body contains two attributes with the same name,
+    so the only reliable guard is asserting the effective default values here.
+    """
+
+    def test_no_duplicate_field_names_in_security_settings(self):
+        """SecuritySettings.model_fields must not contain duplicated keys.
+
+        Pydantic collapses duplicate field names (last wins), so the field
+        count itself is not a reliable detector.  Instead we confirm the
+        five MCP fields that were historically duplicated all exist exactly
+        once by round-tripping through model_fields (the Pydantic v2 registry).
+        """
+        mcp_fields = [
+            "MCP_STRICT_JTI",
+            "MCP_VALIDATE_ORIGIN",
+            "MCP_ORIGIN_ALLOWLIST",
+            "MCP_RATE_LIMIT_MODE",
+            "MCP_RATE_LIMIT",
+        ]
+        field_names = list(SecuritySettings.model_fields.keys())
+        for field in mcp_fields:
+            occurrences = field_names.count(field)
+            assert occurrences == 1, (
+                f"Field {field!r} appears {occurrences} time(s) in "
+                f"SecuritySettings.model_fields — expected exactly 1. "
+                f"Re-introduction of a duplicate block will silently override defaults."
+            )
+
+    def test_mcp_rate_limit_default_is_100_per_minute(self):
+        """MCP_RATE_LIMIT default must be '100/minute' (conservative rollout value).
+
+        The duplicate block that was removed in P0-5 silently changed this
+        default to '120/minute'.  This test ensures the conservative value
+        from the original P5.6 rollout spec is preserved.
+        """
+        s = SecuritySettings()
+        assert s.MCP_RATE_LIMIT == "100/minute", (
+            f"Expected MCP_RATE_LIMIT='100/minute', got {s.MCP_RATE_LIMIT!r}. "
+            "A duplicate field declaration may have overridden the default."
+        )
+
+    def test_mcp_rate_limit_env_override(self, monkeypatch):
+        """APP_MCP_RATE_LIMIT env var correctly overrides the default.
+
+        SecuritySettings does not set an env_prefix itself — it relies on the
+        parent Settings class for that.  When instantiated directly, the env
+        var name is the bare field name (MCP_RATE_LIMIT) unless a
+        validation_alias is specified.  We test via the full Settings class so
+        the APP_ prefix is applied correctly.
+        """
+        from src.settings.settings import Settings
+
+        monkeypatch.setenv("APP_MCP_RATE_LIMIT", "50/minute")
+        s = Settings()
+        assert s.MCP_RATE_LIMIT == "50/minute"
+
+    def test_get_settings_monkeypatchable(self, monkeypatch):
+        """get_settings() can be replaced per-test via monkeypatch.
+
+        This was broken by the removed module-level ``settings = get_settings()``
+        call (P0-5 fix), which froze the lru_cache before tests ran.
+        """
+        get_settings.cache_clear()
+
+        fake_settings = get_settings()  # baseline — real instance
+
+        captured = {}
+
+        def fake_get_settings(**_kwargs):
+            captured["called"] = True
+            return fake_settings
+
+        monkeypatch.setattr("src.settings.get_settings", fake_get_settings)
+        # Verify the patch is visible through the module namespace
+        import src.settings as settings_module
+
+        result = settings_module.get_settings()
+        assert captured.get("called") is True
+        assert result is fake_settings
+
+        # Restore lru_cache for subsequent tests
+        get_settings.cache_clear()

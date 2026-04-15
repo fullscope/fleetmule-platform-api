@@ -46,9 +46,15 @@ def get_settings(env: EnvironmentType | None = None) -> Settings:
     return Settings()
 
 
-settings = get_settings()
+# ``settings`` is intentionally NOT instantiated at module-import time.
+# A module-level ``settings = get_settings()`` call was removed because it
+# froze the lru_cache before tests could monkeypatch dependencies, defeating
+# per-test settings overrides.  Import ``get_settings`` and call it at the
+# point of use, or use the lazy ``settings`` re-export in ``__init__.py``.
+#
+# Callers that did ``from src.settings import settings`` continue to work
+# because ``__init__.py`` resolves ``settings`` lazily via ``__getattr__``.
 
 
 if __name__ == "__main__":
-    settings = get_settings()
-    print(settings.model_dump_json(indent=2))
+    print(get_settings().model_dump_json(indent=2))
