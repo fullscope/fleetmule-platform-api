@@ -2,7 +2,6 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.rbac import (
     Permission,
@@ -15,10 +14,11 @@ from fleetmule_core.services import user_service
 from sqlalchemy import func
 from sqlmodel import delete, select
 
-from src.api.deps import AdminUser, AsyncSessionDep, require_permission
+from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import generate_password, get_password_hash
+from src.deps.rbac import require_system_permission
 from src.schemas.admin import (
     PasswordReset,
     PermissionRead,
@@ -470,7 +470,7 @@ async def create_role(
 @router.delete(
     "/roles/{role_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.ROLES_DELETE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def delete_role(
     *,

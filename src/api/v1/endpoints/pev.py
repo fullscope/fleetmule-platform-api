@@ -7,7 +7,6 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.driver_application import (
     DriverApplication,
@@ -25,8 +24,8 @@ from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
-    require_permission,
 )
+from src.deps.rbac import require_carrier_permission
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.pev import (
     PevAttemptRead,
@@ -218,7 +217,7 @@ async def _sync_pev_with_employment(
 @router.get(
     "/",
     response_model=list[PevRequestRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def list_pev_requests(
     db: AsyncSessionDep,
@@ -252,7 +251,7 @@ async def list_pev_requests(
 @router.get(
     "/{pev_id}",
     response_model=PevRequestDetailRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def get_pev_request(
     db: AsyncSessionDep,
@@ -300,7 +299,7 @@ async def get_pev_request(
 @router.post(
     "/{pev_id}/send",
     response_model=PevRequestRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def send_pev_request(
     db: AsyncSessionDep,
@@ -357,7 +356,7 @@ async def send_pev_request(
 @router.patch(
     "/{pev_id}",
     response_model=PevRequestRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def update_pev_request(
     db: AsyncSessionDep,
@@ -402,7 +401,7 @@ async def update_pev_request(
 @router.post(
     "/send-all",
     response_model=PevBulkSendResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def send_all_pev_requests(
     db: AsyncSessionDep,
@@ -472,7 +471,7 @@ async def send_all_pev_requests(
 @router.delete(
     "/{pev_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def delete_pev_request(
     db: AsyncSessionDep,
@@ -504,7 +503,7 @@ async def delete_pev_request(
 @router.get(
     "/{pev_id}/download",
     response_model=DownloadUrlResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def download_pev_pdf(
     db: AsyncSessionDep,

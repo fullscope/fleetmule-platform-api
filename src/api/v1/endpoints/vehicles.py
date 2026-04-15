@@ -1,5 +1,4 @@
 from fastapi import APIRouter, Depends, HTTPException
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import VehicleStatus, VehicleType
@@ -11,9 +10,9 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     VehicleDep,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_permission
 from src.schemas.vehicle import (
     VehicleAssignmentCreate,
     VehicleAssignmentRead,
@@ -41,7 +40,7 @@ class UnassignDriver(BaseModel):
 @router.get(
     "/",
     response_model=FleetPage[VehicleRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicles(
     client: ClientDep,
@@ -78,7 +77,7 @@ async def list_vehicles(
 @router.post(
     "/",
     response_model=VehicleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_vehicle(
     client: ClientDep,
@@ -100,7 +99,7 @@ async def create_vehicle(
 @router.get(
     "/{vehicle_id}",
     response_model=VehicleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_vehicle_detail(
     vehicle: VehicleDep,
@@ -113,7 +112,7 @@ async def get_vehicle_detail(
 @router.patch(
     "/{vehicle_id}",
     response_model=VehicleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_vehicle(
     vehicle: VehicleDep,
@@ -135,7 +134,7 @@ async def update_vehicle(
 @router.post(
     "/{vehicle_id}/archive",
     response_model=VehicleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def archive_vehicle(
     vehicle: VehicleDep,
@@ -154,7 +153,7 @@ async def archive_vehicle(
 @router.post(
     "/{vehicle_id}/restore",
     response_model=VehicleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def restore_vehicle(
     client: ClientDep,
@@ -176,7 +175,7 @@ async def restore_vehicle(
 @router.patch(
     "/{vehicle_id}/odometer",
     response_model=VehicleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_odometer(
     vehicle: VehicleDep,
@@ -201,7 +200,7 @@ async def update_odometer(
 @router.get(
     "/{vehicle_id}/assignments",
     response_model=list[VehicleAssignmentRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_assignments(
     vehicle: VehicleDep,
@@ -214,7 +213,7 @@ async def list_assignments(
 @router.post(
     "/{vehicle_id}/assign",
     response_model=VehicleAssignmentRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_ASSIGN))],
+    dependencies=[Depends(require_carrier_permission("fleet.assign"))],
 )
 async def assign_driver(
     vehicle: VehicleDep,
@@ -240,7 +239,7 @@ async def assign_driver(
 @router.post(
     "/{vehicle_id}/unassign",
     response_model=VehicleAssignmentRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_ASSIGN))],
+    dependencies=[Depends(require_carrier_permission("fleet.assign"))],
 )
 async def unassign_driver(
     vehicle: VehicleDep,

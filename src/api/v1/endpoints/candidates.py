@@ -15,7 +15,6 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.sms import (
     SmsAuthenticationError,
@@ -49,9 +48,9 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DriverDep,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_permission
 from src.schemas.candidate import (
     CandidateDetailRead,
     CdlReviewUpdate,
@@ -204,7 +203,7 @@ async def list_candidates(
     "/",
     response_model=DriverRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def create_candidate(
     db: AsyncSessionDep,
@@ -237,7 +236,7 @@ async def get_candidate(
 @router.patch(
     "/{candidate_id}",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def update_candidate(
     db: AsyncSessionDep,
@@ -257,7 +256,7 @@ async def update_candidate(
 @router.delete(
     "/{candidate_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def archive_candidate(
     db: AsyncSessionDep,
@@ -271,7 +270,7 @@ async def archive_candidate(
 @router.post(
     "/{candidate_id}/restore",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def restore_candidate(
     db: AsyncSessionDep,
@@ -294,7 +293,7 @@ async def restore_candidate(
 @router.post(
     "/{candidate_id}/advance",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def advance_stage(
     db: AsyncSessionDep,
@@ -315,7 +314,7 @@ async def advance_stage(
 @router.post(
     "/{candidate_id}/send-application",
     response_model=SendApplicationResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def send_application(
     db: AsyncSessionDep,
@@ -370,7 +369,7 @@ async def send_application(
 @router.post(
     "/{candidate_id}/send-consents",
     response_model=SendConsentsResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def send_consents(
     db: AsyncSessionDep,
@@ -423,7 +422,7 @@ async def send_consents(
 @router.get(
     "/{candidate_id}/application",
     response_model=DriverApplicationRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def get_candidate_application(
     db: AsyncSessionDep,
@@ -467,7 +466,7 @@ def _build_application_response(app) -> dict:
 @router.patch(
     "/{candidate_id}/application",
     response_model=DriverApplicationRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def update_candidate_application(
     db: AsyncSessionDep,
@@ -556,7 +555,7 @@ async def update_candidate_application(
 @internal_router.post(
     "/{candidate_id}/application/{collection}",
     response_model=DriverApplicationRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def add_application_entry(
     db: AsyncSessionDep,
@@ -623,7 +622,7 @@ async def add_application_entry(
 @internal_router.put(
     "/{candidate_id}/application/{collection}/{entry_id}",
     response_model=DriverApplicationRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def update_application_entry(
     db: AsyncSessionDep,
@@ -701,7 +700,7 @@ async def update_application_entry(
 @internal_router.delete(
     "/{candidate_id}/application/{collection}/{entry_id}",
     response_model=DriverApplicationRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def delete_application_entry(
     db: AsyncSessionDep,
@@ -769,7 +768,7 @@ async def delete_application_entry(
 
 @internal_router.get(
     "/{candidate_id}/export-pdf",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def export_candidate_application_pdf(
     db: AsyncSessionDep,
@@ -814,7 +813,7 @@ async def export_candidate_application_pdf(
 
 @internal_router.get(
     "/{candidate_id}/consents/export-pdf",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def export_candidate_consent_pdf(
     db: AsyncSessionDep,
@@ -988,7 +987,7 @@ async def export_candidate_consent_pdf(
 @router.post(
     "/{candidate_id}/run-mvr",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def run_mvr(
     db: AsyncSessionDep,
@@ -1009,7 +1008,7 @@ async def run_mvr(
 @router.post(
     "/{candidate_id}/run-background-check",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def run_background_check(
     db: AsyncSessionDep,
@@ -1057,7 +1056,7 @@ async def run_background_check(
 
 @router.post(
     "/{candidate_id}/run-clearinghouse-check",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def query_clearinghouse_check(
     db: AsyncSessionDep,
@@ -1131,7 +1130,7 @@ async def query_clearinghouse_check(
 
 @router.get(
     "/{candidate_id}/run-clearinghouse-check/{task_id}/status",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
     response_model=ClearinghouseTaskStatusResponse,
 )
 async def get_clearinghouse_check_status(
@@ -1159,7 +1158,7 @@ async def get_clearinghouse_check_status(
 
 @router.post(
     "/{candidate_id}/clearinghouse-retry",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def retry_clearinghouse_check(
     db: AsyncSessionDep,
@@ -1309,7 +1308,7 @@ async def retry_clearinghouse_check(
 @router.get(
     "/{candidate_id}/mvr",
     response_model=VerificationResult,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def get_mvr_status(
     db: AsyncSessionDep,
@@ -1330,7 +1329,7 @@ async def get_mvr_status(
 @router.post(
     "/{candidate_id}/refresh-mvr",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def refresh_mvr_status(
     db: AsyncSessionDep,
@@ -1351,7 +1350,7 @@ async def refresh_mvr_status(
 @router.get(
     "/{candidate_id}/background-check",
     response_model=VerificationResult,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def get_background_check_status(
     db: AsyncSessionDep,
@@ -1377,7 +1376,7 @@ async def get_background_check_status(
 @router.get(
     "/{candidate_id}/clearinghouse",
     response_model=VerificationResult,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def get_clearinghouse_status(
     db: AsyncSessionDep,
@@ -1399,7 +1398,7 @@ async def get_clearinghouse_status(
 @router.post(
     "/{candidate_id}/cdl-review",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def cdl_review(
     db: AsyncSessionDep,
@@ -1425,7 +1424,7 @@ async def cdl_review(
 @router.post(
     "/{candidate_id}/drug-test/schedule",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def schedule_drug_test(
     db: AsyncSessionDep,
@@ -1450,7 +1449,7 @@ async def schedule_drug_test(
 @router.put(
     "/{candidate_id}/drug-test/result",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def record_drug_test_result(
     db: AsyncSessionDep,
@@ -1471,7 +1470,7 @@ async def record_drug_test_result(
 @router.post(
     "/{candidate_id}/run-psp",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def run_psp(
     db: AsyncSessionDep,
@@ -1499,7 +1498,7 @@ async def run_psp(
 @router.get(
     "/{candidate_id}/psp",
     response_model=VerificationResult,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def get_psp_status(
     db: AsyncSessionDep,
@@ -1524,7 +1523,7 @@ async def get_psp_status(
 @router.post(
     "/{candidate_id}/refresh-psp",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def refresh_psp(
     db: AsyncSessionDep,
@@ -1549,7 +1548,7 @@ async def refresh_psp(
 @router.post(
     "/{candidate_id}/complete-step",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def complete_step_manually(
     db: AsyncSessionDep,
@@ -1570,7 +1569,7 @@ async def complete_step_manually(
 @router.post(
     "/{candidate_id}/orientation/schedule",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def schedule_orientation(
     db: AsyncSessionDep,
@@ -1591,7 +1590,7 @@ async def schedule_orientation(
 @router.put(
     "/{candidate_id}/orientation/result",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def record_orientation_result(
     db: AsyncSessionDep,
@@ -1612,7 +1611,7 @@ async def record_orientation_result(
 @router.post(
     "/{candidate_id}/road-test/schedule",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def schedule_road_test(
     db: AsyncSessionDep,
@@ -1633,7 +1632,7 @@ async def schedule_road_test(
 @router.put(
     "/{candidate_id}/road-test/result",
     response_model=DriverRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def record_road_test_result(
     db: AsyncSessionDep,
@@ -1653,7 +1652,7 @@ async def record_road_test_result(
 
 @router.post(
     "/{candidate_id}/send-sms",
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def send_sms(
     db: AsyncSessionDep,
@@ -1706,7 +1705,7 @@ async def send_sms(
     "/{candidate_id}/flags",
     response_model=HiringFlagRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def create_flag(
     db: AsyncSessionDep,
@@ -1749,7 +1748,7 @@ async def create_flag(
 @router.post(
     "/scan-cdl",
     response_model=CDLScanResult,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def scan_cdl(
     current_user: CurrentUser,

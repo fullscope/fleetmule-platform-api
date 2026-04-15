@@ -3,7 +3,6 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.scheduled_task import (
     RunStatus,
     ScheduledTask,
@@ -17,9 +16,9 @@ from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_permission
 from src.schemas.scheduled_task import (
     AvailableToolRead,
     ScheduledTaskCreate,
@@ -189,7 +188,7 @@ TASK_TYPES = [
 @router.get(
     "/available-tools",
     response_model=list[AvailableToolRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("automations.view"))],
 )
 async def list_available_tools(
     current_user: CurrentUser,
@@ -202,7 +201,7 @@ async def list_available_tools(
 @router.get(
     "/task-types",
     response_model=list[TaskTypeInfo],
-    dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("automations.view"))],
 )
 async def list_task_types(
     current_user: CurrentUser,
@@ -215,7 +214,7 @@ async def list_task_types(
 @router.get(
     "/",
     response_model=FleetPage[ScheduledTaskRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("automations.view"))],
 )
 async def list_scheduled_tasks(
     db: AsyncSessionDep,
@@ -240,7 +239,7 @@ async def list_scheduled_tasks(
     "/",
     response_model=ScheduledTaskRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("automations.manage"))],
 )
 async def create_scheduled_task(
     db: AsyncSessionDep,
@@ -314,7 +313,7 @@ async def create_scheduled_task(
 @router.get(
     "/{scheduled_task_id}",
     response_model=ScheduledTaskRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("automations.view"))],
 )
 async def get_scheduled_task(
     db: AsyncSessionDep,
@@ -335,7 +334,7 @@ async def get_scheduled_task(
 @router.patch(
     "/{scheduled_task_id}",
     response_model=ScheduledTaskRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("automations.manage"))],
 )
 async def update_scheduled_task(
     db: AsyncSessionDep,
@@ -377,7 +376,7 @@ async def update_scheduled_task(
 @router.delete(
     "/{scheduled_task_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("automations.manage"))],
 )
 async def delete_scheduled_task(
     db: AsyncSessionDep,
@@ -404,7 +403,7 @@ async def delete_scheduled_task(
     "/{scheduled_task_id}/trigger",
     response_model=ScheduledTaskRunRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("automations.manage"))],
 )
 async def trigger_scheduled_task(
     db: AsyncSessionDep,
@@ -454,7 +453,7 @@ async def trigger_scheduled_task(
 @router.get(
     "/{scheduled_task_id}/runs",
     response_model=list[ScheduledTaskRunRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.AUTOMATIONS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("automations.view"))],
 )
 async def list_scheduled_task_runs(
     db: AsyncSessionDep,

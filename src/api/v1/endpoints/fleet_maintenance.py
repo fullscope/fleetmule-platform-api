@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 import httpx
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.fleet_maintenance import (
@@ -35,9 +34,9 @@ from src.api.deps import (
     PMScheduleDep,
     VehicleDep,
     WorkOrderDep,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_permission
 from src.schemas.fleet_maintenance import (
     DVIRDefectRead,
     DVIRDefectUpdate,
@@ -108,7 +107,7 @@ DEFAULT_DVIR_CHECKLIST = [
 @vehicle_router.post(
     "/{vehicle_id}/odometer",
     response_model=OdometerEventRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def record_odometer(
     vehicle: VehicleDep,
@@ -135,7 +134,7 @@ async def record_odometer(
 @vehicle_router.get(
     "/{vehicle_id}/odometer-history",
     response_model=list[OdometerEventRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_odometer_events(
     vehicle: VehicleDep,
@@ -158,7 +157,7 @@ async def list_odometer_events(
 @client_router.get(
     "/maintenance/service-types",
     response_model=list[ServiceTypeRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_service_types(
     client: ClientDep,
@@ -177,7 +176,7 @@ async def list_service_types(
 @client_router.post(
     "/maintenance/service-types",
     response_model=ServiceTypeRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_service_type(
     client: ClientDep,
@@ -199,7 +198,7 @@ async def create_service_type(
 @vehicle_router.get(
     "/{vehicle_id}/pm-schedules",
     response_model=list[PMScheduleRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_pm_schedules(
     vehicle: VehicleDep,
@@ -212,7 +211,7 @@ async def list_pm_schedules(
 @vehicle_router.post(
     "/{vehicle_id}/pm-schedules",
     response_model=PMScheduleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_pm_schedule(
     vehicle: VehicleDep,
@@ -236,7 +235,7 @@ async def create_pm_schedule(
 @vehicle_router.put(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     response_model=PMScheduleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_pm_schedule(
     schedule: PMScheduleDep,
@@ -258,7 +257,7 @@ async def update_pm_schedule(
 @vehicle_router.delete(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     status_code=204,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_pm_schedule(
     schedule: PMScheduleDep,
@@ -276,7 +275,7 @@ async def delete_pm_schedule(
 @vehicle_router.get(
     "/{vehicle_id}/maintenance-records",
     response_model=list[MaintenanceRecordRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_maintenance_records(
     vehicle: VehicleDep,
@@ -289,7 +288,7 @@ async def list_maintenance_records(
 @vehicle_router.post(
     "/{vehicle_id}/maintenance-records",
     response_model=MaintenanceRecordRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_maintenance_record(
     vehicle: VehicleDep,
@@ -316,7 +315,7 @@ async def create_maintenance_record(
 @client_router.get(
     "/work-orders",
     response_model=FleetPage[WorkOrderRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_work_orders(
     client: ClientDep,
@@ -367,7 +366,7 @@ async def list_work_orders(
 @vehicle_router.get(
     "/{vehicle_id}/work-orders",
     response_model=list[WorkOrderRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_work_orders(
     vehicle: VehicleDep,
@@ -390,7 +389,7 @@ async def list_vehicle_work_orders(
 @vehicle_router.post(
     "/{vehicle_id}/work-orders",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order(
     vehicle: VehicleDep,
@@ -413,7 +412,7 @@ async def create_work_order(
 @client_router.get(
     "/work-orders/{work_order_id}",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_work_order_detail(
     wo: WorkOrderDep,
@@ -428,7 +427,7 @@ async def get_work_order_detail(
 @client_router.put(
     "/work-orders/{work_order_id}",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_work_order(
     wo: WorkOrderDep,
@@ -450,7 +449,7 @@ async def update_work_order(
 @client_router.post(
     "/work-orders/{work_order_id}/status",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def change_work_order_status(
     wo: WorkOrderDep,
@@ -475,7 +474,7 @@ async def change_work_order_status(
 @client_router.post(
     "/work-orders/{work_order_id}/complete",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def complete_work_order(
     wo: WorkOrderDep,
@@ -500,7 +499,7 @@ async def complete_work_order(
 @client_router.get(
     "/work-orders/{work_order_id}/status-events",
     response_model=list[WorkOrderStatusEventRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_work_order_status_events(
     wo: WorkOrderDep,
@@ -518,7 +517,7 @@ async def list_work_order_status_events(
 @client_router.delete(
     "/work-orders/{work_order_id}",
     status_code=204,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_work_order(
     wo: WorkOrderDep,
@@ -536,7 +535,7 @@ async def delete_work_order(
 @client_router.get(
     "/maintenance-alerts",
     response_model=list[MaintenanceAlertRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_maintenance_alerts(
     client: ClientDep,
@@ -560,7 +559,7 @@ async def list_maintenance_alerts(
 @client_router.patch(
     "/maintenance-alerts/{alert_id}",
     response_model=MaintenanceAlertRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_maintenance_alert(
     client: ClientDep,
@@ -580,7 +579,7 @@ async def update_maintenance_alert(
 
 @client_router.post(
     "/maintenance-alerts/recompute",
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def recompute_maintenance_alerts(
     client: ClientDep,
@@ -603,7 +602,7 @@ async def recompute_maintenance_alerts(
 
 @client_router.get(
     "/dvir/templates",
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_dvir_template():
     return {"items": DEFAULT_DVIR_CHECKLIST}
@@ -612,7 +611,7 @@ async def get_dvir_template():
 @client_router.get(
     "/dvir",
     response_model=FleetPage[DVIRReportRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_reports(
     client: ClientDep,
@@ -658,7 +657,7 @@ async def list_dvir_reports(
 @vehicle_router.get(
     "/{vehicle_id}/dvir",
     response_model=list[DVIRReportRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_reports(
     vehicle: VehicleDep,
@@ -676,7 +675,7 @@ async def list_vehicle_dvir_reports(
 @vehicle_router.post(
     "/{vehicle_id}/dvir",
     response_model=DVIRReportRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_dvir_report(
     vehicle: VehicleDep,
@@ -705,7 +704,7 @@ async def create_dvir_report(
 @client_router.get(
     "/dvir/{dvir_id}",
     response_model=DVIRReportRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_dvir_detail(
     dvir: DVIRReportDep,
@@ -727,7 +726,7 @@ async def get_dvir_detail(
 @client_router.put(
     "/dvir/{dvir_id}",
     response_model=DVIRReportRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_report(
     dvir: DVIRReportDep,
@@ -746,7 +745,7 @@ async def update_dvir_report(
 @client_router.get(
     "/dvir/{dvir_id}/items",
     response_model=list[DVIRItemRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_items(
     dvir: DVIRReportDep,
@@ -764,7 +763,7 @@ async def list_dvir_items(
 @client_router.get(
     "/dvir/{dvir_id}/defects",
     response_model=list[DVIRDefectRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_defects_by_inspection(
     dvir: DVIRReportDep,
@@ -782,7 +781,7 @@ async def list_dvir_defects_by_inspection(
 @client_router.get(
     "/dvir-defects",
     response_model=list[DVIRDefectRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_defects(
     client: ClientDep,
@@ -811,7 +810,7 @@ async def list_dvir_defects(
 @client_router.patch(
     "/dvir-defects/{defect_id}",
     response_model=DVIRDefectRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_defect(
     client: ClientDep,
@@ -855,7 +854,7 @@ async def update_dvir_defect(
 @client_router.post(
     "/dvir-defects/{defect_id}/create-work-order",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order_from_defect(
     client: ClientDep,
@@ -882,7 +881,7 @@ async def create_work_order_from_defect(
 @vehicle_router.get(
     "/{vehicle_id}/dvir-defects",
     response_model=list[DVIRDefectRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_defects(
     vehicle: VehicleDep,
@@ -907,7 +906,7 @@ async def list_vehicle_dvir_defects(
 @vin_router.get(
     "/vehicles/vin-decode",
     response_model=VINDecodeResult,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def vin_decode(
     current_user: CurrentUser,

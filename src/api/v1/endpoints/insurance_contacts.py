@@ -2,7 +2,6 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, status
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from sqlmodel import select
 
@@ -11,9 +10,9 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     InsuranceContactDep,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_permission
 from src.schemas.insurance_contact import (
     InsuranceContactCreate,
     InsuranceContactRead,
@@ -27,7 +26,7 @@ logger = structlog.get_logger()
 @router.get(
     "/",
     response_model=FleetPage[InsuranceContactRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.SETTINGS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("settings.view"))],
 )
 async def list_insurance_contacts(
     db: AsyncSessionDep,
@@ -52,7 +51,7 @@ async def list_insurance_contacts(
     "/",
     response_model=InsuranceContactRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.SETTINGS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("settings.manage"))],
 )
 async def create_insurance_contact(
     db: AsyncSessionDep,
@@ -78,7 +77,7 @@ async def create_insurance_contact(
 @router.get(
     "/{contact_id}",
     response_model=InsuranceContactRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.SETTINGS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("settings.view"))],
 )
 async def get_insurance_contact(
     db: AsyncSessionDep,
@@ -92,7 +91,7 @@ async def get_insurance_contact(
 @router.patch(
     "/{contact_id}",
     response_model=InsuranceContactRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.SETTINGS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("settings.manage"))],
 )
 async def update_insurance_contact(
     db: AsyncSessionDep,
@@ -117,7 +116,7 @@ async def update_insurance_contact(
 @router.delete(
     "/{contact_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.SETTINGS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("settings.manage"))],
 )
 async def delete_insurance_contact(
     db: AsyncSessionDep,
