@@ -87,9 +87,7 @@ async def list_users(
             for uid, rkey in role_rows.all():
                 roles_by_user.setdefault(uid, []).append(rkey)
             for uid, roles_for_user in roles_by_user.items():
-                role_map[uid] = max(
-                    roles_for_user, key=lambda r: _ROLE_RANK.get(r, -1)
-                )
+                role_map[uid] = max(roles_for_user, key=lambda r: _ROLE_RANK.get(r, -1))
 
         ret = []
         for u in items:

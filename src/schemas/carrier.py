@@ -1,0 +1,95 @@
+"""Carrier (tenant) Pydantic schemas — RBAC v2 canonical naming (RBV2.4).
+
+``CarrierCreate`` / ``CarrierRead`` are the canonical names going forward.
+The backward-compat aliases ``ClientCreate`` and ``ClientRead`` are re-exported
+here so that legacy imports remain valid through RBV2.7 (policy §5).
+
+``CarrierMemberRead``, ``CarrierMemberAssignRole``, ``CarrierMemberInvite``
+support the new member-management endpoints.
+"""
+
+from datetime import datetime
+
+from fleetmule_core.models.client import AuthorityStatus
+from pydantic import ConfigDict
+from sqlmodel import SQLModel
+
+# ---------------------------------------------------------------------------
+# Carrier (tenant) schemas — canonical names
+# ---------------------------------------------------------------------------
+
+
+class CarrierCreate(SQLModel):
+    """Body schema for POST /api/v1/carriers."""
+
+    name: str
+    usdot_number: str
+    mc_number: str | None = None
+    address: str | None = None
+    city: str | None = None
+    state: str | None = None
+    zip_code: str | None = None
+    authority_status: AuthorityStatus = AuthorityStatus.active
+
+
+class CarrierRead(SQLModel):
+    """Response schema for carrier endpoints."""
+
+    id: int
+    name: str
+    usdot_number: str
+    mc_number: str | None = None
+    address: str | None = None
+    city: str | None = None
+    state: str | None = None
+    zip_code: str | None = None
+    authority_status: AuthorityStatus
+    driver_count: int
+    vehicle_count: int
+    active_driver_count: int = 0
+    active_vehicle_count: int = 0
+    client_since_date: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    settings: dict | None = None
+
+
+# ---------------------------------------------------------------------------
+# Member management schemas
+# ---------------------------------------------------------------------------
+
+
+class CarrierMemberRead(SQLModel):
+    """Read schema for a carrier member (user + roles)."""
+
+    user_id: int
+    email: str
+    first_name: str
+    last_name: str | None = None
+    carrier_roles: list[str]
+
+
+class CarrierMemberAssignRole(SQLModel):
+    """Body for POST /carriers/{carrier_id}/members/{user_id}/roles."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    carrier_role_name: str
+
+
+class CarrierMemberInvite(SQLModel):
+    """Body for POST /carriers/{carrier_id}/members/invite."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    email: str
+    carrier_role_name: str
+
+
+# ---------------------------------------------------------------------------
+# Backward-compat aliases (remove in RBV2.7 — policy §5)
+# ---------------------------------------------------------------------------
+
+# Legacy code that does ``from src.schemas.carrier import ClientCreate`` keeps working.
+ClientCreate = CarrierCreate
+ClientRead = CarrierRead
