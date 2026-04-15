@@ -13,12 +13,19 @@ Protocol contract
     exception and reject the token (fail-closed).  Never swallow errors and
     allow the token through.
 
-Fail-closed policy
-------------------
-If the cache backend is unreachable we log ``mcp_jti_cache_unavailable``
-and re-raise so that ``BotTokenVerifier.verify_token`` rejects the token.
-Failing open would reintroduce the replay vulnerability this cache is
-designed to prevent.
+Fail-closed policy (matches live behavior as of P0-R3 fix)
+-----------------------------------------------------------
+On Redis error: ``RedisJtiCache.claim`` logs at ERROR level and re-raises.
+``BotTokenVerifier.verify_token`` catches the exception and either:
+  - Raises ``JtiCacheUnavailableError`` (MCP_STRICT_JTI=True, default) → HTTP 503.
+  - Logs at ERROR level and allows through (MCP_STRICT_JTI=False, log-only mode).
+
+On replay (claim returns False): ``BotTokenVerifier.verify_token`` raises
+``JtiReplayError`` unconditionally → HTTP 403, regardless of MCP_STRICT_JTI.
+
+Both paths are enforced at the ASGI boundary by ``BotApiKeyAuthMiddleware``.
+Failing open on either condition would reintroduce the replay vulnerability
+this cache is designed to prevent.
 """
 
 from __future__ import annotations

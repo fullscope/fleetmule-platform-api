@@ -22,7 +22,7 @@ from fleetmule_core.services import client_service, user_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.bootstrap.rbac_service import get_user_permissions
-from src.mcp.bot_auth_middleware import _verify_mcp_jwt
+from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
 
 # ── In-process MCP identity injection ─────────────────────────────────────────
@@ -242,6 +242,20 @@ async def get_current_user(
             sub = mcp_token.claims.get("sub")
             surface = mcp_token.claims.get("surface")
             if sub and surface:
+                # Defense-in-depth: re-validate surface against the allowlist
+                # even though BotTokenVerifier already checked it.  An
+                # attacker-controlled value must not reach _resolve_user_by_surface.
+                if surface not in ALLOWED_SURFACES:
+                    logger.warning(
+                        "mcp.surface_claim.invalid_in_deps",
+                        surface=surface,
+                        sub=sub,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="invalid surface claim",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
                 user = await _resolve_user_by_surface(db, sub, surface)
                 if user and user.is_active:
                     structlog.contextvars.bind_contextvars(
