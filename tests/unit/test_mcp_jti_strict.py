@@ -16,6 +16,7 @@ from src.mcp.bot_auth_middleware import (
     BotApiKeyAuthMiddleware,
     BotTokenVerifier,
     JtiCacheUnavailableError,
+    JtiReplayError,
     mint_mcp_jwt,
 )
 
@@ -117,13 +118,11 @@ class TestBotTokenVerifierStrictJti:
         assert result.claims["sub"] == TEST_USER_ID
 
     async def test_strict_jti_default_cache_raises_allows_through(self):
-        """Default (strict_jti=None) resolves to False via settings fallback.
-        Cache errors must not block the request."""
+        """When MCP_STRICT_JTI is explicitly forced False (log-only mode),
+        cache errors must not block the request."""
         from src.mcp.jti_cache import InMemoryJtiCache
 
         cache = InMemoryJtiCache()
-        # strict_jti=None → _get_strict_jti() falls through to settings.
-        # Patch get_settings to raise so _get_strict_jti() falls back to False.
         verifier = BotTokenVerifier(
             bot_api_key=TEST_BOT_API_KEY,
             jti_cache=cache,
@@ -131,6 +130,7 @@ class TestBotTokenVerifierStrictJti:
         )
         token = _make_jwt()
 
+        # Force fail-open (log-only) mode by patching _get_strict_jti.
         with patch(
             "src.mcp.bot_auth_middleware.BotTokenVerifier._get_strict_jti",
             return_value=False,
@@ -146,9 +146,9 @@ class TestBotTokenVerifierStrictJti:
 
     # --- Replay detection → always rejected regardless of strict flag ---
 
-    async def test_strict_jti_true_replay_returns_none(self):
+    async def test_strict_jti_true_replay_raises_jti_replay_error(self):
         """When strict_jti=True and claim() returns False (replay), the
-        verifier returns None.  Replay is rejected independent of the flag."""
+        verifier raises JtiReplayError.  Replay is always a hard rejection."""
         from src.mcp.jti_cache import InMemoryJtiCache
 
         cache = InMemoryJtiCache()
@@ -163,13 +163,13 @@ class TestBotTokenVerifierStrictJti:
         first = await verifier.verify_token(token)
         assert first is not None
 
-        # Second call — jti already claimed, replay detected.
-        second = await verifier.verify_token(token)
-        assert second is None
+        # Second call — jti already claimed, replay detected → raises.
+        with pytest.raises(JtiReplayError):
+            await verifier.verify_token(token)
 
-    async def test_strict_jti_false_replay_also_returns_none(self):
-        """Replay is rejected even when strict_jti=False — the flag only
-        controls cache-availability behaviour."""
+    async def test_strict_jti_false_replay_also_raises_jti_replay_error(self):
+        """Replay raises JtiReplayError even when strict_jti=False — the flag
+        only controls cache-availability behaviour, not replay enforcement."""
         from src.mcp.jti_cache import InMemoryJtiCache
 
         cache = InMemoryJtiCache()
@@ -181,12 +181,12 @@ class TestBotTokenVerifierStrictJti:
         token = _make_jwt()
 
         await verifier.verify_token(token)  # claim
-        result = await verifier.verify_token(token)  # replay
-        assert result is None
+        with pytest.raises(JtiReplayError):
+            await verifier.verify_token(token)  # replay
 
-    async def test_replay_mocked_claim_returns_false_gives_none(self):
+    async def test_replay_mocked_claim_returns_false_raises_jti_replay_error(self):
         """Direct mock: if claim() returns False immediately, verify_token
-        returns None (replay path) — independent of strict_jti."""
+        raises JtiReplayError (replay path) — independent of strict_jti."""
         from src.mcp.jti_cache import InMemoryJtiCache
 
         cache = InMemoryJtiCache()
@@ -202,9 +202,10 @@ class TestBotTokenVerifierStrictJti:
             "claim",
             new=AsyncMock(return_value=False),
         ):
-            result = await verifier.verify_token(token)
+            with pytest.raises(JtiReplayError) as exc_info:
+                await verifier.verify_token(token)
 
-        assert result is None
+        assert exc_info.value.jti  # must be a non-empty string
 
     # --- First-use binding succeeds → 200 path ---
 
@@ -395,8 +396,30 @@ class TestBotApiKeyAuthMiddleware503:
 
     async def test_non_jti_exception_propagates(self):
         """BotApiKeyAuthMiddleware must NOT swallow arbitrary exceptions —
-        only JtiCacheUnavailableError is intercepted."""
+        only JtiCacheUnavailableError and JtiReplayError are intercepted."""
         with pytest.raises(ValueError, match="unexpected"):
             await self._call_middleware_with_inner_app(
                 inner_raises=ValueError("unexpected")
             )
+
+    async def test_jti_replay_error_returns_403(self):
+        """BotApiKeyAuthMiddleware must return HTTP 403 when the inner app
+        raises JtiReplayError."""
+        exc = JtiReplayError(jti=uuid.uuid4().hex, client_id="999")
+        events = await self._call_middleware_with_inner_app(inner_raises=exc)
+
+        start_events = [e for e in events if e.get("type") == "http.response.start"]
+        assert len(start_events) == 1
+        assert start_events[0]["status"] == 403
+
+    async def test_jti_replay_error_body_has_error_field(self):
+        """HTTP 403 body for JTI replay must contain an error indicator."""
+        exc = JtiReplayError(jti=uuid.uuid4().hex, client_id=None)
+        events = await self._call_middleware_with_inner_app(inner_raises=exc)
+
+        body_events = [e for e in events if e.get("type") == "http.response.body"]
+        assert len(body_events) == 1
+        import json
+
+        body = json.loads(body_events[0]["body"])
+        assert body.get("error") == "jti_replay"

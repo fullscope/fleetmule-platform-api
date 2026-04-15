@@ -108,6 +108,13 @@ _BOT_SCOPES: list[str] = [
     "https://www.googleapis.com/auth/userinfo.email",
 ]
 
+# Allowlist of surface claim values accepted in MCP JWTs (P0-R4).
+# Any surface value not in this set is rejected with 401 before reaching
+# _resolve_user_by_surface, preventing attacker-controlled routing.
+ALLOWED_SURFACES: frozenset[str] = frozenset(
+    {"telegram", "whatsapp", "slack", "web", "api", "tgbot", "tgbot_legacy"}
+)
+
 
 # ---------------------------------------------------------------------------
 # Legacy helpers (kept for backward-compat; used internally by the middleware
@@ -258,6 +265,21 @@ class JtiCacheUnavailableError(Exception):
         self.cache_error = error
 
 
+class JtiReplayError(Exception):
+    """Raised by BotTokenVerifier when a JTI nonce has already been used.
+
+    ``BotApiKeyAuthMiddleware`` catches this exception at the ASGI boundary and
+    converts it to an HTTP 403 response.  This is always a hard rejection —
+    the MCP_STRICT_JTI flag governs cache-unavailability behaviour, not replay
+    enforcement.
+    """
+
+    def __init__(self, jti: str, client_id: str | None = None) -> None:
+        super().__init__(f"JTI replay detected: {jti}")
+        self.jti = jti
+        self.client_id = client_id
+
+
 class BotTokenVerifier(TokenVerifier):
     """FastMCP TokenVerifier for MCP JWT tokens (and legacy bot tokens).
 
@@ -281,17 +303,21 @@ class BotTokenVerifier(TokenVerifier):
     Production callers omit ``jti_cache`` and the default Redis-backed
     implementation is used.
 
-    Fail-closed (MCP_STRICT_JTI=True)
-    -----------------------------------
+    Fail-closed (MCP_STRICT_JTI=True, default)
+    -------------------------------------------
     If the cache backend raises (e.g. Redis is unreachable) and
     ``MCP_STRICT_JTI=True``, ``JtiCacheUnavailableError`` is raised.
     ``BotApiKeyAuthMiddleware`` wraps the inner app and converts this to HTTP
     503 with body ``{"detail": "JTI cache unavailable; retry"}``.
 
-    Fail-open (MCP_STRICT_JTI=False, default)
-    ------------------------------------------
-    When the flag is False, a cache error is logged at warning level and the
-    token is allowed through.  This matches the previous soft-fail behaviour.
+    Replay detection is always a hard rejection regardless of MCP_STRICT_JTI:
+    ``JtiReplayError`` is raised and the middleware converts it to HTTP 403.
+
+    Fail-open (MCP_STRICT_JTI=False)
+    ---------------------------------
+    When the flag is False, a cache *error* is logged at error level and the
+    token is allowed through (log-only mode for gradual rollout).  Replay
+    detection remains a hard rejection even in fail-open mode.
 
     Example::
 
@@ -340,7 +366,7 @@ class BotTokenVerifier(TokenVerifier):
 
             return get_settings().MCP_STRICT_JTI
         except Exception:
-            return False  # safe fallback — fail-open when settings unavailable
+            return True  # fail-closed when settings unavailable
 
     def _get_jti_cache(self) -> JtiCache:
         if self._jti_cache is not None:
@@ -358,11 +384,32 @@ class BotTokenVerifier(TokenVerifier):
             JtiCacheUnavailableError: when MCP_STRICT_JTI=True and the JTI
                 cache backend is unreachable.  Callers should convert this to
                 HTTP 503.
+            JtiReplayError: when a JTI nonce has already been claimed (always
+                a hard rejection regardless of MCP_STRICT_JTI).  Callers should
+                convert this to HTTP 403.
         """
         # --- Primary path: JWT ---
         leeway = self._get_leeway()
         claims = _verify_mcp_jwt(token, self._bot_api_key, leeway_seconds=leeway)
         if claims is not None:
+            # --- Surface claim allowlist (P0-R4) ---
+            # Validate BEFORE any downstream use so attacker-controlled values
+            # cannot influence _resolve_user_by_surface routing.
+            surface = claims.get("surface")
+            if not surface:
+                logger.warning(
+                    "mcp.surface_claim.missing",
+                    sub=claims.get("sub"),
+                )
+                return None
+            if surface not in ALLOWED_SURFACES:
+                logger.warning(
+                    "mcp.surface_claim.invalid",
+                    surface=surface,
+                    sub=claims.get("sub"),
+                )
+                return None
+
             jti = claims.get("jti")
             if jti:
                 exp = claims.get("exp", 0)
@@ -374,16 +421,16 @@ class BotTokenVerifier(TokenVerifier):
                 except Exception as exc:
                     if self._get_strict_jti():
                         # Fail-closed: cache unavailable is a hard rejection.
-                        logger.warning(
-                            "mcp.jti.fail_closed",
+                        logger.error(
+                            "mcp.jti.cache_error",
                             jti=jti,
-                            mcp_session_id=None,
                             error=str(exc),
                             user_id=claims.get("sub"),
                         )
                         raise JtiCacheUnavailableError(jti=jti, error=str(exc)) from exc
-                    # Fail-open (default): log and allow through.
-                    logger.warning(
+                    # Fail-open (log-only rollout mode): log at error level and
+                    # allow through so operators can observe before enforcing.
+                    logger.error(
                         "mcp_jti_cache_unavailable",
                         error=str(exc),
                         jti=jti,
@@ -393,16 +440,14 @@ class BotTokenVerifier(TokenVerifier):
                 else:
                     if not newly_claimed:
                         # Replay detected — same JTI has already been claimed.
-                        # This is always a hard rejection regardless of
-                        # MCP_STRICT_JTI; the flag only governs cache-
-                        # unavailability, not replay enforcement.
+                        # Always a hard rejection regardless of MCP_STRICT_JTI.
                         logger.warning(
                             "mcp.jti.replay_detected",
                             jti=jti,
                             sub=claims.get("sub"),
                             surface=claims.get("surface"),
                         )
-                        return None
+                        raise JtiReplayError(jti=jti, client_id=claims.get("sub"))
 
             expires_at = claims.get("exp")
             return AccessToken(
@@ -412,7 +457,7 @@ class BotTokenVerifier(TokenVerifier):
                 expires_at=expires_at,
                 claims={
                     "sub": claims["sub"],
-                    "surface": claims.get("surface", "tgbot_legacy"),
+                    "surface": surface,
                     "jti": claims.get("jti"),
                     "iss": claims.get("iss"),
                     "bot_auth": True,
@@ -598,6 +643,15 @@ class BotApiKeyAuthMiddleware:
             # is unreachable.  Convert to 503 at the ASGI boundary so the
             # response is well-formed regardless of what FastMCP emits.
             await _send_jti_unavailable(send)
+        except JtiReplayError as exc:
+            # BotTokenVerifier raised this when a JTI nonce was already claimed.
+            # Always a hard 403 regardless of MCP_STRICT_JTI.
+            logger.warning(
+                "mcp.jti.replay_rejected",
+                jti=exc.jti,
+                client_id=exc.client_id,
+            )
+            await _send_error(send, 403, "jti_replay", "JTI replay detected")
 
 
 async def _send_error(send: Send, status: int, error: str, description: str) -> None:

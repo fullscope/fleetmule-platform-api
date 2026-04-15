@@ -59,16 +59,18 @@ class SecuritySettings(BaseSettings):
     # Set to False in the next release once all callers have migrated to JWTs.
     MCP_LEGACY_BOT_TOKEN_ACCEPTED: bool = True
 
-    # Strict JTI replay enforcement for MCP tokens (P5.1).
+    # Strict JTI replay enforcement for MCP tokens (P5.1, P0-R3).
     #
-    # ``False`` (default): replayed/missing JTIs and cache errors are logged
-    # but the request is allowed through (log-only / observe mode).
+    # ``True`` (default): replayed JTIs raise JtiReplayError → HTTP 403;
+    # cache errors (Redis unreachable) raise JtiCacheUnavailableError → HTTP 503
+    # (fail-closed).
     #
-    # ``True``: replayed JTIs return 401; cache errors (Redis unreachable)
-    # return 503 (fail-closed).  Flip to True after verifying clean logs.
+    # ``False``: cache errors are logged at ERROR level but the request is
+    # allowed through (log-only / gradual rollout mode).  Replay detection
+    # remains a hard 403 regardless of this flag.
     #
-    # Env var: APP_MCP_STRICT_JTI=true
-    MCP_STRICT_JTI: bool = False
+    # Env var: APP_MCP_STRICT_JTI=false  (to re-enable log-only mode)
+    MCP_STRICT_JTI: bool = True
 
     # ── Origin header validation (P5.2) ──────────────────────────────────────
     # Controls how the MCP sub-app handles the HTTP ``Origin`` header to prevent
