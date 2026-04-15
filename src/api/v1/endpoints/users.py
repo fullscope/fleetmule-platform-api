@@ -4,11 +4,12 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, status
 from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.client import Client, UserClientMembership
+from fleetmule_core.services import user_service
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.bootstrap.rbac_service import get_user_permissions
-from src.core.security import ADMIN_ROLES, get_password_hash, verify_password
+from src.core.security import get_password_hash, verify_password
 from src.schemas.user import UserPublic, UserUpdate
 
 router = APIRouter()  # Self-management (write) — UNTAGGED for agents
@@ -23,13 +24,19 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     current_user.last_active_at = datetime.now(UTC)
     await current_user.save(db)
 
-    if current_user.role.value in ADMIN_ROLES:
+    # DP.7b: read admin status and role keys from the junction table.
+    is_admin = await user_service.has_admin_role(db, current_user)
+    role_keys = await user_service.get_user_role_keys(db, current_user)
+
+    if is_admin:
         permissions = PERMISSIONS.all_keys()
     else:
         permissions = sorted(await get_user_permissions(db, current_user.id))
 
     user_data = UserPublic.model_validate(current_user).model_dump()
     user_data["permissions"] = permissions
+    user_data["is_admin"] = is_admin
+    user_data["roles"] = sorted(role_keys)
     membership_stmt = (
         select(UserClientMembership, Client.name)
         .join(Client, Client.id == UserClientMembership.client_id)
@@ -77,13 +84,19 @@ async def update_user_me(
 
     await current_user.save(db)
 
-    if current_user.role.value in ADMIN_ROLES:
+    # DP.7b: read admin status and role keys from the junction table.
+    is_admin = await user_service.has_admin_role(db, current_user)
+    role_keys = await user_service.get_user_role_keys(db, current_user)
+
+    if is_admin:
         permissions = PERMISSIONS.all_keys()
     else:
         permissions = sorted(await get_user_permissions(db, current_user.id))
 
     user_data = UserPublic.model_validate(current_user).model_dump()
     user_data["permissions"] = permissions
+    user_data["is_admin"] = is_admin
+    user_data["roles"] = sorted(role_keys)
     membership_stmt = (
         select(UserClientMembership, Client.name)
         .join(Client, Client.id == UserClientMembership.client_id)

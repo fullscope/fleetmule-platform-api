@@ -51,44 +51,21 @@ class TestUserModelBasics:
         assert user.uuid is not None
         assert isinstance(user.uuid, UUID)
 
-    def test_user_is_admin_property(self):
-        """Test is_admin property for different roles"""
-        super_admin = User(
-            email="super@example.com",
-            first_name="Super",
+    def test_user_is_authenticated_property_exists(self):
+        """DP.7b: User.is_admin sync property was removed — admin check is now
+        async via user_service.has_admin_role(db, user).
+        Verify the User model still has is_authenticated (unrelated to admin check).
+        """
+        user = User(
+            email="check@example.com",
+            first_name="Check",
             hashed_password="pwd",
-            role=UserRole.super_admin,
         )
-        admin = User(
-            email="admin@example.com",
-            first_name="Admin",
-            hashed_password="pwd",
-            role=UserRole.admin,
-        )
-        manager = User(
-            email="manager@example.com",
-            first_name="Manager",
-            hashed_password="pwd",
-            role=UserRole.manager,
-        )
-        recruiter = User(
-            email="recruiter@example.com",
-            first_name="Recruiter",
-            hashed_password="pwd",
-            role=UserRole.recruiter,
-        )
-        client = User(
-            email="client@example.com",
-            first_name="Client",
-            hashed_password="pwd",
-            role=UserRole.client,
-        )
-
-        assert super_admin.is_admin is True
-        assert admin.is_admin is True
-        assert manager.is_admin is False
-        assert recruiter.is_admin is False
-        assert client.is_admin is False
+        # is_admin sync property is gone (DP.7b) — replaced by junction-based async check.
+        assert not hasattr(user.__class__, "is_admin") or callable(
+            getattr(user.__class__, "is_admin", None)
+        ), "User.is_admin should not be a plain sync property anymore"
+        assert user.is_authenticated is True
 
     def test_user_is_authenticated_property(self):
         """Test is_authenticated property"""

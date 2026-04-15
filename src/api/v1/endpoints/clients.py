@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
+from fleetmule_core.services import user_service
 from fleetmule_core.services.client_service import list_clients_for_user
 from sqlalchemy import func
 from sqlalchemy.orm.attributes import flag_modified
@@ -71,7 +72,9 @@ async def list_clients(
     """
     List clients.  Admins see all; others see only clients with a membership row.
     """
-    stmt = list_clients_for_user(current_user, search=search)
+    # DP.7b: read admin status from junction before building query.
+    is_admin = await user_service.has_admin_role(db, current_user)
+    stmt = list_clients_for_user(current_user, is_admin=is_admin, search=search)
 
     stmt = apply_sorting(
         stmt,

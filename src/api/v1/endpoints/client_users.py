@@ -3,7 +3,9 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fleetmule_core.models.client import UserClientMembership
-from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.models.rbac import Role, UserRoleAssignment
+from fleetmule_core.models.user import User
+from fleetmule_core.services import user_service
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
@@ -16,13 +18,8 @@ log = structlog.get_logger()
 
 router = APIRouter()
 
-# Roles allowed to invite users at the client level
-INVITE_ALLOWED_ROLES = {
-    UserRole.super_admin,
-    UserRole.admin,
-    UserRole.manager,
-    UserRole.client,
-}
+# Non-admin role keys allowed to invite users at the client level (admins always allowed)
+_NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS = {"manager", "client"}
 
 
 @router.get("/", response_model=FleetPage[ClientUserRead])
@@ -47,7 +44,14 @@ async def list_client_users(
         )
     )
     if not include_admins:
-        stmt = stmt.where(User.role.not_in([UserRole.super_admin, UserRole.admin]))
+        # DP.7b: exclude users who have admin/super_admin in the junction table.
+        admin_user_ids_subquery = (
+            select(UserRoleAssignment.user_id)
+            .join(Role, Role.id == UserRoleAssignment.role_id)
+            .where(Role.key.in_(["admin", "super_admin"]))
+            .scalar_subquery()
+        )
+        stmt = stmt.where(User.id.not_in(admin_user_ids_subquery))
 
     stmt = apply_sorting(
         stmt,
@@ -71,8 +75,12 @@ async def invite_client_user(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Invite a user (recruiter) to this client."""
-    # Permission check: only specific roles can invite
-    if current_user.role not in INVITE_ALLOWED_ROLES:
+    # Permission check: admins always allowed; otherwise check specific non-admin roles.
+    # DP.7b: read roles from the junction table.
+    caller_role_keys = await user_service.get_user_role_keys(db, current_user)
+    caller_is_admin = bool(caller_role_keys & {"admin", "super_admin"})
+    caller_has_invite_role = bool(caller_role_keys & _NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS)
+    if not caller_is_admin and not caller_has_invite_role:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to invite users",

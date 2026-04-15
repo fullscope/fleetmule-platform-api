@@ -3,7 +3,6 @@ from fleetmule_core.models.user import User
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.bootstrap.rbac_service import sync_user_role
 from src.settings import get_settings
 
 settings = get_settings()
@@ -47,7 +46,9 @@ async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User | None:
     await user.save(db)
     assert user.id is not None  # save() always populates the PK
 
-    # Ensure RBAC role assignment exists so permission checks work
-    await sync_user_role(db, user.id, user.role.value)
+    # DP.7b: role assignments are read from the junction. The junction should
+    # already exist from initial user creation. No sync needed here — the
+    # junction is the authoritative source and was written by assign_role /
+    # sync_user_role at creation time.
 
     return user

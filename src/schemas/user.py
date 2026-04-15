@@ -19,6 +19,9 @@ class UserPublic(UserBase):
     permissions: list[str] = []
     telegram_chat_id: str | None = None
     client_memberships: list[UserClientMembershipRead] = []
+    # DP.7b: junction-computed fields — authoritative source for role checks.
+    is_admin: bool = False
+    roles: list[str] = []
 
 
 class UserUpdate(SQLModel):

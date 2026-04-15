@@ -9,6 +9,7 @@ from datetime import timedelta
 import pytest
 from fleetmule_core.models.client import Client, UserClientMembership
 from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.services import user_service
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,7 +47,10 @@ async def _make_user(
     role: UserRole = UserRole.recruiter,
     is_active: bool = True,
 ) -> User:
-    """Create and persist a user with the given role."""
+    """Create and persist a user with the given role.
+
+    DP.7b: also assigns the role via the junction table so permission checks work.
+    """
     user = User(
         email=email,
         first_name="Test",
@@ -56,6 +60,8 @@ async def _make_user(
         is_active=is_active,
     )
     await user.save(db)
+    # DP.7b: assign junction role so permission checks work.
+    await user_service.assign_role(db, user, role.value)
     return user
 
 
