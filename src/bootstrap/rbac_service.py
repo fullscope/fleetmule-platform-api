@@ -484,7 +484,18 @@ async def seed_rbac(db: AsyncSession) -> None:
     """
     Idempotent seed — creates permissions and roles with their permission
     assignments on every startup.  Safe to call multiple times.
+
+    .. deprecated::
+        Replaced by ``fleetmule_core.rbac.seed.seed_rbac_v2`` (RBV2.2).
+        This function will be removed in RBV2.7.  Do not call it from new code.
     """
+    logger.warning(
+        "seed_rbac_deprecated",
+        message=(
+            "seed_rbac() is deprecated and will be removed in RBV2.7. "
+            "Use fleetmule_core.rbac.seed.seed_rbac_v2() instead."
+        ),
+    )
     logger.info("rbac_seed_start")
 
     # Compute the set of keys that should be active
