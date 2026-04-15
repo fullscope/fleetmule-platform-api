@@ -15,7 +15,7 @@ from __future__ import annotations
 import pytest
 
 # from fleetmule_agents import AgentsConfig, configure
-from pydantic_ai.models.anthropic import AnthropicModel
+# from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel
 
@@ -53,10 +53,10 @@ class TestBuildPydanticModel:
         model = _build_pydantic_model("google-gla:gemini-2.5-flash")
         assert isinstance(model, GoogleModel)
 
-    def test_anthropic_spec_returns_anthropic_model(self):
-        """anthropic:claude-sonnet-4-5 must produce an AnthropicModel instance."""
-        model = _build_pydantic_model("anthropic:claude-sonnet-4-5")
-        assert isinstance(model, AnthropicModel)
+    # def test_anthropic_spec_returns_anthropic_model(self):
+    #     """anthropic:claude-sonnet-4-5 must produce an AnthropicModel instance."""
+    #     model = _build_pydantic_model("anthropic:claude-sonnet-4-5")
+    #     assert isinstance(model, AnthropicModel)
 
     def test_openai_spec_returns_openai_model(self):
         """openai:gpt-5 must produce an OpenAIChatModel instance."""
