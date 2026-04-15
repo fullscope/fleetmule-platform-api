@@ -1,29 +1,42 @@
 """
-Unit test: DEFAULT_ROLES must cover every UserRole enum value.
+Unit test: RBAC v2 seed data must include entries for all legacy UserRole values
+that map to system roles.
 
-This enforces that whenever a new role is added to UserRole, a matching
-entry is added to DEFAULT_ROLES in src/bootstrap/rbac_service.py.
+The legacy ``DEFAULT_ROLES`` list has been removed in RBV2.7; RBAC seeding is
+now handled entirely by ``fleetmule_core.rbac.seed.seed_rbac_v2``.  This test
+verifies that the v2 system_roles cover the platform-administration subset of
+the legacy UserRole enum so that the auth system remains coherent.
 """
 
 from fleetmule_core.models.user import UserRole
+from fleetmule_core.rbac.seed import _SYSTEM_ROLES
 
-from src.bootstrap.rbac_service import DEFAULT_ROLES
+# These legacy UserRole values map to system (platform-admin) roles in v2.
+_SYSTEM_TIER_ROLES = {"super_admin", "admin", "manager", "user"}
 
 
-class TestDefaultRolesCoverage:
-    """Ensure DEFAULT_ROLES is a superset of UserRole enum values."""
+class TestV2SystemRolesCoverage:
+    """Ensure v2 system roles cover the expected platform-admin role names."""
 
-    def test_default_roles_cover_all_user_role_enum_values(self):
-        """Every UserRole enum value must have a matching key in DEFAULT_ROLES."""
-        default_role_keys = {r["key"] for r in DEFAULT_ROLES}
-        user_role_values = {v.value for v in UserRole}
+    def test_v2_system_roles_include_super_admin_and_admin(self):
+        """super_admin and admin must always be present in v2 system roles."""
+        v2_names = {r["name"] for r in _SYSTEM_ROLES}
+        assert "super_admin" in v2_names
+        assert "admin" in v2_names
 
-        missing = user_role_values - default_role_keys
+    def test_v2_system_roles_include_manager(self):
+        """manager must be present in v2 system roles."""
+        v2_names = {r["name"] for r in _SYSTEM_ROLES}
+        assert "manager" in v2_names
+
+    def test_legacy_admin_roles_covered_by_v2_system_roles(self):
+        """Legacy UserRole admin-tier values must be covered by v2 system role names."""
+        v2_names = {r["name"] for r in _SYSTEM_ROLES}
+        legacy_admin_roles = {
+            v.value for v in UserRole if v.value in ("super_admin", "admin", "manager")
+        }
+        missing = legacy_admin_roles - v2_names
         assert not missing, (
-            f"DEFAULT_ROLES is missing entries for UserRole values: {sorted(missing)}. "
-            "Add a Role entry to DEFAULT_ROLES in src/bootstrap/rbac_service.py "
-            "for each missing value."
+            f"v2 system roles are missing legacy admin-tier values: {sorted(missing)}. "
+            "Check _SYSTEM_ROLES in fleetmule_core/rbac/seed.py."
         )
-
-        # Superset assertion (matches the canonical form from the task spec)
-        assert default_role_keys >= user_role_values

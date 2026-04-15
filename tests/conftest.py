@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.bootstrap.rbac_service import seed_rbac, sync_user_role
+from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.main import app
@@ -80,12 +80,10 @@ async def engine(test_settings: Settings):
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
 
-    # Seed RBAC roles/permissions once for the session so that
-    # admin_user / super_admin_user fixtures can add junction entries.
-    # This runs OUTSIDE the per-test transaction so the seeded data persists.
-    async with AsyncSession(bind=engine, expire_on_commit=False) as seed_session:
-        await seed_rbac(seed_session)
-    # RBV2.4: also seed RBAC v2 two-tier data (system roles, carrier roles, etc.)
+    # Seed RBAC v2 two-tier data (system roles, carrier roles, permissions)
+    # once for the session so that admin_user / super_admin_user fixtures
+    # can add junction entries.  Runs OUTSIDE the per-test transaction so
+    # the seeded data persists.
     async with AsyncSession(bind=engine, expire_on_commit=False) as seed_session:
         await seed_rbac_v2(seed_session)
 

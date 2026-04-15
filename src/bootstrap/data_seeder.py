@@ -62,7 +62,7 @@ from fleetmule_core.models.user import User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.bootstrap.rbac_service import seed_rbac, sync_user_role
+from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import generate_password, get_password_hash
 
 logger = structlog.get_logger()
@@ -321,7 +321,9 @@ async def seed_dev_data(db: AsyncSession) -> None:
     logger.info("seed_data_start")
 
     # Ensure RBAC roles/permissions exist first
-    await seed_rbac(db)
+    from fleetmule_core.rbac.seed import seed_rbac_v2
+
+    await seed_rbac_v2(db)
 
     # 1. Create Users
     # Passwords are generated fresh on first seed; printed to stdout so developers
