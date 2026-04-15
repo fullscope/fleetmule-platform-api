@@ -9,8 +9,7 @@ from fleetmule_core.models.rbac import (
     RolePermission,
     UserRoleAssignment,
 )
-from fleetmule_core.models.user import User, UserRole
-from fleetmule_core.services import user_service
+from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -213,8 +212,6 @@ class TestAdminUpdateUserRoleRestrictions:
             is_active=True,
         )
         await other_admin.save(db)
-        # DP.7b: add junction entry so endpoint recognises this user as admin.
-        await user_service.assign_role(db, other_admin, "admin")
 
         response = await client.patch(
             f"/api/v1/admin/users/{other_admin.id}",
@@ -279,13 +276,13 @@ class TestAdminUpdateUserRoleRestrictions:
         admin_user: User,
         admin_token: str,
     ):
-        """Admin can update a recruiter user"""
+        """Admin can update a non-admin peer (manager role)"""
         recruiter = User(
             email="recruiter_update@example.com",
             first_name="Recruiter",
             last_name="Original",
             hashed_password=get_password_hash("password123"),
-            role=UserRole.recruiter,
+            role=SystemRoleEnum.manager,
             is_active=True,
         )
         await recruiter.save(db)
@@ -396,8 +393,6 @@ class TestAdminResetPasswordRoleRestrictions:
             is_active=True,
         )
         await other_admin.save(db)
-        # DP.7b: add junction entry so endpoint recognises this user as admin.
-        await user_service.assign_role(db, other_admin, "admin")
 
         response = await client.post(
             f"/api/v1/admin/users/{other_admin.id}/reset-password",
@@ -491,8 +486,6 @@ class TestAdminDeleteUserRoleRestrictions:
             is_active=True,
         )
         await other_admin.save(db)
-        # DP.7b: add junction entry so endpoint recognises this user as admin.
-        await user_service.assign_role(db, other_admin, "admin")
 
         response = await client.delete(
             f"/api/v1/admin/users/{other_admin.id}",
@@ -695,8 +688,6 @@ class TestHardDeleteUserEndpoint:
             is_active=True,
         )
         await other_super.save(db)
-        # DP.7b: add junction entry so endpoint recognises this user as super_admin.
-        await user_service.assign_role(db, other_super, "super_admin")
 
         response = await client.post(
             f"/api/v1/admin/users/{other_super.id}/hard-delete",
