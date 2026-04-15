@@ -286,14 +286,15 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
         email=email,
         first_name="Admin",
         last_name="",
-        role=UserRole.super_admin,
+        # DP.7a: stop-write — do not set users.role; junction only.
+        # role=UserRole.super_admin,
         hashed_password=get_password_hash(raw_password),
         is_active=True,
     )
     db.add(user)
     await db.flush()
     await db.refresh(user)
-    await sync_user_role(db, user.id, user.role.value)
+    await sync_user_role(db, user.id, "super_admin")
     await db.commit()
 
     logger.info("initial_admin_created", email=email)
@@ -394,6 +395,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
             continue
 
         password = user_data.pop("password")
+        # DP.7a: stop-write — extract role for junction insert; do not set users.role.
+        role_key = user_data.pop("role").value
         user = User(
             **user_data,
             hashed_password=get_password_hash(password),
@@ -404,11 +407,11 @@ async def seed_dev_data(db: AsyncSession) -> None:
         await db.flush()
         await db.refresh(user)
 
-        # assign RBAC role
-        await sync_user_role(db, user.id, user.role.value)
+        # assign RBAC role via junction only (DP.7a)
+        await sync_user_role(db, user.id, role_key)
 
         created_users[email] = user
-        logger.info("seed_user_created", email=user.email, role=user.role)
+        logger.info("seed_user_created", email=user.email, role=role_key)
         print(
             f"[DEV SEED] Created user {user.email} ({user.role.value}) — password: {password}"
         )  # noqa: T201
