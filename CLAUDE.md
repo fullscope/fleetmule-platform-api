@@ -88,6 +88,11 @@ Deep-nested: `/clients/{client_id}/vehicles/{vehicle_id}/pm-schedules`
 - Keep separate from SQLModel table models
 
 ### RBAC
+
+**RBAC v2 is in progress.** RBAC is two-tier: system roles live on `users.system_role`; carrier roles live in the `user_carrier_roles` junction table. Only `super_admin` and `admin` system roles bypass carrier-permission checks. See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy.
+
+Current (pre-v2) conventions below — these apply until RBV2.1 lands:
+
 - Permission keys: `"domain.action"` (e.g., `"clients.view"`, `"drivers.create"`)
 - `PERMISSIONS` class in `src/db/models/rbac.py` — static string constants
 - To add a new permission: add constant to `PERMISSIONS`, add entry to `PERMISSION_DEFINITIONS` list, add to appropriate role in `seed_rbac()`
