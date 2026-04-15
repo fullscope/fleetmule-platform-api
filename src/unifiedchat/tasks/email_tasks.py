@@ -50,6 +50,8 @@ def _normalize_payload(raw: dict) -> dict:
         "subject": msg.get("subject") or "",
         "body_text": msg.get("text") or msg.get("body_text") or "",
         "body_html": msg.get("html") or msg.get("body_html") or "",
+        "body_url": msg.get("body_url") or "",
+        "preview": msg.get("preview") or "",
         "in_reply_to": msg.get("in_reply_to"),
         "attachments": msg.get("attachments") or [],
     }
@@ -62,12 +64,42 @@ def process_inbound_email(payload: dict):
     run_async(_process_inbound_email_async(payload))
 
 
+async def _fetch_body_from_url(body_url: str) -> tuple[str, str]:
+    """Fetch email body text/html from AgentMail's presigned body_url.
+
+    Returns ``(body_text, body_html)``.
+    """
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as http:
+            resp = await http.get(body_url)
+            if resp.status_code != 200:
+                logger.warning("email_body_url_failed", status=resp.status_code)
+                return "", ""
+            data = resp.json()
+            return data.get("text", "") or "", data.get("html", "") or ""
+    except Exception:
+        logger.warning("email_body_url_error", exc_info=True)
+        return "", ""
+
+
 async def _process_inbound_email_async(raw_payload: dict):
     payload = _normalize_payload(raw_payload)
     to_addresses = payload["to_addresses"]
     to_address = to_addresses[0] if to_addresses else ""
 
     logger.info("email_task_started", to_address=to_address)
+
+    # Fetch body from body_url when inline body is missing
+    if not payload["body_text"] and not payload["body_html"] and payload.get("body_url"):
+        body_text, body_html = await _fetch_body_from_url(payload["body_url"])
+        payload["body_text"] = body_text
+        payload["body_html"] = body_html
+
+    # Use preview as final fallback for body_text
+    if not payload["body_text"] and not payload["body_html"] and payload.get("preview"):
+        payload["body_text"] = payload["preview"]
 
     if not to_address:
         logger.error("email_task_no_to_address")

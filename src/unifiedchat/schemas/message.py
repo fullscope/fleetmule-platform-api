@@ -13,6 +13,8 @@ class MessageCreate(SQLModel):
     private: bool = False
     content_attributes: dict | None = None
     channel_type: str | None = None
+    sender_name: str | None = None
+    sender_email: str | None = None
 
 
 class MessageRead(SQLModel):
@@ -37,6 +39,7 @@ class MessageRead(SQLModel):
     subject: str | None = None
     body: str | None = None
     sender_name: str | None = None
+    sender_email: str | None = None
 
     @model_validator(mode="after")
     def _populate_unified_fields(self) -> "MessageRead":

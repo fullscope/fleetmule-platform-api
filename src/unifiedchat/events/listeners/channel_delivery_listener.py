@@ -154,6 +154,11 @@ async def _deliver_telegram(
     send_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     text = message.content or ""
 
+    # Extract reply_to_message_id from content_attributes for threaded replies
+    attrs = message.content_attributes or {}
+    reply_to = attrs.get("reply_to_message")
+    reply_to_message_id = reply_to.get("message_id") if isinstance(reply_to, dict) else None
+
     try:
         async with httpx.AsyncClient(timeout=30.0) as http:
             payload: dict = {
@@ -161,6 +166,8 @@ async def _deliver_telegram(
                 "text": text,
                 "parse_mode": "Markdown",
             }
+            if reply_to_message_id:
+                payload["reply_to_message_id"] = reply_to_message_id
             response = await http.post(send_url, json=payload)
 
             if response.status_code == 200 and response.json().get("ok"):
@@ -183,7 +190,9 @@ async def _deliver_telegram(
                 and "can't parse entities" in response.text.lower()
             ):
                 logger.warning("telegram_parse_mode_fallback", chat_id=telegram_id)
-                fallback_payload = {"chat_id": telegram_id, "text": text}
+                fallback_payload: dict = {"chat_id": telegram_id, "text": text}
+                if reply_to_message_id:
+                    fallback_payload["reply_to_message_id"] = reply_to_message_id
                 response = await http.post(send_url, json=fallback_payload)
                 if response.status_code == 200 and response.json().get("ok"):
                     source_id = response.json()["result"]["message_id"]

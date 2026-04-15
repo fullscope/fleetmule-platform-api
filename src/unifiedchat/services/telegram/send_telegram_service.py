@@ -84,8 +84,14 @@ class SendTelegramService:
         chat_id = self.channel.chat_id
         send_url = f"{_TELEGRAM_API_BASE}/bot{bot_token}/sendMessage"
 
+        # Extract reply_to_message_id from content_attributes for threaded replies
+        attrs = message.content_attributes or {}
+        reply_to = attrs.get("reply_to_message")
+        reply_msg_id = reply_to.get("message_id") if isinstance(reply_to, dict) else None
+
         source_id = await self._call_telegram_api(
-            send_url, chat_id, message.content or "", "Markdown"
+            send_url, chat_id, message.content or "", "Markdown",
+            reply_to_message_id=reply_msg_id,
         )
         if source_id is None:
             message.status = MessageStatus.failed
@@ -110,6 +116,7 @@ class SendTelegramService:
         chat_id: str,
         text: str,
         parse_mode: str | None,
+        reply_to_message_id: int | str | None = None,
     ) -> int | None:
         """Call Telegram sendMessage API. Returns the Telegram message_id or None."""
         try:
@@ -117,6 +124,8 @@ class SendTelegramService:
                 payload: dict = {"chat_id": chat_id, "text": text}
                 if parse_mode:
                     payload["parse_mode"] = parse_mode
+                if reply_to_message_id:
+                    payload["reply_to_message_id"] = reply_to_message_id
 
                 response = await http.post(url, json=payload)
 
@@ -134,7 +143,9 @@ class SendTelegramService:
                         chat_id=chat_id,
                         original_parse_mode=parse_mode,
                     )
-                    fallback_payload = {"chat_id": chat_id, "text": text}
+                    fallback_payload: dict = {"chat_id": chat_id, "text": text}
+                    if reply_to_message_id:
+                        fallback_payload["reply_to_message_id"] = reply_to_message_id
                     response = await http.post(url, json=fallback_payload)
                     if response.status_code == 200 and response.json().get("ok"):
                         return response.json()["result"]["message_id"]

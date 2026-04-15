@@ -40,6 +40,7 @@ class MessageBuilder:
         private: bool = False,
         channel_type: str | None = None,
         sender_name: str | None = None,
+        sender_email: str | None = None,
     ) -> UcMessage:
         message = UcMessage(
             account_id=self.account_id,
@@ -56,6 +57,7 @@ class MessageBuilder:
             status=status,
             private=private,
             sender_name=sender_name,
+            sender_email=sender_email,
         )
         await message.save(self.db)
 
