@@ -61,8 +61,15 @@ def build_chat_model_chain() -> FallbackModel:
         RuntimeError: All specs in ``CHAT_FALLBACK_CHAIN`` failed to build.
     """
     # All imports of fleetmule_agents internals live here — nowhere else.
-    from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
-    from fleetmule_agents.core.model_factory import _build_single_model  # noqa: PLC0415
+    # from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
+    # from fleetmule_agents.core.model_factory import _build_single_model  # noqa: PLC0415
+    try:
+        from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
+        from fleetmule_agents.core.model_factory import _build_single_model  # noqa: PLC0415
+    except ImportError:
+        raise RuntimeError(
+            "fleetmule_agents is not installed — chat fallback chain cannot be built"
+        )
 
     settings = get_settings()
     cfg = _current_config()
