@@ -6,8 +6,8 @@ from src.api.v1.endpoints import (
     bot_dms,
     bot_groups,
     candidates,
+    carriers,
     client_users,
-    clients,
     compliance,
     credentials,
     document_templates,
@@ -62,10 +62,19 @@ api_router.include_router(
 api_router.include_router(admin.router, prefix="/admin", tags=["admin", "mcp_exclude"])
 
 # Core Entities
-# clients: the orchestrator injects client_id into every delegation query,
-# so no sub-agent needs list_clients / get_client via MCP.
+# ── Carriers router — dual mount (RBV2.4) ────────────────────────────────────
+# The canonical path is /carriers; /clients is a BC shim for one release.
+# The SAME router object is mounted at both prefixes so all handlers are shared.
+# Deprecation headers on /clients/* responses are injected by the
+# ClientsDeprecationMiddleware wired in src/main.py.
+# NOTE: clients.router is intentionally omitted — carriers.router supersedes it.
 api_router.include_router(
-    clients.router,
+    carriers.router,
+    prefix="/carriers",
+    tags=["carriers", "mcp_exclude"],
+)
+api_router.include_router(
+    carriers.router,
     prefix="/clients",
     tags=["clients", "mcp_exclude"],
 )

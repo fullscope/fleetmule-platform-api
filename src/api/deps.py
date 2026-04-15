@@ -470,6 +470,36 @@ async def get_client(
 ClientDep = Annotated[Client, Depends(get_client)]
 
 
+async def get_carrier(
+    carrier_id: int, current_user: CurrentUser, db: AsyncSessionDep
+) -> Client:
+    """RBV2.4 dependency: resolves a carrier (client) by ``carrier_id`` path param.
+
+    Semantically identical to ``get_client`` but reads the renamed path
+    parameter ``carrier_id`` so handlers mounted at ``/carriers/{carrier_id}``
+    work correctly.  Service-layer calls still use the ``client_id`` kwarg name
+    per policy §8 (renamed in RBV2.7).
+    """
+    try:
+        return await client_service.resolve_for_user(db, current_user, carrier_id)
+    except NotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Carrier with id={carrier_id} does not exist. "
+                "Call list_carriers first to discover valid carrier ids."
+            ),
+        ) from exc
+    except PermissionDenied as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No access to this carrier",
+        ) from exc
+
+
+CarrierDep = Annotated[Client, Depends(get_carrier)]
+
+
 async def get_driver(
     client: ClientDep,
     db: AsyncSessionDep,

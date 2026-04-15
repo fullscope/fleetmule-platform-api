@@ -5,6 +5,7 @@ from datetime import timedelta
 import pytest
 import pytest_asyncio
 from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.services import user_service
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import (
@@ -14,7 +15,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.bootstrap.rbac_service import seed_rbac
+from src.bootstrap.rbac_service import seed_rbac, sync_user_role
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.main import app
@@ -84,6 +85,9 @@ async def engine(test_settings: Settings):
     # This runs OUTSIDE the per-test transaction so the seeded data persists.
     async with AsyncSession(bind=engine, expire_on_commit=False) as seed_session:
         await seed_rbac(seed_session)
+    # RBV2.4: also seed RBAC v2 two-tier data (system roles, carrier roles, etc.)
+    async with AsyncSession(bind=engine, expire_on_commit=False) as seed_session:
+        await seed_rbac_v2(seed_session)
 
     yield engine
 
@@ -161,7 +165,7 @@ async def admin_user(db: AsyncSession):
     )
     await admin.save(db)
     # DP.7b: also assign via junction so admin checks work.
-    await user_service.assign_role(db, admin, "admin")
+    await sync_user_role(db, admin.id, "admin")
     return admin
 
 
@@ -178,7 +182,7 @@ async def super_admin_user(db: AsyncSession):
     )
     await super_admin.save(db)
     # DP.7b: also assign via junction so super_admin checks work.
-    await user_service.assign_role(db, super_admin, "super_admin")
+    await sync_user_role(db, super_admin.id, "super_admin")
     return super_admin
 
 

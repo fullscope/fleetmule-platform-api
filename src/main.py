@@ -17,9 +17,12 @@ from src.bootstrap.rbac_service import (
 )
 from src.core.observability import setup_observability
 from src.db import init_db
-from src.middleware import AccessLogMiddleware, RequestIDMiddleware
+from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
+
+# RFC 8594 IMF-fixdate for the /clients/* BC shim sunset (policy §5).
+_CLIENTS_SUNSET_DATE = "Fri, 15 May 2026 00:00:00 GMT"
 
 # Tracks whether fleetmule_agents was configured successfully at startup.
 # Chat endpoints must consult this flag and return 503 if it is False so that
@@ -216,6 +219,10 @@ app.add_middleware(
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
+# RBV2.4: Per-request RBAC permission-cache lifecycle middleware.
+# Must be added AFTER the other middleware so it wraps them correctly
+# (Starlette processes middleware in reverse insertion order).
+app.add_middleware(RBACCacheMiddleware)
 
 app.include_router(api_router, prefix="/api/v1")
 app.include_router(
@@ -223,6 +230,25 @@ app.include_router(
     prefix="/api/v1/admin/bot",
     tags=["admin_bot", "mcp_exclude"],
 )
+
+
+# RBV2.4: BC deprecation headers middleware.
+# Attaches Deprecation + Sunset + Link headers to every response from the
+# /api/v1/clients/* BC shim mount.  Canonical /api/v1/carriers/* responses
+# must NOT carry these headers (the if-guard ensures this).
+@app.middleware("http")
+async def clients_deprecation_middleware(request, call_next):
+    """Inject deprecation headers on /api/v1/clients/* responses (RBV2.4)."""
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith("/api/v1/clients"):
+        # Substitute /clients → /carriers in the successor Link header.
+        successor_path = path.replace("/api/v1/clients", "/api/v1/carriers", 1)
+        response.headers["Deprecation"] = "true"
+        response.headers["Sunset"] = _CLIENTS_SUNSET_DATE
+        response.headers["Link"] = f'<{successor_path}>; rel="successor-version"'
+    return response
+
 
 # ── Chat feature routers ──────────────────────────────────────────────────────
 # Always registered so the routes exist in tests even when CHAT_ENABLED=False.
