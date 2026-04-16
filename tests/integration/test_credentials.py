@@ -3,7 +3,8 @@ Integration tests for ClientCredential CRUD endpoints.
 """
 
 import pytest
-from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 from fleetmule_core.models.user import User
 from httpx import AsyncClient

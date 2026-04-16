@@ -12,8 +12,9 @@ from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
-from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
 from fleetmule_core.models.user import User, UserRole
 from fleetmule_core.services.chat.events import ChatEvent
 from httpx import AsyncClient

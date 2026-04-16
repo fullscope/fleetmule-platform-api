@@ -96,11 +96,11 @@ def require_carrier_permission(permission_key: str) -> Callable:
         # Path(...) parameter which would collide with the handler's own
         # declaration.
         path_params = request.path_params
-        raw = path_params.get("carrier_id")
+        raw = path_params.get("carrier_id") or path_params.get("client_id")
         if raw is None:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="require_carrier_permission: no carrier_id in path",
+                detail="require_carrier_permission: no carrier_id or client_id in path",
             )
         try:
             resolved = int(raw)

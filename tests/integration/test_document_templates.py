@@ -5,7 +5,8 @@ Integration tests for document template CRUD and document generation endpoints.
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import (
     EntityDocument,
     EntityDocumentFile,
