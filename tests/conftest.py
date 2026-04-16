@@ -22,6 +22,38 @@ from src.main import app
 from src.settings import Settings, get_settings
 
 
+async def _seed_legacy_roles_once(session: AsyncSession) -> None:
+    """Seed the legacy ``roles`` table with system role keys.
+
+    RBV2.7: ``seed_rbac_v2`` only populates the new system_roles/carrier_roles
+    tables.  Several src/ endpoints and the ``sync_user_role`` helper still read
+    from the legacy ``roles`` / ``user_role_assignments`` junction tables
+    (e.g. admin_bot.py and client_users.py).  Seeding the legacy table at
+    session scope ensures ``sync_user_role`` can populate junction entries for
+    the test fixtures (admin_user, super_admin_user, etc.).
+    """
+    from fleetmule_core.models.rbac import Role
+    from sqlmodel import select
+
+    existing_result = await session.exec(select(Role.key))
+    existing_keys: set[str] = set(existing_result.all())
+
+    # Seed both the 4 new system roles AND the legacy UserRole values so that
+    # sync_user_role and the various junction-reading endpoints all work.
+    all_keys = {v.value for v in UserRole} | {"user"}
+    for key in all_keys:
+        if key not in existing_keys:
+            session.add(
+                Role(
+                    key=key,
+                    name=key.replace("_", " ").title(),
+                    description=f"Role {key}",
+                    is_system=True,
+                )
+            )
+    await session.commit()
+
+
 @pytest.fixture(scope="session")
 def test_settings():
     old_env = dict(os.environ)
@@ -86,6 +118,13 @@ async def engine(test_settings: Settings):
     # the seeded data persists.
     async with AsyncSession(bind=engine, expire_on_commit=False) as seed_session:
         await seed_rbac_v2(seed_session)
+
+    # Seed the legacy ``roles`` table with all known role keys so that
+    # ``sync_user_role`` (called by admin_user / super_admin_user fixtures)
+    # can write the junction entries expected by src/ endpoints that still
+    # read from user_role_assignments (admin_bot.py, client_users.py, etc.).
+    async with AsyncSession(bind=engine, expire_on_commit=False) as legacy_session:
+        await _seed_legacy_roles_once(legacy_session)
 
     yield engine
 

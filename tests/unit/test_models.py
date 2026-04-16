@@ -3,7 +3,7 @@ from datetime import datetime
 from uuid import UUID
 
 import pytest
-from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -11,7 +11,11 @@ class TestUserModelBasics:
     """Test User model creation and properties"""
 
     def test_user_creation_minimal(self):
-        """Test creating a user with minimal fields"""
+        """Test creating a user with minimal fields.
+
+        RBV2.7: User.role default is None (no system role assigned at creation
+        time). Use SystemRoleEnum for explicit assignments.
+        """
         user = User(
             email="test@example.com",
             first_name="John",
@@ -21,7 +25,8 @@ class TestUserModelBasics:
         assert user.email == "test@example.com"
         assert user.first_name == "John"
         assert user.is_active is True
-        assert user.role == UserRole.manager
+        # RBV2.7: default role is None, not UserRole.manager
+        assert user.role is None
 
     def test_user_creation_full(self):
         """Test creating a user with all fields"""
@@ -103,13 +108,18 @@ class TestUserModelBasics:
         assert user.google_picture == "https://example.com/pic.jpg"
 
     def test_user_role_enum_values(self):
-        """Test all UserRole enum values are valid"""
+        """Test all SystemRoleEnum values are valid for User.role.
+
+        RBV2.7: User.role is now typed to SystemRoleEnum. The legacy
+        UserRole values recruiter/client/dispatcher/compliance_officer
+        are carrier-tier roles stored in user_carrier_roles, NOT on User.role.
+        Only the 4 system roles are accepted: super_admin, admin, manager, user.
+        """
         roles = [
-            UserRole.super_admin,
-            UserRole.admin,
-            UserRole.manager,
-            UserRole.recruiter,
-            UserRole.client,
+            SystemRoleEnum.super_admin,
+            SystemRoleEnum.admin,
+            SystemRoleEnum.manager,
+            SystemRoleEnum.user,
         ]
 
         for role in roles:
