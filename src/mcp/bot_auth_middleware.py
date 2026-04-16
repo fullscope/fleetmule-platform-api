@@ -112,7 +112,7 @@ _BOT_SCOPES: list[str] = [
 # Any surface value not in this set is rejected with 401 before reaching
 # _resolve_user_by_surface, preventing attacker-controlled routing.
 ALLOWED_SURFACES: frozenset[str] = frozenset(
-    {"telegram", "whatsapp", "slack", "web", "api", "tgbot", "tgbot_legacy"}
+    {"telegram", "whatsapp", "slack", "web", "web_chat", "api", "tgbot", "tgbot_legacy"}
 )
 
 

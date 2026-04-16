@@ -1101,9 +1101,10 @@ class TestReplayCache:
     async def test_second_use_of_same_jti_is_rejected_as_replay(self):
         """Reusing the same JWT a second time must be rejected as a replay.
 
-        P5.1: replay detection is always enforced regardless of the
+        P0-R4: replay detection always raises JtiReplayError regardless of the
         MCP_STRICT_JTI flag.  The first use claims the jti; the second use
-        sees the jti is already claimed and returns None."""
+        sees the jti is already claimed and raises JtiReplayError."""
+        from src.mcp.bot_auth_middleware import JtiReplayError
         from src.mcp.jti_cache import InMemoryJtiCache
 
         # Share one cache across two verifier calls to simulate reuse
@@ -1118,26 +1119,64 @@ class TestReplayCache:
         )
 
         # First use — must succeed
-        first = await verifier.verify_token(token)
-        assert first is not None
+        result = await verifier.verify_token(token)
+        assert result is not None
 
-        # Second use — replay detected, must be rejected
-        second = await verifier.verify_token(token)
-        assert second is None
+        # Second use of same JTI — replay, must raise JtiReplayError
+        with pytest.raises(JtiReplayError):
+            await verifier.verify_token(token)
 
-    async def test_redis_failure_does_not_reject_token_fail_open_audit_only(
+    async def test_redis_failure_rejects_token_when_strict_jti_default(
         self,
     ):
-        """When the JTI cache backend is unreachable, the token must still
-        be accepted. The cache is audit-only — authentication is carried by
-        the HS256 signature + expiry check — so a cache outage must not
-        break the bot. A warning is logged so ops can investigate."""
+        """P0-R3: when MCP_STRICT_JTI=True (default fail-closed) and the JTI
+        cache backend is unreachable, verify_token must raise
+        JtiCacheUnavailableError — the token is rejected, not accepted."""
+        import redis
+
+        from src.mcp.bot_auth_middleware import JtiCacheUnavailableError
 
         class BrokenCache:
             async def claim(self, jti: str, ttl_seconds: int) -> bool:
-                raise ConnectionError("Redis unreachable")
+                raise redis.ConnectionError("Redis unreachable")
 
-        verifier = self._make_verifier(cache=BrokenCache())
+        # strict_jti=True (default) → fail-closed
+        verifier = BotTokenVerifier(
+            bot_api_key=TEST_BOT_API_KEY,
+            legacy_accepted=False,
+            jti_cache=BrokenCache(),
+            leeway_seconds=0,
+            strict_jti=True,
+        )
+        token = mint_mcp_jwt(
+            sub=TEST_TELEGRAM_USER_ID,
+            surface=TEST_SURFACE,
+            signing_key=TEST_BOT_API_KEY,
+        )
+        with pytest.raises(JtiCacheUnavailableError):
+            await verifier.verify_token(token)
+
+    async def test_redis_failure_accepts_token_when_strict_jti_disabled(
+        self,
+    ):
+        """Fail-open escape hatch: when strict_jti=False and the JTI cache
+        backend is unreachable, the token is accepted (audit-only log-only
+        mode for gradual rollout).  Replay detection still raises
+        JtiReplayError even in fail-open mode."""
+        import redis
+
+        class BrokenCache:
+            async def claim(self, jti: str, ttl_seconds: int) -> bool:
+                raise redis.ConnectionError("Redis unreachable")
+
+        # strict_jti=False → fail-open, log only
+        verifier = BotTokenVerifier(
+            bot_api_key=TEST_BOT_API_KEY,
+            legacy_accepted=False,
+            jti_cache=BrokenCache(),
+            leeway_seconds=0,
+            strict_jti=False,
+        )
         token = mint_mcp_jwt(
             sub=TEST_TELEGRAM_USER_ID,
             surface=TEST_SURFACE,
