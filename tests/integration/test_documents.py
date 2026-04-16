@@ -3,7 +3,8 @@ Integration tests for document unlinked + link endpoints.
 """
 
 import pytest
-from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,

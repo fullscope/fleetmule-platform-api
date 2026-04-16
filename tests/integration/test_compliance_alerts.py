@@ -11,8 +11,10 @@ from fleetmule_core.models.carrier import (
     Alert,
     AlertSeverity,
     AlertStatus,
-    Client,
     doc_category,
+)
+from fleetmule_core.models.carrier import (
+    Carrier as Client,
 )
 from fleetmule_core.models.document import DocumentStatus, EntityDocument
 from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus

@@ -8,7 +8,8 @@ unassign driver — all routed under /api/v1/clients/{client_id}/vehicles.
 from datetime import UTC, datetime
 
 import pytest
-from fleetmule_core.models.carrier import Carrier as Client, UserClientMembership
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import (
     AssignmentRole,
     AssignmentStatus,
