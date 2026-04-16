@@ -721,9 +721,7 @@ async def _create_telegram_media_group_message(
         tg_file_info = (
             tg_msg.get("photo", [{}])[-1]
             if tg_msg.get("photo")
-            else tg_msg.get("document")
-            or tg_msg.get("audio")
-            or tg_msg.get("video")
+            else tg_msg.get("document") or tg_msg.get("audio") or tg_msg.get("video")
         )
         if tg_file_info:
             meta["telegram_file_id"] = tg_file_info.get("file_id")
