@@ -42,7 +42,7 @@ from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_chat_preference import UserChatPreference
 from fleetmule_core.services.chat.chat_service import ChatService
 from fleetmule_core.services.chat.models_registry import get_model_info
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -129,11 +129,26 @@ class MessageRead(BaseModel):
     created_at: datetime
 
 
+class FilePartInput(BaseModel):
+    """A file attachment in Vercel AI SDK ``FileUIPart`` format.
+
+    Files are sent as base64 data-URLs (``data:<mediaType>;base64,…``) or
+    HTTP(S) URLs pointing to hosted assets.
+    """
+
+    mediaType: str  # noqa: N815  — camelCase to match Vercel AI SDK convention
+    filename: str | None = None
+    url: str  # data URL or HTTP URL
+
+
 class StreamRequest(BaseModel):
-    # Caps the user turn at 32 000 chars: well within all provider context
-    # windows, prevents empty payloads from burning tokens, and rejects
-    # megabyte-sized payloads before they reach the LLM or the DB column.
-    message: str = Field(min_length=1, max_length=32_000)
+    """Body for the ``/stream`` endpoint.
+
+    Either ``message`` (non-empty text) or ``files`` (at least one attachment)
+    must be provided.  Both may be present simultaneously.
+    """
+
+    message: str = Field(default="", max_length=32_000)
     model_spec: str | None = None
     """Deprecated — ignored by the server.
 
@@ -142,6 +157,19 @@ class StreamRequest(BaseModel):
     request body for back-compat so existing clients sending ``model_spec``
     do not receive a validation error (see ticket 48).
     """
+    files: list[FilePartInput] | None = Field(
+        default=None,
+        max_length=10,
+        description="Optional file attachments (images, PDFs, text files).",
+    )
+
+    @model_validator(mode="after")
+    def _require_content(self) -> StreamRequest:
+        if not self.message.strip() and not self.files:
+            raise ValueError(
+                "Either message text or at least one file attachment is required"
+            )
+        return self
 
 
 class ModelReadItem(BaseModel):
@@ -350,7 +378,7 @@ async def stream_conversation(
         message=body.message,
     )
 
-    return _build_streaming_response(db, service, run)
+    return _build_streaming_response(db, service, run, file_parts=body.files)
 
 
 @conversation_router.delete("/{conversation_id}", status_code=204)
@@ -576,7 +604,7 @@ async def stream_global_conversation(
         message=body.message,
     )
 
-    return _build_streaming_response(db, service, run)
+    return _build_streaming_response(db, service, run, file_parts=body.files)
 
 
 @global_conversation_router.delete("/conversations/{conversation_id}", status_code=204)
@@ -643,6 +671,7 @@ def _build_streaming_response(
     db: AsyncSession,
     service: ChatService,
     run: Any,
+    file_parts: list[FilePartInput] | None = None,
 ) -> StreamingResponse:
     """Build a ``StreamingResponse`` that streams Vercel AI SSE frames.
 
@@ -659,6 +688,7 @@ def _build_streaming_response(
     from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter  # noqa: PLC0415
     from pydantic_ai.ui.vercel_ai.request_types import (  # noqa: PLC0415
+        FileUIPart,
         SubmitMessage,
         TextUIPart,
         UIMessage,
@@ -678,13 +708,31 @@ def _build_streaming_response(
             # inside run_stream_native().
             import uuid as _uuid  # noqa: PLC0415
 
+            # Build the parts list: text (if non-empty) + file attachments.
+            parts: list = []
+            if run.iter_message:
+                parts.append(TextUIPart(text=run.iter_message))
+            if file_parts:
+                for fp in file_parts:
+                    parts.append(
+                        FileUIPart(
+                            media_type=fp.mediaType,
+                            url=fp.url,
+                            filename=fp.filename,
+                        )
+                    )
+            # Fallback: if somehow both are empty, send empty text to avoid
+            # an empty parts list (the validator should prevent this).
+            if not parts:
+                parts.append(TextUIPart(text=""))
+
             submit_msg = SubmitMessage(
                 id=str(_uuid.uuid4()),
                 messages=[
                     UIMessage(
                         id=str(_uuid.uuid4()),
                         role="user",
-                        parts=[TextUIPart(text=run.iter_message)],
+                        parts=parts,
                     )
                 ],
             )
