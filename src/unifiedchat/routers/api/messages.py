@@ -213,6 +213,22 @@ def _resolve_telegram_method(
     return ContentType.file, "sendDocument", "document"
 
 
+# sendMediaGroup supports these InputMedia types
+_MIME_TO_MEDIA_GROUP_TYPE: list[tuple[str, str]] = [
+    ("image/", "photo"),
+    ("audio/", "audio"),
+    ("video/", "video"),
+]
+
+
+def _resolve_media_group_type(mime_type: str) -> str:
+    """Return the InputMedia type string for sendMediaGroup."""
+    for prefix, media_type in _MIME_TO_MEDIA_GROUP_TYPE:
+        if mime_type.startswith(prefix):
+            return media_type
+    return "document"
+
+
 @router.post("/file", response_model=MessageRead, status_code=status.HTTP_201_CREATED)
 async def create_file_message(
     conversation_id: int,
@@ -220,13 +236,14 @@ async def create_file_message(
     account_scope: AccountScope,
     file: list[UploadFile] = File(...),
     caption: str = Form(""),
+    channel_type: str | None = Form(None),
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Send file(s) to a conversation.
 
     For email: all files are bundled as attachments in a single email message.
-    For Telegram: each file is sent as a separate message (API limitation).
+    For Telegram: multiple files are sent as a single grouped message via sendMediaGroup.
     """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
@@ -238,19 +255,19 @@ async def create_file_message(
     if not inbox:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
-    channel_type = _resolve_channel_type(inbox)
+    channel_type = _resolve_channel_type(inbox, channel_type)
     if channel_type == ChannelType.email:
         return await _create_email_file_message(
             conversation, inbox, current_user, file, caption, db, dispatcher
         )
     if channel_type == ChannelType.telegram:
-        # Telegram only supports one file per message
-        last_message = None
-        for f in file:
-            last_message = await _create_telegram_file_message(
-                conversation, inbox, current_user, f, caption, db, dispatcher
+        if len(file) == 1:
+            return await _create_telegram_file_message(
+                conversation, inbox, current_user, file[0], caption, db, dispatcher
             )
-        return last_message
+        return await _create_telegram_media_group_message(
+            conversation, inbox, current_user, file, caption, db, dispatcher
+        )
 
     raise HTTPException(
         status.HTTP_400_BAD_REQUEST,
@@ -577,6 +594,189 @@ async def _create_telegram_file_message(
         message_id=message.id,
         conversation_id=conversation.id,
         tg_method=tg_method,
+        source_id=source_id,
+    )
+
+    return MessageRead.model_validate(message)
+
+
+async def _create_telegram_media_group_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    files: list[UploadFile],
+    caption: str,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send multiple files to Telegram as a single grouped message via sendMediaGroup."""
+    import json
+
+    from src.unifiedchat.config import settings
+
+    if not inbox.telegram_id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Conversation inbox is not a Telegram inbox",
+        )
+
+    bot_token = settings.telegram_bot_token
+    if not bot_token:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Telegram bot not configured"
+        )
+
+    contact = await UcContact.find(db, conversation.contact_id)
+    attrs = conversation.additional_attributes or {}
+    telegram_chat_id = attrs.get("telegram_chat_id") or (
+        contact.telegram_id if contact else None
+    )
+    if not telegram_chat_id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Cannot resolve Telegram chat ID for this conversation",
+        )
+
+    # Read all files and collect their metadata first
+    raw_files: list[tuple[str, bytes, str]] = []  # (file_name, file_bytes, mime_type)
+    for idx, f in enumerate(files):
+        file_bytes = await f.read()
+        mime_type = f.content_type or "application/octet-stream"
+        file_name = f.filename or f"file_{idx}"
+        raw_files.append((file_name, file_bytes, mime_type))
+
+    # Determine per-file media types and check compatibility.
+    # Telegram sendMediaGroup rules:
+    #   - photo + video can be mixed
+    #   - document only with document
+    #   - audio only with audio
+    # If the types aren't compatible, fall back to all "document".
+    per_file_types = [_resolve_media_group_type(mime) for _, _, mime in raw_files]
+    type_set = set(per_file_types)
+    compatible = (
+        type_set <= {"photo", "video"}
+        or type_set == {"document"}
+        or type_set == {"audio"}
+    )
+    if not compatible:
+        per_file_types = ["document"] * len(raw_files)
+
+    # Build the media group payload
+    media_items = []
+    multipart_files = {}
+    file_infos = []
+
+    for idx, (file_name, file_bytes, mime_type) in enumerate(raw_files):
+        attach_key = f"file_{idx}"
+        media_item: dict[str, str] = {
+            "type": per_file_types[idx],
+            "media": f"attach://{attach_key}",
+        }
+        # Only the first item carries the caption
+        if idx == 0 and caption:
+            media_item["caption"] = caption
+
+        media_items.append(media_item)
+        multipart_files[attach_key] = (file_name, file_bytes, mime_type)
+        file_infos.append(
+            {"file_name": file_name, "mime_type": mime_type, "size": len(file_bytes)}
+        )
+
+    send_url = f"{_TELEGRAM_API_BASE}/bot{bot_token}/sendMediaGroup"
+    form_data = {
+        "chat_id": telegram_chat_id,
+        "media": json.dumps(media_items),
+    }
+
+    async with httpx.AsyncClient(timeout=60.0) as http:
+        response = await http.post(send_url, data=form_data, files=multipart_files)
+
+    if response.status_code != 200 or not response.json().get("ok"):
+        logger.warning(
+            "telegram_media_group_send_failed",
+            chat_id=telegram_chat_id,
+            status_code=response.status_code,
+            response_body=response.text[:300],
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            f"Telegram API error: {response.text[:200]}",
+        )
+
+    tg_results = response.json()["result"]
+    # Use the first message's ID as the source_id for the stored record
+    source_id = str(tg_results[0]["message_id"])
+
+    # Collect Telegram file metadata from each result message
+    attachments_meta = []
+    for idx, tg_msg in enumerate(tg_results):
+        info = file_infos[idx] if idx < len(file_infos) else {}
+        meta: dict[str, Any] = {
+            "file_name": info.get("file_name", f"file_{idx}"),
+            "mime_type": info.get("mime_type", "application/octet-stream"),
+            "file_size": info.get("size", 0),
+            "telegram_message_id": tg_msg.get("message_id"),
+        }
+        # Extract telegram file_id from the response
+        tg_file_info = (
+            tg_msg.get("photo", [{}])[-1]
+            if tg_msg.get("photo")
+            else tg_msg.get("document")
+            or tg_msg.get("audio")
+            or tg_msg.get("video")
+        )
+        if tg_file_info:
+            meta["telegram_file_id"] = tg_file_info.get("file_id")
+            meta["telegram_file_unique_id"] = tg_file_info.get("file_unique_id")
+        attachments_meta.append(meta)
+
+    file_names = ", ".join(info["file_name"] for info in file_infos)
+    content_attributes: dict = {
+        "file_name": file_infos[0]["file_name"],
+        "mime_type": file_infos[0]["mime_type"],
+        "file_size": file_infos[0]["size"],
+        "attachments": attachments_meta,
+    }
+
+    # Derive content_type from the resolved media group type
+    _media_type_to_content_type = {
+        "photo": ContentType.image,
+        "video": ContentType.video,
+        "audio": ContentType.audio,
+        "document": ContentType.file,
+    }
+    resolved_content_type = _media_type_to_content_type.get(
+        per_file_types[0], ContentType.file
+    )
+
+    builder = MessageBuilder(
+        db=db,
+        account_id=conversation.account_id,
+        conversation_id=conversation.id,
+        inbox_id=conversation.inbox_id,
+    )
+    tg_sender_name, tg_sender_email = _resolve_sender_info(current_user)
+    message = await builder.create(
+        content=caption or file_names,
+        content_type=resolved_content_type,
+        message_type=MessageType.outgoing,
+        sender_id=current_user.id,
+        source_id=source_id,
+        channel_type=ChannelType.telegram,
+        content_attributes=content_attributes,
+        status=MessageStatus.sent,
+        sender_name=tg_sender_name,
+        sender_email=tg_sender_email,
+    )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_file_message_events(dispatcher, conversation, message)
+
+    logger.info(
+        "telegram_media_group_message_created",
+        message_id=message.id,
+        conversation_id=conversation.id,
+        file_count=len(files),
         source_id=source_id,
     )
 
