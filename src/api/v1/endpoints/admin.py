@@ -121,11 +121,13 @@ async def create_user(
         try:
             from fleetmule_core.integrations.email import get_email_service
 
+            from src.utils.email_compat import idem_kwargs
+
             get_email_service().send_user_invite(
                 to_email=user.email,
                 first_name=user.first_name,
                 temporary_password=raw_password,
-                idempotency_key=f"admin:invite:{user.id}",
+                **idem_kwargs(f"admin:invite:{user.id}"),
             )
         except Exception:
             log.exception("user_invite_email_failed", user_id=user.id)

@@ -361,12 +361,14 @@ async def patch_consents(
                     else None
                 ),
             )
+            from src.utils.email_compat import idem_kwargs
+
             get_email_service().send_consents_confirmation(
                 driver,
                 client_name,
                 pdf_bytes,
                 to_email=app_email,
-                idempotency_key=f"public:consent:{driver.id}:confirm",
+                **idem_kwargs(f"public:consent:{driver.id}:confirm"),
             )
         except Exception:
             logger.exception("consent_email_failed", driver_id=driver.id)
@@ -1182,12 +1184,14 @@ async def sign_application(
             pdf_bytes = pdf_service.generate_application_pdf(
                 app_data=res, driver_name=driver_name
             )
+            from src.utils.email_compat import idem_kwargs
+
             get_email_service().send_application_confirmation(
                 driver,
                 client_name,
                 pdf_bytes,
                 to_email=app_email,
-                idempotency_key=f"public:app:{driver.id}:confirm",
+                **idem_kwargs(f"public:app:{driver.id}:confirm"),
             )
         except Exception:
             logger.exception("application_email_failed", driver_id=driver.id)
@@ -2580,6 +2584,8 @@ async def sign_esign_document(
             for sc in signer_email_copies:
                 if sc["send_copy_email"]:
                     try:
+                        from src.utils.email_compat import idem_kwargs
+
                         await asyncio.get_running_loop().run_in_executor(
                             None,
                             partial(
@@ -2589,7 +2595,9 @@ async def sign_esign_document(
                                 agreement_title=agreement_title,
                                 client_name=client_name,
                                 pdf_bytes=signed_pdf_bytes,
-                                idempotency_key=f"esign:agr:{agreement.id}:sgn:{sc['id']}:copy",
+                                **idem_kwargs(
+                                    f"esign:agr:{agreement.id}:sgn:{sc['id']}:copy"
+                                ),
                             ),
                         )
                     except Exception:
@@ -2622,6 +2630,8 @@ async def sign_esign_document(
         # Send next-signer email (non-blocking). Wrap in try/except so that
         # an email failure after commit does not return a 500 to the signer.
         try:
+            from src.utils.email_compat import idem_kwargs
+
             await asyncio.get_running_loop().run_in_executor(
                 None,
                 partial(
@@ -2630,7 +2640,7 @@ async def sign_esign_document(
                     signer_email=next_signer_email,
                     agreement_title=agreement_title,
                     signing_url=signing_url,
-                    idempotency_key=f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req",
+                    **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req"),
                 ),
             )
         except Exception:

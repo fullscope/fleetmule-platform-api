@@ -1415,12 +1415,14 @@ async def create_agreement(
         signing_url = (
             f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{first_signer.token}"
         )
+        from src.utils.email_compat import idem_kwargs
+
         email_service.send_esign_request(
             signer_name=first_signer.name,
             signer_email=first_signer.email,
             agreement_title=agreement_title,
             signing_url=signing_url,
-            idempotency_key=f"esign:agr:{agreement.id}:sgn:{first_signer.id}:req",
+            **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{first_signer.id}:req"),
         )
         email_event = EsignEvent(
             agreement_id=agreement.id,
@@ -2104,6 +2106,8 @@ async def create_package(
         f"/{package.uuid}/{package.signer_token}"
     )
     if signer_email:
+        from src.utils.email_compat import idem_kwargs
+
         email_service.send_esign_package_request(
             signer_name=signer_name,
             signer_email=signer_email,
@@ -2111,7 +2115,7 @@ async def create_package(
             document_count=len(resolved_template_ids),
             document_names=template_names,
             signing_url=signing_url,
-            idempotency_key=f"esign:pkg:{package.id}:req",
+            **idem_kwargs(f"esign:pkg:{package.id}:req"),
         )
         # Log email_sent event for each agreement in the package
         pkg_agreements_result = await db.execute(
