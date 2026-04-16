@@ -59,7 +59,9 @@ class SendEmailService:
             else:
                 content_attributes["attachments"] = attachments
             content_attributes["agentmail_inbox_id"] = self.inbox.agentmail_mailbox_id
-            content_attributes["agentmail_message_id"] = str(source_id) if source_id else ""
+            content_attributes["agentmail_message_id"] = (
+                str(source_id) if source_id else ""
+            )
 
         message = await builder.create(
             content=body_html,
