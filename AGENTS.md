@@ -40,7 +40,7 @@ Tech stack: Python 3.10+, FastAPI, SQLModel, PostgreSQL/SQLite, Alembic, JWT + G
 | Schemas | `src/schemas/{domain}.py` ({Model}Create, {Model}Update, {Model}Read) |
 | Services | `src/services/{domain}_service.py` |
 | Security/Auth | `src/core/security.py` (JWT, password hashing, ADMIN_ROLES) |
-| RBAC definitions | `src/db/models/rbac.py` (PERMISSIONS class, Permission/Role models) |
+| RBAC definitions | `fleetmule_core.auth.permissions` (PERMISSIONS class); `fleetmule_core.models.rbac` (Permission/Role models) |
 | Settings | `src/settings/settings.py`, `security.py`, `infra.py` |
 | Tests | `tests/{unit\|integration\|e2e}/test_{domain}.py` |
 | Test fixtures | `tests/conftest.py` |
@@ -87,7 +87,7 @@ class MyModel(TimestampMixin, CRUDMixin, SQLModel, table=True):
 
 ```python
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
-from src.db.models.rbac import PERMISSIONS
+from fleetmule_core.auth.permissions import PERMISSIONS
 from fastapi import APIRouter, Depends
 from src.api.deps import require_permission
 

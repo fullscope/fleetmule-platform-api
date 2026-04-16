@@ -5,22 +5,20 @@ Integration tests for the compliance alert generation system.
 from datetime import UTC, datetime, timedelta
 
 import pytest_asyncio
-from sqlalchemy.ext.asyncio import AsyncEngine
-from sqlmodel import select
-from sqlmodel.ext.asyncio.session import AsyncSession
-
-from src.db.models.client import (
+from fleetmule_core.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
+from fleetmule_core.models.carrier import (
     CDL_CATEGORY,
     Alert,
     AlertSeverity,
     AlertStatus,
-    Client,
     doc_category,
 )
-from src.db.models.document import DocumentStatus, EntityDocument
-from src.db.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
-from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
-from src.services.compliance_service import (
+from fleetmule_core.models.carrier import (
+    Carrier as Client,
+)
+from fleetmule_core.models.document import DocumentStatus, EntityDocument
+from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
+from fleetmule_core.services.compliance_service import (
     _auto_resolve_stale_alerts,
     _check_cdl_expiry,
     _check_document_expiry,
@@ -28,6 +26,9 @@ from src.services.compliance_service import (
     _upsert_alert,
     generate_client_alerts,
 )
+from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -743,9 +744,7 @@ class TestCheckDocumentExpiry:
         await db.flush()
 
         assert resolved == 1
-        result = await db.exec(
-            select(Alert).where(Alert.id == missing_alert.id)
-        )
+        result = await db.exec(select(Alert).where(Alert.id == missing_alert.id))
         alert = result.one()
         assert alert.status == AlertStatus.resolved
 
@@ -793,9 +792,7 @@ class TestCheckDocumentExpiry:
         await db.flush()
 
         assert resolved == 1
-        result = await db.exec(
-            select(Alert).where(Alert.id == missing_alert.id)
-        )
+        result = await db.exec(select(Alert).where(Alert.id == missing_alert.id))
         alert = result.one()
         assert alert.status == AlertStatus.resolved
 
@@ -843,9 +840,7 @@ class TestCheckDocumentExpiry:
         await db.flush()
 
         assert resolved == 0
-        result = await db.exec(
-            select(Alert).where(Alert.id == missing_alert.id)
-        )
+        result = await db.exec(select(Alert).where(Alert.id == missing_alert.id))
         alert = result.one()
         assert alert.status == AlertStatus.active
 
@@ -892,9 +887,7 @@ class TestCheckDocumentExpiry:
         )
         await db.flush()
 
-        result = await db.exec(
-            select(Alert).where(Alert.id == alert_id)
-        )
+        result = await db.exec(select(Alert).where(Alert.id == alert_id))
         transitioned = result.one()
         assert transitioned.severity == AlertSeverity.critical
         assert "Expiring in" in transitioned.title

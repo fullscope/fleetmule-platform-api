@@ -1,4 +1,5 @@
 import os
+from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
@@ -23,7 +24,16 @@ class SecuritySettings(BaseSettings):
 
     BOT_API_KEY: str = ""
 
-    MCP_PATH: str = "/mcp-9f7b2c4e1a3d"
+    MCP_PATH: str = "/mcp"
+    # Deprecated alias served during the one-release migration window.
+    # Set to "" to disable the alias immediately once all external clients
+    # have migrated to MCP_PATH ("/mcp").
+    MCP_DEPRECATED_PATH: str = "/mcp-9f7b2c4e1a3d"
+    # RFC 8594 Sunset date emitted on every response served through the
+    # deprecated path.  Must be in RFC 1123 format.  Override via
+    # APP_MCP_DEPRECATED_SUNSET_DATE to adjust the migration deadline without
+    # a code deploy.
+    MCP_DEPRECATED_SUNSET_DATE: str = "Wed, 01 Jul 2026 00:00:00 GMT"
     MCP_BASE_URL: str = ""  # Public URL for MCP OAuth callbacks
 
     # MCP JWT token TTL in seconds (default 5 minutes).
@@ -34,10 +44,116 @@ class SecuritySettings(BaseSettings):
     # burning an unreasonable fraction of the 5-minute token lifetime.
     MCP_JWT_LEEWAY_SECONDS: int = 30
 
+    # Phase 5 — External MCP hardening.
+    #
+    # All five observation flags below follow the Claude-safety rollout pattern:
+    # ship behind ``log_only`` mode → observe 48h → flip to ``enforce``.
+    #
+    # NOTE: each field is declared ONCE here (the authoritative, documented
+    # block).  A duplicate stub block that previously appeared above this
+    # comment was removed to prevent Python from silently overriding defaults
+    # (e.g. MCP_RATE_LIMIT "100/minute" → "120/minute").  See P0-5 fix.
+
     # When True (default for this release), the legacy ``bot:<id>:<hmac>``
     # token format and the ``X-Telegram-User-Id`` header are still accepted.
     # Set to False in the next release once all callers have migrated to JWTs.
     MCP_LEGACY_BOT_TOKEN_ACCEPTED: bool = True
+
+    # Strict JTI replay enforcement for MCP tokens (P5.1, P0-R3).
+    #
+    # ``True`` (default): replayed JTIs raise JtiReplayError → HTTP 403;
+    # cache errors (Redis unreachable) raise JtiCacheUnavailableError → HTTP 503
+    # (fail-closed).
+    #
+    # ``False``: cache errors are logged at ERROR level but the request is
+    # allowed through (log-only / gradual rollout mode).  Replay detection
+    # remains a hard 403 regardless of this flag.
+    #
+    # Env var: APP_MCP_STRICT_JTI=false  (to re-enable log-only mode)
+    MCP_STRICT_JTI: bool = True
+
+    # ── Origin header validation (P5.2) ──────────────────────────────────────
+    # Controls how the MCP sub-app handles the HTTP ``Origin`` header to prevent
+    # DNS-rebinding / browser-based CSRF attacks from reaching the MCP endpoint.
+    #
+    # Modes:
+    #   off        — middleware is a no-op; Origin header is never inspected.
+    #   log_only   — (DEFAULT) every request is allowed, but a structured log
+    #                event ``mcp.origin.observed`` is emitted with the Origin
+    #                value and whether it appears in MCP_ORIGIN_ALLOWLIST.
+    #                Use this mode for a 48-hour observation window to collect
+    #                real Claude Desktop / Cursor Origin values before enforcing.
+    #   enforce    — requests whose Origin is absent or not in
+    #                MCP_ORIGIN_ALLOWLIST are rejected with HTTP 403.
+    #
+    # Workflow: deploy with log_only → observe logs → populate allowlist →
+    #           flip to enforce.
+    MCP_VALIDATE_ORIGIN: Literal["off", "log_only", "enforce"] = "log_only"
+
+    # Explicit allowlist of permitted Origin header values.
+    # Example: ["https://claude.ai", "https://cursor.sh"]
+    # Empty list in log_only mode → every origin is logged (none blocked).
+    # Empty list in enforce mode → ALL origins are rejected (fail-closed).
+    MCP_ORIGIN_ALLOWLIST: list[str] = Field(default_factory=list)
+
+    # ── RFC 8707 resource/aud binding (P5.3) ─────────────────────────────────
+    # Validates that the ``aud`` claim in Google OAuth tokens matches the
+    # expected MCP audience (typically the MCP base URL).
+    #
+    # Modes: off | log_only (default) | enforce
+    MCP_STRICT_AUD: Literal["off", "log_only", "enforce"] = "log_only"
+    # Expected audience value for MCP OAuth tokens (e.g. the MCP base URL).
+    # Leave as None to log without matching in log_only mode.
+    MCP_EXPECTED_AUD: str | None = None
+
+    # ── Session → client_id binding (P5.5) ───────────────────────────────────
+    # Binds each MCP session to the carrier/client authenticated at session
+    # creation and rejects requests that cross tenant boundaries.
+    #
+    # Modes: off | log_only (default) | enforce
+    MCP_SESSION_CLIENT_BINDING: Literal["off", "log_only", "enforce"] = "log_only"
+
+    # ── MCP rate limiting (P5.6) ─────────────────────────────────────────────
+    # Controls how the MCP rate limiter behaves.
+    #
+    # Modes:
+    #   off        — middleware is a no-op; requests are never counted.
+    #   log_only   — (DEFAULT) every request is counted; hits that *would*
+    #                exceed the limit emit a structured log event
+    #                ``mcp.rate_limit.hit`` with ``would_block=True`` but the
+    #                request is allowed through.  Use during observation window.
+    #   enforce    — requests that exceed the limit are rejected with 429
+    #                Too Many Requests and a ``Retry-After`` header.
+    #
+    # Env var: APP_MCP_RATE_LIMIT_MODE=enforce
+    MCP_RATE_LIMIT_MODE: Literal["off", "log_only", "enforce"] = "log_only"
+
+    # Rate limit string in ``limits`` library format, e.g. ``"100/minute"`` or
+    # ``"10/second"``.  Applied per authenticated user (JWT sub) or per IP when
+    # no valid bearer token is present.
+    #
+    # Default is "100/minute" — the conservative value from the initial P5.6
+    # rollout spec.  A duplicate field that previously set "120/minute" was
+    # removed as part of the P0-5 deduplication fix; "100/minute" is retained
+    # as the authoritative default.
+    #
+    # Env var: APP_MCP_RATE_LIMIT=100/minute
+    MCP_RATE_LIMIT: str = "100/minute"
+
+    # ── Tag-based MCP tool visibility (P5.7) ─────────────────────────────────
+    # Controls which FastAPI route tags are hidden from MCP clients via the
+    # TagFilter Transform (replaces the ad-hoc .disable(tags=...) call).
+    #
+    # MCP_DENY_TAGS  — tags whose tools are always hidden (denylist).
+    #                  Default: {"mcp_exclude"} — preserves legacy behaviour.
+    # MCP_ALLOW_TAGS — when non-empty, ONLY tools with these tags are visible.
+    #                  Default: empty set (no allowlist — all non-denied shown).
+    # MCP_TAGFILTER_STRICT — when True, startup fails if any configured tag
+    #                  matches no registered tool (fail-fast on typos).
+    #                  Default: False (log-only mode for initial rollout).
+    MCP_DENY_TAGS: set[str] = Field(default_factory=lambda: {"mcp_exclude"})
+    MCP_ALLOW_TAGS: set[str] = Field(default_factory=set)
+    MCP_TAGFILTER_STRICT: bool = False
 
     @model_validator(mode="after")
     def _validate_bot_api_key(self) -> "SecuritySettings":

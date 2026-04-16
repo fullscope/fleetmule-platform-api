@@ -11,13 +11,12 @@ Endpoints covered:
 """
 
 import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver_application import DriverApplication
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
-
-from src.db.models.client import Client
-from src.db.models.driver import Driver
-from src.db.models.driver_application import DriverApplication
 
 # A real-world Telegram chat ID that overflows INT32 (max 2,147,483,647).
 BIGINT_CHAT_ID = 7173121472

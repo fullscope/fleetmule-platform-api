@@ -1,4 +1,3 @@
-import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -13,19 +12,8 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import delete as sa_delete
-from sqlalchemy.orm import selectinload
-from sqlmodel import SQLModel, or_, select
-
-from src.api.deps import (
-    AsyncSessionDep,
-    ClientDep,
-    CurrentUser,
-    require_permission,
-)
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models import Driver
-from src.db.models.esign import (
+from fleetmule_core.models import Driver
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementEntityType,
     EsignAgreementStatus,
@@ -41,7 +29,25 @@ from src.db.models.esign import (
     EsignTemplatePackageItem,
     RendererType,
 )
-from src.db.models.rbac import PERMISSIONS
+from fleetmule_core.services.docs.esign import (
+    build_sample_values,
+    compile_esign_html,
+    preprocess_overlay_field_values,
+    resolve_auto_fill_values,
+    validate_sender_required_fields,
+)
+from fleetmule_core.services.docs.pdf.utils import format_field_label
+from sqlalchemy import delete as sa_delete
+from sqlalchemy.orm import selectinload
+from sqlmodel import SQLModel, or_, select
+
+from src.api.deps import (
+    AsyncSessionDep,
+    ClientDep,
+    CurrentUser,
+)
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_permission, require_system_permission
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.esign import (
     EsignAgreementCreate,
@@ -71,28 +77,11 @@ from src.schemas.esign import (
     EsignTemplateRead,
     EsignTemplateUpdate,
 )
-from src.services.pdf_service.utils import format_field_label
 from src.settings import settings
 
 logger = structlog.get_logger()
 
 global_router = APIRouter()
-
-
-def _normalize_checkbox_value(value: str | bool | None) -> str:
-    """Convert a checkbox field value to a visual text representation.
-
-    Truthy values (True, "true", "yes", "1", "on", "x", "[X]", "[x]") → "[X]"
-    Falsy values (False, "false", "no", "0", "off", "", "[ ]", None) → "[ ]"
-    """
-    if isinstance(value, bool):
-        return "[X]" if value else "[ ]"
-    if value is None:
-        return "[ ]"
-    v = str(value).strip().lower()
-    if v in ("true", "yes", "1", "on", "x", "[x]"):
-        return "[X]"
-    return "[ ]"
 
 
 class EsignTemplatePreviewRequest(SQLModel):
@@ -108,101 +97,12 @@ class EsignTemplatePreviewResponse(SQLModel):
     fields: list[dict]
 
 
-def _build_sample_values(fields_definition: dict | None) -> dict[str, str]:
-    """Build sample placeholder values from fields_definition.
-
-    If a field has a ``sample_value`` key, that value is used directly.
-    Otherwise a sensible default is generated from the field type and label.
-    """
-    if not fields_definition:
-        return {}
-
-    samples = {}
-    sections = fields_definition.get("sections", [])
-    for section in sections:
-        for field in section.get("fields", []):
-            field_id = field.get("id", "")
-            field_type = field.get("type", "text")
-            label = field.get("label", field_id)
-
-            # Prefer explicit sample_value when provided
-            sample_value = field.get("sample_value")
-            if sample_value:
-                samples[field_id] = sample_value
-            elif field_type == "date":
-                samples[field_id] = "03/07/2026"
-            elif field_type == "signature":
-                samples[field_id] = f"<br/><hr/><i>{label}</i>"
-            elif field_type == "checkbox":
-                samples[field_id] = "[X]"
-            else:
-                samples[field_id] = label
-    return samples
-
-
-def _compile_esign_html(content_html: str, values: dict[str, str]) -> str:
-    """Replace {{field_id}} placeholders with values."""
-
-    def replacer(match: re.Match) -> str:
-        key = match.group(1)
-        return values.get(key, match.group(0))
-
-    return re.sub(r"\{\{(\w+)\}\}", replacer, content_html)
-
-
-def _resolve_auto_fill_values(
-    fields_definition: dict | None,
-    auto_fill_context: dict,
-) -> dict[str, str]:
-    """Walk template fields and resolve auto_fill values from context."""
-    pre_filled: dict[str, str] = {}
-    if not fields_definition or not auto_fill_context:
-        return pre_filled
-    for section in fields_definition.get("sections", []):
-        for field in section.get("fields", []):
-            af_key = field.get("auto_fill")
-            if not af_key:
-                continue
-            category, _, field_name = af_key.partition(".")
-            if not field_name:
-                continue
-            category_ctx = auto_fill_context.get(category)
-            if not isinstance(category_ctx, dict):
-                continue
-            value = category_ctx.get(field_name)
-            if value:
-                pre_filled[field["id"]] = value
-    return pre_filled
-
-
-def _validate_sender_required_fields(
-    fields_definition: dict | None,
-    field_values: dict[str, str],
-) -> list[dict]:
-    """Return list of missing required sender fields. Empty = valid."""
-    missing: list[dict] = []
-    if not fields_definition:
-        return missing
-    for section in fields_definition.get("sections", []):
-        for field in section.get("fields", []):
-            if field.get("filled_by") == "sender" and field.get("required"):
-                if not field_values.get(field["id"]):
-                    missing.append(
-                        {
-                            "field_id": field["id"],
-                            "label": field.get("label", field["id"]),
-                            "type": field.get("type", "text"),
-                        }
-                    )
-    return missing
-
-
 router = APIRouter()
 
 
 @global_router.post(
     "/global-templates/upload",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def upload_global_template_pdf(
     current_user: CurrentUser,
@@ -211,7 +111,7 @@ async def upload_global_template_pdf(
     """Upload a PDF file for use as a global eSign template base document."""
     from uuid import uuid4
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(
@@ -248,7 +148,7 @@ async def upload_global_template_pdf(
 @global_router.get(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_global_template(
     db: AsyncSessionDep,
@@ -268,7 +168,7 @@ async def get_global_template(
     "/global-templates",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def create_global_template(
     db: AsyncSessionDep,
@@ -297,7 +197,7 @@ async def create_global_template(
 @global_router.patch(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def update_global_template(
     db: AsyncSessionDep,
@@ -319,7 +219,7 @@ async def update_global_template(
 
 @global_router.delete(
     "/global-templates/{template_id}",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def delete_global_template(
     db: AsyncSessionDep,
@@ -340,7 +240,7 @@ async def delete_global_template(
 @global_router.get(
     "/global-templates",
     response_model=list[EsignTemplateListRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def list_global_templates(
     db: AsyncSessionDep,
@@ -369,7 +269,7 @@ async def list_global_templates(
 
 @global_router.post(
     "/preview-pdf",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_GLOBAL_MANAGE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def preview_pdf(
     request: EsignPreviewPdfRequest,
@@ -385,7 +285,7 @@ async def preview_pdf(
     import asyncio
     import re as _re
 
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     logger.info(
         "esign_preview_pdf_request",
@@ -399,8 +299,8 @@ async def preview_pdf(
     )
 
     # Build sample values and compile HTML
-    sample_values = _build_sample_values(request.fields_definition)
-    compiled_html = _compile_esign_html(request.content_html, sample_values)
+    sample_values = build_sample_values(request.fields_definition)
+    compiled_html = compile_esign_html(request.content_html, sample_values)
 
     # Replace any remaining unfilled placeholders with readable labels
     def _label_replacer(m: _re.Match) -> str:
@@ -430,8 +330,9 @@ async def preview_pdf(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="overlay_config is required for pdf_overlay renderer",
             )
-        from src.api.v1.endpoints.public import _preprocess_overlay_field_values
-        from src.services.pdf_service.signed_document_pdf import EXAMPLE_SIGNATURE_B64
+        from fleetmule_core.services.docs.pdf.signed_document_pdf import (
+            EXAMPLE_SIGNATURE_B64,
+        )
 
         # Inject sample signature into overlay signature fields for preview
         sig_fields = request.overlay_config.get("signatures", {})
@@ -440,7 +341,7 @@ async def preview_pdf(
                 if field_id not in sample_values:
                     sample_values[field_id] = EXAMPLE_SIGNATURE_B64
 
-        preprocessed_values = _preprocess_overlay_field_values(
+        preprocessed_values = preprocess_overlay_field_values(
             sample_values, request.overlay_config
         )
 
@@ -459,7 +360,7 @@ async def preview_pdf(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Invalid PDF reference.",
                 )
-            from src.services.s3_service import get_s3_service
+            from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
@@ -658,7 +559,7 @@ async def get_template(
     "/templates",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template(
     db: AsyncSessionDep,
@@ -688,7 +589,7 @@ async def create_template(
 @router.patch(
     "/templates/{template_id}",
     response_model=EsignTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template(
     db: AsyncSessionDep,
@@ -728,7 +629,7 @@ async def download_template(
             status_code=404, detail="Template has no downloadable PDF file"
         )
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
 
@@ -756,7 +657,7 @@ async def download_template(
 @router.post(
     "/templates/{template_id}/preview",
     response_model=EsignTemplatePreviewResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def preview_template(
     db: AsyncSessionDep,
@@ -790,11 +691,11 @@ async def preview_template(
         all_fields.extend(section.get("fields", []))
 
     # Build sample values, then apply any caller-supplied overrides
-    sample_values = _build_sample_values(fields_definition)
+    sample_values = build_sample_values(fields_definition)
     if preview_in and preview_in.custom_values:
         sample_values.update(preview_in.custom_values)
 
-    compiled_html = _compile_esign_html(template.content_html, sample_values)
+    compiled_html = compile_esign_html(template.content_html, sample_values)
 
     return EsignTemplatePreviewResponse(html=compiled_html, fields=all_fields)
 
@@ -802,7 +703,7 @@ async def preview_template(
 @router.delete(
     "/templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_template(
     db: AsyncSessionDep,
@@ -824,7 +725,7 @@ async def delete_template(
 @router.get(
     "/templates/{template_id}/send-preview",
     response_model=EsignSendPreview,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def send_preview(
     db: AsyncSessionDep,
@@ -861,7 +762,7 @@ async def send_preview(
         driver = result.scalar_one_or_none()
 
     auto_fill_context: dict = {}
-    from src.services.template_service import template_service
+    from fleetmule_core.services.docs.templates import template_service
 
     auto_fill_context = template_service.build_context(
         client=client,
@@ -869,7 +770,7 @@ async def send_preview(
     )
 
     # 3. Resolve auto-fill values
-    auto_fill_values = _resolve_auto_fill_values(
+    auto_fill_values = resolve_auto_fill_values(
         template.fields_definition,
         auto_fill_context,
     )
@@ -933,7 +834,7 @@ async def send_preview(
     "/templates/import/{global_template_id}",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def import_global_template(
     db: AsyncSessionDep,
@@ -1094,7 +995,7 @@ async def _validate_template_ids_for_client(
     "/template-packages",
     response_model=EsignTemplatePackageRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template_package(
     db: AsyncSessionDep,
@@ -1133,7 +1034,7 @@ async def create_template_package(
 @router.get(
     "/template-packages",
     response_model=FleetPage[EsignTemplatePackageListRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_template_packages(
     db: AsyncSessionDep,
@@ -1174,7 +1075,7 @@ async def list_template_packages(
 @router.get(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_template_package(
     db: AsyncSessionDep,
@@ -1197,7 +1098,7 @@ async def get_template_package(
 @router.patch(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template_package(
     db: AsyncSessionDep,
@@ -1252,7 +1153,7 @@ async def update_template_package(
 @router.delete(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_template_package(
     db: AsyncSessionDep,
@@ -1282,7 +1183,7 @@ async def archive_template_package(
 @router.get(
     "/agreements",
     response_model=FleetPage[EsignAgreementListRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_agreements(
     db: AsyncSessionDep,
@@ -1362,7 +1263,7 @@ async def list_agreements(
     "/agreements",
     response_model=EsignAgreementRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_agreement(
     db: AsyncSessionDep,
@@ -1371,7 +1272,8 @@ async def create_agreement(
     client: ClientDep,
 ) -> Any:
     """Create and send an agreement for signing."""
-    from src.services.email_service import get_email_service
+    from fleetmule_core.integrations.email import get_email_service
+
     from src.settings.settings import get_settings
 
     # ── Throttle guard: prevent duplicate sends within 2 minutes ──
@@ -1414,7 +1316,7 @@ async def create_agreement(
     # 2. Build auto-fill context from entity data when available
     auto_fill_context: dict = {}
     if driver is not None or client is not None:
-        from src.services.template_service import template_service
+        from fleetmule_core.services.docs.templates import template_service
 
         auto_fill_context = template_service.build_context(
             client=client,
@@ -1430,7 +1332,7 @@ async def create_agreement(
         and not template_for_autofill.is_global
     ):
         raise HTTPException(status_code=404, detail="Template not found")
-    pre_filled_values: dict[str, str] = _resolve_auto_fill_values(
+    pre_filled_values: dict[str, str] = resolve_auto_fill_values(
         template_for_autofill.fields_definition if template_for_autofill else None,
         auto_fill_context,
     )
@@ -1440,7 +1342,7 @@ async def create_agreement(
         pre_filled_values.update(agreement_in.field_values)
 
     # Validate that all required sender fields have been supplied
-    missing = _validate_sender_required_fields(
+    missing = validate_sender_required_fields(
         template_for_autofill.fields_definition if template_for_autofill else None,
         pre_filled_values,
     )
@@ -1513,11 +1415,14 @@ async def create_agreement(
         signing_url = (
             f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{first_signer.token}"
         )
+        from src.utils.email_compat import idem_kwargs
+
         email_service.send_esign_request(
             signer_name=first_signer.name,
             signer_email=first_signer.email,
             agreement_title=agreement_title,
             signing_url=signing_url,
+            **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{first_signer.id}:req"),
         )
         email_event = EsignEvent(
             agreement_id=agreement.id,
@@ -1539,7 +1444,7 @@ async def create_agreement(
 @router.get(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_agreement(
     db: AsyncSessionDep,
@@ -1573,7 +1478,7 @@ async def get_agreement(
 @router.post(
     "/agreements/{agreement_id}/void",
     response_model=EsignAgreementRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_agreement(
     db: AsyncSessionDep,
@@ -1620,7 +1525,7 @@ async def void_agreement(
 @router.get(
     "/agreements/{agreement_id}/download",
     response_model=DownloadUrlResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def download_agreement(
     db: AsyncSessionDep,
@@ -1641,7 +1546,7 @@ async def download_agreement(
             detail="Agreement not completed yet",
         )
 
-    from src.db.models.esign import EsignArtifact
+    from fleetmule_core.models.esign import EsignArtifact
 
     result = await db.execute(
         select(EsignArtifact).where(
@@ -1656,7 +1561,7 @@ async def download_agreement(
             status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found"
         )
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
 
@@ -1684,7 +1589,7 @@ async def download_agreement(
 @router.post(
     "/agreements/{agreement_id}/link-to-entity",
     response_model=EsignLinkToEntityResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_agreement_to_entity(
     db: AsyncSessionDep,
@@ -1698,14 +1603,14 @@ async def link_agreement_to_entity(
     Creates an EntityDocument + EntityDocumentFile record referencing the
     agreement's final PDF artifact so it appears in the entity's documents tab.
     """
-    from src.db.models.client import Client
-    from src.db.models.document import (
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.models.document import (
         DocumentStatus,
         EntityDocument,
         EntityDocumentFile,
         EntityType,
     )
-    from src.db.models.driver import LifecycleStage, Vehicle
+    from fleetmule_core.models.driver import LifecycleStage, Vehicle
 
     agreement = await EsignAgreement.find(db, agreement_id)
     if agreement is None or agreement.client_id != client.id:
@@ -1720,7 +1625,7 @@ async def link_agreement_to_entity(
         )
 
     # Find the final PDF artifact
-    from src.db.models.esign import EsignArtifact
+    from fleetmule_core.models.esign import EsignArtifact
 
     result = await db.execute(
         select(EsignArtifact).where(
@@ -1836,7 +1741,7 @@ async def link_agreement_to_entity(
 
 @router.delete(
     "/agreements/{agreement_id}",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_agreement(
     db: AsyncSessionDep,
@@ -1857,7 +1762,7 @@ async def delete_agreement(
 
 @router.post(
     "/agreements/{agreement_id}/archive",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_agreement(
     db: AsyncSessionDep,
@@ -1883,7 +1788,7 @@ async def archive_agreement(
 
 @router.post(
     "/agreements/{agreement_id}/restore",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_agreement(
     db: AsyncSessionDep,
@@ -1910,7 +1815,7 @@ async def restore_agreement(
 @router.patch(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_agreement(
     db: AsyncSessionDep,
@@ -1979,7 +1884,7 @@ def _build_package_read(package: EsignPackage) -> dict:
     "/packages",
     response_model=EsignPackageRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_package(
     db: AsyncSessionDep,
@@ -1988,7 +1893,8 @@ async def create_package(
     client: ClientDep,
 ) -> Any:
     """Create and send an eSign package (multiple documents in one signing session)."""
-    from src.services.email_service import get_email_service
+    from fleetmule_core.integrations.email import get_email_service
+
     from src.settings.settings import get_settings
 
     # Reject ambiguous input: caller must pick one input mode, not both.
@@ -2094,7 +2000,7 @@ async def create_package(
     # 3. Build auto-fill context once
     auto_fill_context: dict = {}
     if driver is not None or client is not None:
-        from src.services.template_service import template_service
+        from fleetmule_core.services.docs.templates import template_service
 
         auto_fill_context = template_service.build_context(
             client=client,
@@ -2135,7 +2041,7 @@ async def create_package(
         template_id = template_for_autofill.id
 
         # Resolve auto-fill field values for this template
-        pre_filled_values: dict[str, str] = _resolve_auto_fill_values(
+        pre_filled_values: dict[str, str] = resolve_auto_fill_values(
             template_for_autofill.fields_definition,
             auto_fill_context,
         )
@@ -2147,7 +2053,7 @@ async def create_package(
                 pre_filled_values.update(template_field_vals)
 
         # Validate that all required sender fields have been supplied
-        missing = _validate_sender_required_fields(
+        missing = validate_sender_required_fields(
             template_for_autofill.fields_definition,
             pre_filled_values,
         )
@@ -2200,6 +2106,8 @@ async def create_package(
         f"/{package.uuid}/{package.signer_token}"
     )
     if signer_email:
+        from src.utils.email_compat import idem_kwargs
+
         email_service.send_esign_package_request(
             signer_name=signer_name,
             signer_email=signer_email,
@@ -2207,6 +2115,7 @@ async def create_package(
             document_count=len(resolved_template_ids),
             document_names=template_names,
             signing_url=signing_url,
+            **idem_kwargs(f"esign:pkg:{package.id}:req"),
         )
         # Log email_sent event for each agreement in the package
         pkg_agreements_result = await db.execute(
@@ -2229,7 +2138,7 @@ async def create_package(
 @router.get(
     "/packages",
     response_model=FleetPage[EsignPackageListRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_packages(
     db: AsyncSessionDep,
@@ -2281,7 +2190,7 @@ async def list_packages(
 @router.get(
     "/packages/{package_id}",
     response_model=EsignPackageListRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package(
     db: AsyncSessionDep,
@@ -2308,7 +2217,7 @@ async def get_package(
 @router.get(
     "/packages/{package_id}/signing-link",
     response_model=EsignSigningLinkResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package_signing_link(
     db: AsyncSessionDep,
@@ -2356,7 +2265,7 @@ async def get_package_signing_link(
 @router.post(
     "/packages/{package_id}/void",
     response_model=EsignPackageListRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_package(
     db: AsyncSessionDep,
@@ -2397,7 +2306,7 @@ async def void_package(
 
 @router.delete(
     "/packages/{package_id}",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_package(
     db: AsyncSessionDep,
@@ -2423,7 +2332,7 @@ async def delete_package(
 
 @router.post(
     "/packages/{package_id}/archive",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_package(
     db: AsyncSessionDep,
@@ -2462,7 +2371,7 @@ async def archive_package(
 
 @router.post(
     "/packages/{package_id}/restore",
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_package(
     db: AsyncSessionDep,

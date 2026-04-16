@@ -161,7 +161,7 @@ class TestConcurrentCoroutineIsolation:
         db_b = _FakeDb()
 
         results: dict[str, object] = {}
-        both_entered = asyncio.Event()
+        asyncio.Event()
         a_entered = asyncio.Event()
         b_entered = asyncio.Event()
 

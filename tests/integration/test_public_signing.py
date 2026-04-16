@@ -6,11 +6,9 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from httpx import AsyncClient
-
-from src.db.models.client import Client
-from src.db.models.driver import Driver
-from src.db.models.esign import (
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementStatus,
     EsignArtifact,
@@ -19,7 +17,8 @@ from src.db.models.esign import (
     EsignStatus,
     EsignTemplate,
 )
-from src.db.models.pev import PevRequest
+from fleetmule_core.models.pev import PevRequest
+from httpx import AsyncClient
 
 
 class TestPublicSigningDocument:
@@ -64,9 +63,12 @@ class TestPublicSigningDocument:
         )
         await signer.save(db)
 
-        response = await client.get(
-            f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
-        )
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
+            )
 
         assert response.status_code == 200
         data = response.json()
@@ -259,10 +261,12 @@ class TestPublicSigningDocument:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -317,10 +321,13 @@ class TestPublicSigningDocument:
             "user_agent": "Mozilla/5.0",
         }
 
-        response = await client.post(
-            f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
-            json=signature_data,
-        )
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=signature_data,
+            )
 
         assert response.status_code == 400
         assert "mismatch" in response.json()["detail"].lower()
@@ -380,10 +387,13 @@ class TestPublicSigningDocument:
             "user_agent": "Mozilla/5.0",
         }
 
-        response = await client.post(
-            f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}",
-            json=signature_data,
-        )
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}",
+                json=signature_data,
+            )
 
         assert response.status_code == 400
         assert "not your turn" in response.json()["detail"].lower()
@@ -555,7 +565,9 @@ class TestFormBasedSigning:
         )
         await signer.save(db)
 
-        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
             response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
             )
@@ -611,7 +623,9 @@ class TestFormBasedSigning:
         )
         await signer.save(db)
 
-        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
             response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
             )
@@ -671,13 +685,15 @@ class TestFormBasedSigning:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -747,7 +763,9 @@ class TestFormBasedSigning:
             },
         }
 
-        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
             response = await client.post(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
                 json=payload,
@@ -818,13 +836,15 @@ class TestFormBasedSigning:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -836,7 +856,9 @@ class TestFormBasedSigning:
         assert sign_response.status_code == 200
 
         # Now GET as second signer
-        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
             get_response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}"
             )
@@ -902,10 +924,12 @@ class TestFormBasedSigning:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1052,7 +1076,9 @@ class TestRepeatableGroupSigning:
             db, usdot="7710001", fields_def=_REPEAT_FIELDS_DEF
         )
 
-        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
             response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}"
             )
@@ -1147,7 +1173,9 @@ class TestRepeatableGroupSigning:
         )
         await rep_signer.save(db)
 
-        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
             response = await client.get(
                 f"/api/v1/public/sign/{agreement.uuid}/{rep_signer.token}"
             )
@@ -1180,13 +1208,15 @@ class TestRepeatableGroupSigning:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1221,13 +1251,15 @@ class TestRepeatableGroupSigning:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1255,7 +1287,9 @@ class TestRepeatableGroupSigning:
             },
         }
 
-        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
             response = await client.post(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
                 json=payload,
@@ -1282,7 +1316,9 @@ class TestRepeatableGroupSigning:
             },
         }
 
-        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
             response = await client.post(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
                 json=payload,
@@ -1313,7 +1349,9 @@ class TestRepeatableGroupSigning:
             },
         }
 
-        with patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()):
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
             response = await client.post(
                 f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
                 json=payload,
@@ -1343,13 +1381,15 @@ class TestRepeatableGroupSigning:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1421,13 +1461,15 @@ class TestPartiallySignedStatus:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1496,13 +1538,15 @@ class TestPartiallySignedStatus:
             "field_values": {"driver_name": "Driver Two"},
         }
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1520,13 +1564,15 @@ class TestPartiallySignedStatus:
             "field_values": {"rep_name": "Rep Two"},
         }
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1598,12 +1644,12 @@ class TestS3UploadFailure:
 
         with (
             patch(
-                "src.services.s3_service.get_s3_service",
+                "fleetmule_core.integrations.s3.get_s3_service",
                 return_value=self._mock_s3_failing(),
             ),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1665,15 +1711,15 @@ class TestS3UploadFailure:
 
         with (
             patch(
-                "src.services.s3_service.get_s3_service",
+                "fleetmule_core.integrations.s3.get_s3_service",
                 return_value=self._mock_s3_failing(),
             ),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1730,10 +1776,12 @@ class TestS3UploadFailure:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1831,15 +1879,15 @@ class TestSigningAtomicity:
         try:
             with (
                 patch(
-                    "src.services.s3_service.get_s3_service",
+                    "fleetmule_core.integrations.s3.get_s3_service",
                     return_value=self._mock_s3_failing(),
                 ),
                 patch(
-                    "src.services.pdf_service.pdf_service",
+                    "fleetmule_core.services.docs.pdf.pdf_service",
                     new=_mock_pdf_service_with_signed_doc(),
                 ),
                 patch(
-                    "src.services.email_service.get_email_service",
+                    "fleetmule_core.integrations.email.get_email_service",
                     return_value=MagicMock(),
                 ),
             ):
@@ -1908,15 +1956,15 @@ class TestSigningAtomicity:
 
         with (
             patch(
-                "src.services.s3_service.get_s3_service",
+                "fleetmule_core.integrations.s3.get_s3_service",
                 return_value=self._mock_s3_failing(),
             ),
             patch(
-                "src.services.pdf_service.pdf_service",
+                "fleetmule_core.services.docs.pdf.pdf_service",
                 new=_mock_pdf_service_with_signed_doc(),
             ),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):
@@ -1996,15 +2044,15 @@ class TestSigningAtomicity:
         try:
             with (
                 patch(
-                    "src.services.s3_service.get_s3_service",
+                    "fleetmule_core.integrations.s3.get_s3_service",
                     return_value=self._mock_s3_succeeding(),
                 ),
                 patch(
-                    "src.services.pdf_service.pdf_service",
+                    "fleetmule_core.services.docs.pdf.pdf_service",
                     new=_mock_pdf_service_with_signed_doc(),
                 ),
                 patch(
-                    "src.services.email_service.get_email_service",
+                    "fleetmule_core.integrations.email.get_email_service",
                     return_value=MagicMock(),
                 ),
             ):
@@ -2082,10 +2130,13 @@ class TestPostSignAlreadySigned:
             "user_agent": "Mozilla/5.0",
         }
 
-        response = await client.post(
-            f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
-            json=payload,
-        )
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
 
         assert response.status_code == 400
         assert response.json()["detail"] == "Already signed"
@@ -2171,14 +2222,16 @@ class TestLinkDocumentOnSigning:
 
         mock_upload = MagicMock(return_value=None)
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
             patch(
-                "src.services.document_upload_service.upload_system_document",
+                "fleetmule_core.services.docs.documents.upload_system_document",
                 new=mock_upload,
             ),
         ):
@@ -2211,14 +2264,16 @@ class TestLinkDocumentOnSigning:
 
         mock_upload = MagicMock(return_value=None)
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
             patch(
-                "src.services.document_upload_service.upload_system_document",
+                "fleetmule_core.services.docs.documents.upload_system_document",
                 new=mock_upload,
             ),
         ):
@@ -2260,14 +2315,16 @@ class TestLinkDocumentOnSigning:
 
         mock_upload = MagicMock(side_effect=Exception("S3 exploded"))
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
             patch(
-                "src.services.document_upload_service.upload_system_document",
+                "fleetmule_core.services.docs.documents.upload_system_document",
                 new=mock_upload,
             ),
         ):
@@ -2282,7 +2339,7 @@ class TestLinkDocumentOnSigning:
     @pytest.mark.asyncio
     async def test_pev_upload_uses_candidate_entity_type(self, client: AsyncClient, db):
         """PEV document is linked with entity_type=candidate."""
-        from src.db.models.document import EntityType as DocEntityType
+        from fleetmule_core.models.document import EntityType as DocEntityType
 
         (
             test_client,
@@ -2309,14 +2366,16 @@ class TestLinkDocumentOnSigning:
 
         mock_upload = MagicMock(return_value=None)
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
             patch(
-                "src.services.document_upload_service.upload_system_document",
+                "fleetmule_core.services.docs.documents.upload_system_document",
                 new=mock_upload,
             ),
         ):
@@ -2389,10 +2448,12 @@ class TestSendCopyEmailOnSigning:
 
         mock_email = MagicMock()
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=mock_email,
             ),
         ):
@@ -2421,10 +2482,12 @@ class TestSendCopyEmailOnSigning:
 
         mock_email = MagicMock()
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=mock_email,
             ),
         ):
@@ -2453,10 +2516,12 @@ class TestSendCopyEmailOnSigning:
         mock_email = MagicMock()
         mock_email.send_signed_document_copy.side_effect = Exception("SMTP down")
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=mock_email,
             ),
         ):
@@ -2526,10 +2591,12 @@ class TestSendCopyEmailOnSigning:
 
         mock_email = MagicMock()
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=mock_email,
             ),
         ):
@@ -2551,10 +2618,12 @@ class TestSendCopyEmailOnSigning:
 
         mock_email2 = MagicMock()
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=mock_email2,
             ),
         ):
@@ -2586,10 +2655,12 @@ class TestSendCopyEmailOnSigning:
         }
 
         with (
-            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
-            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
             patch(
-                "src.services.email_service.get_email_service",
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
                 return_value=MagicMock(),
             ),
         ):

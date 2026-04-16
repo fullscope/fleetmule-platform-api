@@ -7,10 +7,9 @@ settings singleton before each request.
 from __future__ import annotations
 
 import pytest
+from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.user import User
 
 
 def _chat_enabled_settings(base_settings):
@@ -151,7 +150,7 @@ class TestGetChatPreferences:
         """If a preference row already exists, GET returns it."""
         _chat_enabled_settings(test_settings)
 
-        from src.db.models.user_chat_preference import UserChatPreference
+        from fleetmule_core.models.user_chat_preference import UserChatPreference
 
         pref = UserChatPreference(
             user_id=test_user.id,

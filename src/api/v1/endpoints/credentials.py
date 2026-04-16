@@ -3,6 +3,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, status
+from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 from sqlmodel import select
 
 from src.api.deps import (
@@ -10,11 +11,9 @@ from src.api.deps import (
     ClientDep,
     CredentialDep,
     CurrentUser,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.credential import ClientCredential, CredentialStatus
-from src.db.models.rbac import PERMISSIONS
+from src.deps.rbac import require_carrier_permission
 from src.schemas.credential import (
     ClientCredentialCreate,
     ClientCredentialDetailRead,
@@ -29,7 +28,7 @@ logger = structlog.get_logger()
 @router.get(
     "/",
     response_model=FleetPage[ClientCredentialRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.CREDENTIALS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("credentials.view"))],
 )
 async def list_credentials(
     db: AsyncSessionDep,
@@ -61,7 +60,7 @@ async def list_credentials(
     "/",
     response_model=ClientCredentialDetailRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.CREDENTIALS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("credentials.manage"))],
 )
 async def create_credential(
     db: AsyncSessionDep,
@@ -95,7 +94,7 @@ async def create_credential(
 @router.get(
     "/{credential_id}",
     response_model=ClientCredentialDetailRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.CREDENTIALS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("credentials.view"))],
 )
 async def get_credential(
     db: AsyncSessionDep,
@@ -109,7 +108,7 @@ async def get_credential(
 @router.patch(
     "/{credential_id}",
     response_model=ClientCredentialDetailRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.CREDENTIALS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("credentials.manage"))],
 )
 async def update_credential(
     db: AsyncSessionDep,
@@ -154,7 +153,7 @@ async def update_credential(
 @router.delete(
     "/{credential_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.CREDENTIALS_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("credentials.manage"))],
 )
 async def delete_credential(
     db: AsyncSessionDep,

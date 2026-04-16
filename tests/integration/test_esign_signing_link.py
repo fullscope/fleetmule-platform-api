@@ -17,15 +17,15 @@ Covers:
 """
 
 import pytest
-from httpx import AsyncClient
-
-from src.db.models.client import Client
-from src.db.models.esign import (
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignPackage,
     EsignStatus,
     EsignTemplate,
 )
+from httpx import AsyncClient
+
 from src.settings import settings
 
 

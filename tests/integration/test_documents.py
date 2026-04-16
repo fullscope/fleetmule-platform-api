@@ -3,18 +3,18 @@ Integration tests for document unlinked + link endpoints.
 """
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.document import (
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
     EntityDocumentFile,
     EntityType,
 )
-from src.db.models.driver import Driver, LifecycleStage, Vehicle
-from src.db.models.user import User
+from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -508,7 +508,9 @@ class TestRequiredDocumentTypesEndpoint:
         admin_token: str,
     ):
         """Client with no settings returns the global DEFAULT_REQUIRED_DOCUMENTS constant."""
-        from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
+        from fleetmule_core.constants.required_documents import (
+            DEFAULT_REQUIRED_DOCUMENTS,
+        )
 
         c = await _make_client_with_membership(db, admin_user, usdot="5000001")
 
@@ -530,9 +532,10 @@ class TestRequiredDocumentTypesEndpoint:
         admin_token: str,
     ):
         """Client with a driver override returns custom driver list; other keys fall back to globals."""
+        from fleetmule_core.constants.required_documents import (
+            DEFAULT_REQUIRED_DOCUMENTS,
+        )
         from sqlalchemy.orm.attributes import flag_modified
-
-        from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
 
         c = await _make_client_with_membership(db, admin_user, usdot="5000002")
 

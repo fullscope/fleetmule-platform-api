@@ -3,12 +3,12 @@ End-to-end tests for complete workflows.
 """
 
 import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.user import User, UserRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.user import User, UserRole
 
 
 class TestAuthenticationFlow:
@@ -81,9 +81,9 @@ class TestClientManagementFlow:
         self, client: AsyncClient, admin_user: User, admin_token: str
     ):
         """Test complete client workflow: create -> list -> update"""
-        # Step 1: Create a client
+        # Step 1: Create a carrier (RBV2.7: canonical path is /carriers)
         create_response = await client.post(
-            "/api/v1/clients/",
+            "/api/v1/carriers/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "E2E Test Company",
@@ -98,9 +98,9 @@ class TestClientManagementFlow:
         client_id = created_client["id"]
         assert created_client["name"] == "E2E Test Company"
 
-        # Step 2: List clients and verify new one is present
+        # Step 2: List carriers and verify new one is present
         list_response = await client.get(
-            "/api/v1/clients/",
+            "/api/v1/carriers/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -108,9 +108,9 @@ class TestClientManagementFlow:
         clients = list_response.json()
         assert any(c["id"] == client_id for c in clients["items"])
 
-        # Step 3: Get specific client
+        # Step 3: Get specific carrier
         get_response = await client.get(
-            f"/api/v1/clients/{client_id}",
+            f"/api/v1/carriers/{client_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -118,9 +118,9 @@ class TestClientManagementFlow:
         fetched_client = get_response.json()
         assert fetched_client["id"] == client_id
 
-        # Step 4: Update client
+        # Step 4: Update carrier
         update_response = await client.patch(
-            f"/api/v1/clients/{client_id}",
+            f"/api/v1/carriers/{client_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Updated E2E Company",
@@ -133,11 +133,12 @@ class TestClientManagementFlow:
         assert update_response.status_code == 200
         updated_client = update_response.json()
         assert updated_client["name"] == "Updated E2E Company"
-        assert updated_client["driver_count"] == 15
+        # RBV2.7: CarrierRead returns active_driver_count (computed), not driver_count
+        assert "active_driver_count" in updated_client
 
         # Step 5: Verify update persisted
         verify_response = await client.get(
-            f"/api/v1/clients/{client_id}",
+            f"/api/v1/carriers/{client_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -154,9 +155,9 @@ class TestDriverManagementFlow:
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Test creating and managing drivers under a client"""
-        # Step 1: Create a client
+        # Step 1: Create a carrier (RBV2.7: canonical path is /carriers)
         client_response = await client.post(
-            "/api/v1/clients/",
+            "/api/v1/carriers/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Driver Management Test",
@@ -254,9 +255,10 @@ class TestPermissionEnforcementFlow:
         )
         await other_client.save(db)
 
-        # Try to access the client (without membership, using test_token)
+        # Try to access the carrier (without membership, using test_token)
+        # RBV2.7: canonical path is /carriers (BC /clients shim removed)
         response = await client.get(
-            f"/api/v1/clients/{other_client.id}",
+            f"/api/v1/carriers/{other_client.id}",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
@@ -290,9 +292,9 @@ class TestPermissionEnforcementFlow:
         )
         await membership.save(db)
 
-        # Try to access the client
+        # Try to access the carrier (RBV2.7: canonical path is /carriers)
         response = await client.get(
-            f"/api/v1/clients/{permitted_client.id}",
+            f"/api/v1/carriers/{permitted_client.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -317,7 +319,7 @@ class TestUserProfileWorkflow:
         )
 
         assert get_response.status_code == 200
-        current_profile = get_response.json()
+        get_response.json()
 
         # Step 2: Update profile
         update_response = await client.patch(

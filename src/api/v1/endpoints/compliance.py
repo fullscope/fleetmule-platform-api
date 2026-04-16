@@ -3,25 +3,31 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlmodel import func, select
-
-from src.api.deps import (
-    AsyncSessionDep,
-    ClientDep,
-    CurrentUser,
-    require_permission,
+from fleetmule_core.integrations.fmcsa import (
+    INSPECTION_FACILITY_MAP,
+    decode_crash_condition,
+    get_socrata_service,
 )
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.client import Alert, AlertSeverity, AlertStatus
-from src.db.models.driver import Driver, Vehicle
-from src.db.models.fmcsa import (
+from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
+from fleetmule_core.models.carrier import Alert, AlertSeverity, AlertStatus
+from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.fmcsa import (
     FmcsaCarrierProfile,
     FmcsaCrash,
     FmcsaInspection,
     FmcsaInsurance,
     FmcsaViolation,
 )
-from src.db.models.rbac import PERMISSIONS
+from fleetmule_core.services.compliance_service import generate_client_alerts
+from sqlmodel import func, select
+
+from src.api.deps import (
+    AsyncSessionDep,
+    ClientDep,
+    CurrentUser,
+)
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_permission
 from src.schemas.compliance import (
     AlertGenerateResponse,
     AlertRead,
@@ -40,13 +46,6 @@ from src.schemas.compliance import (
     SyncStatusRead,
     ViolationRead,
 )
-from src.services.compliance_service import generate_client_alerts
-from src.services.fmcsa_constants import (
-    INSPECTION_FACILITY_MAP,
-    decode_crash_condition,
-)
-from src.services.fmcsa_service import fmcsa_service_instance
-from src.services.fmcsa_socrata_service import get_socrata_service
 
 logger = structlog.get_logger(__name__)
 
@@ -60,7 +59,7 @@ alerts_router = APIRouter()
 @alerts_router.get(
     "/alerts",
     response_model=FleetPage[AlertRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def list_alerts(
     db: AsyncSessionDep,
@@ -97,7 +96,7 @@ async def list_alerts(
 @alerts_router.post(
     "/alerts/generate",
     response_model=AlertGenerateResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def trigger_alert_generation(
     db: AsyncSessionDep,
@@ -106,13 +105,14 @@ async def trigger_alert_generation(
 ) -> Any:
     """Manually trigger a compliance scan for this client."""
     counts = await generate_client_alerts(client.id, db)
+    await db.commit()
     return AlertGenerateResponse(**counts)
 
 
 @alerts_router.post(
     "/alerts/{alert_id}/resolve",
     response_model=AlertRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def resolve_alert(
     alert_id: int,
@@ -137,7 +137,7 @@ async def resolve_alert(
 @alerts_router.post(
     "/alerts/{alert_id}/dismiss",
     response_model=AlertRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def dismiss_alert(
     alert_id: int,
@@ -162,7 +162,7 @@ async def dismiss_alert(
 @alerts_router.get(
     "/alerts/summary",
     response_model=AlertSummary,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def alerts_summary(
     db: AsyncSessionDep,
@@ -195,7 +195,7 @@ async def alerts_summary(
 @router.get(
     "/basics",
     response_model=ComplianceBasicsResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def get_basic_scores(
     current_user: CurrentUser,
@@ -331,7 +331,7 @@ def _enrich_inspection(
 @router.get(
     "/inspections",
     response_model=list[InspectionRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def get_inspections(
     db: AsyncSessionDep,
@@ -378,7 +378,7 @@ async def get_inspections(
 @router.get(
     "/inspections/{inspection_id}",
     response_model=InspectionRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def get_inspection_detail(
     inspection_id: int,
@@ -414,7 +414,7 @@ async def get_inspection_detail(
 @router.patch(
     "/inspections/{inspection_id}",
     response_model=InspectionRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def update_inspection(
     inspection_id: int,
@@ -462,7 +462,7 @@ async def update_inspection(
 @router.post(
     "/inspections/{inspection_id}/link-driver",
     response_model=InspectionRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def link_driver_to_inspection(
     inspection_id: int,
@@ -512,7 +512,7 @@ async def link_driver_to_inspection(
 @router.delete(
     "/inspections/{inspection_id}/link-driver",
     response_model=InspectionRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def unlink_driver_from_inspection(
     inspection_id: int,
@@ -546,7 +546,7 @@ async def unlink_driver_from_inspection(
 @router.post(
     "/inspections/{inspection_id}/link-vehicle",
     response_model=InspectionRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def link_vehicle_to_inspection(
     inspection_id: int,
@@ -595,7 +595,7 @@ async def link_vehicle_to_inspection(
 @router.delete(
     "/inspections/{inspection_id}/link-vehicle",
     response_model=InspectionRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def unlink_vehicle_from_inspection(
     inspection_id: int,
@@ -629,7 +629,7 @@ async def unlink_vehicle_from_inspection(
 @router.post(
     "/inspections/{inspection_id}/relink",
     response_model=LinkingResultRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def relink_inspection(
     inspection_id: int,
@@ -651,17 +651,17 @@ async def relink_inspection(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
-    from src.services.inspection_linking_service import link_inspections_for_client
+    from fleetmule_core.services import fleet_service
 
-    return await link_inspections_for_client(
-        client_id=client.id, db=db, inspection_ids=[inspection_id]
+    return await fleet_service.link_inspections_for_client(
+        db, client_id=client.id, inspection_ids=[inspection_id]
     )
 
 
 @router.get(
     "/inspections/{inspection_id}/violations",
     response_model=list[ViolationRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def get_inspection_violations(
     inspection_id: int,
@@ -690,7 +690,7 @@ async def get_inspection_violations(
 @router.get(
     "/crashes",
     response_model=list[CrashRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def get_crashes(
     db: AsyncSessionDep,
@@ -778,7 +778,7 @@ async def get_crashes(
 @router.get(
     "/violations",
     response_model=list[ViolationRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def get_violations(
     db: AsyncSessionDep,
@@ -808,7 +808,7 @@ async def get_violations(
 @router.get(
     "/carrier-profile",
     response_model=CarrierProfileRead | None,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def get_carrier_profile(
     db: AsyncSessionDep,
@@ -825,7 +825,7 @@ async def get_carrier_profile(
 @router.get(
     "/insurance",
     response_model=list[InsuranceRecordRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def get_insurance_records(
     db: AsyncSessionDep,
@@ -844,7 +844,7 @@ async def get_insurance_records(
 @router.get(
     "/sync-status",
     response_model=list[SyncStatusRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_VIEW))],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
 )
 async def get_sync_status(
     db: AsyncSessionDep,
@@ -860,7 +860,7 @@ async def get_sync_status(
 @router.post(
     "/sync",
     response_model=SyncResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.COMPLIANCE_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
 )
 async def sync_compliance_data(
     db: AsyncSessionDep,
@@ -893,7 +893,14 @@ async def sync_compliance_data(
             )
 
     # Full sync: inspections -> violations -> crashes
-    result = await service.sync_all(client.id, client.usdot_number, db)
+    from fleetmule_core.services import fleet_service
+
+    result = await service.sync_all(
+        client.id,
+        client.usdot_number,
+        db,
+        link_fn=fleet_service.link_inspections_for_client,
+    )
 
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None

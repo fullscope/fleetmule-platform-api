@@ -5,16 +5,19 @@ Integration tests for the candidate advance endpoint.
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver_application import (
+    DriverApplication,
+    EmploymentHistory,
+)
+from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
-
-from src.db.models.candidate import CandidateActivity
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.document import DocumentStatus, EntityDocument, EntityType
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.driver_application import DriverApplication, EmploymentHistory
-from src.db.models.user import User
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -590,7 +593,7 @@ class TestSendSmsEndpoint:
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -612,13 +615,13 @@ class TestSendSmsEndpoint:
         admin_token: str,
     ):
         """SmsNotConfiguredError from send_hiring_sms maps to HTTP 503."""
-        from src.services.sms_service import SmsNotConfiguredError
+        from fleetmule_core.integrations.sms import SmsNotConfiguredError
 
         c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100002")
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
             side_effect=SmsNotConfiguredError("Twilio not configured"),
         ):
@@ -640,13 +643,13 @@ class TestSendSmsEndpoint:
         admin_token: str,
     ):
         """SmsInvalidNumberError from send_hiring_sms maps to HTTP 422."""
-        from src.services.sms_service import SmsInvalidNumberError
+        from fleetmule_core.integrations.sms import SmsInvalidNumberError
 
         c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100003")
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
             side_effect=SmsInvalidNumberError("Invalid phone number"),
         ):
@@ -668,13 +671,13 @@ class TestSendSmsEndpoint:
         admin_token: str,
     ):
         """SmsAuthenticationError from send_hiring_sms maps to HTTP 502."""
-        from src.services.sms_service import SmsAuthenticationError
+        from fleetmule_core.integrations.sms import SmsAuthenticationError
 
         c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100004")
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
             side_effect=SmsAuthenticationError("Invalid credentials"),
         ):
@@ -696,13 +699,13 @@ class TestSendSmsEndpoint:
         admin_token: str,
     ):
         """SmsDeliveryError from send_hiring_sms maps to HTTP 502 with sanitized message."""
-        from src.services.sms_service import SmsDeliveryError
+        from fleetmule_core.integrations.sms import SmsDeliveryError
 
         c = await _make_client_with_membership_app(db, admin_user, usdot="SMS100005")
         candidate = await _make_candidate_with_phone(db, c.id)
 
         with patch(
-            "src.services.sms_service.SmsService.send_hiring_sms",
+            "fleetmule_core.integrations.sms.SmsService.send_hiring_sms",
             new_callable=AsyncMock,
             side_effect=SmsDeliveryError(
                 "Twilio delivery error: Account SID AC123 internal metadata xyz"
@@ -1119,7 +1122,7 @@ class TestClearinghouseCheckEndpoints:
         admin_token: str,
     ):
         """400 when driver has error status but missing required fields."""
-        from src.db.models.driver import ClearinghouseSubmissionStatus
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300002")
         candidate = await _make_clearinghouse_candidate(
@@ -1147,7 +1150,7 @@ class TestClearinghouseCheckEndpoints:
         """503 when credentials are not configured."""
         from unittest.mock import MagicMock
 
-        from src.db.models.driver import ClearinghouseSubmissionStatus
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300003")
         candidate = await _make_clearinghouse_candidate(db, c.id)
@@ -1180,7 +1183,7 @@ class TestClearinghouseCheckEndpoints:
         """Happy path: driver in error state gets a new check dispatched (202)."""
         from unittest.mock import MagicMock
 
-        from src.db.models.driver import ClearinghouseSubmissionStatus
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300004")
         candidate = await _make_clearinghouse_candidate(db, c.id)
@@ -1225,7 +1228,7 @@ class TestClearinghouseCheckEndpoints:
         from datetime import UTC, datetime, timedelta
         from unittest.mock import MagicMock
 
-        from src.db.models.driver import (
+        from fleetmule_core.models.driver import (
             ClearinghouseStatus,
             ClearinghouseSubmissionStatus,
         )
@@ -1303,7 +1306,7 @@ class TestGetCandidateApplicationSsnLastFour:
         admin_token: str,
     ):
         """Response contains ssn_last_four='6789' and no raw 'ssn' key."""
-        from src.db.encryption import EncryptionService
+        from fleetmule_core.db.encryption import EncryptionService
 
         enc_service = EncryptionService(_TEST_FERNET_KEY)
 
@@ -1314,14 +1317,16 @@ class TestGetCandidateApplicationSsnLastFour:
         app.ssn_encrypted = enc_service.encrypt("123-45-6789")
         await app.save(db)
 
-        with patch(
-            "src.db.encryption.get_encryption_service",
-            return_value=enc_service,
-        ):
+        import fleetmule_core.db.encryption as _enc_mod
+
+        _enc_mod._encryption_service = enc_service
+        try:
             resp = await client.get(
                 f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
+        finally:
+            _enc_mod._encryption_service = None
 
         assert resp.status_code == 200
         data = resp.json()

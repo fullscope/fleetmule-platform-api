@@ -1,15 +1,25 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.rbac import (
+    Permission,
+    Role,
+    RolePermission,
+    UserRoleAssignment,
+)
+from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
+from fleetmule_core.services import user_service
+from sqlalchemy import func
 from sqlmodel import delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import generate_password, get_password_hash
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.rbac import Permission, Role, RolePermission
-from src.db.models.user import User, UserRole
+from src.deps.rbac import require_system_permission
 from src.schemas.admin import (
     PasswordReset,
     PermissionRead,
@@ -22,9 +32,12 @@ from src.schemas.admin import (
     UserClientAssign,
     UserClientMembershipRead,
 )
-from src.services.rbac_service import sync_user_role
 
 log = structlog.get_logger()
+
+# Role hierarchy rank — higher value = more privileged. Used to deterministically
+# pick the primary role when a user appears in multiple junction rows.
+_ROLE_RANK = {"super_admin": 4, "admin": 3, "manager": 2, "recruiter": 1, "user": 0}
 
 router = APIRouter()
 
@@ -36,8 +49,9 @@ async def list_users(
     sort: SortParams = Depends(),
 ) -> Any:
     stmt = select(User)
-    if current_user.role != UserRole.super_admin:
-        stmt = stmt.where(User.role != UserRole.super_admin)
+    # Non-super-admins cannot see super_admin users (RBV2.7: filter via users.role column).
+    if current_user.role != SystemRoleEnum.super_admin:
+        stmt = stmt.where(User.role != SystemRoleEnum.super_admin)
 
     stmt = apply_sorting(
         stmt,
@@ -51,6 +65,7 @@ async def list_users(
     )
 
     async def transform(items: list) -> list:
+        # RBV2.7: role is authoritative on users.role (system_role column).
         ret = []
         for u in items:
             u_dict = u.model_dump()
@@ -77,7 +92,7 @@ async def create_user(
         )
 
     # Prevent admin from creating admin or super_admin users
-    if current_user.role != UserRole.super_admin and user_in.role in {
+    if current_user.role != SystemRoleEnum.super_admin and user_in.role in {
         UserRole.super_admin,
         UserRole.admin,
     }:
@@ -92,23 +107,27 @@ async def create_user(
         email=user_in.email,
         first_name=user_in.first_name,
         last_name=user_in.last_name,
-        role=user_in.role,
+        # DP.7a: stop-write — do not set users.role; junction only.
+        # role=user_in.role,
         hashed_password=hashed_pwd,
     )
     db.add(user)
     await db.commit()
     await db.refresh(user)
 
-    await sync_user_role(db, user.id, user.role.value)
+    await sync_user_role(db, user.id, user_in.role.value)
 
     async def _send_invite() -> None:
         try:
-            from src.services.email_service import get_email_service
+            from fleetmule_core.integrations.email import get_email_service
+
+            from src.utils.email_compat import idem_kwargs
 
             get_email_service().send_user_invite(
                 to_email=user.email,
                 first_name=user.first_name,
                 temporary_password=raw_password,
+                **idem_kwargs(f"admin:invite:{user.id}"),
             )
         except Exception:
             log.exception("user_invite_email_failed", user_id=user.id)
@@ -117,6 +136,16 @@ async def create_user(
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
+    # DP.7b: override role in response with junction-read value (user.role may be None).
+    role_keys = await user_service.get_user_role_keys(db, user)
+    if role_keys:
+        primary_role_key = next(iter(role_keys))
+        try:
+            u_dict["role"] = UserRole(primary_role_key)
+        except ValueError:
+            u_dict["role"] = user_in.role
+    else:
+        u_dict["role"] = user_in.role
     return UserAdminRead(**u_dict)
 
 
@@ -132,29 +161,34 @@ async def update_user(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    current_user_is_super_admin = current_user.role == SystemRoleEnum.super_admin
+    current_user_is_admin = current_user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
+    target_user_is_admin = user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
+    target_user_is_super_admin = user.role == SystemRoleEnum.super_admin
+
     # Admin cannot modify admin-level users (except themselves for non-role fields)
-    if current_user.role == UserRole.admin:
-        if (
-            user.role in {UserRole.admin, UserRole.super_admin}
-            and user.id != current_user.id
-        ):
+    if current_user_is_admin and not current_user_is_super_admin:
+        if target_user_is_admin and user.id != current_user.id:
             raise HTTPException(
                 status_code=403,
                 detail="Admins cannot modify other admin-level users",
             )
 
     # Only super_admin can promote to super_admin
-    if (
-        user_in.role == UserRole.super_admin
-        and current_user.role != UserRole.super_admin
-    ):
+    if user_in.role == UserRole.super_admin and not current_user_is_super_admin:
         raise HTTPException(
             status_code=403,
             detail="Only super_admin can assign super_admin role",
         )
 
     # Admin cannot promote to admin
-    if user_in.role == UserRole.admin and current_user.role != UserRole.super_admin:
+    if user_in.role == UserRole.admin and not current_user_is_super_admin:
         raise HTTPException(
             status_code=403,
             detail="Only super_admin can assign admin role",
@@ -163,12 +197,15 @@ async def update_user(
     if user_in.role is not None and user_id == current_user.id:
         raise HTTPException(status_code=403, detail="Cannot change your own role")
 
-    if user.role == UserRole.super_admin and user_in.is_active is False:
+    if target_user_is_super_admin and user_in.is_active is False:
         raise HTTPException(status_code=403, detail="Cannot deactivate super_admin")
 
     role_changed = False
-    if user_in.role is not None and user_in.role != user.role:
-        user.role = user_in.role
+    new_role = None
+    if user_in.role is not None:
+        # DP.7a: stop-write — do not set users.role; junction only.
+        # user.role = user_in.role
+        new_role = user_in.role
         role_changed = True
 
     if user_in.is_active is not None:
@@ -177,16 +214,28 @@ async def update_user(
         user.first_name = user_in.first_name
     if user_in.last_name is not None:
         user.last_name = user_in.last_name
+    if "whatsapp_phone" in user_in.model_fields_set:
+        user.whatsapp_phone = user_in.whatsapp_phone
 
     db.add(user)
     await db.commit()
     await db.refresh(user)
 
-    if role_changed:
-        await sync_user_role(db, user.id, user.role.value)
+    if role_changed and new_role is not None:
+        await sync_user_role(db, user.id, new_role.value)
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
+    # DP.7b: populate role in response from the junction table (users.role may be NULL).
+    role_keys = await user_service.get_user_role_keys(db, user)
+    if role_keys:
+        # Return the first role key — single-role-per-user is the invariant enforced
+        # by sync_user_role. Prefer the most-specific known role.
+        primary_role_key = next(iter(role_keys))
+        try:
+            u_dict["role"] = UserRole(primary_role_key)
+        except ValueError:
+            pass  # unknown role key — leave model default
     return UserAdminRead(**u_dict)
 
 
@@ -201,13 +250,14 @@ async def delete_user(
     if user_id == current_user.id:
         raise HTTPException(status_code=403, detail="Cannot delete yourself")
 
-    if user.role == UserRole.super_admin:
+    target_is_super_admin = user.role == SystemRoleEnum.super_admin
+    target_is_admin = user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    current_is_super_admin = current_user.role == SystemRoleEnum.super_admin
+
+    if target_is_super_admin:
         raise HTTPException(status_code=403, detail="Cannot delete super_admin")
 
-    if current_user.role == UserRole.admin and user.role in {
-        UserRole.admin,
-        UserRole.super_admin,
-    }:
+    if not current_is_super_admin and target_is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admins cannot deactivate admin-level users",
@@ -224,7 +274,7 @@ async def hard_delete_user(
     *, db: AsyncSessionDep, current_user: AdminUser, user_id: int
 ) -> Any:
     # Only super_admin can permanently delete
-    if current_user.role != UserRole.super_admin:
+    if current_user.role != SystemRoleEnum.super_admin:
         raise HTTPException(
             status_code=403, detail="Only super admins can permanently delete users"
         )
@@ -234,7 +284,7 @@ async def hard_delete_user(
         raise HTTPException(status_code=404, detail="User not found")
     if user_id == current_user.id:
         raise HTTPException(status_code=403, detail="Cannot delete yourself")
-    if user.role == UserRole.super_admin:
+    if user.role == SystemRoleEnum.super_admin:
         raise HTTPException(status_code=403, detail="Cannot delete super_admin users")
 
     # Delete client memberships manually (FK has no ondelete clause)
@@ -255,10 +305,9 @@ async def reset_password(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    if current_user.role == UserRole.admin and user.role in {
-        UserRole.admin,
-        UserRole.super_admin,
-    }:
+    current_is_super_admin = current_user.role == SystemRoleEnum.super_admin
+    target_is_admin = user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    if not current_is_super_admin and target_is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admins cannot reset admin-level passwords",
@@ -292,11 +341,22 @@ async def list_roles(db: AsyncSessionDep, current_user: AdminUser) -> Any:
 
 
 @router.get("/permissions", response_model=dict[str, list[PermissionRead]])
-async def list_permissions(db: AsyncSessionDep, current_user: AdminUser) -> Any:
-    result = await db.execute(select(Permission))
+async def list_permissions(
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    include_inactive: bool = Query(
+        False,
+        description="Include soft-retired permissions in the response",
+    ),
+) -> Any:
+    stmt = select(Permission)
+    if not include_inactive:
+        stmt = stmt.where(Permission.is_active == True)  # noqa: E712
+
+    result = await db.execute(stmt)
     perms = result.scalars().all()
 
-    grouped = {}
+    grouped: dict[str, list[PermissionRead]] = {}
     for p in perms:
         cat = p.category
         if cat not in grouped:
@@ -316,6 +376,12 @@ async def update_role_permissions(
     role = await db.get(Role, role_id)
     if not role:
         raise HTTPException(status_code=404, detail="Role not found")
+
+    if role.is_system:
+        raise HTTPException(
+            status_code=403,
+            detail="System roles cannot have their permissions modified",
+        )
 
     stmt = select(RolePermission).where(RolePermission.role_id == role_id)
     result = await db.execute(stmt)
@@ -373,6 +439,44 @@ async def create_role(
     r_dict = role.model_dump()
     r_dict["permissions"] = [p.model_dump() for p in perms]
     return RoleRead(**r_dict)
+
+
+@router.delete(
+    "/roles/{role_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+)
+async def delete_role(
+    *,
+    db: AsyncSessionDep,
+    current_user: AdminUser,
+    role_id: int,
+) -> None:
+    role = await db.get(Role, role_id)
+    if not role:
+        raise HTTPException(status_code=404, detail="Role not found")
+
+    if role.is_system:
+        raise HTTPException(
+            status_code=403,
+            detail="System roles cannot be deleted",
+        )
+
+    count_result = await db.execute(
+        select(func.count()).where(UserRoleAssignment.role_id == role_id)
+    )
+    assigned_count = count_result.scalar_one()
+    if assigned_count > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete: {assigned_count} user(s) still assigned this role",
+        )
+
+    # Delete role_permissions rows first (CASCADE also handles this, but explicit is safer)
+    await db.execute(delete(RolePermission).where(RolePermission.role_id == role_id))
+    await db.delete(role)
+    await db.commit()
+    return None
 
 
 # ---------- User-Client Membership ----------

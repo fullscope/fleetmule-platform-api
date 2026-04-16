@@ -54,9 +54,9 @@ async def _run(driver_id: int, query_type: str, image_path: str | None) -> None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-    from src.db.models.driver import Driver
-    from src.db.session import AsyncSessionPool
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.models.driver import Driver
+    from fleetmule_core.db.session import AsyncSessionPool
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     if image_path:
         png_bytes = Path(image_path).read_bytes()

@@ -3,12 +3,12 @@ Integration tests for InsuranceContact CRUD endpoints.
 """
 
 import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.insurance_contact import CoverageType, InsuranceContact
+from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.insurance_contact import CoverageType, InsuranceContact
-from src.db.models.user import User
 
 # ---------------------------------------------------------------------------
 # Helpers

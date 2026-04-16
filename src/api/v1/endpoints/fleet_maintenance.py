@@ -1,9 +1,29 @@
+"""Fleet maintenance endpoints — thin wrappers delegating to fleet_service (P2.6)."""
+
 from datetime import UTC, datetime
-from math import floor
 
 import httpx
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.models.driver import Vehicle
+from fleetmule_core.models.fleet_maintenance import (
+    DVIRDefect,
+    DVIRDefectStatus,
+    DVIRItem,
+    DVIRReport,
+    DVIRStatus,
+    MaintenanceAlert,
+    MaintenanceAlertSeverity,
+    MaintenanceAlertType,
+    MaintenanceServiceType,
+    OdometerEvent,
+    WorkOrder,
+    WorkOrderPriority,
+    WorkOrderStatus,
+    WorkOrderStatusEvent,
+)
+from fleetmule_core.services import fleet_service
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -14,33 +34,9 @@ from src.api.deps import (
     PMScheduleDep,
     VehicleDep,
     WorkOrderDep,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.driver import Vehicle
-from src.db.models.fleet_maintenance import (
-    DEFAULT_SERVICE_TYPES,
-    DVIRDefect,
-    DVIRDefectStatus,
-    DVIRItem,
-    DVIROverallCondition,
-    DVIRReport,
-    DVIRStatus,
-    MaintenanceAlert,
-    MaintenanceAlertSeverity,
-    MaintenanceAlertType,
-    MaintenanceRecord,
-    MaintenanceServiceType,
-    OdometerEvent,
-    OdometerSource,
-    PMSchedule,
-    WorkOrder,
-    WorkOrderPriority,
-    WorkOrderSource,
-    WorkOrderStatus,
-    WorkOrderStatusEvent,
-)
-from src.db.models.rbac import PERMISSIONS
+from src.deps.rbac import require_carrier_permission
 from src.schemas.fleet_maintenance import (
     DVIRDefectRead,
     DVIRDefectUpdate,
@@ -83,40 +79,6 @@ vin_router = APIRouter()
 _vin_cache: dict[str, tuple[VINDecodeResult, datetime]] = {}
 _VIN_CACHE_TTL_SECONDS = 86400  # 24 hours
 
-# Valid work order status transitions
-_WO_VALID_TRANSITIONS: dict[str, list[str]] = {
-    "open": ["in_progress", "cancelled"],
-    "in_progress": ["completed", "cancelled"],
-    "completed": [],
-    "cancelled": [],
-}
-
-# Map DVIR item keys to defect categories
-_DVIR_CATEGORY_MAP: dict[str, str] = {
-    "brakes": "brakes",
-    "lights": "lights",
-    "tires": "tires",
-    "horn": "electrical",
-    "mirrors": "body",
-    "steering": "suspension",
-    "windshield": "body",
-    "coupling": "coupling",
-    "suspension": "suspension",
-    "exhaust": "engine",
-    "fluids": "fluids",
-    "fuel": "engine",
-    "electrical": "electrical",
-    "body": "body",
-    "emergency": "other",
-}
-
-# Map defect severity to work order priority
-_SEVERITY_TO_PRIORITY: dict[str, str] = {
-    "out_of_service": "critical",
-    "major": "high",
-    "minor": "medium",
-}
-
 # Default DVIR checklist template
 DEFAULT_DVIR_CHECKLIST = [
     {"key": "brakes", "label": "Brakes"},
@@ -145,7 +107,7 @@ DEFAULT_DVIR_CHECKLIST = [
 @vehicle_router.post(
     "/{vehicle_id}/odometer",
     response_model=OdometerEventRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def record_odometer(
     vehicle: VehicleDep,
@@ -153,38 +115,26 @@ async def record_odometer(
     db: AsyncSessionDep,
     data: OdometerEventCreate,
 ):
-    if data.miles < 0:
-        raise HTTPException(status_code=400, detail="Miles must be non-negative")
-
-    if vehicle.odometer_miles is not None and data.miles <= vehicle.odometer_miles:
-        raise HTTPException(
-            status_code=400,
-            detail="New mileage must be higher than current mileage",
+    try:
+        event = await fleet_service.record_odometer_event(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            miles=data.miles,
+            source=data.source,
+            source_ref_id=data.source_ref_id,
         )
-
-    event = OdometerEvent(
-        vehicle_id=vehicle.id,
-        miles=data.miles,
-        source=data.source,
-        source_ref_id=data.source_ref_id,
-        reported_at=datetime.now(UTC),
-        created_by=current_user.id,
-    )
-    db.add(event)
-
-    # Update vehicle odometer
-    vehicle.odometer_miles = data.miles
-    db.add(vehicle)
-
-    await db.commit()
-    await db.refresh(event)
-    return event
+        await db.commit()
+        await db.refresh(event)
+        return event
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @vehicle_router.get(
     "/{vehicle_id}/odometer-history",
     response_model=list[OdometerEventRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_odometer_events(
     vehicle: VehicleDep,
@@ -204,38 +154,16 @@ async def list_odometer_events(
 # ══════════════════════════════════════════════
 
 
-async def _seed_service_types(db: AsyncSessionDep, client_id: int) -> None:
-    """Seed default service types for a client if none exist."""
-    stmt = (
-        select(func.count())
-        .select_from(MaintenanceServiceType)
-        .where(MaintenanceServiceType.client_id == client_id)
-    )
-    result = await db.execute(stmt)
-    if result.scalar_one() > 0:
-        return
-
-    for st_data in DEFAULT_SERVICE_TYPES:
-        st = MaintenanceServiceType(
-            client_id=client_id,
-            name=st_data["name"],
-            category=st_data["category"],
-            default_interval_miles=st_data["default_interval_miles"],
-        )
-        db.add(st)
-    await db.commit()
-
-
 @client_router.get(
     "/maintenance/service-types",
     response_model=list[ServiceTypeRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_service_types(
     client: ClientDep,
     db: AsyncSessionDep,
 ):
-    await _seed_service_types(db, client.id)
+    await fleet_service.seed_service_types_for_client(db, client.id)
     stmt = (
         select(MaintenanceServiceType)
         .where(MaintenanceServiceType.client_id == client.id)
@@ -248,7 +176,7 @@ async def list_service_types(
 @client_router.post(
     "/maintenance/service-types",
     response_model=ServiceTypeRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_service_type(
     client: ClientDep,
@@ -270,57 +198,35 @@ async def create_service_type(
 @vehicle_router.get(
     "/{vehicle_id}/pm-schedules",
     response_model=list[PMScheduleRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_pm_schedules(
     vehicle: VehicleDep,
     db: AsyncSessionDep,
 ):
-    stmt = (
-        select(PMSchedule)
-        .where(PMSchedule.vehicle_id == vehicle.id)
-        .order_by(PMSchedule.created_at.desc())
-    )
-    result = await db.execute(stmt)
-    schedules = result.scalars().all()
-
-    # Enrich with computed status and service type name
-    enriched = []
-    for s in schedules:
-        data = PMScheduleRead.model_validate(s)
-        if s.service_type_id:
-            st = await MaintenanceServiceType.find(db, s.service_type_id)
-            if st:
-                data.service_type_name = st.name
-        if s.next_due_miles is not None and vehicle.odometer_miles is not None:
-            data.remaining_miles = s.next_due_miles - vehicle.odometer_miles
-        enriched.append(data)
-    return enriched
+    rows = await fleet_service.list_pm_schedules_for_vehicle(db, vehicle)
+    return [PMScheduleRead.model_validate(r) for r in rows]
 
 
 @vehicle_router.post(
     "/{vehicle_id}/pm-schedules",
     response_model=PMScheduleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_pm_schedule(
     vehicle: VehicleDep,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: PMScheduleCreate,
 ):
-    # Auto-compute next_due_miles if not set
-    dump = data.model_dump()
-    if dump.get("next_due_miles") is None and dump.get("interval_miles"):
-        baseline = vehicle.odometer_miles or 0
-        dump["next_due_miles"] = baseline + dump["interval_miles"]
-
-    schedule = PMSchedule(
-        vehicle_id=vehicle.id,
+    schedule = await fleet_service.create_pm_schedule(
+        db,
+        actor=current_user,
+        vehicle=vehicle,
         client_id=client.id,
-        **dump,
+        data=data.model_dump(),
     )
-    db.add(schedule)
     await db.commit()
     await db.refresh(schedule)
     return schedule
@@ -329,35 +235,29 @@ async def create_pm_schedule(
 @vehicle_router.put(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     response_model=PMScheduleRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_pm_schedule(
     schedule: PMScheduleDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: PMScheduleUpdate,
 ):
-    update_data = data.model_dump(exclude_unset=True)
-
-    # Recompute next_due_miles if interval changed
-    if (
-        "interval_miles" in update_data
-        and update_data["interval_miles"] != schedule.interval_miles
-    ):
-        baseline = schedule.last_service_miles or 0
-        update_data["next_due_miles"] = baseline + update_data["interval_miles"]
-
-    for key, value in update_data.items():
-        setattr(schedule, key, value)
-    db.add(schedule)
+    updated = await fleet_service.update_pm_schedule(
+        db,
+        actor=current_user,
+        schedule=schedule,
+        data=data.model_dump(exclude_unset=True),
+    )
     await db.commit()
-    await db.refresh(schedule)
-    return schedule
+    await db.refresh(updated)
+    return updated
 
 
 @vehicle_router.delete(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     status_code=204,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_pm_schedule(
     schedule: PMScheduleDep,
@@ -375,35 +275,20 @@ async def delete_pm_schedule(
 @vehicle_router.get(
     "/{vehicle_id}/maintenance-records",
     response_model=list[MaintenanceRecordRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_maintenance_records(
     vehicle: VehicleDep,
     db: AsyncSessionDep,
 ):
-    stmt = (
-        select(MaintenanceRecord)
-        .where(MaintenanceRecord.vehicle_id == vehicle.id)
-        .order_by(MaintenanceRecord.performed_at.desc())
-    )
-    result = await db.execute(stmt)
-    records = result.scalars().all()
-
-    enriched = []
-    for r in records:
-        data = MaintenanceRecordRead.model_validate(r)
-        if r.service_type_id:
-            st = await MaintenanceServiceType.find(db, r.service_type_id)
-            if st:
-                data.service_type_name = st.name
-        enriched.append(data)
-    return enriched
+    rows = await fleet_service.list_maintenance_records_for_vehicle(db, vehicle)
+    return [MaintenanceRecordRead.model_validate(r) for r in rows]
 
 
 @vehicle_router.post(
     "/{vehicle_id}/maintenance-records",
     response_model=MaintenanceRecordRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_maintenance_record(
     vehicle: VehicleDep,
@@ -411,42 +296,12 @@ async def create_maintenance_record(
     db: AsyncSessionDep,
     data: MaintenanceRecordCreate,
 ):
-    record = MaintenanceRecord(
-        vehicle_id=vehicle.id,
-        created_by=current_user.id,
-        **data.model_dump(),
+    record = await fleet_service.create_maintenance_record(
+        db,
+        actor=current_user,
+        vehicle=vehicle,
+        data=data.model_dump(),
     )
-    db.add(record)
-
-    # If odometer provided and higher than current, update vehicle + create event
-    if data.odometer_miles and (
-        not vehicle.odometer_miles or data.odometer_miles > vehicle.odometer_miles
-    ):
-        event = OdometerEvent(
-            vehicle_id=vehicle.id,
-            miles=data.odometer_miles,
-            source=OdometerSource.maintenance,
-            reported_at=data.performed_at,
-            created_by=current_user.id,
-        )
-        db.add(event)
-        vehicle.odometer_miles = data.odometer_miles
-        db.add(vehicle)
-
-    # If service type matches a PM schedule, update last_service + next_due
-    if data.service_type_id:
-        stmt = select(PMSchedule).where(
-            PMSchedule.vehicle_id == vehicle.id,
-            PMSchedule.service_type_id == data.service_type_id,
-        )
-        result = await db.execute(stmt)
-        pm = result.scalar_one_or_none()
-        if pm:
-            record_miles = data.odometer_miles or vehicle.odometer_miles or 0
-            pm.last_service_miles = record_miles
-            pm.next_due_miles = record_miles + (pm.interval_miles or 0)
-            db.add(pm)
-
     await db.commit()
     await db.refresh(record)
     return record
@@ -457,41 +312,10 @@ async def create_maintenance_record(
 # ══════════════════════════════════════════════
 
 
-async def _generate_work_order_number(db: AsyncSessionDep, client_id: int) -> str:
-    """Generate a sequential work order number like WO-000123."""
-    stmt = select(func.max(WorkOrder.work_order_number)).where(
-        WorkOrder.client_id == client_id
-    )
-    result = await db.execute(stmt)
-    last = result.scalar_one_or_none()
-    if last:
-        seq = int(last.split("-")[1]) + 1
-    else:
-        seq = 1
-    return f"WO-{seq:06d}"
-
-
-def _enrich_work_order(wo: WorkOrder, vehicle_unit: str | None = None) -> WorkOrderRead:
-    """Enrich work order with computed fields."""
-    data = WorkOrderRead.model_validate(wo)
-    now = datetime.now(UTC)
-    if wo.opened_at:
-        opened = (
-            wo.opened_at if wo.opened_at.tzinfo else wo.opened_at.replace(tzinfo=UTC)
-        )
-        data.days_open = floor((now - opened).total_seconds() / 86400)
-        data.is_overdue = (
-            wo.status in (WorkOrderStatus.open, WorkOrderStatus.in_progress)
-            and (data.days_open or 0) > 7
-        )
-    data.vehicle_unit_number = vehicle_unit
-    return data
-
-
 @client_router.get(
     "/work-orders",
     response_model=FleetPage[WorkOrderRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_work_orders(
     client: ClientDep,
@@ -529,7 +353,11 @@ async def list_work_orders(
         enriched = []
         for wo in items:
             v = await Vehicle.find(db, wo.vehicle_id)
-            enriched.append(_enrich_work_order(wo, v.unit_number if v else None))
+            enriched.append(
+                WorkOrderRead.model_validate(
+                    fleet_service.enrich_work_order(wo, v.unit_number if v else None)
+                )
+            )
         return enriched
 
     return await paginate(db, stmt, transformer=transform)
@@ -538,7 +366,7 @@ async def list_work_orders(
 @vehicle_router.get(
     "/{vehicle_id}/work-orders",
     response_model=list[WorkOrderRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_work_orders(
     vehicle: VehicleDep,
@@ -551,14 +379,17 @@ async def list_vehicle_work_orders(
     stmt = stmt.order_by(WorkOrder.created_at.desc())
     result = await db.execute(stmt)
     return [
-        _enrich_work_order(wo, vehicle.unit_number) for wo in result.scalars().all()
+        WorkOrderRead.model_validate(
+            fleet_service.enrich_work_order(wo, vehicle.unit_number)
+        )
+        for wo in result.scalars().all()
     ]
 
 
 @vehicle_router.post(
     "/{vehicle_id}/work-orders",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order(
     vehicle: VehicleDep,
@@ -567,48 +398,36 @@ async def create_work_order(
     db: AsyncSessionDep,
     data: WorkOrderCreate,
 ):
-    wo_number = await _generate_work_order_number(db, client.id)
-    wo = WorkOrder(
-        vehicle_id=vehicle.id,
+    wo_data = await fleet_service.create_work_order(
+        db,
+        actor=current_user,
+        vehicle=vehicle,
         client_id=client.id,
-        work_order_number=wo_number,
-        created_by=current_user.id,
-        **data.model_dump(),
+        data=data.model_dump(),
     )
-    db.add(wo)
-    await db.flush()
-
-    # Create initial status event
-    event = WorkOrderStatusEvent(
-        work_order_id=wo.id,
-        from_status=None,
-        to_status=wo.status.value,
-        note="Work order created",
-        changed_by=current_user.id,
-    )
-    db.add(event)
     await db.commit()
-    await db.refresh(wo)
-    return _enrich_work_order(wo, vehicle.unit_number)
+    return WorkOrderRead.model_validate(wo_data)
 
 
 @client_router.get(
     "/work-orders/{work_order_id}",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_work_order_detail(
     wo: WorkOrderDep,
     db: AsyncSessionDep,
 ):
     v = await Vehicle.find(db, wo.vehicle_id)
-    return _enrich_work_order(wo, v.unit_number if v else None)
+    return WorkOrderRead.model_validate(
+        fleet_service.enrich_work_order(wo, v.unit_number if v else None)
+    )
 
 
 @client_router.put(
     "/work-orders/{work_order_id}",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_work_order(
     wo: WorkOrderDep,
@@ -622,13 +441,15 @@ async def update_work_order(
     await db.commit()
     await db.refresh(wo)
     v = await Vehicle.find(db, wo.vehicle_id)
-    return _enrich_work_order(wo, v.unit_number if v else None)
+    return WorkOrderRead.model_validate(
+        fleet_service.enrich_work_order(wo, v.unit_number if v else None)
+    )
 
 
 @client_router.post(
     "/work-orders/{work_order_id}/status",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def change_work_order_status(
     wo: WorkOrderDep,
@@ -636,36 +457,24 @@ async def change_work_order_status(
     db: AsyncSessionDep,
     data: WorkOrderStatusChange,
 ):
-    allowed = _WO_VALID_TRANSITIONS.get(wo.status.value, [])
-    if data.to_status.value not in allowed:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid status transition from {wo.status.value} to {data.to_status.value}",
+    try:
+        wo_data = await fleet_service.change_work_order_status(
+            db,
+            actor=current_user,
+            wo=wo,
+            to_status=data.to_status,
+            note=data.note,
         )
-
-    event = WorkOrderStatusEvent(
-        work_order_id=wo.id,
-        from_status=wo.status.value,
-        to_status=data.to_status.value,
-        note=data.note,
-        changed_by=current_user.id,
-    )
-    db.add(event)
-
-    wo.status = data.to_status
-    if data.to_status == WorkOrderStatus.completed:
-        wo.completed_at = datetime.now(UTC)
-    db.add(wo)
-    await db.commit()
-    await db.refresh(wo)
-    v = await Vehicle.find(db, wo.vehicle_id)
-    return _enrich_work_order(wo, v.unit_number if v else None)
+        await db.commit()
+        return WorkOrderRead.model_validate(wo_data)
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @client_router.post(
     "/work-orders/{work_order_id}/complete",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def complete_work_order(
     wo: WorkOrderDep,
@@ -673,37 +482,24 @@ async def complete_work_order(
     db: AsyncSessionDep,
     data: WorkOrderCompleteRequest,
 ):
-    if wo.status in (WorkOrderStatus.completed, WorkOrderStatus.cancelled):
-        raise HTTPException(
-            status_code=400,
-            detail="Work order is already completed or cancelled",
+    try:
+        wo_data = await fleet_service.complete_work_order(
+            db,
+            actor=current_user,
+            wo=wo,
+            resolution_notes=data.resolution_notes,
+            actual_cost=data.actual_cost,
         )
-
-    event = WorkOrderStatusEvent(
-        work_order_id=wo.id,
-        from_status=wo.status.value,
-        to_status=WorkOrderStatus.completed.value,
-        note=data.resolution_notes or "Work order completed",
-        changed_by=current_user.id,
-    )
-    db.add(event)
-
-    wo.status = WorkOrderStatus.completed
-    wo.completed_at = datetime.now(UTC)
-    wo.resolution_notes = data.resolution_notes
-    if data.actual_cost is not None:
-        wo.actual_cost = data.actual_cost
-    db.add(wo)
-    await db.commit()
-    await db.refresh(wo)
-    v = await Vehicle.find(db, wo.vehicle_id)
-    return _enrich_work_order(wo, v.unit_number if v else None)
+        await db.commit()
+        return WorkOrderRead.model_validate(wo_data)
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @client_router.get(
     "/work-orders/{work_order_id}/status-events",
     response_model=list[WorkOrderStatusEventRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_work_order_status_events(
     wo: WorkOrderDep,
@@ -721,7 +517,7 @@ async def list_work_order_status_events(
 @client_router.delete(
     "/work-orders/{work_order_id}",
     status_code=204,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_work_order(
     wo: WorkOrderDep,
@@ -739,7 +535,7 @@ async def delete_work_order(
 @client_router.get(
     "/maintenance-alerts",
     response_model=list[MaintenanceAlertRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_maintenance_alerts(
     client: ClientDep,
@@ -763,7 +559,7 @@ async def list_maintenance_alerts(
 @client_router.patch(
     "/maintenance-alerts/{alert_id}",
     response_model=MaintenanceAlertRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_maintenance_alert(
     client: ClientDep,
@@ -783,155 +579,20 @@ async def update_maintenance_alert(
 
 @client_router.post(
     "/maintenance-alerts/recompute",
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def recompute_maintenance_alerts(
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
 ):
-    """Recompute PM and work order alerts for the client."""
-
-    # --- PM schedule alerts ---
-    stmt = select(PMSchedule).where(PMSchedule.client_id == client.id)
-    result = await db.execute(stmt)
-    pm_schedules = result.scalars().all()
-
-    for pm in pm_schedules:
-        vehicle = await Vehicle.find(db, pm.vehicle_id)
-        if not vehicle:
-            continue
-        current_miles = vehicle.odometer_miles or 0
-        remaining = (pm.next_due_miles or 0) - current_miles
-
-        due_soon_key = f"PM_DUE_SOON:{pm.id}"
-        overdue_key = f"PM_OVERDUE:{pm.id}"
-
-        if remaining > pm.due_soon_threshold_miles:
-            # OK — remove any existing alerts
-            await _delete_alert_by_key(db, client.id, due_soon_key)
-            await _delete_alert_by_key(db, client.id, overdue_key)
-        elif remaining > 0:
-            # DUE_SOON
-            await _delete_alert_by_key(db, client.id, overdue_key)
-            await _upsert_alert(
-                db,
-                client.id,
-                due_soon_key,
-                MaintenanceAlertType.pm_due_soon,
-                MaintenanceAlertSeverity.warning,
-                f"PM Due Soon: {pm.service_name} for Unit {vehicle.unit_number}",
-                f"{remaining} miles remaining until next service",
-                vehicle_id=vehicle.id,
-                pm_schedule_id=pm.id,
-            )
-        else:
-            # OVERDUE
-            await _delete_alert_by_key(db, client.id, due_soon_key)
-            await _upsert_alert(
-                db,
-                client.id,
-                overdue_key,
-                MaintenanceAlertType.pm_overdue,
-                MaintenanceAlertSeverity.critical,
-                f"PM Overdue: {pm.service_name} for Unit {vehicle.unit_number}",
-                f"{abs(remaining)} miles overdue",
-                vehicle_id=vehicle.id,
-                pm_schedule_id=pm.id,
-            )
-
-    # --- Work order alerts ---
-    stmt = select(WorkOrder).where(
-        WorkOrder.client_id == client.id,
-        WorkOrder.status.in_([WorkOrderStatus.open, WorkOrderStatus.in_progress]),
+    result = await fleet_service.recompute_maintenance_alerts(
+        db,
+        actor=current_user,
+        client_id=client.id,
     )
-    result = await db.execute(stmt)
-    open_wos = result.scalars().all()
-    now = datetime.now(UTC)
-
-    for wo in open_wos:
-        vehicle = await Vehicle.find(db, wo.vehicle_id)
-        unit = vehicle.unit_number if vehicle else "Unknown"
-        days_open = floor((now - wo.opened_at).total_seconds() / 86400)
-
-        urgent_key = f"WORK_ORDER_URGENT:{wo.id}"
-        overdue_key = f"WORK_ORDER_OVERDUE:{wo.id}"
-
-        if wo.priority == WorkOrderPriority.critical:
-            await _upsert_alert(
-                db,
-                client.id,
-                urgent_key,
-                MaintenanceAlertType.work_order_urgent,
-                MaintenanceAlertSeverity.critical,
-                f"Urgent Work Order: {wo.title}",
-                f"Unit {unit} - {days_open} days open",
-                vehicle_id=wo.vehicle_id,
-                work_order_id=wo.id,
-            )
-
-        if days_open > 7:
-            await _upsert_alert(
-                db,
-                client.id,
-                overdue_key,
-                MaintenanceAlertType.work_order_overdue,
-                MaintenanceAlertSeverity.warning,
-                f"Overdue Work Order: {wo.title}",
-                f"Unit {unit} - {days_open} days open",
-                vehicle_id=wo.vehicle_id,
-                work_order_id=wo.id,
-            )
-
     await db.commit()
-    return {"success": True, "message": "Alerts recomputed"}
-
-
-async def _delete_alert_by_key(
-    db: AsyncSessionDep, client_id: int, dedupe_key: str
-) -> None:
-    stmt = select(MaintenanceAlert).where(
-        MaintenanceAlert.client_id == client_id,
-        MaintenanceAlert.dedupe_key == dedupe_key,
-    )
-    result = await db.execute(stmt)
-    alert = result.scalar_one_or_none()
-    if alert:
-        await db.delete(alert)
-
-
-async def _upsert_alert(
-    db: AsyncSessionDep,
-    client_id: int,
-    dedupe_key: str,
-    alert_type: MaintenanceAlertType,
-    severity: MaintenanceAlertSeverity,
-    title: str,
-    message: str,
-    vehicle_id: int | None = None,
-    work_order_id: int | None = None,
-    pm_schedule_id: int | None = None,
-) -> None:
-    stmt = select(MaintenanceAlert).where(
-        MaintenanceAlert.client_id == client_id,
-        MaintenanceAlert.dedupe_key == dedupe_key,
-    )
-    result = await db.execute(stmt)
-    existing = result.scalar_one_or_none()
-    if existing:
-        return  # Already exists, skip
-
-    alert = MaintenanceAlert(
-        client_id=client_id,
-        type=alert_type,
-        severity=severity,
-        vehicle_id=vehicle_id,
-        work_order_id=work_order_id,
-        pm_schedule_id=pm_schedule_id,
-        title=title,
-        message=message,
-        dedupe_key=dedupe_key,
-    )
-    db.add(alert)
+    return result
 
 
 # ══════════════════════════════════════════════
@@ -941,7 +602,7 @@ async def _upsert_alert(
 
 @client_router.get(
     "/dvir/templates",
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_dvir_template():
     return {"items": DEFAULT_DVIR_CHECKLIST}
@@ -950,7 +611,7 @@ async def get_dvir_template():
 @client_router.get(
     "/dvir",
     response_model=FleetPage[DVIRReportRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_reports(
     client: ClientDep,
@@ -980,7 +641,6 @@ async def list_dvir_reports(
             data = DVIRReportRead.model_validate(r)
             v = await Vehicle.find(db, r.vehicle_id)
             data.vehicle_unit_number = v.unit_number if v else None
-            # Count defects
             cnt_stmt = (
                 select(func.count())
                 .select_from(DVIRDefect)
@@ -997,7 +657,7 @@ async def list_dvir_reports(
 @vehicle_router.get(
     "/{vehicle_id}/dvir",
     response_model=list[DVIRReportRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_reports(
     vehicle: VehicleDep,
@@ -1015,7 +675,7 @@ async def list_vehicle_dvir_reports(
 @vehicle_router.post(
     "/{vehicle_id}/dvir",
     response_model=DVIRReportRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_dvir_report(
     vehicle: VehicleDep,
@@ -1024,129 +684,27 @@ async def create_dvir_report(
     db: AsyncSessionDep,
     data: DVIRReportCreate,
 ):
-    # Determine overall condition from items
-    has_defects = False
-    if data.items:
-        has_defects = any(item.status.value == "defect" for item in data.items)
-
-    overall_condition = (
-        DVIROverallCondition.defects_found if has_defects else DVIROverallCondition.ok
-    )
-    dvir_status = DVIRStatus.defects_noted if has_defects else DVIRStatus.satisfactory
-
-    dvir = DVIRReport(
-        vehicle_id=vehicle.id,
+    result_data = await fleet_service.create_dvir_report(
+        db,
+        actor=current_user,
+        vehicle=vehicle,
         client_id=client.id,
-        driver_id=data.driver_id,
         inspection_type=data.inspection_type,
-        overall_condition=overall_condition,
-        status=dvir_status,
+        driver_id=data.driver_id,
         odometer=data.odometer,
         location=data.location,
         notes=data.notes,
         driver_signature=data.driver_signature,
+        items=data.items,
     )
-    db.add(dvir)
-    await db.flush()
-
-    # Create DVIR items and defects
-    created_defects: list[DVIRDefect] = []
-    created_work_orders: list[WorkOrder] = []
-
-    if data.items:
-        for item_data in data.items:
-            dvir_item = DVIRItem(
-                dvir_id=dvir.id,
-                item_key=item_data.item_key,
-                item_label=item_data.item_label,
-                status=item_data.status,
-                comment=item_data.comment,
-            )
-            db.add(dvir_item)
-
-            # Create defect + auto work order for defect items
-            if item_data.status.value == "defect":
-                category = _DVIR_CATEGORY_MAP.get(item_data.item_key, "other")
-                severity = "major"  # default
-                requires_repair = True
-
-                defect = DVIRDefect(
-                    client_id=client.id,
-                    dvir_id=dvir.id,
-                    vehicle_id=vehicle.id,
-                    category=category,
-                    severity=severity,
-                    description=item_data.comment
-                    or f"{item_data.item_label} defect reported",
-                    requires_repair=requires_repair,
-                    status=DVIRDefectStatus.open,
-                    created_by=current_user.id,
-                )
-                db.add(defect)
-                await db.flush()
-                created_defects.append(defect)
-
-                # Auto-create work order
-                if requires_repair:
-                    wo_priority = _SEVERITY_TO_PRIORITY.get(severity, "medium")
-                    wo_number = await _generate_work_order_number(db, client.id)
-                    wo = WorkOrder(
-                        vehicle_id=vehicle.id,
-                        client_id=client.id,
-                        work_order_number=wo_number,
-                        title=f"DVIR Defect: {category.upper()} - {item_data.item_label}",
-                        description=f"Defect reported during {data.inspection_type.value} inspection.\n\nDescription: {item_data.comment or item_data.item_label}",
-                        priority=wo_priority,
-                        source=WorkOrderSource.dvir_defect,
-                        source_ref_id=str(defect.id),
-                        created_by=current_user.id,
-                    )
-                    db.add(wo)
-                    await db.flush()
-
-                    wo_event = WorkOrderStatusEvent(
-                        work_order_id=wo.id,
-                        from_status=None,
-                        to_status="open",
-                        note="Auto-created from DVIR defect",
-                        changed_by=current_user.id,
-                    )
-                    db.add(wo_event)
-
-                    defect.work_order_id = wo.id
-                    defect.status = DVIRDefectStatus.work_order_created
-                    db.add(defect)
-
-                    created_work_orders.append(wo)
-
-    # Update vehicle odometer if higher
-    if data.odometer and (
-        not vehicle.odometer_miles or data.odometer > vehicle.odometer_miles
-    ):
-        event = OdometerEvent(
-            vehicle_id=vehicle.id,
-            miles=data.odometer,
-            source=OdometerSource.manual,
-            reported_at=datetime.now(UTC),
-            created_by=current_user.id,
-        )
-        db.add(event)
-        vehicle.odometer_miles = data.odometer
-        db.add(vehicle)
-
     await db.commit()
-    await db.refresh(dvir)
-
-    resp = DVIRReportRead.model_validate(dvir)
-    resp.vehicle_unit_number = vehicle.unit_number
-    resp.defect_count = len(created_defects)
-    return resp
+    return DVIRReportRead.model_validate(result_data)
 
 
 @client_router.get(
     "/dvir/{dvir_id}",
     response_model=DVIRReportRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_dvir_detail(
     dvir: DVIRReportDep,
@@ -1155,7 +713,6 @@ async def get_dvir_detail(
     v = await Vehicle.find(db, dvir.vehicle_id)
     resp = DVIRReportRead.model_validate(dvir)
     resp.vehicle_unit_number = v.unit_number if v else None
-
     cnt_stmt = (
         select(func.count())
         .select_from(DVIRDefect)
@@ -1169,7 +726,7 @@ async def get_dvir_detail(
 @client_router.put(
     "/dvir/{dvir_id}",
     response_model=DVIRReportRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_report(
     dvir: DVIRReportDep,
@@ -1188,7 +745,7 @@ async def update_dvir_report(
 @client_router.get(
     "/dvir/{dvir_id}/items",
     response_model=list[DVIRItemRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_items(
     dvir: DVIRReportDep,
@@ -1206,7 +763,7 @@ async def list_dvir_items(
 @client_router.get(
     "/dvir/{dvir_id}/defects",
     response_model=list[DVIRDefectRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_defects_by_inspection(
     dvir: DVIRReportDep,
@@ -1224,7 +781,7 @@ async def list_dvir_defects_by_inspection(
 @client_router.get(
     "/dvir-defects",
     response_model=list[DVIRDefectRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_defects(
     client: ClientDep,
@@ -1253,7 +810,7 @@ async def list_dvir_defects(
 @client_router.patch(
     "/dvir-defects/{defect_id}",
     response_model=DVIRDefectRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_defect(
     client: ClientDep,
@@ -1297,7 +854,7 @@ async def update_dvir_defect(
 @client_router.post(
     "/dvir-defects/{defect_id}/create-work-order",
     response_model=WorkOrderRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order_from_defect(
     client: ClientDep,
@@ -1308,55 +865,23 @@ async def create_work_order_from_defect(
     defect = await DVIRDefect.find(db, defect_id)
     if defect is None or defect.client_id != client.id:
         raise HTTPException(status_code=404, detail="Defect not found")
-
-    if defect.work_order_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Work order already created for this defect",
+    try:
+        wo_data = await fleet_service.create_work_order_from_defect(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            defect=defect,
         )
-
-    vehicle = await Vehicle.find(db, defect.vehicle_id)
-    unit = vehicle.unit_number if vehicle else "Unknown"
-
-    wo_priority = _SEVERITY_TO_PRIORITY.get(defect.severity.value, "medium")
-    wo_number = await _generate_work_order_number(db, client.id)
-
-    wo = WorkOrder(
-        vehicle_id=defect.vehicle_id,
-        client_id=client.id,
-        work_order_number=wo_number,
-        title=f"DVIR Defect: {defect.category.value.upper()} - Unit {unit}",
-        description=defect.description,
-        priority=wo_priority,
-        source=WorkOrderSource.dvir_defect,
-        source_ref_id=str(defect.id),
-        created_by=current_user.id,
-    )
-    db.add(wo)
-    await db.flush()
-
-    wo_event = WorkOrderStatusEvent(
-        work_order_id=wo.id,
-        from_status=None,
-        to_status="open",
-        note="Manually created from DVIR defect",
-        changed_by=current_user.id,
-    )
-    db.add(wo_event)
-
-    defect.work_order_id = wo.id
-    defect.status = DVIRDefectStatus.work_order_created
-    db.add(defect)
-
-    await db.commit()
-    await db.refresh(wo)
-    return _enrich_work_order(wo, unit)
+        await db.commit()
+        return WorkOrderRead.model_validate(wo_data)
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @vehicle_router.get(
     "/{vehicle_id}/dvir-defects",
     response_model=list[DVIRDefectRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.FLEET_VIEW))],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_defects(
     vehicle: VehicleDep,
@@ -1374,66 +899,61 @@ async def list_vehicle_dvir_defects(
 
 
 # ══════════════════════════════════════════════
-# VIN Decode (open to any authenticated user)
+# VIN Decode
 # ══════════════════════════════════════════════
-
-NHTSA_DECODE_URL = "https://vpic.nhtsa.dot.gov/api/vehicles/decodevin/{vin}?format=json"
 
 
 @vin_router.get(
-    "/vin-decode/{vin}",
+    "/vehicles/vin-decode",
     response_model=VINDecodeResult,
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
-async def decode_vin(
-    vin: str,
+async def vin_decode(
     current_user: CurrentUser,
+    vin: str,
 ):
-    vin = vin.strip().upper()
-    if len(vin) != 17:
-        raise HTTPException(status_code=400, detail="VIN must be exactly 17 characters")
+    """Decode a VIN using the NHTSA vPIC API. Results are cached for 24 h."""
+    vin = vin.upper().strip()
 
     # Check cache
     now = datetime.now(UTC)
-    if vin in _vin_cache:
-        cached_result, cached_at = _vin_cache[vin]
+    cached = _vin_cache.get(vin)
+    if cached:
+        result, cached_at = cached
         age = (now - cached_at).total_seconds()
         if age < _VIN_CACHE_TTL_SECONDS:
-            return cached_result
+            return result
 
-    # Call NHTSA API
-    url = NHTSA_DECODE_URL.format(vin=vin)
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as http_client:
-            resp = await http_client.get(url)
-            resp.raise_for_status()
-            data = resp.json()
-    except httpx.HTTPError as exc:
-        logger.exception("NHTSA VIN decode failed", vin=vin)
+    url = f"https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues/{vin}?format=json"
+    async with httpx.AsyncClient(timeout=10) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        payload = resp.json()
+
+    results = payload.get("Results", [{}])[0]
+    error_code = results.get("ErrorCode", "")
+    if error_code not in ("0", "6"):
         raise HTTPException(
-            status_code=502,
-            detail="Failed to decode VIN from NHTSA",
-        ) from exc
+            status_code=400,
+            detail=f"VIN decode failed: {results.get('ErrorText', 'Unknown error')}",
+        )
 
-    # Parse NHTSA results — they return a flat list of {Variable, Value} pairs
-    results_list = data.get("Results", [])
-    values: dict[str, str | None] = {}
-    for item in results_list:
-        var_name = item.get("Variable", "")
-        val = item.get("Value")
-        if val and val.strip():
-            values[var_name] = val.strip()
-
-    decoded = VINDecodeResult(
+    result = VINDecodeResult(
         vin=vin,
-        year=values.get("Model Year"),
-        make=values.get("Make"),
-        model=values.get("Model"),
-        body_class=values.get("Body Class"),
-        gvwr=values.get("Gross Vehicle Weight Rating From"),
-        fuel_type=values.get("Fuel Type - Primary"),
+        make=results.get("Make") or None,
+        model=results.get("Model") or None,
+        model_year=results.get("ModelYear") or None,
+        vehicle_type=results.get("VehicleType") or None,
+        body_class=results.get("BodyClass") or None,
+        fuel_type=results.get("FuelTypePrimary") or None,
+        gvwr=results.get("GVWR") or None,
+        engine_cylinders=results.get("EngineCylinders") or None,
+        engine_displacement=results.get("DisplacementL") or None,
+        transmission=results.get("TransmissionStyle") or None,
+        plant_country=results.get("PlantCountry") or None,
+        error_code=error_code or None,
+        error_text=results.get("ErrorText") or None,
     )
 
-    # Cache result
-    _vin_cache[vin] = (decoded, now)
-
-    return decoded
+    _vin_cache[vin] = (result, now)
+    return result

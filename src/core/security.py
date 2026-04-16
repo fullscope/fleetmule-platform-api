@@ -5,6 +5,7 @@ from typing import Any
 
 import jwt
 from fastapi.security import OAuth2PasswordBearer
+from fleetmule_core.auth.permissions import ADMIN_ROLES  # noqa: F401  re-export
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 from pydantic import BaseModel
@@ -12,8 +13,6 @@ from pydantic import BaseModel
 from src.settings import get_settings
 
 settings = get_settings()
-
-ADMIN_ROLES = {"super_admin", "admin"}
 
 
 class Token(BaseModel):

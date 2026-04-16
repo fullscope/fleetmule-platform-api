@@ -1,11 +1,11 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
 from sqlmodel import select
 
-from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser, require_permission
-from src.db.models.bot_allowed_dm import BotAllowedDM
-from src.db.models.rbac import PERMISSIONS
+from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.deps.rbac import require_carrier_permission
 from src.schemas.bot_allowed_dm import (
     BotAllowedDMCreate,
     BotAllowedDMRead,
@@ -18,7 +18,7 @@ router = APIRouter()
 @router.get(
     "/",
     response_model=list[BotAllowedDMRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("clients.view"))],
 )
 async def list_bot_dms(
     db: AsyncSessionDep,
@@ -39,7 +39,7 @@ async def list_bot_dms(
     "/",
     response_model=BotAllowedDMRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("clients.edit"))],
 )
 async def add_bot_dm(
     db: AsyncSessionDep,
@@ -73,7 +73,7 @@ async def add_bot_dm(
 @router.patch(
     "/{dm_id}",
     response_model=BotAllowedDMRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("clients.edit"))],
 )
 async def update_bot_dm(
     db: AsyncSessionDep,
@@ -101,7 +101,7 @@ async def update_bot_dm(
 @router.delete(
     "/{dm_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.CLIENTS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("clients.edit"))],
 )
 async def delete_bot_dm(
     db: AsyncSessionDep,

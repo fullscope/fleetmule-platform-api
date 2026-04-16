@@ -3,8 +3,8 @@
 from datetime import UTC, datetime, timedelta
 
 import structlog
+from fleetmule_core.models.scheduled_task import ScheduledTaskType
 
-from src.db.models.scheduled_task import ScheduledTaskType
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
@@ -20,6 +20,12 @@ def _ensure_utc(dt: datetime) -> datetime:
     name="src.workers.tasks.automation_runner.execute_automation",
     soft_time_limit=240,
     time_limit=300,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def execute_automation(task_id: int, run_id: int):
     """Execute a deterministic (Tier 1) automation."""
@@ -27,17 +33,63 @@ def execute_automation(task_id: int, run_id: int):
 
 
 async def _execute_automation_async(task_id: int, run_id: int):
-    from src.db.models.scheduled_task import (
+    from fleetmule_core.models.scheduled_task import (
         RunStatus,
         ScheduledTask,
         ScheduledTaskRun,
     )
+    from sqlalchemy import text
 
     async with get_async_db() as db:
         task = await db.get(ScheduledTask, task_id)
-        run = await db.get(ScheduledTaskRun, run_id)
 
-        if not task or not run:
+        if not task:
+            logger.error(
+                "automation_runner_missing_records",
+                task_id=task_id,
+                run_id=run_id,
+            )
+            return
+
+        # Idempotency guard — use SELECT FOR UPDATE SKIP LOCKED to prevent
+        # a redelivered Celery task from re-executing an already-running or
+        # completed run (e.g. after SIGTERM on a rolling deploy).
+        try:
+            row = await db.execute(
+                text(
+                    "SELECT status FROM scheduledtaskrun "
+                    "WHERE id = :run_id FOR UPDATE SKIP LOCKED"
+                ),
+                {"run_id": run_id},
+            )
+            result_row = row.fetchone()
+        except Exception:
+            # SQLite (tests) doesn't support FOR UPDATE SKIP LOCKED — fall back
+            # to a plain read so tests still exercise the rest of the function.
+            run_obj = await db.get(ScheduledTaskRun, run_id)
+            result_row = (run_obj.status,) if run_obj else None
+
+        if result_row is None:
+            # Row is locked by another worker or doesn't exist — skip
+            logger.info(
+                "automation_runner_run_locked_or_missing",
+                task_id=task_id,
+                run_id=run_id,
+            )
+            return
+
+        current_status = result_row[0]
+        if current_status in (RunStatus.running, RunStatus.success):
+            logger.info(
+                "automation_runner_run_already_processed",
+                task_id=task_id,
+                run_id=run_id,
+                status=current_status,
+            )
+            return
+
+        run = await db.get(ScheduledTaskRun, run_id)
+        if not run:
             logger.error(
                 "automation_runner_missing_records",
                 task_id=task_id,
@@ -89,7 +141,7 @@ async def _execute_automation_async(task_id: int, run_id: int):
         # Deliver output if successful
         if run.status == RunStatus.success:
             try:
-                from src.services.scheduled_task_delivery import deliver_output
+                from fleetmule_core.services.tasks_service import deliver_output
 
                 await deliver_output(db, task, run)
             except Exception:
@@ -119,7 +171,7 @@ async def _handle_compliance_scan(db, task, _run):
 
 async def _compliance_scan_system(db, task):
     """System task: run the compliance scan engine."""
-    from src.services.compliance_service import generate_client_alerts
+    from fleetmule_core.services.compliance_service import generate_client_alerts
 
     scan_result = await generate_client_alerts(task.client_id, db)
 
@@ -137,9 +189,8 @@ async def _compliance_scan_system(db, task):
 
 async def _compliance_scan_report(db, task):
     """Custom task: read existing alerts and build a report for delivery."""
+    from fleetmule_core.models.carrier import Alert, AlertStatus
     from sqlmodel import select
-
-    from src.db.models.client import Alert, AlertStatus
 
     stmt = select(Alert).where(
         Alert.client_id == task.client_id,
@@ -219,11 +270,14 @@ async def _compliance_scan_report(db, task):
 
 async def _handle_expiration_reminder(db, task, _run):
     """Scan all expiry date fields across drivers, vehicles, and documents."""
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.models.document import (
+        DocumentStatus,
+        EntityDocument,
+        EntityType,
+    )
+    from fleetmule_core.models.driver import Driver, Vehicle
     from sqlmodel import select
-
-    from src.db.models.client import Client
-    from src.db.models.document import DocumentStatus, EntityDocument, EntityType
-    from src.db.models.driver import Driver, Vehicle
 
     config = task.config or {}
     days_ahead = config.get("days_ahead", 30)
@@ -422,10 +476,9 @@ async def _handle_expiration_reminder(db, task, _run):
 
 async def _handle_inactive_candidate_followup(db, task, _run):
     """Find candidates with no recent activity and optionally auto-archive stale ones."""
+    from fleetmule_core.models.carrier import Activity
+    from fleetmule_core.models.driver import Driver, LifecycleStage
     from sqlmodel import func, select
-
-    from src.db.models.client import Activity
-    from src.db.models.driver import Driver, LifecycleStage
 
     config = task.config or {}
     inactive_hours = config.get("inactive_hours", 24)
@@ -549,11 +602,10 @@ async def _handle_inactive_candidate_followup(db, task, _run):
 
 async def _handle_weekly_kpi_report(db, task, _run):
     """Aggregate fleet KPIs over the configured rolling period."""
+    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.models.driver import Driver, LifecycleStage
+    from fleetmule_core.models.driver_application import DriverApplication
     from sqlmodel import func, select
-
-    from src.db.models.document import EntityDocument
-    from src.db.models.driver import Driver, LifecycleStage
-    from src.db.models.driver_application import DriverApplication
 
     config = task.config or {}
     days = config.get("days", 7)
@@ -651,10 +703,13 @@ async def _handle_weekly_kpi_report(db, task, _run):
 
 async def _handle_missing_documents_check(db, task, _run):
     """Find active drivers and vehicles missing required document types."""
+    from fleetmule_core.models.document import (
+        DocumentStatus,
+        EntityDocument,
+        EntityType,
+    )
+    from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
     from sqlmodel import select
-
-    from src.db.models.document import DocumentStatus, EntityDocument, EntityType
-    from src.db.models.driver import Driver, LifecycleStage, Vehicle
 
     # Required document types per entity class
     REQUIRED_DRIVER_DOCS = ["CDL", "Medical Card"]
@@ -746,8 +801,9 @@ async def _handle_missing_documents_check(db, task, _run):
 
 async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
-    from src.db.models.client import Client
-    from src.services.fmcsa_socrata_service import get_socrata_service
+    from fleetmule_core.integrations.fmcsa import get_socrata_service
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.services import fleet_service
 
     client_obj = await Client.find(db, task.client_id)
     if not client_obj or not client_obj.usdot_number:
@@ -757,7 +813,12 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
         }
 
     service = get_socrata_service()
-    result = await service.sync_all(task.client_id, client_obj.usdot_number, db)
+    result = await service.sync_all(
+        task.client_id,
+        client_obj.usdot_number,
+        db,
+        link_fn=fleet_service.link_inspections_for_client,
+    )
 
     # Build summary
     insp_count = result.get("inspections", {}).get("records_upserted", 0)

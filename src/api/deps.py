@@ -7,22 +7,22 @@ import jwt
 import structlog
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
+from fleetmule_core.db.session import get_db
+from fleetmule_core.exceptions import InactiveUser, NotFound, PermissionDenied
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.credential import ClientCredential
+from fleetmule_core.models.document import EntityDocument
+from fleetmule_core.models.document_template import DocumentTemplate
+from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
+from fleetmule_core.models.insurance_contact import InsuranceContact
+from fleetmule_core.models.task import Task
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.services import client_service, user_service
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
 
-from src.core.security import ADMIN_ROLES
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.credential import ClientCredential
-from src.db.models.document import EntityDocument
-from src.db.models.document_template import DocumentTemplate
-from src.db.models.driver import Driver, Vehicle
-from src.db.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
-from src.db.models.insurance_contact import InsuranceContact
-from src.db.models.task import Task
-from src.db.models.user import User
-from src.db.session import get_db
-from src.mcp.bot_auth_middleware import _verify_mcp_jwt
-from src.services.rbac_service import get_user_permissions
+from src.bootstrap.rbac_service import get_user_permissions
+from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
 
 # ── In-process MCP identity injection ─────────────────────────────────────────
@@ -139,7 +139,7 @@ async def get_current_user(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Inproc identity missing user id",
             )
-        user = await User.find(db, id=int(injected_id))
+        user = await user_service.find_by_id(db, int(injected_id))
         if user is None or not user.is_active:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -170,7 +170,7 @@ async def get_current_user(
         except Exception:
             raise credentials_exception from None
 
-        user = await User.find(db, id=int(user_id))
+        user = await user_service.find_by_id(db, int(user_id))
 
         if user is None:
             raise credentials_exception
@@ -242,6 +242,20 @@ async def get_current_user(
             sub = mcp_token.claims.get("sub")
             surface = mcp_token.claims.get("surface")
             if sub and surface:
+                # Defense-in-depth: re-validate surface against the allowlist
+                # even though BotTokenVerifier already checked it.  An
+                # attacker-controlled value must not reach _resolve_user_by_surface.
+                if surface not in ALLOWED_SURFACES:
+                    logger.warning(
+                        "mcp.surface_claim.invalid_in_deps",
+                        surface=surface,
+                        sub=sub,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="invalid surface claim",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
                 user = await _resolve_user_by_surface(db, sub, surface)
                 if user and user.is_active:
                     structlog.contextvars.bind_contextvars(
@@ -254,8 +268,7 @@ async def get_current_user(
             # OAuth path (Claude Desktop / Google): use email claim.
             email = mcp_token.claims.get("email")
             if email:
-                result = await db.execute(select(User).where(User.email == email))
-                user = result.scalars().first()
+                user = await user_service.find_by_email(db, email)
                 if user and user.is_active:
                     structlog.contextvars.bind_contextvars(
                         user_id=user.id,
@@ -289,10 +302,7 @@ async def _resolve_user_by_surface(
     a web user.id will NOT resolve to the wrong user.
     """
     if surface in ("tgbot", "tgbot_legacy"):
-        result = await db.execute(
-            select(User).where(User.telegram_chat_id == user_id_str)
-        )
-        return result.scalars().first()
+        return await user_service.find_by_telegram_id(db, user_id_str)
 
     # All other surfaces: user_id_str must be an integer PK.
     if not user_id_str.isdigit():
@@ -302,7 +312,7 @@ async def _resolve_user_by_surface(
             user_id=user_id_str,
         )
         return None
-    return await User.find(db, id=int(user_id_str))
+    return await user_service.find_by_id(db, int(user_id_str))
 
 
 async def get_current_active_user(
@@ -311,17 +321,25 @@ async def get_current_active_user(
     """
     Ensures the user is not only authenticated but also active.
 
-    Raises 401 Unauthorized (not 400) so frontend auth interceptors treat
-    deactivation the same as an expired/invalid token — clearing the cached
-    session and redirecting to the login screen on the victim's next request.
+    Delegates to user_service.require_active and translates InactiveUser →
+    HTTP 401 so frontend auth interceptors treat deactivation the same as
+    an expired/invalid token — clearing the cached session and redirecting
+    to the login screen on the victim's next request.
     """
-    if not current_user.is_active:
+    try:
+        return await user_service.require_active(current_user)
+    except InactiveUser as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Inactive user",
             headers={"WWW-Authenticate": "Bearer"},
-        )
-    return current_user
+        ) from exc
+    except NotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Inactive user",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
 
 
 async def get_current_inactive_user(
@@ -350,15 +368,15 @@ CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 def require_permission(permission: str) -> Callable:
     """
     Dependency factory that enforces a specific permission.
-    Admin/super_admin roles bypass entirely.
+    Admin/super_admin system roles bypass all permission checks.
     """
 
     async def _check(
         current_user: CurrentUser,
         db: AsyncSessionDep,
     ) -> User:
-        # Admin bypass
-        if current_user.role.value in ADMIN_ROLES:
+        # Admin bypass — reads from the denormalized system_role column.
+        if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
             return current_user
 
         user_perms = await get_user_permissions(db, current_user.id)
@@ -372,11 +390,12 @@ def require_permission(permission: str) -> Callable:
     return _check
 
 
-async def get_admin_user(current_user: CurrentUser) -> User:
+async def get_admin_user(current_user: CurrentUser, db: AsyncSessionDep) -> User:
     """
     Dependency that ensures the user is an admin or super_admin.
+    Reads from the denormalized system_role column.
     """
-    if current_user.role.value not in ADMIN_ROLES:
+    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin access required",
@@ -437,15 +456,16 @@ def require_signed_bot_token(surface: str) -> Callable:
 async def get_client(
     client_id: int, current_user: CurrentUser, db: AsyncSessionDep
 ) -> Client:
-    """Dependency for ensuring client access."""
-    client = await Client.find(db, client_id)
-    if client is None:
-        # Rich detail gives the in-proc MCP caller (the agent orchestrator)
-        # an actionable remediation hint: when it picks a bad client_id it
-        # should fall back to the listing tool instead of retrying other
-        # fabricated ids. Browser clients don't parse this string — the
-        # frontend hardcodes its own "Client not found" fallback — so this
-        # change is safe for the web UI.
+    """Dependency for ensuring client access.
+
+    Delegates tenant resolution to ``client_service.resolve_for_user`` and
+    translates domain exceptions to HTTP responses:
+    - NotFound       → 404 with an actionable MCP-friendly message
+    - PermissionDenied → 403
+    """
+    try:
+        return await client_service.resolve_for_user(db, current_user, client_id)
+    except NotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=(
@@ -453,26 +473,45 @@ async def get_client(
                 "Call list_clients_api_v1_clients first to discover valid "
                 "client ids."
             ),
-        )
-
-    if current_user.is_admin:
-        return client
-
-    result = await db.execute(
-        select(UserClientMembership).where(
-            UserClientMembership.user_id == current_user.id,
-            UserClientMembership.client_id == client_id,
-        )
-    )
-    if result.scalar_one_or_none() is None:
+        ) from exc
+    except PermissionDenied as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No access to this client",
-        )
-    return client
+        ) from exc
 
 
 ClientDep = Annotated[Client, Depends(get_client)]
+
+
+async def get_carrier(
+    carrier_id: int, current_user: CurrentUser, db: AsyncSessionDep
+) -> Client:
+    """RBV2.4 dependency: resolves a carrier (client) by ``carrier_id`` path param.
+
+    Semantically identical to ``get_client`` but reads the renamed path
+    parameter ``carrier_id`` so handlers mounted at ``/carriers/{carrier_id}``
+    work correctly.  Service-layer calls still use the ``client_id`` kwarg name
+    per policy §8 (renamed in RBV2.7).
+    """
+    try:
+        return await client_service.resolve_for_user(db, current_user, carrier_id)
+    except NotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Carrier with id={carrier_id} does not exist. "
+                "Call list_carriers first to discover valid carrier ids."
+            ),
+        ) from exc
+    except PermissionDenied as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No access to this carrier",
+        ) from exc
+
+
+CarrierDep = Annotated[Client, Depends(get_carrier)]
 
 
 async def get_driver(

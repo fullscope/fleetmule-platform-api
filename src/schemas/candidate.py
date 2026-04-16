@@ -1,10 +1,10 @@
 from datetime import datetime
 from typing import Any, Literal
 
+from fleetmule_core.models.candidate import FlagStatus, FlagType
+from fleetmule_core.models.driver import ClearinghouseQueryType, LifecycleStage
 from sqlmodel import SQLModel
 
-from src.db.models.candidate import FlagStatus, FlagType
-from src.db.models.driver import ClearinghouseQueryType, LifecycleStage
 from src.schemas.driver import DriverRead
 
 

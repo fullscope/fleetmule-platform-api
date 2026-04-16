@@ -13,12 +13,12 @@ Tests for the new endpoint live in tests/integration/test_admin_bot.py.
 """
 
 import pytest
+from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.bot_allowed_group import BotAllowedGroup
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.user import User
 
 # ---------------------------------------------------------------------------
 # Helper: create a Client + UserClientMembership for the given user

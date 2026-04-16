@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, status
+from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from sqlmodel import select
 
 from src.api.deps import (
@@ -9,11 +10,9 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     TaskDep,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.rbac import PERMISSIONS
-from src.db.models.task import Task, TaskPriority, TaskStatus
+from src.deps.rbac import require_carrier_permission
 from src.schemas.task import TaskCreate, TaskRead, TaskUpdate
 
 router = APIRouter()
@@ -22,7 +21,7 @@ router = APIRouter()
 @router.get(
     "/",
     response_model=FleetPage[TaskRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.TASKS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("tasks.view"))],
 )
 async def list_tasks(
     db: AsyncSessionDep,
@@ -70,7 +69,7 @@ async def list_tasks(
     "/",
     response_model=TaskRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.TASKS_CREATE))],
+    dependencies=[Depends(require_carrier_permission("tasks.create"))],
 )
 async def create_task(
     db: AsyncSessionDep,
@@ -95,7 +94,7 @@ async def create_task(
 @router.get(
     "/{task_id}",
     response_model=TaskRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.TASKS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("tasks.view"))],
 )
 async def get_task(
     db: AsyncSessionDep,
@@ -109,7 +108,7 @@ async def get_task(
 @router.put(
     "/{task_id}",
     response_model=TaskRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.TASKS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("tasks.edit"))],
 )
 async def update_task(
     db: AsyncSessionDep,
@@ -139,7 +138,7 @@ async def update_task(
 @router.delete(
     "/{task_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.TASKS_DELETE))],
+    dependencies=[Depends(require_carrier_permission("tasks.delete"))],
 )
 async def delete_task(
     db: AsyncSessionDep,
@@ -153,7 +152,7 @@ async def delete_task(
 @router.post(
     "/{task_id}/complete",
     response_model=TaskRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.TASKS_EDIT))],
+    dependencies=[Depends(require_carrier_permission("tasks.edit"))],
 )
 async def complete_task(
     db: AsyncSessionDep,

@@ -1,9 +1,9 @@
 from datetime import datetime
 
-from pydantic import ConfigDict
+from fleetmule_core.models.user import UserRole
+from fleetmule_core.utils.phone import normalize_e164
+from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
-
-from src.db.models.user import UserRole
 
 
 class PermissionRead(SQLModel):
@@ -12,6 +12,7 @@ class PermissionRead(SQLModel):
     name: str
     description: str | None = None
     category: str
+    is_active: bool
 
 
 class RoleRead(SQLModel):
@@ -39,7 +40,8 @@ class UserAdminRead(SQLModel):
     email: str
     first_name: str
     last_name: str | None = None
-    role: UserRole
+    # DP.7c: role may be NULL once users.role column is dropped.
+    role: UserRole | None = None
     is_active: bool
     created_at: datetime
     has_google_login: bool
@@ -61,6 +63,17 @@ class UserAdminUpdate(SQLModel):
     is_active: bool | None = None
     first_name: str | None = None
     last_name: str | None = None
+    whatsapp_phone: str | None = None
+
+    @field_validator("whatsapp_phone", mode="before")
+    @classmethod
+    def normalize_whatsapp_phone(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        try:
+            return normalize_e164(v)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class PasswordReset(SQLModel):

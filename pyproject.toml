@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fleetmule-agents",
+    "fleetmule-core",
     "agentmail>=0.2.21",
     "agentphone[async]>=0.1.0",
     "alembic>=1.18.4",
@@ -36,6 +37,7 @@ dependencies = [
     "redis>=5.0.0",
     "fastapi-pagination[sqlmodel]>=0.15.0",
     "asyncpg>=0.31.0",
+    "slowapi>=0.1.9",
 ]
 
 [project.optional-dependencies]
@@ -61,16 +63,17 @@ dev = [
 [tool.uv.sources]
 # Production: pin to a tagged release so deployments are reproducible and the
 # Docker build in CI does not need access to a local sibling directory.
-# For local development against unreleased fleetmule-agents changes, swap to
-#     fleetmule-agents = { path = "../fleetmule-agents", editable = true }
+# For local development against unreleased sibling-package changes, swap to
+#     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
-fleetmule-agents = { git = "https://github.com/fleetmule/fleetmule-agents.git", tag = "v0.2.11" }
+fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.2.11" }
+fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.2.0" }
 
 [tool.ruff]
 line-length = 88
 target-version = "py312"
 
-exclude = [".git", ".venv", "venv", "__pycache__", "migrations", "alembic"]
+exclude = [".git", ".venv", "venv", "__pycache__", "migrations"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "C4", "UP"]

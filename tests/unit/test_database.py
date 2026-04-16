@@ -3,11 +3,11 @@ Unit tests for database session and connection handling.
 """
 
 import pytest
+from fleetmule_core.models.user import User
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import get_password_hash
-from src.db.models.user import User
 
 
 class TestDatabaseSession:
@@ -163,7 +163,7 @@ class TestDatabaseSession:
             await user.save(db)
 
         # Query active users
-        result = await db.execute(select(User).where(User.is_active == True))
+        result = await db.execute(select(User).where(User.is_active))
         active_users = result.scalars().all()
 
         assert len(active_users) >= 2

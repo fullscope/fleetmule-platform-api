@@ -7,6 +7,14 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver_application import (
+    DriverApplication,
+    EmploymentHistory,
+)
+from fleetmule_core.models.esign import EsignAgreement, EsignArtifactType
+from fleetmule_core.models.pev import PevAttemptMethod, PevRequest, PevRequestStatus
+from fleetmule_core.services.pev_service import pev_service
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -16,13 +24,8 @@ from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
-    require_permission,
 )
-from src.db.models.driver import Driver
-from src.db.models.driver_application import DriverApplication, EmploymentHistory
-from src.db.models.esign import EsignAgreement, EsignArtifactType
-from src.db.models.pev import PevAttemptMethod, PevRequest, PevRequestStatus
-from src.db.models.rbac import PERMISSIONS
+from src.deps.rbac import require_carrier_permission
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.pev import (
     PevAttemptRead,
@@ -32,7 +35,6 @@ from src.schemas.pev import (
     PevSendRequest,
     PevUpdateRequest,
 )
-from src.services.pev_service import pev_service
 
 logger = structlog.get_logger(__name__)
 
@@ -215,7 +217,7 @@ async def _sync_pev_with_employment(
 @router.get(
     "/",
     response_model=list[PevRequestRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def list_pev_requests(
     db: AsyncSessionDep,
@@ -249,7 +251,7 @@ async def list_pev_requests(
 @router.get(
     "/{pev_id}",
     response_model=PevRequestDetailRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def get_pev_request(
     db: AsyncSessionDep,
@@ -297,7 +299,7 @@ async def get_pev_request(
 @router.post(
     "/{pev_id}/send",
     response_model=PevRequestRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def send_pev_request(
     db: AsyncSessionDep,
@@ -354,7 +356,7 @@ async def send_pev_request(
 @router.patch(
     "/{pev_id}",
     response_model=PevRequestRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def update_pev_request(
     db: AsyncSessionDep,
@@ -399,7 +401,7 @@ async def update_pev_request(
 @router.post(
     "/send-all",
     response_model=PevBulkSendResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def send_all_pev_requests(
     db: AsyncSessionDep,
@@ -469,7 +471,7 @@ async def send_all_pev_requests(
 @router.delete(
     "/{pev_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def delete_pev_request(
     db: AsyncSessionDep,
@@ -501,7 +503,7 @@ async def delete_pev_request(
 @router.get(
     "/{pev_id}/download",
     response_model=DownloadUrlResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_VIEW))],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
 )
 async def download_pev_pdf(
     db: AsyncSessionDep,
@@ -536,7 +538,7 @@ async def download_pev_pdf(
             detail="eSign agreement not found",
         )
 
-    from src.db.models.esign import EsignArtifact
+    from fleetmule_core.models.esign import EsignArtifact
 
     result = await db.execute(
         select(EsignArtifact).where(
@@ -552,7 +554,7 @@ async def download_pev_pdf(
             detail="PDF artifact not found",
         )
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
 

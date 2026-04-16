@@ -1,20 +1,21 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fleetmule_core.db.session import AsyncSessionPool
+from fleetmule_core.rbac.seed import seed_rbac_v2
+from fleetmule_core.services.docs.system_templates import sync_system_templates
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.api.v1.api import api_router
 from src.core.observability import setup_observability
 from src.db import init_db
-from src.db.session import AsyncSessionPool
-from src.middleware import AccessLogMiddleware, RequestIDMiddleware
+from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
 from src.routes.admin_bot import router as admin_bot_router
-from src.services.rbac_service import seed_rbac
-from src.services.system_templates import sync_system_templates
 from src.settings import get_settings
 
 # Tracks whether fleetmule_agents was configured successfully at startup.
@@ -95,6 +96,7 @@ def _configure_agents() -> None:
                 mcp_server_url=s.CHAT_MCP_SERVER_URL,
                 api_base_url=f"http://localhost:{s.API_PORT or 8000}",
                 bot_api_key=s.BOT_API_KEY,
+                redis_url=s.REDIS_URL or None,
                 transport="inproc",
                 mcp_server=_mcp_server,
                 inproc_context_hook=set_inproc_identity,
@@ -146,19 +148,20 @@ async def lifespan(app: FastAPI):
 
         # Seed RBAC permissions and roles (idempotent)
         async with AsyncSessionPool() as db:
-            await seed_rbac(db)
-            await sync_system_templates(db)
+            await seed_rbac_v2(db)
+            _templates_dir = Path(__file__).parent / "templates" / "system"
+            await sync_system_templates(db, templates_dir=_templates_dir)
 
             # Ensure initial admin user exists (idempotent, all environments)
             if settings.INITIAL_ADMIN_EMAIL:
-                from src.services.data_seeder import ensure_initial_admin
+                from src.bootstrap.data_seeder import ensure_initial_admin
 
                 await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
 
             if settings.DEBUG_SEED_DEV_DUMMY_DATA:
                 from sqlalchemy.exc import IntegrityError
 
-                from src.services.data_seeder import seed_dev_data
+                from src.bootstrap.data_seeder import seed_dev_data
 
                 try:
                     await seed_dev_data(db)
@@ -170,7 +173,7 @@ async def lifespan(app: FastAPI):
                     )
 
         # Force SMS service init so webhook auto-registration runs at startup
-        from src.services.sms_service import get_sms_service
+        from fleetmule_core.integrations.sms import get_sms_service
 
         get_sms_service()
 
@@ -210,6 +213,10 @@ app.add_middleware(
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
+# RBV2.4: Per-request RBAC permission-cache lifecycle middleware.
+# Must be added AFTER the other middleware so it wraps them correctly
+# (Starlette processes middleware in reverse insertion order).
+app.add_middleware(RBACCacheMiddleware)
 
 app.include_router(api_router, prefix="/api/v1")
 app.include_router(
@@ -217,6 +224,7 @@ app.include_router(
     prefix="/api/v1/admin/bot",
     tags=["admin_bot", "mcp_exclude"],
 )
+
 
 # ── Chat feature routers ──────────────────────────────────────────────────────
 # Always registered so the routes exist in tests even when CHAT_ENABLED=False.
@@ -320,26 +328,118 @@ _mcp_server = FastMCP.from_fastapi(
 )
 
 from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
+from src.mcp.tag_filter import TagFilter  # noqa: E402
 
 _mcp_server.add_middleware(ToolCallLoggingMiddleware())
-_mcp_server.disable(tags={"mcp_exclude"})
+TagFilter(deny_tags={"mcp_exclude"}).apply_to_server(_mcp_server)
 # path="/" places the Streamable HTTP endpoint at the root of the mounted sub-app.
 # Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that
 # MCPServerStreamableHTTP clients can connect to just settings.MCP_SERVER_URL.
 _mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lifespan
+
+# ---------------------------------------------------------------------------
+# MCP middleware stack — correct ordering (outermost → innermost):
+#
+#   rate_limit → origin → aud → bot_auth → session_binding → mcp_app
+#
+# Rationale:
+#   rate_limit  — outermost: blocks pre-auth flooding by IP/sub before any
+#                 expensive work is done.
+#   origin      — browsers cannot manipulate headers; reject bad Origin early.
+#   aud         — inspects the *real* incoming Authorization header before
+#                 bot_auth has had a chance to replace it with a synthetic JWT,
+#                 so the aud check sees the original Google OAuth token.
+#   bot_auth    — mints a synthetic JWT for legacy/bot header paths.
+#   session_binding — now sees the synthetic JWT's sub when needed, and runs
+#                     inside bot_auth so it always operates on a normalised
+#                     bearer token.
+#   mcp_app     — innermost: FastMCP's Starlette app with BearerAuthBackend.
+# ---------------------------------------------------------------------------
+
+# P5.5 — Session → client_id binding (innermost auth layer).
+# Each Mcp-Session-Id is bound to a single client_id on first use; subsequent
+# requests with a different client_id are rejected (enforce) or logged
+# (log_only) depending on MCP_SESSION_CLIENT_BINDING.
+from src.mcp.session_binding import MCPSessionClientBindingMiddleware  # noqa: E402
+
+_mcp_http_app_with_session_binding = MCPSessionClientBindingMiddleware(
+    _mcp_http_app,
+    mode=settings.MCP_SESSION_CLIENT_BINDING,
+    session_ttl_seconds=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+)
 
 # Wrap the MCP ASGI app with BotApiKeyAuthMiddleware so that the Telegram
 # agent-tgbot can authenticate with X-Bot-Api-Key + X-Telegram-User-Id
 # headers even when OAuth 2.1 is enabled for Claude Desktop users.
 # The middleware converts valid bot headers into signed synthetic bearer
 # tokens that BotTokenVerifier (registered in MultiAuth above) then accepts.
+# bot_auth sits *outside* session_binding so the synthetic JWT is visible to
+# session_binding on the inward pass.
 _mcp_http_app_with_bot_auth = BotApiKeyAuthMiddleware(
-    _mcp_http_app,
+    _mcp_http_app_with_session_binding,
     bot_api_key=settings.BOT_API_KEY,
     legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
     token_ttl_seconds=settings.MCP_TOKEN_TTL_SECONDS,
 )
-app.mount(settings.MCP_PATH, _mcp_http_app_with_bot_auth)
+
+# P5.3 — RFC 8707 audience binding.
+# Validates the ``aud`` claim on the *real* incoming Authorization header —
+# must sit *outside* bot_auth so it sees the original token, not the synthetic
+# JWT minted by BotApiKeyAuthMiddleware.  Mode is controlled by MCP_STRICT_AUD
+# (off | log_only | enforce).  Default is log_only.
+from src.mcp.aud_binding_middleware import AudBindingMiddleware  # noqa: E402
+
+_mcp_http_app_with_aud = AudBindingMiddleware(
+    _mcp_http_app_with_bot_auth,
+    mode=settings.MCP_STRICT_AUD,
+    expected_aud=settings.MCP_EXPECTED_AUD,
+)
+
+# P5.2 — Origin header validation (DNS-rebinding / CSRF protection).
+# Browsers cannot forge Origin — reject early before any auth work.  Mode is
+# controlled by MCP_VALIDATE_ORIGIN (off | log_only | enforce).  Default is
+# log_only — observe real Origin values for 48 h, then enforce.
+from src.mcp.origin_middleware import MCPOriginMiddleware  # noqa: E402
+from src.mcp.rate_limit_middleware import MCPRateLimitMiddleware  # noqa: E402
+
+_mcp_http_app_with_origin = MCPOriginMiddleware(
+    _mcp_http_app_with_aud,
+    mode=settings.MCP_VALIDATE_ORIGIN,
+    allowlist=settings.MCP_ORIGIN_ALLOWLIST,
+)
+
+# P5.6 — Rate limiting on the MCP sub-app (outermost layer so that it fires
+# before auth, counting unauthenticated requests by IP as a defence against
+# pre-auth flooding while still keying authenticated requests by user_id).
+_mcp_http_app_with_rate_limit = MCPRateLimitMiddleware(
+    _mcp_http_app_with_origin,
+    mode=settings.MCP_RATE_LIMIT_MODE,
+    limit_string=settings.MCP_RATE_LIMIT,
+    redis_url=settings.REDIS_URL,
+)
+app.mount(settings.MCP_PATH, _mcp_http_app_with_rate_limit)
+
+# P5.8 — Deprecation alias: keep the old obscured path alive for one release
+# so that stale Claude Desktop / Cursor configs can still connect while ops
+# identifies them via the structured WARNING log and migrates them to /mcp.
+# Operators can disable the alias immediately by setting MCP_DEPRECATED_PATH=""
+# in their environment.
+if settings.MCP_DEPRECATED_PATH and settings.MCP_DEPRECATED_PATH != settings.MCP_PATH:
+    from src.mcp.deprecated_path_middleware import (
+        DeprecatedPathMiddleware,  # noqa: E402
+    )
+
+    _deprecated_mcp_app = DeprecatedPathMiddleware(
+        _mcp_http_app_with_rate_limit,
+        canonical_path=settings.MCP_PATH,
+        sunset_date=settings.MCP_DEPRECATED_SUNSET_DATE,
+    )
+    app.mount(settings.MCP_DEPRECATED_PATH, _deprecated_mcp_app)
+    logger.info(
+        "mcp.deprecated_path.mounted",
+        deprecated_path=settings.MCP_DEPRECATED_PATH,
+        canonical_path=settings.MCP_PATH,
+    )
 
 # RFC 9728 / RFC 8414: OAuth discovery routes (/.well-known/*) must be served at the
 # root of the domain, not inside the mounted sub-app.  FastMCP provides a helper that

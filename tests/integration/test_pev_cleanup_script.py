@@ -6,16 +6,20 @@ rest of the test suite.
 """
 
 import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver_application import (
+    DriverApplication,
+    EmploymentHistory,
+)
+from fleetmule_core.models.pev import PevRequest, PevRequestStatus
+from fleetmule_core.models.user import User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from scripts.cleanup_orphan_pev import OrphanPevResult, find_orphan_pev_rows
 from src.core.security import get_password_hash
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.driver_application import DriverApplication, EmploymentHistory
-from src.db.models.pev import PevRequest, PevRequestStatus
-from src.db.models.user import User, UserRole
 
 # ---------------------------------------------------------------------------
 # Shared helpers

@@ -48,11 +48,12 @@ def take_clearinghouse_result_screenshot(self, driver_id: int) -> None:
 
 
 async def _take_screenshot(driver_id: int) -> None:
-    from src.db.models.driver import Driver
-    from src.services.clearinghouse_browser import get_clearinghouse_check
-    from src.services.clearinghouse_screenshot_service import (
+    from fleetmule_core.integrations.clearinghouse import get_clearinghouse_check
+    from fleetmule_core.integrations.clearinghouse.screenshot import (
         upload_clearinghouse_screenshot,
     )
+    from fleetmule_core.models.driver import Driver
+
     from src.workers.async_bridge import get_async_db
 
     async with get_async_db() as db:

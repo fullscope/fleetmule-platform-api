@@ -18,10 +18,18 @@ dependency raises HTTP 404 so the feature is invisible to clients.
 Registering unconditionally is necessary so that the routes exist in the test
 application instance (which is created at import time before test fixtures
 can override settings).
+
+Streaming uses ``pydantic_ai.ui.vercel_ai.VercelAIAdapter`` which produces
+Vercel AI SDK–compatible SSE frames.  The cancel-scope safety requirement
+(anyio cancel scopes must be entered and exited in the same asyncio task) is
+satisfied by running the bundle + adapter stream inside a dedicated
+``asyncio.Task`` (producer), bridged to the Starlette ``StreamingResponse``
+consumer via an ``asyncio.Queue``.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -29,18 +37,18 @@ from uuid import UUID
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from fleetmule_core.models.chat import ChatConversation, ChatMessage
+from fleetmule_core.models.user import SystemRoleEnum
+from fleetmule_core.models.user_chat_preference import UserChatPreference
+from fleetmule_core.services.chat.chat_service import ChatService
+from fleetmule_core.services.chat.models_registry import get_model_info
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
-from src.core.security import ADMIN_ROLES
-from src.db.models.chat import ChatConversation, ChatMessage
-from src.db.models.user_chat_preference import UserChatPreference
-from src.services.chat.chat_service import ChatService
-from src.services.chat.models_registry import get_model_info
 
 logger = structlog.get_logger(__name__)
 
@@ -121,11 +129,26 @@ class MessageRead(BaseModel):
     created_at: datetime
 
 
+class FilePartInput(BaseModel):
+    """A file attachment in Vercel AI SDK ``FileUIPart`` format.
+
+    Files are sent as base64 data-URLs (``data:<mediaType>;base64,…``) or
+    HTTP(S) URLs pointing to hosted assets.
+    """
+
+    mediaType: str  # noqa: N815  — camelCase to match Vercel AI SDK convention
+    filename: str | None = None
+    url: str  # data URL or HTTP URL
+
+
 class StreamRequest(BaseModel):
-    # Caps the user turn at 32 000 chars: well within all provider context
-    # windows, prevents empty payloads from burning tokens, and rejects
-    # megabyte-sized payloads before they reach the LLM or the DB column.
-    message: str = Field(min_length=1, max_length=32_000)
+    """Body for the ``/stream`` endpoint.
+
+    Either ``message`` (non-empty text) or ``files`` (at least one attachment)
+    must be provided.  Both may be present simultaneously.
+    """
+
+    message: str = Field(default="", max_length=32_000)
     model_spec: str | None = None
     """Deprecated — ignored by the server.
 
@@ -134,6 +157,19 @@ class StreamRequest(BaseModel):
     request body for back-compat so existing clients sending ``model_spec``
     do not receive a validation error (see ticket 48).
     """
+    files: list[FilePartInput] | None = Field(
+        default=None,
+        max_length=10,
+        description="Optional file attachments (images, PDFs, text files).",
+    )
+
+    @model_validator(mode="after")
+    def _require_content(self) -> StreamRequest:
+        if not self.message.strip() and not self.files:
+            raise ValueError(
+                "Either message text or at least one file attachment is required"
+            )
+        return self
 
 
 class ModelReadItem(BaseModel):
@@ -306,49 +342,43 @@ async def stream_conversation(
     client: ClientDep,
     current_user: CurrentUser,
 ) -> StreamingResponse:
-    """SSE streaming endpoint.
+    """SSE streaming endpoint (Vercel AI SDK format).
 
-    Returns ``text/event-stream`` with lines of the form::
-
-        data: {"type": "delta", "data": {"text": "..."}}\n\n
-        data: {"type": "done",  "data": {"message_id": "...", "usage": {...}}}\n\n
+    Returns ``text/event-stream`` using the Vercel AI SSE protocol so the
+    frontend can consume the stream with ``@ai-sdk/react``'s ``useChat`` hook.
 
     Set ``Cache-Control: no-cache`` and ``X-Accel-Buffering: no`` so that
     nginx/CloudFront do not buffer the response.
+
+    ── Cancel-scope safety ──────────────────────────────────────────────────
+    ``UserAgentBundle.__aenter__`` opens anyio cancel scopes (via pydantic-ai's
+    MCP integration) that must be exited from the same asyncio task they were
+    entered in.  Starlette's ``StreamingResponse`` consumes the generator from
+    a different task, which would trigger::
+
+        RuntimeError: Attempted to exit cancel scope in a different task than
+                      it was entered in
+
+    We isolate the bundle lifecycle inside a dedicated ``asyncio.Task``
+    (producer) and bridge events to the HTTP response generator via an
+    ``asyncio.Queue``.  The producer task enters and exits the bundle; the
+    consumer task only reads from the queue.
     """
     # Only the streaming endpoint actually calls into fleetmule_agents.
-    # Return 503 (not 404) when the agents package failed to configure at
-    # startup so health checks can distinguish a misconfiguration from a
-    # feature-disabled deployment.
     _require_agents_configured()
 
     await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
 
-    # model_spec is deprecated and ignored by the server (ticket 48).
-    # The fallback chain in CHAT_FALLBACK_CHAIN is always used.
-
     service = ChatService()
-
-    async def event_generator():
-        async for event in service.stream(
-            db=db,
-            client_id=client.id,
-            user=current_user,
-            conversation_id=conversation_id,
-            message=body.message,
-            model_spec=None,
-        ):
-            yield f"data: {event.model_dump_json()}\n\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
-        },
+    run = await service.prepare_run(
+        db=db,
+        client_id=client.id,
+        user=current_user,
+        conversation_id=conversation_id,
+        message=body.message,
     )
+
+    return _build_streaming_response(db, service, run, file_parts=body.files)
 
 
 @conversation_router.delete("/{conversation_id}", status_code=204)
@@ -423,7 +453,7 @@ async def create_global_conversation(
     attempt to specify a different ``user_id``.
     """
     assert current_user.id is not None
-    is_admin = current_user.role.value in ADMIN_ROLES
+    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
     if body.user_id is not None and body.user_id != current_user.id and not is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -556,7 +586,7 @@ async def stream_global_conversation(
     db: AsyncSessionDep,
     current_user: CurrentUser,
 ) -> StreamingResponse:
-    """SSE streaming endpoint for global conversations.
+    """SSE streaming endpoint for global conversations (Vercel AI SDK format).
 
     Identical contract to the client-scoped stream endpoint but operates on
     conversations with ``client_id IS NULL``.
@@ -565,31 +595,16 @@ async def stream_global_conversation(
 
     await _get_global_conversation_or_404(db, conversation_id, current_user.id)
 
-    # model_spec is deprecated and ignored by the server (ticket 48).
-    # The fallback chain in CHAT_FALLBACK_CHAIN is always used.
-
     service = ChatService()
-
-    async def event_generator():
-        async for event in service.stream(
-            db=db,
-            client_id=None,
-            user=current_user,
-            conversation_id=conversation_id,
-            message=body.message,
-            model_spec=None,
-        ):
-            yield f"data: {event.model_dump_json()}\n\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
-        },
+    run = await service.prepare_run(
+        db=db,
+        client_id=None,
+        user=current_user,
+        conversation_id=conversation_id,
+        message=body.message,
     )
+
+    return _build_streaming_response(db, service, run, file_parts=body.files)
 
 
 @global_conversation_router.delete("/conversations/{conversation_id}", status_code=204)
@@ -647,6 +662,166 @@ async def update_chat_preferences(
     pref.preferred_model = body.preferred_model
     await pref.save(db)
     return ChatPreferenceRead(preferred_model=pref.preferred_model)
+
+
+# ── Streaming helpers ─────────────────────────────────────────────────────────
+
+
+def _build_streaming_response(
+    db: AsyncSession,
+    service: ChatService,
+    run: Any,
+    file_parts: list[FilePartInput] | None = None,
+) -> StreamingResponse:
+    """Build a ``StreamingResponse`` that streams Vercel AI SSE frames.
+
+    Uses a producer/consumer queue to isolate the ``UserAgentBundle`` cancel
+    scope inside a dedicated asyncio task (the producer).  The Starlette
+    ``StreamingResponse`` iterates the consumer generator, which only reads
+    from the queue.
+
+    Args:
+        db: Async database session (shared with the producer task).
+        service: The ``ChatService`` instance for result persistence.
+        run: A ``PreparedRun`` dataclass from ``ChatService.prepare_run()``.
+    """
+    from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
+    from pydantic_ai.ui.vercel_ai import VercelAIAdapter  # noqa: PLC0415
+    from pydantic_ai.ui.vercel_ai.request_types import (  # noqa: PLC0415
+        FileUIPart,
+        SubmitMessage,
+        TextUIPart,
+        UIMessage,
+    )
+
+    # Sentinel: None signals end-of-stream to the consumer.
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    conversation_id = run.conversation_id
+
+    async def _producer() -> None:
+        """Run the agent inside the bundle's cancel scope and push SSE frames."""
+        user_msg_persisted = True  # prepare_run() already persisted the user msg
+        try:
+            # Build a minimal Vercel AI SubmitMessage carrying the user prompt.
+            # The adapter's load_messages() will convert this into a
+            # UserPromptPart that gets appended AFTER our DB message_history
+            # inside run_stream_native().
+            import uuid as _uuid  # noqa: PLC0415
+
+            # Build the parts list: text (if non-empty) + file attachments.
+            parts: list = []
+            if run.iter_message:
+                parts.append(TextUIPart(text=run.iter_message))
+            if file_parts:
+                for fp in file_parts:
+                    parts.append(
+                        FileUIPart(
+                            media_type=fp.mediaType,
+                            url=fp.url,
+                            filename=fp.filename,
+                        )
+                    )
+            # Fallback: if somehow both are empty, send empty text to avoid
+            # an empty parts list (the validator should prevent this).
+            if not parts:
+                parts.append(TextUIPart(text=""))
+
+            submit_msg = SubmitMessage(
+                id=str(_uuid.uuid4()),
+                messages=[
+                    UIMessage(
+                        id=str(_uuid.uuid4()),
+                        role="user",
+                        parts=parts,
+                    )
+                ],
+            )
+
+            async with run.bundle as b:
+                adapter = VercelAIAdapter(
+                    agent=b.orchestrator,
+                    run_input=submit_msg,
+                )
+
+                async def _on_complete(result: Any) -> None:
+                    """Persist the assistant message once streaming completes."""
+                    try:
+                        await service.persist_result(
+                            db=db,
+                            conversation_id=conversation_id,
+                            result=result,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "chat_persist_result_failed",
+                            conversation_id=str(conversation_id),
+                            exc_info=True,
+                        )
+
+                event_stream = adapter.build_event_stream()
+                native_stream = adapter.run_stream_native(
+                    message_history=run.pydantic_history,
+                    deps=run.platform_deps,
+                    model=run.run_model,
+                )
+                transformed = event_stream.transform_stream(
+                    native_stream,
+                    on_complete=_on_complete,
+                )
+                async for chunk in event_stream.encode_stream(transformed):
+                    await queue.put(chunk)
+
+        except UsageLimitExceeded:
+            logger.warning(
+                "chat_usage_limit_exceeded",
+                conversation_id=str(conversation_id),
+            )
+            # Emit a Vercel AI error frame so the frontend can surface it.
+            await queue.put(
+                '3:"Usage limit reached for this session. Please start a new conversation."\n'
+            )
+            if user_msg_persisted:
+                await service.persist_error_tombstone(db, conversation_id)
+        except Exception:
+            logger.error(
+                "chat_stream_error",
+                conversation_id=str(conversation_id),
+                exc_info=True,
+            )
+            await queue.put('3:"An unexpected error occurred. Please try again."\n')
+            if user_msg_persisted:
+                await service.persist_error_tombstone(db, conversation_id)
+        finally:
+            queue.put_nowait(None)
+
+    producer_task = asyncio.create_task(
+        _producer(), name=f"chat-producer-{conversation_id}"
+    )
+
+    async def _event_generator():
+        try:
+            while True:
+                chunk = await queue.get()
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+            try:
+                await producer_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

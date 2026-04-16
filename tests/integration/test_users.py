@@ -3,11 +3,11 @@ Integration tests for user endpoints.
 """
 
 import pytest
+from fleetmule_core.models.user import User, UserRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import get_password_hash
-from src.db.models.user import User, UserRole
 
 
 class TestUserEndpoints:

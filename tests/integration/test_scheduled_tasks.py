@@ -1,16 +1,16 @@
 """Integration tests for the scheduled tasks (automations) endpoints."""
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.scheduled_task import (
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.scheduled_task import (
     ScheduledTask,
     ScheduledTaskStatus,
     ScheduledTaskType,
 )
-from src.db.models.user import User
+from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # Base URL pattern: /api/v1/clients/{client_id}/scheduled-tasks
 
@@ -1022,7 +1022,9 @@ class TestEnsureComplianceScanTask:
     @pytest.mark.asyncio
     async def test_creates_system_task_for_new_client(self, db: AsyncSession):
         """ensure_compliance_scan_task creates a task when none exists."""
-        from src.services.compliance_service import ensure_compliance_scan_task
+        from fleetmule_core.services.compliance_service import (
+            ensure_compliance_scan_task,
+        )
 
         carrier = await _make_carrier(db, "1239001")
         await ensure_compliance_scan_task(db, carrier.id)
@@ -1045,7 +1047,9 @@ class TestEnsureComplianceScanTask:
     @pytest.mark.asyncio
     async def test_idempotent_no_duplicate(self, db: AsyncSession):
         """Calling ensure_compliance_scan_task twice creates only one task."""
-        from src.services.compliance_service import ensure_compliance_scan_task
+        from fleetmule_core.services.compliance_service import (
+            ensure_compliance_scan_task,
+        )
 
         carrier = await _make_carrier(db, "1239002")
         await ensure_compliance_scan_task(db, carrier.id)
