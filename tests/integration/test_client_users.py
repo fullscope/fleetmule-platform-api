@@ -115,9 +115,7 @@ class TestListClientUsersEndpoint:
         ).save(db)
 
         # Add a manager member (junction role = manager)
-        manager = await _make_user(
-            db, email="mgr@carrier.com", junction_role="manager"
-        )
+        manager = await _make_user(db, email="mgr@carrier.com", junction_role="manager")
         await UserClientMembership(
             user_id=manager.id, client_id=carrier.id, access_scope="full"
         ).save(db)

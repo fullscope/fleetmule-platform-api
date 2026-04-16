@@ -49,6 +49,7 @@ async def _seed_legacy_roles(db: AsyncSession) -> None:
             )
     await db.commit()
 
+
 TEST_BOT_API_KEY = "test-admin-bot-api-key-secret"
 
 
