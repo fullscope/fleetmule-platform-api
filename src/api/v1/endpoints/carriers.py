@@ -408,6 +408,7 @@ async def invite_member(
                     to_email=target_user.email,
                     first_name=target_user.first_name,
                     temporary_password=captured_password,
+                    idempotency_key=f"carrier:invite:{carrier.id}:user:{target_user.id}",
                 )
             except Exception:
                 log.exception("carrier_invite_email_failed", user_id=target_user.id)

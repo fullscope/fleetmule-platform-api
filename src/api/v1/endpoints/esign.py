@@ -1420,6 +1420,7 @@ async def create_agreement(
             signer_email=first_signer.email,
             agreement_title=agreement_title,
             signing_url=signing_url,
+            idempotency_key=f"esign:agr:{agreement.id}:sgn:{first_signer.id}:req",
         )
         email_event = EsignEvent(
             agreement_id=agreement.id,
@@ -2110,6 +2111,7 @@ async def create_package(
             document_count=len(resolved_template_ids),
             document_names=template_names,
             signing_url=signing_url,
+            idempotency_key=f"esign:pkg:{package.id}:req",
         )
         # Log email_sent event for each agreement in the package
         pkg_agreements_result = await db.execute(

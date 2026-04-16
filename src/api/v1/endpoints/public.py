@@ -362,7 +362,11 @@ async def patch_consents(
                 ),
             )
             get_email_service().send_consents_confirmation(
-                driver, client_name, pdf_bytes, to_email=app_email
+                driver,
+                client_name,
+                pdf_bytes,
+                to_email=app_email,
+                idempotency_key=f"public:consent:{driver.id}:confirm",
             )
         except Exception:
             logger.exception("consent_email_failed", driver_id=driver.id)
@@ -1179,7 +1183,11 @@ async def sign_application(
                 app_data=res, driver_name=driver_name
             )
             get_email_service().send_application_confirmation(
-                driver, client_name, pdf_bytes, to_email=app_email
+                driver,
+                client_name,
+                pdf_bytes,
+                to_email=app_email,
+                idempotency_key=f"public:app:{driver.id}:confirm",
             )
         except Exception:
             logger.exception("application_email_failed", driver_id=driver.id)
@@ -2581,6 +2589,7 @@ async def sign_esign_document(
                                 agreement_title=agreement_title,
                                 client_name=client_name,
                                 pdf_bytes=signed_pdf_bytes,
+                                idempotency_key=f"esign:agr:{agreement.id}:sgn:{sc['id']}:copy",
                             ),
                         )
                     except Exception:
@@ -2621,6 +2630,7 @@ async def sign_esign_document(
                     signer_email=next_signer_email,
                     agreement_title=agreement_title,
                     signing_url=signing_url,
+                    idempotency_key=f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req",
                 ),
             )
         except Exception:
