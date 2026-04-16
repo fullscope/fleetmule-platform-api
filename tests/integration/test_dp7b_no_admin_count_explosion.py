@@ -12,12 +12,12 @@ import pytest_asyncio
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.rbac import Role
-from fleetmule_core.models.user import User
-from fleetmule_core.services import user_service
+from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import create_access_token, get_password_hash
 
 
@@ -74,8 +74,12 @@ class TestNoAdminCountExplosion:
         await db.refresh(sa1)
         await db.refresh(sa2)
 
-        await user_service.assign_role(db, sa1, "super_admin")
-        await user_service.assign_role(db, sa2, "super_admin")
+        # RBV2.7: set denormalized system role then sync junction table
+        sa1.role = SystemRoleEnum.super_admin
+        sa2.role = SystemRoleEnum.super_admin
+        await db.flush()
+        await sync_user_role(db, sa1.id, "super_admin")
+        await sync_user_role(db, sa2.id, "super_admin")
         return sa1, sa2
 
     @pytest_asyncio.fixture()
@@ -91,7 +95,10 @@ class TestNoAdminCountExplosion:
         db.add(admin)
         await db.flush()
         await db.refresh(admin)
-        await user_service.assign_role(db, admin, "admin")
+        # RBV2.7: set denormalized system role then sync junction table
+        admin.role = SystemRoleEnum.admin
+        await db.flush()
+        await sync_user_role(db, admin.id, "admin")
         return admin
 
     @pytest_asyncio.fixture()
@@ -203,7 +210,10 @@ class TestNoAdminCountExplosion:
         db.add(recruiter)
         await db.flush()
         await db.refresh(recruiter)
-        await user_service.assign_role(db, recruiter, "recruiter")
+        # RBV2.7: recruiter is a carrier-tier role; system role stays 'user'.
+        # sync_user_role with "recruiter" writes to the legacy junction table
+        # which the ClientUserRead response reads for the "roles" field.
+        await sync_user_role(db, recruiter.id, "recruiter")
         membership = UserClientMembership(
             user_id=recruiter.id,
             client_id=client_with_members.id,

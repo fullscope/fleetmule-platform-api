@@ -1,13 +1,15 @@
-"""Integration tests for the /api/v1/carriers router (RBV2.4).
+"""Integration tests for the /api/v1/carriers router (RBV2.4+).
 
 Covers:
-- Dual mount: same endpoint responds on both /carriers/{id} and /clients/{id}.
-  /clients/* carries Deprecation + Sunset headers; /carriers/* does NOT.
 - POST /api/v1/carriers creates carrier + auto-assigns carrier_owner.
 - Subsequent GET /api/v1/carriers/{id} by the same user succeeds.
 - Invite → assign-role → revoke-role happy path.
 - Last-owner revoke returns 409.
 - Cross-tenant isolation: recruiter in carrier A cannot read drivers of carrier B.
+
+NOTE (RBV2.7): TestDualMountDeprecationHeaders was removed because the BC
+/clients/* shim (added in RBV2.4) was dropped in RBV2.7. The /carriers/* path
+is now the sole canonical mount.
 """
 
 from datetime import timedelta
@@ -76,110 +78,6 @@ async def _give_membership(db: AsyncSession, user: User, carrier: Client) -> Non
         access_scope="full",
     )
     await m.save(db)
-
-
-# ---------------------------------------------------------------------------
-# Class: Dual-mount + Deprecation headers
-# ---------------------------------------------------------------------------
-
-
-class TestDualMountDeprecationHeaders:
-    """Verify /clients/* and /carriers/* both resolve to the same handler and
-    that /clients/* carries deprecation response headers."""
-
-    @pytest.mark.asyncio
-    async def test_clients_path_returns_deprecation_header(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """GET /api/v1/clients/ must include Deprecation: true header."""
-        response = await client.get(
-            "/api/v1/clients/",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 200
-        assert response.headers.get("Deprecation") == "true"
-
-    @pytest.mark.asyncio
-    async def test_clients_path_returns_sunset_header(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """GET /api/v1/clients/ must include Sunset header with the correct IMF-fixdate."""
-        response = await client.get(
-            "/api/v1/clients/",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 200
-        assert response.headers.get("Sunset") == "Fri, 15 May 2026 00:00:00 GMT"
-
-    @pytest.mark.asyncio
-    async def test_carriers_path_has_no_deprecation_header(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """GET /api/v1/carriers/ must NOT include Deprecation header."""
-        response = await client.get(
-            "/api/v1/carriers/",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 200
-        assert "Deprecation" not in response.headers
-
-    @pytest.mark.asyncio
-    async def test_carriers_path_has_no_sunset_header(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """GET /api/v1/carriers/ must NOT include Sunset header."""
-        response = await client.get(
-            "/api/v1/carriers/",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 200
-        assert "Sunset" not in response.headers
-
-    @pytest.mark.asyncio
-    async def test_same_data_via_both_mounts(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """The same carrier row is readable via both /clients/{id} and /carriers/{id}."""
-        carrier = await _make_carrier(db, name="Dual Mount Corp")
-        await db.commit()
-
-        carriers_resp = await client.get(
-            f"/api/v1/carriers/{carrier.id}",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        clients_resp = await client.get(
-            f"/api/v1/clients/{carrier.id}",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-
-        assert carriers_resp.status_code == 200
-        assert clients_resp.status_code == 200
-        # Both mounts return the same payload.
-        assert carriers_resp.json()["id"] == carrier.id
-        assert clients_resp.json()["id"] == carrier.id
-        # Deprecation header only on /clients/
-        assert "Deprecation" not in carriers_resp.headers
-        assert clients_resp.headers.get("Deprecation") == "true"
 
 
 # ---------------------------------------------------------------------------

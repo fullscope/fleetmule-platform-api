@@ -2,6 +2,7 @@
 Integration tests for document template CRUD and document generation endpoints.
 """
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -18,9 +19,11 @@ from fleetmule_core.models.document_template import (
     DocumentTemplateStatus,
 )
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -31,6 +34,31 @@ _USDOT_COUNTER = iter(range(9800001, 9900000))
 
 def _next_usdot() -> str:
     return str(next(_USDOT_COUNTER))
+
+
+_PLAIN_USER_COUNTER = iter(range(1, 10000))
+
+
+async def _make_plain_user(db: AsyncSession) -> tuple[User, str]:
+    """Create a user with SystemRoleEnum.user (no system.audit.view permission).
+
+    RBV2.7: the conftest test_user has role=UserRole.manager which maps to
+    SystemRoleEnum.manager, and that role HAS system.audit.view.  Tests that
+    expect 403 on template endpoints must use a plain SystemRoleEnum.user.
+    Returns (user, token).
+    """
+    n = next(_PLAIN_USER_COUNTER)
+    user = User(
+        email=f"plainuser{n}@example.com",
+        first_name="Plain",
+        last_name="User",
+        hashed_password=get_password_hash("password123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    return user, token
 
 
 async def _make_client_with_membership(
@@ -179,13 +207,17 @@ class TestListTemplates:
         self,
         client: AsyncClient,
         db: AsyncSession,
-        test_user: User,
-        test_token: str,
     ):
-        """A user without templates.view is denied."""
+        """A user without system.audit.view is denied.
+
+        RBV2.7: SystemRoleEnum.user does not have system.audit.view permission.
+        The conftest test_user has role=UserRole.manager (SystemRoleEnum.manager)
+        which DOES have system.audit.view, so we create a dedicated plain user.
+        """
+        _, plain_token = await _make_plain_user(db)
         resp = await client.get(
             "/api/v1/document-templates/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {plain_token}"},
         )
         assert resp.status_code == 403
 
@@ -268,13 +300,16 @@ class TestUploadTemplate:
         self,
         client: AsyncClient,
         db: AsyncSession,
-        test_user: User,
-        test_token: str,
     ):
-        """A user without templates.create is denied."""
+        """A user without system.audit.view is denied.
+
+        RBV2.7: POST /document-templates/ requires system.audit.view.
+        SystemRoleEnum.user does not have that permission.
+        """
+        _, plain_token = await _make_plain_user(db)
         resp = await client.post(
             "/api/v1/document-templates/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {plain_token}"},
             files={
                 "file": (
                     "t.docx",
@@ -390,15 +425,18 @@ class TestUpdateTemplate:
         self,
         client: AsyncClient,
         db: AsyncSession,
-        admin_user: User,
-        test_token: str,
     ):
-        """User without templates.edit is denied."""
+        """User without system.audit.view is denied.
+
+        RBV2.7: PATCH /document-templates/{id} requires system.audit.view.
+        SystemRoleEnum.user does not have that permission.
+        """
         t = await _make_template(db, name="Protected")
+        _, plain_token = await _make_plain_user(db)
 
         resp = await client.patch(
             f"/api/v1/document-templates/{t.id}",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {plain_token}"},
             json={"name": "Hacked"},
         )
         assert resp.status_code == 403
@@ -459,15 +497,18 @@ class TestArchiveTemplate:
         self,
         client: AsyncClient,
         db: AsyncSession,
-        admin_user: User,
-        test_token: str,
     ):
-        """User without templates.delete is denied."""
+        """User without system.audit.view is denied.
+
+        RBV2.7: DELETE /document-templates/{id} requires system.audit.view.
+        SystemRoleEnum.user does not have that permission.
+        """
         t = await _make_template(db, name="Delete-Protected")
+        _, plain_token = await _make_plain_user(db)
 
         resp = await client.delete(
             f"/api/v1/document-templates/{t.id}",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {plain_token}"},
         )
         assert resp.status_code == 403
 

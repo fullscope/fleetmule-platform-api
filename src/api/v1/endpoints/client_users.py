@@ -24,18 +24,28 @@ _NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS = {"manager", "client"}
 
 
 async def _build_client_user_read(db: AsyncSession, user: User) -> ClientUserRead:
-    """Build a ClientUserRead response enriched with junction-read role fields."""
+    """Build a ClientUserRead response enriched with junction-read role fields.
+
+    RBV2.7: user_service.get_user_role_keys now returns the system role key
+    from users.system_role rather than the legacy junction table.  The
+    ClientUserRead.role field still expects a UserRole enum value, so we
+    attempt to coerce the system role key and fall back to None when the
+    key is not a valid legacy UserRole (e.g. "user").
+    """
     role_keys = await user_service.get_user_role_keys(db, user)
     sorted_roles = sorted(role_keys)
     is_admin = bool({"admin", "super_admin"} & role_keys)
     u_dict = user.model_dump()
     u_dict["roles"] = sorted_roles
     u_dict["is_admin"] = is_admin
+    # Always reset role to None first — avoids propagating a SystemRoleEnum
+    # instance that ClientUserRead cannot validate.
+    u_dict["role"] = None
     if sorted_roles:
         try:
             u_dict["role"] = UserRole(sorted_roles[0])
         except ValueError:
-            pass
+            u_dict["role"] = None
     return ClientUserRead(**u_dict)
 
 
@@ -96,12 +106,14 @@ async def list_client_users(
             user_roles = sorted(role_map.get(u.id, []))
             u_dict["roles"] = user_roles
             u_dict["is_admin"] = bool({"admin", "super_admin"} & set(user_roles))
-            # Override legacy role field with junction-read primary role when available.
+            # Always reset role to None first — avoids propagating a SystemRoleEnum
+            # instance that ClientUserRead cannot validate.
+            u_dict["role"] = None
             if user_roles:
                 try:
                     u_dict["role"] = UserRole(user_roles[0])
                 except ValueError:
-                    pass
+                    u_dict["role"] = None
             ret.append(ClientUserRead(**u_dict))
         return ret
 

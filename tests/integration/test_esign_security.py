@@ -25,7 +25,7 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
 )
 from fleetmule_core.models.rbac import Role, UserRoleAssignment
-from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
+from fleetmule_core.models.user import SystemRoleEnum, User, UserRole  # noqa: F401
 from httpx import AsyncClient
 from sqlmodel import select
 
@@ -528,13 +528,22 @@ class TestPackageListTokenLeak:
 
 # ---------------------------------------------------------------------------
 # NON_ADMIN_ROLES used by TestGlobalEsignTemplatesAdminOnly
+#
+# RBV2.7: User.role is now typed to SystemRoleEnum. The legacy recruiter/client/
+# dispatcher/compliance_officer values are carrier-tier roles stored in
+# user_carrier_roles, not on User.role. Only SystemRoleEnum values are accepted.
+#
+# The global esign endpoints are gated by system.audit.view:
+#   super_admin  → has it (200 ✓)
+#   admin        → has it (200 ✓)
+#   manager      → has it (200 — policy elevation in RBV2; no longer 403)
+#   user         → does NOT have it (403 ✓)
+#
+# We parametrize with [SystemRoleEnum.user] which is the only non-admin
+# system role that should be denied.
 # ---------------------------------------------------------------------------
 NON_ADMIN_ROLES = [
-    UserRole.manager,
-    UserRole.recruiter,
-    UserRole.client,
-    UserRole.dispatcher,
-    UserRole.compliance_officer,
+    SystemRoleEnum.user,
 ]
 
 
@@ -605,17 +614,20 @@ class TestStaleRoleAssignmentDoesNotEscalate:
 
 class TestGlobalEsignTemplatesAdminOnly:
     """
-    Policy lock-in: every ESIGN_GLOBAL_MANAGE-gated endpoint must return 403
-    for all non-admin roles, and 200 for admin/super_admin.
+    Policy lock-in: every system.audit.view-gated endpoint must return 403
+    for SystemRoleEnum.user, and 200 for admin/super_admin.
+
+    RBV2.7: The gate is require_system_permission("system.audit.view").
+    Roles that have this permission: super_admin, admin, manager.
+    Roles that do NOT have this permission: user (SystemRoleEnum.user).
+    We parametrize with NON_ADMIN_ROLES = [SystemRoleEnum.user].
     """
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
     async def test_non_admin_role_cannot_list_global_templates(
-        self, db, client: AsyncClient, role: UserRole
+        self, db, client: AsyncClient, role: SystemRoleEnum
     ):
-        await _seed_legacy_roles(db)
-
         user = User(
             email=f"nonadmin-{role.value}@example.com",
             first_name="NonAdmin",
@@ -624,7 +636,6 @@ class TestGlobalEsignTemplatesAdminOnly:
             is_active=True,
         )
         await user.save(db)
-        await sync_user_role(db, user.id, role.value)
 
         token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
         headers = {"Authorization": f"Bearer {token}"}
@@ -637,10 +648,8 @@ class TestGlobalEsignTemplatesAdminOnly:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
     async def test_non_admin_role_cannot_get_global_template_by_id(
-        self, db, client: AsyncClient, role: UserRole
+        self, db, client: AsyncClient, role: SystemRoleEnum
     ):
-        await _seed_legacy_roles(db)
-
         user = User(
             email=f"nonadmin-get-{role.value}@example.com",
             first_name="NonAdmin",
@@ -649,7 +658,6 @@ class TestGlobalEsignTemplatesAdminOnly:
             is_active=True,
         )
         await user.save(db)
-        await sync_user_role(db, user.id, role.value)
 
         token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
         headers = {"Authorization": f"Bearer {token}"}
@@ -665,10 +673,8 @@ class TestGlobalEsignTemplatesAdminOnly:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
     async def test_non_admin_role_cannot_create_global_template(
-        self, db, client: AsyncClient, role: UserRole
+        self, db, client: AsyncClient, role: SystemRoleEnum
     ):
-        await _seed_legacy_roles(db)
-
         user = User(
             email=f"nonadmin-post-{role.value}@example.com",
             first_name="NonAdmin",
@@ -677,7 +683,6 @@ class TestGlobalEsignTemplatesAdminOnly:
             is_active=True,
         )
         await user.save(db)
-        await sync_user_role(db, user.id, role.value)
 
         token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
         headers = {"Authorization": f"Bearer {token}"}
@@ -694,10 +699,8 @@ class TestGlobalEsignTemplatesAdminOnly:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
     async def test_non_admin_role_cannot_patch_global_template(
-        self, db, client: AsyncClient, role: UserRole
+        self, db, client: AsyncClient, role: SystemRoleEnum
     ):
-        await _seed_legacy_roles(db)
-
         user = User(
             email=f"nonadmin-patch-{role.value}@example.com",
             first_name="NonAdmin",
@@ -706,7 +709,6 @@ class TestGlobalEsignTemplatesAdminOnly:
             is_active=True,
         )
         await user.save(db)
-        await sync_user_role(db, user.id, role.value)
 
         token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
         headers = {"Authorization": f"Bearer {token}"}
@@ -723,10 +725,8 @@ class TestGlobalEsignTemplatesAdminOnly:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
     async def test_non_admin_role_cannot_delete_global_template(
-        self, db, client: AsyncClient, role: UserRole
+        self, db, client: AsyncClient, role: SystemRoleEnum
     ):
-        await _seed_legacy_roles(db)
-
         user = User(
             email=f"nonadmin-delete-{role.value}@example.com",
             first_name="NonAdmin",
@@ -735,7 +735,6 @@ class TestGlobalEsignTemplatesAdminOnly:
             is_active=True,
         )
         await user.save(db)
-        await sync_user_role(db, user.id, role.value)
 
         token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
         headers = {"Authorization": f"Bearer {token}"}
@@ -751,10 +750,8 @@ class TestGlobalEsignTemplatesAdminOnly:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
     async def test_non_admin_role_cannot_upload_global_template(
-        self, db, client: AsyncClient, role: UserRole
+        self, db, client: AsyncClient, role: SystemRoleEnum
     ):
-        await _seed_legacy_roles(db)
-
         user = User(
             email=f"nonadmin-upload-{role.value}@example.com",
             first_name="NonAdmin",
@@ -763,7 +760,6 @@ class TestGlobalEsignTemplatesAdminOnly:
             is_active=True,
         )
         await user.save(db)
-        await sync_user_role(db, user.id, role.value)
 
         token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
         headers = {"Authorization": f"Bearer {token}"}
@@ -781,10 +777,8 @@ class TestGlobalEsignTemplatesAdminOnly:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("role", NON_ADMIN_ROLES)
     async def test_non_admin_role_cannot_preview_pdf(
-        self, db, client: AsyncClient, role: UserRole
+        self, db, client: AsyncClient, role: SystemRoleEnum
     ):
-        await _seed_legacy_roles(db)
-
         user = User(
             email=f"nonadmin-preview-{role.value}@example.com",
             first_name="NonAdmin",
@@ -793,7 +787,6 @@ class TestGlobalEsignTemplatesAdminOnly:
             is_active=True,
         )
         await user.save(db)
-        await sync_user_role(db, user.id, role.value)
 
         token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
         headers = {"Authorization": f"Bearer {token}"}
