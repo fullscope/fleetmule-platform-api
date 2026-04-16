@@ -32,7 +32,7 @@ class SendEmailService:
         attachments: list[dict] | None = None,
         in_reply_to: str | None = None,
     ):
-        result = await send_email(
+        result, sent_attachments = await send_email(
             mailbox_id=self.inbox.agentmail_mailbox_id,
             to=to,
             subject=subject,
@@ -41,18 +41,27 @@ class SendEmailService:
             in_reply_to=in_reply_to,
         )
 
-        source_id = getattr(result, "id", None)
+        source_id = getattr(result, "message_id", None) or getattr(result, "id", None)
 
         builder = MessageBuilder(
             db=self.db,
             conversation_id=self.conversation.id,
             inbox_id=self.inbox.id,
         )
+
         content_attributes = {"subject": subject}
         if body_html:
             content_attributes["body_html"] = body_html
         if attachments:
-            content_attributes["attachments"] = attachments
+            # Prefer AgentMail-assigned attachment metadata (includes attachment_id)
+            if sent_attachments:
+                content_attributes["attachments"] = sent_attachments
+            else:
+                content_attributes["attachments"] = attachments
+            content_attributes["agentmail_inbox_id"] = self.inbox.agentmail_mailbox_id
+            content_attributes["agentmail_message_id"] = (
+                str(source_id) if source_id else ""
+            )
 
         message = await builder.create(
             content=body_html,

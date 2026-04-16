@@ -218,16 +218,15 @@ async def create_file_message(
     conversation_id: int,
     current_user: UcCurrentUser,
     account_scope: AccountScope,
-    file: UploadFile = File(...),
+    file: list[UploadFile] = File(...),
     caption: str = Form(""),
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Send a file/photo to a conversation.
+    """Send file(s) to a conversation.
 
-    Routes to the appropriate channel (Telegram or Email) based on the
-    conversation's inbox type. The file is sent directly without
-    intermediate storage.
+    For email: all files are bundled as attachments in a single email message.
+    For Telegram: each file is sent as a separate message (API limitation).
     """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
@@ -245,9 +244,13 @@ async def create_file_message(
             conversation, inbox, current_user, file, caption, db, dispatcher
         )
     if channel_type == ChannelType.telegram:
-        return await _create_telegram_file_message(
-            conversation, inbox, current_user, file, caption, db, dispatcher
-        )
+        # Telegram only supports one file per message
+        last_message = None
+        for f in file:
+            last_message = await _create_telegram_file_message(
+                conversation, inbox, current_user, f, caption, db, dispatcher
+            )
+        return last_message
 
     raise HTTPException(
         status.HTTP_400_BAD_REQUEST,
@@ -303,12 +306,12 @@ async def _create_email_file_message(
     conversation: UcConversation,
     inbox: UcInbox,
     current_user,
-    file: UploadFile,
+    files: list[UploadFile],
     caption: str,
     db: AsyncSession,
     dispatcher,
 ) -> MessageRead:
-    """Send a file as an email attachment via AgentMail."""
+    """Send one or more files as email attachments in a single email."""
     import base64
 
     from src.unifiedchat.services.email.agentmail_client import send_email
@@ -327,32 +330,42 @@ async def _create_email_file_message(
             "Email inbox is not configured",
         )
 
-    file_bytes = await file.read()
-    mime_type = file.content_type or "application/octet-stream"
-    file_name = file.filename or "attachment"
+    # Read all files and build attachment payloads
+    file_infos = []
+    attachment_payload = []
+    for f in files:
+        file_bytes = await f.read()
+        mime_type = f.content_type or "application/octet-stream"
+        file_name = f.filename or "attachment"
+        file_infos.append(
+            {"file_name": file_name, "mime_type": mime_type, "size": len(file_bytes)}
+        )
+        attachment_payload.append(
+            {
+                "content": base64.b64encode(file_bytes).decode(),
+                "filename": file_name,
+                "content_type": mime_type,
+            }
+        )
 
-    # Determine content_type for the message record
-    if mime_type.startswith("image/"):
+    # Determine content_type for the message record from the first file
+    first_mime = file_infos[0]["mime_type"]
+    if first_mime.startswith("image/"):
         content_type = ContentType.image
-    elif mime_type.startswith("audio/"):
+    elif first_mime.startswith("audio/"):
         content_type = ContentType.audio
-    elif mime_type.startswith("video/"):
+    elif first_mime.startswith("video/"):
         content_type = ContentType.video
     else:
         content_type = ContentType.file
-
-    attachment_payload = [
-        {
-            "content": base64.b64encode(file_bytes).decode(),
-            "filename": file_name,
-            "content_type": mime_type,
-        }
-    ]
+    # Mixed file types → generic file
+    if len(files) > 1:
+        content_type = ContentType.file
 
     # Build the email — use caption as subject if provided, otherwise
-    # fall back to the last conversation subject or the filename.
+    # fall back to the last conversation subject or the first filename.
     conv_attrs = conversation.additional_attributes or {}
-    subject = caption or conv_attrs.get("last_subject") or file_name
+    subject = caption or conv_attrs.get("last_subject") or file_infos[0]["file_name"]
 
     # Preserve reply threading
     last_msg_attrs = conv_attrs.get("last_message_attributes") or {}
@@ -361,7 +374,7 @@ async def _create_email_file_message(
     )
 
     try:
-        result = await send_email(
+        result, sent_attachments = await send_email(
             mailbox_id=mailbox_id,
             to=contact.email,
             subject=subject,
@@ -382,19 +395,31 @@ async def _create_email_file_message(
             "Failed to send email with attachment",
         ) from None
 
+    # Use AgentMail-assigned attachment metadata (includes attachment_id)
+    # so the proxy download endpoint can resolve them. Fall back to local
+    # metadata if the fetch didn't return attachments.
+    if sent_attachments:
+        attachments_meta = sent_attachments
+    else:
+        attachments_meta = [
+            {
+                "filename": info["file_name"],
+                "content_type": info["mime_type"],
+                "size": info["size"],
+            }
+            for info in file_infos
+        ]
+
+    first_file = file_infos[0]
     content_attributes: dict = {
-        "file_name": file_name,
-        "mime_type": mime_type,
-        "file_size": len(file_bytes),
+        "file_name": first_file["file_name"],
+        "mime_type": first_file["mime_type"],
+        "file_size": first_file["size"],
         "subject": subject,
         "body_html": caption or "",
-        "attachments": [
-            {
-                "filename": file_name,
-                "content_type": mime_type,
-                "size": len(file_bytes),
-            }
-        ],
+        "attachments": attachments_meta,
+        "agentmail_inbox_id": mailbox_id,
+        "agentmail_message_id": str(source_id) if source_id else "",
     }
 
     builder = MessageBuilder(
@@ -404,8 +429,9 @@ async def _create_email_file_message(
         inbox_id=conversation.inbox_id,
     )
     file_sender_name, file_sender_email = _resolve_sender_info(current_user)
+    file_names = ", ".join(info["file_name"] for info in file_infos)
     message = await builder.create(
-        content=caption or file_name,
+        content=caption or file_names,
         content_type=content_type,
         message_type=MessageType.outgoing,
         sender_id=current_user.id,
@@ -424,7 +450,7 @@ async def _create_email_file_message(
         "email_file_message_created",
         message_id=message.id,
         conversation_id=conversation.id,
-        file_name=file_name,
+        file_count=len(files),
     )
 
     return MessageRead.model_validate(message)
