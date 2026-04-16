@@ -12,17 +12,16 @@ flow on `POST /api/v1/clients/{client_id}/esign/packages`:
 """
 
 import pytest
-from httpx import AsyncClient
-from sqlmodel import select
-
-from src.db.models.client import Client
-from src.db.models.esign import (
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignStatus,
     EsignTemplate,
     EsignTemplatePackage,
     EsignTemplatePackageItem,
 )
+from httpx import AsyncClient
+from sqlmodel import select
 
 
 async def _make_template(

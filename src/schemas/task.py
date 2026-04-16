@@ -1,9 +1,8 @@
 from datetime import date, datetime
 
+from fleetmule_core.models.task import TaskPriority, TaskStatus
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
-
-from src.db.models.task import TaskPriority, TaskStatus
 
 
 class TaskCreate(SQLModel):

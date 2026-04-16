@@ -1,9 +1,8 @@
 from datetime import datetime
 
+from fleetmule_core.models.insurance_contact import CoverageType
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
-
-from src.db.models.insurance_contact import CoverageType
 
 
 class InsuranceContactCreate(SQLModel):

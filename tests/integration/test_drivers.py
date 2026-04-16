@@ -5,12 +5,12 @@ Integration tests for Driver CRUD endpoints under clients.
 from datetime import UTC, datetime
 
 import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.user import User
 
 
 class TestDriversListEndpoint:

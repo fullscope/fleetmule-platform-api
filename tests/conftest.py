@@ -4,6 +4,9 @@ from datetime import timedelta
 
 import pytest
 import pytest_asyncio
+from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.rbac.seed import seed_rbac_v2
+from fleetmule_core.services import user_service
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -12,11 +15,43 @@ from sqlalchemy.ext.asyncio import (
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
-from src.db.models.user import User, UserRole
 from src.main import app
 from src.settings import Settings, get_settings
+
+
+async def _seed_legacy_roles_once(session: AsyncSession) -> None:
+    """Seed the legacy ``roles`` table with system role keys.
+
+    RBV2.7: ``seed_rbac_v2`` only populates the new system_roles/carrier_roles
+    tables.  Several src/ endpoints and the ``sync_user_role`` helper still read
+    from the legacy ``roles`` / ``user_role_assignments`` junction tables
+    (e.g. admin_bot.py and client_users.py).  Seeding the legacy table at
+    session scope ensures ``sync_user_role`` can populate junction entries for
+    the test fixtures (admin_user, super_admin_user, etc.).
+    """
+    from fleetmule_core.models.rbac import Role
+    from sqlmodel import select
+
+    existing_result = await session.exec(select(Role.key))
+    existing_keys: set[str] = set(existing_result.all())
+
+    # Seed both the 4 new system roles AND the legacy UserRole values so that
+    # sync_user_role and the various junction-reading endpoints all work.
+    all_keys = {v.value for v in UserRole} | {"user"}
+    for key in all_keys:
+        if key not in existing_keys:
+            session.add(
+                Role(
+                    key=key,
+                    name=key.replace("_", " ").title(),
+                    description=f"Role {key}",
+                    is_system=True,
+                )
+            )
+    await session.commit()
 
 
 @pytest.fixture(scope="session")
@@ -47,24 +82,25 @@ def test_settings():
 @pytest.fixture(scope="function", autouse=True)
 def mock_get_settings(test_settings):
     """Patch get_settings() globally so all code uses test settings"""
+    import fleetmule_core.integrations.email.base
+
     import src.core.security
-    import src.services.email_service.base
     import src.settings
 
     original_get_settings = src.settings.get_settings
-    original_email_settings = src.services.email_service.base.settings
+    original_email_settings = fleetmule_core.integrations.email.base.settings
 
     # Patch all modules that capture get_settings() at import time
     src.settings.get_settings = lambda: test_settings
     src.core.security.settings = test_settings
-    src.services.email_service.base.settings = test_settings
+    fleetmule_core.integrations.email.base.settings = test_settings
 
     yield
 
     # Restore originals
     src.settings.get_settings = original_get_settings
     src.core.security.settings = original_get_settings()
-    src.services.email_service.base.settings = original_email_settings
+    fleetmule_core.integrations.email.base.settings = original_email_settings
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -75,6 +111,20 @@ async def engine(test_settings: Settings):
     )
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
+
+    # Seed RBAC v2 two-tier data (system roles, carrier roles, permissions)
+    # once for the session so that admin_user / super_admin_user fixtures
+    # can add junction entries.  Runs OUTSIDE the per-test transaction so
+    # the seeded data persists.
+    async with AsyncSession(bind=engine, expire_on_commit=False) as seed_session:
+        await seed_rbac_v2(seed_session)
+
+    # Seed the legacy ``roles`` table with all known role keys so that
+    # ``sync_user_role`` (called by admin_user / super_admin_user fixtures)
+    # can write the junction entries expected by src/ endpoints that still
+    # read from user_role_assignments (admin_bot.py, client_users.py, etc.).
+    async with AsyncSession(bind=engine, expire_on_commit=False) as legacy_session:
+        await _seed_legacy_roles_once(legacy_session)
 
     yield engine
 
@@ -141,7 +191,7 @@ async def test_user(db: AsyncSession):
 
 @pytest_asyncio.fixture
 async def admin_user(db: AsyncSession):
-    """Create a test admin user"""
+    """Create a test admin user with a junction role assignment (DP.7b)."""
     admin = User(
         email="admin@example.com",
         first_name="Admin",
@@ -151,12 +201,14 @@ async def admin_user(db: AsyncSession):
         is_active=True,
     )
     await admin.save(db)
+    # DP.7b: also assign via junction so admin checks work.
+    await sync_user_role(db, admin.id, "admin")
     return admin
 
 
 @pytest_asyncio.fixture
 async def super_admin_user(db: AsyncSession):
-    """Create a test super admin user"""
+    """Create a test super admin user with a junction role assignment (DP.7b)."""
     super_admin = User(
         email="superadmin@example.com",
         first_name="Super",
@@ -166,6 +218,8 @@ async def super_admin_user(db: AsyncSession):
         is_active=True,
     )
     await super_admin.save(db)
+    # DP.7b: also assign via junction so super_admin checks work.
+    await sync_user_role(db, super_admin.id, "super_admin")
     return super_admin
 
 

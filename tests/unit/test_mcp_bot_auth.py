@@ -593,19 +593,18 @@ class TestBotApiKeyAuthMiddleware:
         assert len(auth_headers) == 1
 
     async def test_legacy_telegram_user_id_ignored_when_flag_off(self):
-        """With no X-Fleetmule-User-Id and legacy off, the request passes through
-        without any bot auth injection (it may carry an OAuth token)."""
+        """With legacy off, the presence of X-Bot-Api-Key triggers an immediate
+        401 deprecation rejection — the middleware never reaches user-id resolution.
+        P5.4: flag-off gate fires before any legacy header processing."""
         headers = [
             (b"x-bot-api-key", TEST_BOT_API_KEY.encode()),
             (b"x-telegram-user-id", TEST_TELEGRAM_USER_ID.encode()),
         ]
         scope, events = await self._call_middleware(headers, legacy_accepted=False)
-        # Middleware treats the combined headers as non-bot when effective_user_id
-        # is absent (legacy header ignored), so it passes through without injecting auth.
-        # No error response and no injected Authorization header.
-        assert events == []
-        auth_headers = [v for k, v in scope.get("headers", []) if k == b"authorization"]
-        assert auth_headers == []
+        # The downstream app must NOT have been called.
+        assert scope == {}
+        # A 401 deprecation response must have been sent.
+        assert any(e.get("status") == 401 for e in events)
 
     # --- missing X-Fleetmule-Surface ---
 
@@ -634,7 +633,9 @@ class TestBotApiKeyAuthMiddleware:
         assert access_token.claims["surface"] == "tgbot_legacy"
 
     async def test_missing_surface_rejected_when_flag_off(self):
-        """When X-Fleetmule-Surface is absent and legacy is disabled, a 400 is returned."""
+        """When legacy is disabled, X-Bot-Api-Key triggers a 401 deprecation
+        rejection before the surface header is inspected — so the response is
+        401 (not 400 bad_request). P5.4: gate fires first."""
         headers = [
             (b"x-bot-api-key", TEST_BOT_API_KEY.encode()),
             (b"x-fleetmule-user-id", TEST_TELEGRAM_USER_ID.encode()),
@@ -643,8 +644,8 @@ class TestBotApiKeyAuthMiddleware:
         scope, events = await self._call_middleware(headers, legacy_accepted=False)
         # app was NOT called (scope empty)
         assert scope == {}
-        # 400 response was sent
-        assert any(e.get("status") == 400 for e in events)
+        # 401 deprecation response was sent (flag-off gate fires before surface check)
+        assert any(e.get("status") == 401 for e in events)
 
     # --- invalid API key ---
 
@@ -707,6 +708,42 @@ class TestBotApiKeyAuthMiddleware:
         auth_headers = [v for k, v in scope.get("headers", []) if k == b"authorization"]
         assert auth_headers == []
 
+    # --- Fix 4: RFC 7235 WWW-Authenticate on 401 responses ---
+
+    async def test_legacy_disabled_401_has_www_authenticate_header(self):
+        """Fix 4: 401 responses from the bot-auth middleware must include
+        WWW-Authenticate per RFC 7235 §4.1."""
+        headers = [
+            (b"x-bot-api-key", TEST_BOT_API_KEY.encode()),
+            (b"x-fleetmule-user-id", TEST_TELEGRAM_USER_ID.encode()),
+        ]
+        _, events = await self._call_middleware(headers, legacy_accepted=False)
+
+        start_events = [e for e in events if e.get("type") == "http.response.start"]
+        assert len(start_events) == 1
+        assert start_events[0]["status"] == 401
+
+        header_names = {k.lower() for k, _ in start_events[0].get("headers", [])}
+        assert b"www-authenticate" in header_names, (
+            "RFC 7235: 401 must include a WWW-Authenticate header"
+        )
+
+    async def test_403_does_not_have_www_authenticate_header(self):
+        """Only 401 requires WWW-Authenticate — 403 must not include it."""
+        headers = [
+            (b"x-bot-api-key", b"wrong-key"),
+            (b"x-fleetmule-user-id", TEST_TELEGRAM_USER_ID.encode()),
+            (b"x-fleetmule-surface", b"tgbot"),
+        ]
+        _, events = await self._call_middleware(headers)
+
+        start_events = [e for e in events if e.get("type") == "http.response.start"]
+        assert len(start_events) == 1
+        assert start_events[0]["status"] == 403
+
+        header_names = {k.lower() for k, _ in start_events[0].get("headers", [])}
+        assert b"www-authenticate" not in header_names
+
 
 # ===========================================================================
 # _resolve_user_by_surface — user lookup routing (no isdigit fallback)
@@ -726,8 +763,9 @@ class TestResolveUserBySurface:
         """tgbot surface looks up via telegram_chat_id, not users.id."""
         from unittest.mock import AsyncMock, MagicMock
 
+        from fleetmule_core.models.user import User
+
         from src.api.deps import _resolve_user_by_surface
-        from src.db.models.user import User
 
         fake_user = MagicMock(spec=User)
         fake_user.id = 99
@@ -748,8 +786,9 @@ class TestResolveUserBySurface:
         """tgbot_legacy surface also looks up via telegram_chat_id."""
         from unittest.mock import AsyncMock, MagicMock
 
+        from fleetmule_core.models.user import User
+
         from src.api.deps import _resolve_user_by_surface
-        from src.db.models.user import User
 
         fake_user = MagicMock(spec=User)
         mock_result = MagicMock()
@@ -793,14 +832,17 @@ class TestResolveUserBySurface:
         """A non-telegram surface (e.g. web_chat) uses integer PK lookup."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
+        from fleetmule_core.models.user import User
+
         from src.api.deps import _resolve_user_by_surface
-        from src.db.models.user import User
 
         fake_user = MagicMock(spec=User)
 
         mock_db = AsyncMock()
 
-        with patch("src.db.models.user.User.find", AsyncMock(return_value=fake_user)):
+        with patch(
+            "fleetmule_core.models.user.User.find", AsyncMock(return_value=fake_user)
+        ):
             result = await _resolve_user_by_surface(mock_db, "42", "web_chat")
 
         assert result is fake_user
@@ -1056,12 +1098,13 @@ class TestReplayCache:
         result = await verifier.verify_token(token)
         assert result is not None
 
-    async def test_second_use_of_same_jti_is_accepted_and_audited(self):
-        """Reusing the same JWT across multiple HTTP requests in one MCP
-        session is legitimate (the bot's MCPServerStreamableHTTP reuses a
-        single JWT for initialize + list_tools + call_tool). Both calls must
-        succeed. The JTI cache is consulted for audit purposes only; a reuse
-        is logged at ``info`` level but not rejected."""
+    async def test_second_use_of_same_jti_is_rejected_as_replay(self):
+        """Reusing the same JWT a second time must be rejected as a replay.
+
+        P0-R4: replay detection always raises JtiReplayError regardless of the
+        MCP_STRICT_JTI flag.  The first use claims the jti; the second use
+        sees the jti is already claimed and raises JtiReplayError."""
+        from src.mcp.bot_auth_middleware import JtiReplayError
         from src.mcp.jti_cache import InMemoryJtiCache
 
         # Share one cache across two verifier calls to simulate reuse
@@ -1076,28 +1119,64 @@ class TestReplayCache:
         )
 
         # First use — must succeed
-        first = await verifier.verify_token(token)
-        assert first is not None
+        result = await verifier.verify_token(token)
+        assert result is not None
 
-        # Second use — must ALSO succeed (JTI is audit-only now)
-        second = await verifier.verify_token(token)
-        assert second is not None
-        # Both results carry the same jti claim
-        assert first.claims["jti"] == second.claims["jti"]
+        # Second use of same JTI — replay, must raise JtiReplayError
+        with pytest.raises(JtiReplayError):
+            await verifier.verify_token(token)
 
-    async def test_redis_failure_does_not_reject_token_fail_open_audit_only(
+    async def test_redis_failure_rejects_token_when_strict_jti_default(
         self,
     ):
-        """When the JTI cache backend is unreachable, the token must still
-        be accepted. The cache is audit-only — authentication is carried by
-        the HS256 signature + expiry check — so a cache outage must not
-        break the bot. A warning is logged so ops can investigate."""
+        """P0-R3: when MCP_STRICT_JTI=True (default fail-closed) and the JTI
+        cache backend is unreachable, verify_token must raise
+        JtiCacheUnavailableError — the token is rejected, not accepted."""
+        import redis
+
+        from src.mcp.bot_auth_middleware import JtiCacheUnavailableError
 
         class BrokenCache:
             async def claim(self, jti: str, ttl_seconds: int) -> bool:
-                raise ConnectionError("Redis unreachable")
+                raise redis.ConnectionError("Redis unreachable")
 
-        verifier = self._make_verifier(cache=BrokenCache())
+        # strict_jti=True (default) → fail-closed
+        verifier = BotTokenVerifier(
+            bot_api_key=TEST_BOT_API_KEY,
+            legacy_accepted=False,
+            jti_cache=BrokenCache(),
+            leeway_seconds=0,
+            strict_jti=True,
+        )
+        token = mint_mcp_jwt(
+            sub=TEST_TELEGRAM_USER_ID,
+            surface=TEST_SURFACE,
+            signing_key=TEST_BOT_API_KEY,
+        )
+        with pytest.raises(JtiCacheUnavailableError):
+            await verifier.verify_token(token)
+
+    async def test_redis_failure_accepts_token_when_strict_jti_disabled(
+        self,
+    ):
+        """Fail-open escape hatch: when strict_jti=False and the JTI cache
+        backend is unreachable, the token is accepted (audit-only log-only
+        mode for gradual rollout).  Replay detection still raises
+        JtiReplayError even in fail-open mode."""
+        import redis
+
+        class BrokenCache:
+            async def claim(self, jti: str, ttl_seconds: int) -> bool:
+                raise redis.ConnectionError("Redis unreachable")
+
+        # strict_jti=False → fail-open, log only
+        verifier = BotTokenVerifier(
+            bot_api_key=TEST_BOT_API_KEY,
+            legacy_accepted=False,
+            jti_cache=BrokenCache(),
+            leeway_seconds=0,
+            strict_jti=False,
+        )
         token = mint_mcp_jwt(
             sub=TEST_TELEGRAM_USER_ID,
             surface=TEST_SURFACE,

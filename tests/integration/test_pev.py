@@ -12,14 +12,14 @@ Covers:
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
-
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.driver import Driver, LifecycleStage
-from src.db.models.driver_application import DriverApplication, EmploymentHistory
-from src.db.models.esign import (
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver_application import (
+    DriverApplication,
+    EmploymentHistory,
+)
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementEntityType,
     EsignAgreementStatus,
@@ -29,8 +29,11 @@ from src.db.models.esign import (
     EsignSigner,
     EsignTemplate,
 )
-from src.db.models.pev import PevAttempt, PevRequest, PevRequestStatus
-from src.db.models.user import User
+from fleetmule_core.models.pev import PevAttempt, PevRequest, PevRequestStatus
+from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 # ---------------------------------------------------------------------------
 # Test data helpers
@@ -428,7 +431,7 @@ class TestPevSendEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -468,7 +471,7 @@ class TestPevSendEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -513,7 +516,7 @@ class TestPevSendEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -751,7 +754,7 @@ class TestPevSendAllEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -805,7 +808,7 @@ class TestPevSendAllEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -846,7 +849,7 @@ class TestPevSendAllEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
         ) as mock_send:
             mock_send.return_value = None
@@ -886,7 +889,7 @@ class TestPevSendAllEndpoint:
         )
 
         with patch(
-            "src.services.pev_service.pev_service.send_pev_email",
+            "fleetmule_core.services.pev_service.pev_service.send_pev_email",
             new_callable=AsyncMock,
             side_effect=RuntimeError("SMTP timeout"),
         ):
@@ -1038,7 +1041,7 @@ class TestPevDownloadEndpoint:
         )
 
         with patch(
-            "src.services.s3_service.get_s3_service",
+            "fleetmule_core.integrations.s3.get_s3_service",
             return_value=mock_s3,
         ):
             resp = await client.get(

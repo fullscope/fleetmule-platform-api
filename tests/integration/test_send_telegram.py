@@ -5,18 +5,18 @@ Integration tests for POST /api/v1/clients/{client_id}/documents/send-telegram
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.document import (
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
     EntityDocumentFile,
     EntityType,
 )
-from src.db.models.driver import Driver, Vehicle
-from src.db.models.user import User
+from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -174,6 +174,7 @@ class TestSendTelegramEndpoint:
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_s3 = MagicMock()
 
         with (
             patch(
@@ -181,7 +182,11 @@ class TestSendTelegramEndpoint:
                 return_value=mock_settings,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -243,7 +248,7 @@ class TestSendTelegramEndpoint:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -346,7 +351,7 @@ class TestSendTelegramEndpoint:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=False,
             ),
@@ -516,6 +521,7 @@ class TestSendDriverDocumentsToTelegram:
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_s3 = MagicMock()
 
         with (
             patch(
@@ -523,7 +529,11 @@ class TestSendDriverDocumentsToTelegram:
                 return_value=mock_settings,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -587,7 +597,7 @@ class TestSendDriverDocumentsToTelegram:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -723,6 +733,7 @@ class TestSendVehicleDocumentsToTelegram:
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_s3 = MagicMock()
 
         with (
             patch(
@@ -730,7 +741,11 @@ class TestSendVehicleDocumentsToTelegram:
                 return_value=mock_settings,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
@@ -794,7 +809,7 @@ class TestSendVehicleDocumentsToTelegram:
                 return_value=mock_s3,
             ),
             patch(
-                "src.services.telegram_share_service.TelegramShareService.send_document",
+                "fleetmule_core.services.telegram_share_service.TelegramShareService.send_document",
                 new_callable=AsyncMock,
                 return_value=True,
             ),

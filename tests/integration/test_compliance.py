@@ -12,12 +12,10 @@ from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.driver import Driver, Vehicle
-from src.db.models.fmcsa import (
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.fmcsa import (
     FmcsaCrash,
     FmcsaDataType,
     FmcsaInspection,
@@ -26,7 +24,9 @@ from src.db.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
-from src.db.models.user import User
+from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers

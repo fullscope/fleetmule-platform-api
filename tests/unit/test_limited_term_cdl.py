@@ -13,11 +13,10 @@ from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fleetmule_core.models.candidate import FlagType, HiringFlag
+from fleetmule_core.services.docs.documents import ExtractedCDLData
 
-from src.db.models.candidate import FlagType, HiringFlag
 from src.schemas.driver import CDLScanResult
-from src.services.document_processor import ExtractedCDLData
-
 
 # ---------------------------------------------------------------------------
 # ExtractedCDLData
@@ -152,23 +151,23 @@ class TestHandleCdlLimitedTerm:
 
         with (
             patch(
-                "src.services.bulk_intake_service.handlers_entity.extract_cdl_data",
+                "fleetmule_core.services.docs.documents.extract_cdl_data",
                 new=AsyncMock(return_value=cdl_data),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._find_driver_by_license",
+                "fleetmule_core.services.bulk_intake.handlers_entity._find_driver_by_license",
                 new=AsyncMock(return_value=None),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._upload_to_s3",
+                "fleetmule_core.services.bulk_intake.handlers_entity._upload_to_s3",
                 return_value="s3://bucket/key",
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._create_document_record",
+                "fleetmule_core.services.bulk_intake.handlers_entity._create_document_record",
                 new=AsyncMock(return_value=42),
             ),
         ):
-            from src.services.bulk_intake_service.handlers_entity import _handle_cdl
+            from fleetmule_core.services.bulk_intake.handlers_entity import _handle_cdl
 
             await _handle_cdl(
                 index=0,
@@ -201,23 +200,23 @@ class TestHandleCdlLimitedTerm:
 
         with (
             patch(
-                "src.services.bulk_intake_service.handlers_entity.extract_cdl_data",
+                "fleetmule_core.services.docs.documents.extract_cdl_data",
                 new=AsyncMock(return_value=cdl_data),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._find_driver_by_license",
+                "fleetmule_core.services.bulk_intake.handlers_entity._find_driver_by_license",
                 new=AsyncMock(return_value=None),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._upload_to_s3",
+                "fleetmule_core.services.bulk_intake.handlers_entity._upload_to_s3",
                 return_value="s3://bucket/key",
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._create_document_record",
+                "fleetmule_core.services.bulk_intake.handlers_entity._create_document_record",
                 new=AsyncMock(return_value=42),
             ),
         ):
-            from src.services.bulk_intake_service.handlers_entity import _handle_cdl
+            from fleetmule_core.services.bulk_intake.handlers_entity import _handle_cdl
 
             await _handle_cdl(
                 index=0,
@@ -253,23 +252,23 @@ class TestHandleCdlLimitedTerm:
 
         with (
             patch(
-                "src.services.bulk_intake_service.handlers_entity.extract_cdl_data",
+                "fleetmule_core.services.docs.documents.extract_cdl_data",
                 new=AsyncMock(return_value=cdl_data),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._find_driver_by_license",
+                "fleetmule_core.services.bulk_intake.handlers_entity._find_driver_by_license",
                 new=AsyncMock(return_value=None),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._upload_to_s3",
+                "fleetmule_core.services.bulk_intake.handlers_entity._upload_to_s3",
                 return_value="s3://bucket/key",
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._create_document_record",
+                "fleetmule_core.services.bulk_intake.handlers_entity._create_document_record",
                 new=AsyncMock(return_value=42),
             ),
         ):
-            from src.services.bulk_intake_service.handlers_entity import _handle_cdl
+            from fleetmule_core.services.bulk_intake.handlers_entity import _handle_cdl
 
             await _handle_cdl(
                 index=0,
@@ -302,23 +301,23 @@ class TestHandleCdlLimitedTerm:
 
         with (
             patch(
-                "src.services.bulk_intake_service.handlers_entity.extract_cdl_data",
+                "fleetmule_core.services.docs.documents.extract_cdl_data",
                 new=AsyncMock(return_value=cdl_data),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._find_driver_by_license",
+                "fleetmule_core.services.bulk_intake.handlers_entity._find_driver_by_license",
                 new=AsyncMock(return_value=None),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._upload_to_s3",
+                "fleetmule_core.services.bulk_intake.handlers_entity._upload_to_s3",
                 return_value="s3://bucket/key",
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._create_document_record",
+                "fleetmule_core.services.bulk_intake.handlers_entity._create_document_record",
                 new=AsyncMock(return_value=42),
             ),
         ):
-            from src.services.bulk_intake_service.handlers_entity import _handle_cdl
+            from fleetmule_core.services.bulk_intake.handlers_entity import _handle_cdl
 
             await _handle_cdl(
                 index=0,
@@ -354,23 +353,23 @@ class TestHandleCdlLimitedTerm:
 
         with (
             patch(
-                "src.services.bulk_intake_service.handlers_entity.extract_cdl_data",
+                "fleetmule_core.services.docs.documents.extract_cdl_data",
                 new=AsyncMock(return_value=cdl_data),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._find_driver_by_license",
+                "fleetmule_core.services.bulk_intake.handlers_entity._find_driver_by_license",
                 new=AsyncMock(return_value=existing_driver),
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._upload_to_s3",
+                "fleetmule_core.services.bulk_intake.handlers_entity._upload_to_s3",
                 return_value="s3://bucket/key",
             ),
             patch(
-                "src.services.bulk_intake_service.handlers_entity._create_document_record",
+                "fleetmule_core.services.bulk_intake.handlers_entity._create_document_record",
                 new=AsyncMock(return_value=42),
             ),
         ):
-            from src.services.bulk_intake_service.handlers_entity import _handle_cdl
+            from fleetmule_core.services.bulk_intake.handlers_entity import _handle_cdl
 
             result = await _handle_cdl(
                 index=0,

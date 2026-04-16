@@ -18,11 +18,11 @@ os.environ.setdefault("APP_FMCSA_CLEARINGHOUSE_SERVICE_SETTINGS__SLOW_MO", "100"
 
 
 async def main():
-    from src.services.clearinghouse_browser.service import (
+    from fleetmule_core.integrations.clearinghouse import (
         ClearinghouseCheckService,
         DriverInfo,
     )
-    from src.db.models.driver import ClearinghouseQueryType
+    from fleetmule_core.models.driver import ClearinghouseQueryType
 
     service = ClearinghouseCheckService()
 
@@ -48,7 +48,7 @@ async def main():
 
     print(f"Driver: {driver.first_name} {driver.last_name}")
     print(f"CDL: {driver.state} {driver.cdl_number}")
-    print(f"Query type: limited")
+    print("Query type: limited")
     print()
 
     result = await service.run_check(

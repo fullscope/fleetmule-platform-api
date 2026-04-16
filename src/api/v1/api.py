@@ -6,8 +6,8 @@ from src.api.v1.endpoints import (
     bot_dms,
     bot_groups,
     candidates,
+    carriers,
     client_users,
-    clients,
     compliance,
     credentials,
     document_templates,
@@ -62,12 +62,14 @@ api_router.include_router(
 api_router.include_router(admin.router, prefix="/admin", tags=["admin", "mcp_exclude"])
 
 # Core Entities
-# clients: the orchestrator injects client_id into every delegation query,
-# so no sub-agent needs list_clients / get_client via MCP.
+# ── Carriers router (RBV2.7: BC /clients shim removed) ───────────────────────
+# The canonical path /carriers is the sole mount as of RBV2.7.
+# The /clients BC shim (added in RBV2.4, removed in RBV2.7) is gone.
+# NOTE: clients.router is intentionally omitted — carriers.router supersedes it.
 api_router.include_router(
-    clients.router,
-    prefix="/clients",
-    tags=["clients", "mcp_exclude"],
+    carriers.router,
+    prefix="/carriers",
+    tags=["carriers", "mcp_exclude"],
 )
 
 # Nested under Client

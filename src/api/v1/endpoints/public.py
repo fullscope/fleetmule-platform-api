@@ -18,23 +18,17 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from pydantic import BaseModel
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
-from sqlmodel import select
-from starlette.responses import StreamingResponse
-
-from src.api.deps import AsyncSessionDep
-from src.db.models.application import ApplicationSignature
-from src.db.models.candidate import CandidateActivity
-from src.db.models.client import Activity, AlertSeverity
-from src.db.models.driver import (
+from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
+from fleetmule_core.models.application import ApplicationSignature
+from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.carrier import Activity, AlertSeverity
+from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
     Driver,
     LifecycleStage,
 )
-from src.db.models.esign import (
+from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementStatus,
     EsignArtifact,
@@ -46,6 +40,13 @@ from src.db.models.esign import (
     EsignTemplate,
     RendererType,
 )
+from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
+from sqlmodel import select
+from starlette.responses import StreamingResponse
+
+from src.api.deps import AsyncSessionDep
 from src.schemas.application import ApplicationSignatureCreate
 from src.schemas.driver_application import (
     AccidentCreate,
@@ -59,7 +60,6 @@ from src.schemas.driver_application import (
 )
 from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
 from src.schemas.research import CarrierSuggestion
-from src.services.fmcsa_service import fmcsa_service_instance
 from src.utils.address import build_client_full_address
 
 router = APIRouter()
@@ -336,8 +336,8 @@ async def patch_consents(
             app_email = body.send_copy_email
             if not app_email:
                 return
-            from src.services.email_service import get_email_service
-            from src.services.pdf_service import pdf_service
+            from fleetmule_core.integrations.email import get_email_service
+            from fleetmule_core.services.docs.pdf import pdf_service
 
             try:
                 await db.refresh(driver, ["client"])
@@ -361,8 +361,14 @@ async def patch_consents(
                     else None
                 ),
             )
+            from src.utils.email_compat import idem_kwargs
+
             get_email_service().send_consents_confirmation(
-                driver, client_name, pdf_bytes, to_email=app_email
+                driver,
+                client_name,
+                pdf_bytes,
+                to_email=app_email,
+                **idem_kwargs(f"public:consent:{driver.id}:confirm"),
             )
         except Exception:
             logger.exception("consent_email_failed", driver_id=driver.id)
@@ -464,7 +470,7 @@ async def add_employment(
     token: str,
     body: EmploymentHistoryCreate,
 ) -> Any:
-    from src.db.models.driver_application import EmploymentHistory
+    from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
     entry = EmploymentHistory(
@@ -489,7 +495,7 @@ async def update_employment(
     entry_id: int,
     body: EmploymentHistoryCreate,
 ) -> Any:
-    from src.db.models.driver_application import EmploymentHistory
+    from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -523,7 +529,7 @@ async def delete_employment(
     token: str,
     entry_id: int,
 ) -> Any:
-    from src.db.models.driver_application import EmploymentHistory
+    from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -557,7 +563,7 @@ async def add_violation(
     token: str,
     body: ViolationCreate,
 ) -> Any:
-    from src.db.models.driver_application import Violation
+    from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
     entry = Violation(
@@ -581,7 +587,7 @@ async def update_violation(
     entry_id: int,
     body: ViolationCreate,
 ) -> Any:
-    from src.db.models.driver_application import Violation
+    from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -615,7 +621,7 @@ async def delete_violation(
     token: str,
     entry_id: int,
 ) -> Any:
-    from src.db.models.driver_application import Violation
+    from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -649,7 +655,7 @@ async def add_accident(
     token: str,
     body: AccidentCreate,
 ) -> Any:
-    from src.db.models.driver_application import Accident
+    from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
     entry = Accident(driver_application_id=app.id, **body.model_dump(exclude_none=True))
@@ -671,7 +677,7 @@ async def update_accident(
     entry_id: int,
     body: AccidentCreate,
 ) -> Any:
-    from src.db.models.driver_application import Accident
+    from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -705,7 +711,7 @@ async def delete_accident(
     token: str,
     entry_id: int,
 ) -> Any:
-    from src.db.models.driver_application import Accident
+    from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -739,7 +745,7 @@ async def add_address_history(
     token: str,
     body: AddressHistoryCreate,
 ) -> Any:
-    from src.db.models.driver_application import AddressHistory
+    from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
     entry = AddressHistory(
@@ -763,7 +769,7 @@ async def update_address_history(
     entry_id: int,
     body: AddressHistoryCreate,
 ) -> Any:
-    from src.db.models.driver_application import AddressHistory
+    from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -797,7 +803,7 @@ async def delete_address_history(
     token: str,
     entry_id: int,
 ) -> Any:
-    from src.db.models.driver_application import AddressHistory
+    from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -831,7 +837,7 @@ async def add_unemployment(
     token: str,
     body: UnemploymentPeriodCreate,
 ) -> Any:
-    from src.db.models.driver_application import UnemploymentPeriod
+    from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
     entry = UnemploymentPeriod(
@@ -855,7 +861,7 @@ async def update_unemployment(
     entry_id: int,
     body: UnemploymentPeriodCreate,
 ) -> Any:
-    from src.db.models.driver_application import UnemploymentPeriod
+    from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -889,7 +895,7 @@ async def delete_unemployment(
     token: str,
     entry_id: int,
 ) -> Any:
-    from src.db.models.driver_application import UnemploymentPeriod
+    from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -923,7 +929,7 @@ async def add_driving_experience(
     token: str,
     body: DrivingExperienceCreate,
 ) -> Any:
-    from src.db.models.driver_application import DrivingExperience
+    from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
     entry = DrivingExperience(
@@ -947,7 +953,7 @@ async def update_driving_experience(
     entry_id: int,
     body: DrivingExperienceCreate,
 ) -> Any:
-    from src.db.models.driver_application import DrivingExperience
+    from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -981,7 +987,7 @@ async def delete_driving_experience(
     token: str,
     entry_id: int,
 ) -> Any:
-    from src.db.models.driver_application import DrivingExperience
+    from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
     result = await db.execute(
@@ -1085,7 +1091,9 @@ async def sign_application(
     await client_activity.save(db)
 
     # In-app notifications for client users
-    from src.services.notification_service import notify_application_completed
+    from fleetmule_core.services.notification_service import (
+        notify_application_completed,
+    )
 
     await notify_application_completed(
         client_id=driver.client_id,
@@ -1140,8 +1148,8 @@ async def sign_application(
             app_email = signature_in.send_copy_email
             if not app_email:
                 return
-            from src.services.email_service import get_email_service
-            from src.services.pdf_service import pdf_service
+            from fleetmule_core.integrations.email import get_email_service
+            from fleetmule_core.services.docs.pdf import pdf_service
 
             try:
                 await db.refresh(driver, ["client"])
@@ -1176,8 +1184,14 @@ async def sign_application(
             pdf_bytes = pdf_service.generate_application_pdf(
                 app_data=res, driver_name=driver_name
             )
+            from src.utils.email_compat import idem_kwargs
+
             get_email_service().send_application_confirmation(
-                driver, client_name, pdf_bytes, to_email=app_email
+                driver,
+                client_name,
+                pdf_bytes,
+                to_email=app_email,
+                **idem_kwargs(f"public:app:{driver.id}:confirm"),
             )
         except Exception:
             logger.exception("application_email_failed", driver_id=driver.id)
@@ -1187,7 +1201,7 @@ async def sign_application(
     # Trigger PEV requests for all previous employers (fire-and-forget)
     async def _trigger_pev_requests() -> None:
         try:
-            from src.services.pev_service import pev_service
+            from fleetmule_core.services.pev_service import pev_service
 
             await pev_service.create_pev_requests_for_application(
                 db, driver.id, driver.client_id
@@ -1200,9 +1214,9 @@ async def sign_application(
     # Auto-upload application PDF to driver's Documents tab (fire-and-forget)
     async def _upload_application_document() -> None:
         try:
-            from src.db.models.document import EntityType as DocEntityType
-            from src.services.document_upload_service import upload_system_document
-            from src.services.pdf_service import pdf_service
+            from fleetmule_core.models.document import EntityType as DocEntityType
+            from fleetmule_core.services.docs.documents import upload_system_document
+            from fleetmule_core.services.docs.pdf import pdf_service
 
             try:
                 await db.refresh(driver, ["client"])
@@ -1359,7 +1373,7 @@ def _compile_esign_html_public(
     use_label_fallback: bool = True,
 ) -> str:
     """Replace {{field_id}} placeholders with values (leave unfilled ones as-is)."""
-    from src.services.pdf_service.utils import format_field_label
+    from fleetmule_core.services.docs.pdf.utils import format_field_label
 
     # Phase 1: Expand repeatable group blocks
     content_html = _expand_repeat_blocks(content_html, values)
@@ -1567,9 +1581,8 @@ async def _generate_signed_document_pdf(
     import asyncio
     from io import BytesIO
 
+    from fleetmule_core.services.docs.pdf import pdf_service
     from pypdf import PdfReader, PdfWriter
-
-    from src.services.pdf_service import pdf_service
 
     field_values = dict(agreement.field_values or {})
 
@@ -1596,7 +1609,7 @@ async def _generate_signed_document_pdf(
         # Download base PDF from S3 if template has s3_key
         base_pdf_bytes = None
         if template.s3_key:
-            from src.services.s3_service import get_s3_service
+            from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
@@ -1685,10 +1698,9 @@ async def _generate_pdf_type_signed_document(
     import asyncio
     from io import BytesIO
 
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.services.docs.pdf import pdf_service
     from pypdf import PdfReader, PdfWriter
-
-    from src.services.pdf_service import pdf_service
-    from src.services.s3_service import get_s3_service
 
     s3_service = get_s3_service()
 
@@ -1783,7 +1795,7 @@ async def get_esign_document(
         )
         await event.save(db)
 
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
     download_url = None
@@ -1848,7 +1860,7 @@ async def preview_esign_pdf(
     """
     import asyncio
 
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     # 1. Validate agreement UUID
     try:
@@ -1949,7 +1961,7 @@ async def preview_esign_pdf(
         # Download base PDF from S3 if template has s3_key
         base_pdf_bytes = None
         if template.s3_key:
-            from src.services.s3_service import get_s3_service
+            from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
             base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
@@ -2009,7 +2021,8 @@ async def get_esign_package(
     Returns the package status and per-document signing info so the frontend
     can render the sequential signing UX.
     """
-    from src.db.models.esign import EsignPackage, EsignPackageStatus
+    from fleetmule_core.models.esign import EsignPackage, EsignPackageStatus
+
     from src.schemas.esign import EsignPackageDocumentInfo, EsignPackagePublicRead
 
     # 1. Parse UUIDs
@@ -2117,11 +2130,13 @@ async def sign_esign_document(
     import asyncio
     from functools import partial
 
+    from fleetmule_core.integrations.email import get_email_service
+    from fleetmule_core.integrations.s3 import get_s3_service
+
     # Imports inside function just to avoid circular dependencies for now
-    from src.db.models.client import Client
-    from src.services.email_service import get_email_service
-    from src.services.pdf_service import pdf_service
-    from src.services.s3_service import get_s3_service
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.services.docs.pdf import pdf_service
+
     from src.settings.settings import get_settings
 
     settings = get_settings()
@@ -2309,7 +2324,7 @@ async def sign_esign_document(
         # Use a savepoint so that a PEV-hook failure rolls back only its own
         # changes without invalidating the outer transaction.
         try:
-            from src.services.pev_service import pev_service
+            from fleetmule_core.services.pev_service import pev_service
 
             async with db.begin_nested():
                 await pev_service.handle_pev_completion(db, agreement.id, commit=False)
@@ -2510,9 +2525,9 @@ async def sign_esign_document(
         # Use a savepoint so that an upload failure rolls back only its own
         # changes without invalidating the outer transaction.
         try:
-            from src.db.models.document import EntityType as DocEntityType
-            from src.db.models.pev import PevRequest
-            from src.services.document_upload_service import upload_system_document
+            from fleetmule_core.models.document import EntityType as DocEntityType
+            from fleetmule_core.models.pev import PevRequest
+            from fleetmule_core.services.docs.documents import upload_system_document
 
             pev_result = await db.execute(
                 select(PevRequest).where(PevRequest.esign_agreement_id == agreement.id)
@@ -2537,7 +2552,7 @@ async def sign_esign_document(
 
         # Update parent package status if this agreement belongs to one
         if agreement.package_id:
-            from src.db.models.esign import EsignPackage, EsignPackageStatus
+            from fleetmule_core.models.esign import EsignPackage, EsignPackageStatus
 
             pkg_result = await db.execute(
                 select(EsignPackage).where(EsignPackage.id == agreement.package_id)
@@ -2569,6 +2584,8 @@ async def sign_esign_document(
             for sc in signer_email_copies:
                 if sc["send_copy_email"]:
                     try:
+                        from src.utils.email_compat import idem_kwargs
+
                         await asyncio.get_running_loop().run_in_executor(
                             None,
                             partial(
@@ -2578,6 +2595,9 @@ async def sign_esign_document(
                                 agreement_title=agreement_title,
                                 client_name=client_name,
                                 pdf_bytes=signed_pdf_bytes,
+                                **idem_kwargs(
+                                    f"esign:agr:{agreement.id}:sgn:{sc['id']}:copy"
+                                ),
                             ),
                         )
                     except Exception:
@@ -2610,6 +2630,8 @@ async def sign_esign_document(
         # Send next-signer email (non-blocking). Wrap in try/except so that
         # an email failure after commit does not return a 500 to the signer.
         try:
+            from src.utils.email_compat import idem_kwargs
+
             await asyncio.get_running_loop().run_in_executor(
                 None,
                 partial(
@@ -2618,6 +2640,7 @@ async def sign_esign_document(
                     signer_email=next_signer_email,
                     agreement_title=agreement_title,
                     signing_url=signing_url,
+                    **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req"),
                 ),
             )
         except Exception:
@@ -2634,7 +2657,10 @@ async def process_media_endpoint(
     file: UploadFile = File(...),
 ) -> Any:
     """Unified endpoint for processing documents and audio transcription."""
-    from src.services.document_processor import process_document, transcribe_audio
+    from fleetmule_core.services.docs.documents import (
+        process_document,
+        transcribe_audio,
+    )
 
     try:
         file_bytes = await file.read()
@@ -2764,8 +2790,8 @@ async def chat_with_agent(
     files: list[UploadFile] = File(default=[]),
 ) -> Any:
     """Chat with the Application Agent."""
-    from src.services.agents.application_agent import application_agent
-    from src.services.document_processor import process_document
+    from fleetmule_core.services.agents.application_agent import application_agent
+    from fleetmule_core.services.docs.documents import process_document
 
     result = await db.execute(select(Driver).where(Driver.application_token == token))
     driver = result.scalars().one_or_none()
@@ -2866,7 +2892,7 @@ async def get_telegram_session(
     telegram_chat_id: int,
 ) -> Any:
     """Lookup telegram application context."""
-    from src.db.models.driver_application import DriverApplication
+    from fleetmule_core.models.driver_application import DriverApplication
 
     result = await db.execute(
         select(DriverApplication)
@@ -2902,7 +2928,7 @@ async def export_public_consent_pdf(
     """
     from io import BytesIO
 
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     result = await db.execute(
         select(Driver)
@@ -3080,7 +3106,7 @@ async def export_public_application_pdf(
     """
     from io import BytesIO
 
-    from src.services.pdf_service import pdf_service
+    from fleetmule_core.services.docs.pdf import pdf_service
 
     driver = await _get_driver_by_token(db, token)
 

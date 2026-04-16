@@ -1,9 +1,8 @@
 from datetime import datetime
 
+from fleetmule_core.models.credential import CredentialStatus
 from pydantic import ConfigDict
 from sqlmodel import SQLModel
-
-from src.db.models.credential import CredentialStatus
 
 
 class ClientCredentialCreate(SQLModel):

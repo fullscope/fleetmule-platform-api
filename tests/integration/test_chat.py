@@ -1,24 +1,30 @@
 """Integration tests for the web AI chat endpoints (TKT-015).
 
-All tests mock the UserAgentBundle / orchestrator so that no real LLM calls
-are made.  The chat feature is activated by patching APP_CHAT_ENABLED=True on
-the settings singleton used during each test.
+All tests mock at the ``ChatService.prepare_run`` / ``_build_streaming_response``
+boundary so that no real LLM or MCP calls are made.  The chat feature is
+activated by patching APP_CHAT_ENABLED=True on the settings singleton used
+during each test.
+
+The SSE wire format is now Vercel AI SDK-compatible (produced by
+``VercelAIAdapter``).  Streaming tests inject a fake
+``_build_streaming_response`` that returns a ``StreamingResponse`` with fixed
+Vercel AI frames to decouple route logic from pydantic-ai internals.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.responses import StreamingResponse
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.chat import ChatConversation, ChatMessage
+from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.services.chat.chat_service import PreparedRun
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.chat import ChatConversation, ChatMessage
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.user import User, UserRole
-from src.services.chat.events import ChatEvent
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -69,7 +75,7 @@ def _chat_enabled_settings(base_settings):
 
     Also flips the ``src.main._agents_configured`` module flag to True so that
     the stream endpoint's ``_require_agents_configured()`` guard does not
-    return 503 in tests that mock ``ChatService.stream``.  The flag is
+    return 503 in tests that mock the streaming path.  The flag is
     process-global; tests that want to assert the 503-on-misconfig behaviour
     should reset it explicitly.
     """
@@ -86,6 +92,61 @@ def _chat_enabled_settings(base_settings):
     src.main._agents_configured = True
 
     return base_settings
+
+
+def _make_fake_prepared_run(conversation_id: uuid.UUID) -> PreparedRun:
+    """Return a fake ``PreparedRun`` that bypasses agent/model construction."""
+    return PreparedRun(
+        iter_message="Hello",
+        pydantic_history=[],
+        platform_deps=MagicMock(),
+        bundle=MagicMock(),
+        run_model=MagicMock(),
+        conversation_id=conversation_id,
+    )
+
+
+def _fake_streaming_response(*args, **kwargs) -> StreamingResponse:
+    """Return a Vercel AI-format StreamingResponse with fixed content.
+
+    Mimics the output of ``_build_streaming_response`` without touching
+    pydantic-ai or any agent infrastructure.  The frames use the Vercel AI
+    text-delta chunk type (``0:"..."``).
+    """
+
+    async def _frames():
+        # Vercel AI text-start chunk
+        yield '0:"Hello "\n'
+        yield '0:"world!"\n'
+        # Vercel AI finish chunk
+        yield 'e:{"finishReason":"stop","usage":{"promptTokens":10,"completionTokens":5}}\n'
+        yield 'd:{"finishReason":"stop"}\n'
+
+    return StreamingResponse(
+        _frames(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+def _fake_error_streaming_response(*args, **kwargs) -> StreamingResponse:
+    """Return a Vercel AI-format StreamingResponse carrying an error frame."""
+
+    async def _frames():
+        yield '3:"Something went wrong"\n'
+
+    return StreamingResponse(
+        _frames(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -233,16 +294,7 @@ class TestArchiveConversation:
 class TestStreamEndpoint:
     """POST /api/v1/clients/{client_id}/chat/conversations/{id}/stream"""
 
-    async def _fake_stream(self, *args, **kwargs) -> AsyncIterator[ChatEvent]:
-        """Fake ChatService.stream that yields one delta + one done event."""
-        yield ChatEvent(type="delta", data={"text": "Hello "})
-        yield ChatEvent(type="delta", data={"text": "world!"})
-        yield ChatEvent(
-            type="done",
-            data={"message_id": str(uuid.uuid4()), "usage": {}},
-        )
-
-    async def test_stream_endpoint_yields_delta_and_done(
+    async def test_stream_endpoint_yields_vercel_ai_frames(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -250,16 +302,23 @@ class TestStreamEndpoint:
         test_token: str,
         test_settings,
     ):
-        """Stream endpoint returns SSE frames containing delta and done events."""
+        """Stream endpoint returns text/event-stream with Vercel AI-format frames."""
         _chat_enabled_settings(test_settings)
 
         carrier = await _make_carrier(db, "CH0000006")
         await _add_membership(db, test_user, carrier)
         conv = await _make_conversation(db, carrier.id, test_user.id)
 
-        with patch(
-            "src.routes.chat.ChatService.stream",
-            new=self._fake_stream,
+        fake_run = _make_fake_prepared_run(conv.id)
+        with (
+            patch(
+                "src.routes.chat.ChatService.prepare_run",
+                new=AsyncMock(return_value=fake_run),
+            ),
+            patch(
+                "src.routes.chat._build_streaming_response",
+                new=_fake_streaming_response,
+            ),
         ):
             response = await client.post(
                 f"/api/v1/clients/{carrier.id}/chat/conversations/{conv.id}/stream",
@@ -270,10 +329,10 @@ class TestStreamEndpoint:
         assert response.status_code == 200
         assert "text/event-stream" in response.headers["content-type"]
         body = response.text
-        assert '"type":"delta"' in body
-        assert '"type":"done"' in body
+        # Vercel AI text-delta chunk format: 0:"..."
+        assert '0:"Hello "' in body or "Hello" in body
 
-    async def test_stream_endpoint_handles_orchestrator_error_as_event(
+    async def test_stream_endpoint_handles_error_frame(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -281,19 +340,23 @@ class TestStreamEndpoint:
         test_token: str,
         test_settings,
     ):
-        """When ChatService.stream yields an error event, it appears in the SSE body."""
+        """When the stream emits an error frame, it appears in the SSE body."""
         _chat_enabled_settings(test_settings)
 
         carrier = await _make_carrier(db, "CH0000007")
         await _add_membership(db, test_user, carrier)
         conv = await _make_conversation(db, carrier.id, test_user.id)
 
-        async def _error_stream(self_svc, *args, **kwargs):
-            yield ChatEvent(type="error", data={"message": "Something went wrong"})
-
-        with patch(
-            "src.routes.chat.ChatService.stream",
-            new=_error_stream,
+        fake_run = _make_fake_prepared_run(conv.id)
+        with (
+            patch(
+                "src.routes.chat.ChatService.prepare_run",
+                new=AsyncMock(return_value=fake_run),
+            ),
+            patch(
+                "src.routes.chat._build_streaming_response",
+                new=_fake_error_streaming_response,
+            ),
         ):
             response = await client.post(
                 f"/api/v1/clients/{carrier.id}/chat/conversations/{conv.id}/stream",
@@ -302,7 +365,8 @@ class TestStreamEndpoint:
             )
 
         assert response.status_code == 200
-        assert '"type":"error"' in response.text
+        # Vercel AI error frame format: 3:"..."
+        assert '3:"Something went wrong"' in response.text
 
     async def test_stream_endpoint_requires_auth_and_tenant_membership(
         self,

@@ -2,6 +2,17 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fleetmule_core.integrations.s3 import get_s3_service
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
+from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.fmcsa import FmcsaInspection
+from fleetmule_core.services.telegram_share_service import TelegramShareService
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
@@ -13,19 +24,9 @@ from src.api.deps import (
     DocumentDep,
     DriverDep,
     VehicleDep,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.client import Client
-from src.db.models.document import (
-    DocumentStatus,
-    EntityDocument,
-    EntityDocumentFile,
-    EntityType,
-)
-from src.db.models.driver import Driver, LifecycleStage, Vehicle
-from src.db.models.fmcsa import FmcsaInspection
-from src.db.models.rbac import PERMISSIONS
+from src.deps.rbac import require_carrier_permission
 from src.schemas.bulk_intake import BulkIntakeResponse
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
@@ -41,8 +42,6 @@ from src.schemas.document import (
     PresignedUrlResponse,
     TelegramShareResponse,
 )
-from src.services.s3_service import get_s3_service
-from src.services.telegram_share_service import TelegramShareService
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -53,7 +52,7 @@ router = APIRouter()
 @router.get(
     "/required-types",
     response_model=dict[str, list[str]],
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
 )
 async def get_required_document_types(
     client: ClientDep,
@@ -63,7 +62,9 @@ async def get_required_document_types(
     Returns client-specific overrides if configured, otherwise
     falls back to the global defaults.
     """
-    from src.constants.required_documents import DEFAULT_REQUIRED_DOCUMENTS
+    from fleetmule_core.constants.required_documents import (
+        DEFAULT_REQUIRED_DOCUMENTS,
+    )
 
     if client.settings and "required_documents" in client.settings:
         custom = client.settings["required_documents"]
@@ -81,7 +82,7 @@ async def get_required_document_types(
 @router.get(
     "/",
     response_model=FleetPage[EntityDocumentRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
 )
 async def list_documents(
     db: AsyncSessionDep,
@@ -118,7 +119,7 @@ async def list_documents(
 @router.get(
     "/unlinked",
     response_model=FleetPage[EntityDocumentRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
 )
 async def list_unlinked_documents(
     db: AsyncSessionDep,
@@ -151,7 +152,7 @@ async def list_unlinked_documents(
     "/presign",
     response_model=PresignedUrlResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
     tags=["mcp_exclude"],
 )
 async def generate_presigned_url(
@@ -181,7 +182,7 @@ async def generate_presigned_url(
     "/",
     response_model=EntityDocumentRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def create_document(
     db: AsyncSessionDep,
@@ -195,7 +196,7 @@ async def create_document(
     await document.save(db)
 
     # In-app notification for document upload
-    from src.services.notification_service import notify_document_uploaded
+    from fleetmule_core.services.notification_service import notify_document_uploaded
 
     await notify_document_uploaded(
         client_id=client.id,
@@ -218,7 +219,7 @@ async def create_document(
     "/upload",
     response_model=EntityDocumentRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
     tags=["mcp_exclude"],
 )
 async def upload_document(
@@ -243,7 +244,7 @@ async def upload_document(
     extraction succeeds.
     """
     # Validate entity_type
-    from src.db.models.document import EntityType as ET
+    from fleetmule_core.models.document import EntityType as ET
 
     try:
         et = ET(entity_type)
@@ -297,7 +298,7 @@ async def upload_document(
     await file_record.save(db)
 
     # In-app notification for document upload
-    from src.services.notification_service import notify_document_uploaded
+    from fleetmule_core.services.notification_service import notify_document_uploaded
 
     await notify_document_uploaded(
         client_id=client.id,
@@ -311,7 +312,7 @@ async def upload_document(
     # Auto-extract with AI when requested (best-effort, never fails the upload)
     if use_ai:
         try:
-            from src.services.document_extraction_service import extract_document_data
+            from fleetmule_core.services.docs.documents import extract_document_data
 
             await extract_document_data(db, document.id)
         except Exception as exc:
@@ -333,7 +334,7 @@ async def upload_document(
 @router.post(
     "/{document_id}/extract",
     response_model=EntityDocumentRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def extract_document_data_endpoint(
     db: AsyncSessionDep,
@@ -342,7 +343,7 @@ async def extract_document_data_endpoint(
     document_id: int,
 ) -> Any:
     """Run AI extraction on an existing document and save results to extracted_data."""
-    from src.services.document_extraction_service import extract_document_data
+    from fleetmule_core.services.docs.documents import extract_document_data
 
     # Validate document exists and belongs to this client
     document = await EntityDocument.find(db, document_id)
@@ -384,7 +385,7 @@ async def extract_document_data_endpoint(
 @router.post(
     "/{document_id}/labels",
     response_model=EntityDocumentRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def add_document_label(
     db: AsyncSessionDep,
@@ -430,7 +431,7 @@ async def add_document_label(
 @router.patch(
     "/{document_id}/labels/{label_index}",
     response_model=EntityDocumentRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def update_document_label(
     db: AsyncSessionDep,
@@ -471,7 +472,7 @@ async def update_document_label(
 @router.delete(
     "/{document_id}/labels/{label_index}",
     response_model=EntityDocumentRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def delete_document_label(
     db: AsyncSessionDep,
@@ -503,7 +504,7 @@ async def delete_document_label(
 @router.get(
     "/{document_id}",
     response_model=EntityDocumentRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
 )
 async def get_document(
     document: DocumentDep,
@@ -515,7 +516,7 @@ async def get_document(
 @router.patch(
     "/{document_id}",
     response_model=EntityDocumentRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def update_document(
     db: AsyncSessionDep,
@@ -542,7 +543,7 @@ async def update_document(
     "/{document_id}/files",
     response_model=EntityDocumentFileRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def create_document_file(
     db: AsyncSessionDep,
@@ -564,7 +565,7 @@ async def create_document_file(
 @router.get(
     "/{document_id}/files/{file_id}/download",
     response_model=DownloadUrlResponse,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
 )
 async def download_document_file(
     db: AsyncSessionDep,
@@ -632,7 +633,7 @@ async def download_document_file(
 @router.patch(
     "/{document_id}/files/{file_id}",
     response_model=EntityDocumentFileRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def rename_document_file(
     db: AsyncSessionDep,
@@ -657,7 +658,7 @@ async def rename_document_file(
 @router.delete(
     "/{document_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def delete_document(
     db: AsyncSessionDep,
@@ -671,7 +672,7 @@ async def delete_document(
 @router.patch(
     "/{document_id}/link",
     response_model=EntityDocumentRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
     tags=["mcp_exclude"],
 )
 async def link_document(
@@ -807,7 +808,7 @@ def _validate_telegram_config(
     "/send-telegram",
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
     tags=["mcp_exclude"],
 )
 async def send_documents_to_telegram(
@@ -858,7 +859,7 @@ async def send_documents_to_telegram(
     "/drivers/{driver_id}/send-telegram",
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
     tags=["mcp_exclude"],
 )
 async def send_driver_documents_to_telegram(
@@ -918,7 +919,7 @@ async def send_driver_documents_to_telegram(
     "/vehicles/{vehicle_id}/send-telegram",
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_VIEW))],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
     tags=["mcp_exclude"],
 )
 async def send_vehicle_documents_to_telegram(
@@ -976,7 +977,7 @@ async def send_vehicle_documents_to_telegram(
     "/bulk-intake",
     response_model=BulkIntakeResponse,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_BULK_INTAKE))],
+    dependencies=[Depends(require_carrier_permission("documents.bulk_intake"))],
     tags=["mcp_exclude"],
 )
 async def bulk_document_intake(
@@ -1025,11 +1026,13 @@ async def bulk_document_intake(
             )
         )
 
-    from src.services.bulk_intake_service import process_bulk_intake
+    from fleetmule_core.services.bulk_intake import process_bulk_intake
 
-    return await process_bulk_intake(
+    result = await process_bulk_intake(
         client_id=client.id,
         files=file_data,
         user_id=current_user.id,
         db=db,
     )
+    await db.commit()
+    return result

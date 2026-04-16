@@ -1,8 +1,7 @@
 from datetime import datetime
 
+from fleetmule_core.models.notification import NotificationPriority, NotificationType
 from sqlmodel import SQLModel
-
-from src.db.models.notification import NotificationPriority, NotificationType
 
 
 class NotificationRead(SQLModel):

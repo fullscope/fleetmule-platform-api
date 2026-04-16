@@ -4,6 +4,13 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fleetmule_core.integrations.s3 import get_s3_service
+from fleetmule_core.models.document_template import (
+    DocumentTemplate,
+    DocumentTemplateCategory,
+    DocumentTemplateStatus,
+)
+from fleetmule_core.services.docs.templates import template_service
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
@@ -12,23 +19,15 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DocumentTemplateDep,
-    require_permission,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.db.models.document_template import (
-    DocumentTemplate,
-    DocumentTemplateCategory,
-    DocumentTemplateStatus,
-)
-from src.db.models.rbac import PERMISSIONS
+from src.deps.rbac import require_carrier_permission, require_system_permission
 from src.schemas.document import EntityDocumentRead
 from src.schemas.document_template import (
     DocumentTemplateRead,
     DocumentTemplateUpdate,
     GenerateDocumentRequest,
 )
-from src.services.s3_service import get_s3_service
-from src.services.template_service import template_service
 
 logger = structlog.get_logger()
 
@@ -47,7 +46,7 @@ generate_router = APIRouter()
 @template_router.get(
     "/",
     response_model=FleetPage[DocumentTemplateRead],
-    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_VIEW))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def list_templates(
     db: AsyncSessionDep,
@@ -81,7 +80,7 @@ async def list_templates(
     "/",
     response_model=DocumentTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_CREATE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def upload_template(
     db: AsyncSessionDep,
@@ -133,7 +132,7 @@ async def upload_template(
 @template_router.get(
     "/{template_id}",
     response_model=DocumentTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_VIEW))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_template(
     template: DocumentTemplateDep,
@@ -145,7 +144,7 @@ async def get_template(
 @template_router.patch(
     "/{template_id}",
     response_model=DocumentTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_EDIT))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def update_template(
     db: AsyncSessionDep,
@@ -165,7 +164,7 @@ async def update_template(
 @template_router.delete(
     "/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_DELETE))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def archive_template(
     db: AsyncSessionDep,
@@ -181,7 +180,7 @@ async def archive_template(
 @template_router.get(
     "/{template_id}/placeholders",
     response_model=list[str],
-    dependencies=[Depends(require_permission(PERMISSIONS.TEMPLATES_VIEW))],
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_template_placeholders(
     template: DocumentTemplateDep,
@@ -199,7 +198,7 @@ async def get_template_placeholders(
     "/generate",
     response_model=EntityDocumentRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.DOCUMENTS_UPLOAD))],
+    dependencies=[Depends(require_carrier_permission("documents.upload"))],
 )
 async def generate_document(
     db: AsyncSessionDep,
@@ -239,7 +238,7 @@ async def generate_document(
         ) from exc
 
     # Reload with the files relationship to satisfy response_model
-    from src.db.models.document import EntityDocument
+    from fleetmule_core.models.document import EntityDocument
 
     result = await db.execute(
         select(EntityDocument)

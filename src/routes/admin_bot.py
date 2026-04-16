@@ -11,10 +11,10 @@ them as agent tools.
 
 import structlog
 from fastapi import APIRouter, Depends
-from sqlmodel import or_, select
+from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, require_signed_bot_token
-from src.db.models.bot_allowed_group import BotAllowedGroup
 
 logger = structlog.get_logger(__name__)
 
@@ -32,14 +32,18 @@ async def check_dm_allowed(
     1. The telegram_user_id matches an active admin/super_admin user (bypass), or
     2. The telegram_user_id is explicitly whitelisted in bot_allowed_dms for any client.
     """
-    from src.db.models.bot_allowed_dm import BotAllowedDM
-    from src.db.models.user import User, UserRole
+    from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
+    from fleetmule_core.models.rbac import Role, UserRoleAssignment
+    from fleetmule_core.models.user import User
 
-    # 1. Admin / super_admin bypass
+    # 1. Admin / super_admin bypass — DP.7b: read from junction table.
     admin_result = await db.execute(
-        select(User).where(
+        select(User)
+        .join(UserRoleAssignment, UserRoleAssignment.user_id == User.id)
+        .join(Role, Role.id == UserRoleAssignment.role_id)
+        .where(
             User.telegram_chat_id == telegram_user_id,
-            or_(User.role == UserRole.admin, User.role == UserRole.super_admin),
+            Role.key.in_(["admin", "super_admin"]),
             User.is_active == True,  # noqa: E712
         )
     )
@@ -77,7 +81,7 @@ async def check_group_allowed(
     group = result.scalars().first()
 
     if group:
-        from src.db.models.client import Client
+        from fleetmule_core.models.carrier import Carrier as Client
 
         client_obj = await Client.find(db, group.client_id)
         read_all = False
@@ -108,7 +112,7 @@ async def check_user_linked(
     Returns:
         ``{"linked": bool, "is_active": bool, "user_id": int | None}``
     """
-    from src.db.models.user import User
+    from fleetmule_core.models.user import User
 
     result = await db.execute(
         select(User).where(User.telegram_chat_id == telegram_user_id)

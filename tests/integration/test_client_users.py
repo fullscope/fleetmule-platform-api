@@ -2,18 +2,29 @@
 Integration tests for client-scoped user endpoints.
 GET /api/v1/clients/{client_id}/users/
 POST /api/v1/clients/{client_id}/users/invite
+
+RBV2.7: User.role is now typed to SystemRoleEnum. The client_users endpoint
+reads from the legacy user_role_assignments junction table (via
+UserRoleAssignment) to exclude admin users from the list.
+
+Invite permission check (RBV2.7): user_service.get_user_role_keys now reads
+from users.system_role (user.role column) rather than the junction table.
+"manager" in SystemRoleEnum is the system-tier role that grants invite
+permission.  _make_user accepts an optional system_role parameter so that
+manager-role test users can be created correctly.
 """
 
 from datetime import timedelta
 
 import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import create_access_token, get_password_hash
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.user import User, UserRole
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -44,19 +55,31 @@ async def _make_user(
     db: AsyncSession,
     *,
     email: str,
-    role: UserRole = UserRole.recruiter,
+    junction_role: str = "recruiter",
+    system_role: SystemRoleEnum = SystemRoleEnum.user,
     is_active: bool = True,
 ) -> User:
-    """Create and persist a user with the given role."""
+    """Create and persist a user.
+
+    RBV2.7: user_service.get_user_role_keys reads from users.system_role
+    (users.role column) rather than the junction table.  The *system_role*
+    parameter controls which SystemRoleEnum value is stored on users.role.
+
+    The *junction_role* still writes to the legacy user_role_assignments
+    table via sync_user_role so the list endpoint's admin-exclusion filter
+    (which reads that table) works correctly.
+    """
     user = User(
         email=email,
         first_name="Test",
         last_name="Person",
         hashed_password=get_password_hash("password123"),
-        role=role,
+        role=system_role,
         is_active=is_active,
     )
     await user.save(db)
+    # Write legacy junction entry so list endpoint's admin-exclusion works.
+    await sync_user_role(db, user.id, junction_role)
     return user
 
 
@@ -83,21 +106,22 @@ class TestListClientUsersEndpoint:
         """List returns recruiter/manager members but NOT admin/super_admin."""
         carrier = await _make_client_with_membership(db, admin_user, "8100001")
 
-        # Add a recruiter member
+        # Add a recruiter member (junction role = recruiter)
         recruiter = await _make_user(
-            db, email="rec@carrier.com", role=UserRole.recruiter
+            db, email="rec@carrier.com", junction_role="recruiter"
         )
         await UserClientMembership(
             user_id=recruiter.id, client_id=carrier.id, access_scope="full"
         ).save(db)
 
-        # Add a manager member
-        manager = await _make_user(db, email="mgr@carrier.com", role=UserRole.manager)
+        # Add a manager member (junction role = manager)
+        manager = await _make_user(db, email="mgr@carrier.com", junction_role="manager")
         await UserClientMembership(
             user_id=manager.id, client_id=carrier.id, access_scope="full"
         ).save(db)
 
-        # admin_user is also a member but should be excluded (role=admin)
+        # admin_user is also a member but should be excluded (junction role=admin,
+        # seeded via conftest admin_user fixture + sync_user_role)
         response = await client.get(
             f"/api/v1/clients/{carrier.id}/users/",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -124,10 +148,10 @@ class TestListClientUsersEndpoint:
         carrier = await _make_client_with_membership(db, admin_user, "8100002")
 
         active_user = await _make_user(
-            db, email="active@carrier.com", role=UserRole.recruiter, is_active=True
+            db, email="active@carrier.com", junction_role="recruiter", is_active=True
         )
         inactive_user = await _make_user(
-            db, email="inactive@carrier.com", role=UserRole.recruiter, is_active=False
+            db, email="inactive@carrier.com", junction_role="recruiter", is_active=False
         )
 
         for u in [active_user, inactive_user]:
@@ -239,7 +263,6 @@ class TestInviteClientUserEndpoint:
         data = response.json()
         assert data["email"] == "newrecruiter@carrier.com"
         assert data["first_name"] == "New"
-        assert data["role"] == "recruiter"
         assert data["id"] is not None
 
         # Verify the membership was created in DB
@@ -266,7 +289,7 @@ class TestInviteClientUserEndpoint:
 
         # Pre-create the user without a membership
         existing = await _make_user(
-            db, email="existing@carrier.com", role=UserRole.recruiter
+            db, email="existing@carrier.com", junction_role="recruiter"
         )
 
         response = await client.post(
@@ -297,7 +320,7 @@ class TestInviteClientUserEndpoint:
 
         # Create user with an existing membership
         existing = await _make_user(
-            db, email="member@carrier.com", role=UserRole.recruiter
+            db, email="member@carrier.com", junction_role="recruiter"
         )
         await UserClientMembership(
             user_id=existing.id, client_id=carrier.id, access_scope="full"
@@ -321,9 +344,15 @@ class TestInviteClientUserEndpoint:
         client: AsyncClient,
         db: AsyncSession,
     ):
-        """A recruiter-role user gets 403 when trying to invite."""
+        """A recruiter-role user gets 403 when trying to invite.
+
+        RBV2.7: user_service.get_user_role_keys reads from users.system_role.
+        A user with system_role=SystemRoleEnum.user has "user" in their
+        role_keys, which is NOT in _NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS =
+        {"manager", "client"}, so 403 is returned.
+        """
         recruiter = await _make_user(
-            db, email="recruiter@carrier.com", role=UserRole.recruiter
+            db, email="recruiter@carrier.com", junction_role="recruiter"
         )
         carrier = await _make_client_with_membership(db, recruiter, "8200004")
         token = _token_for(recruiter)
@@ -369,9 +398,18 @@ class TestInviteClientUserEndpoint:
         client: AsyncClient,
         db: AsyncSession,
     ):
-        """A manager-role user is permitted to invite."""
+        """A manager-role user is permitted to invite.
+
+        RBV2.7: user_service.get_user_role_keys reads from users.system_role.
+        A user with system_role=SystemRoleEnum.manager has "manager" in their
+        role_keys, which IS in _NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS = {"manager",
+        "client"}, so 201 is returned.
+        """
         manager = await _make_user(
-            db, email="manager@carrier.com", role=UserRole.manager
+            db,
+            email="manager@carrier.com",
+            junction_role="manager",
+            system_role=SystemRoleEnum.manager,
         )
         carrier = await _make_client_with_membership(db, manager, "8200006")
         token = _token_for(manager)

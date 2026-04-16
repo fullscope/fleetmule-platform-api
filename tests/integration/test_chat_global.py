@@ -18,16 +18,15 @@ this receive 403.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.responses import StreamingResponse
+from fleetmule_core.models.chat import ChatConversation, ChatMessage
+from fleetmule_core.models.user import User
+from fleetmule_core.services.chat.chat_service import PreparedRun
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.db.models.chat import ChatConversation, ChatMessage
-from src.db.models.user import User
-from src.services.chat.events import ChatEvent
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -348,7 +347,7 @@ class TestGetGlobalConversation:
         test_settings,
     ):
         """A client-scoped conversation is not visible via the global endpoint."""
-        from src.db.models.client import Client  # noqa: PLC0415
+        from fleetmule_core.models.carrier import Carrier as Client  # noqa: PLC0415
 
         _chat_enabled_settings(test_settings)
 
@@ -601,6 +600,18 @@ class TestArchiveGlobalConversation:
         assert resp.status_code == 404
 
 
+def _make_fake_prepared_run(conversation_id: uuid.UUID) -> PreparedRun:
+    """Return a fake ``PreparedRun`` that bypasses agent/model construction."""
+    return PreparedRun(
+        iter_message="Hello",
+        pydantic_history=[],
+        platform_deps=MagicMock(),
+        bundle=MagicMock(),
+        run_model=MagicMock(),
+        conversation_id=conversation_id,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Stream global conversation
 # ---------------------------------------------------------------------------
@@ -609,12 +620,20 @@ class TestArchiveGlobalConversation:
 class TestStreamGlobalConversation:
     """POST /api/v1/chat/conversations/{conversation_id}/stream"""
 
-    async def _fake_stream(self, *args, **kwargs) -> AsyncIterator[ChatEvent]:
-        yield ChatEvent(type="delta", data={"text": "Global "})
-        yield ChatEvent(type="delta", data={"text": "response!"})
-        yield ChatEvent(
-            type="done",
-            data={"message_id": str(uuid.uuid4()), "usage": {}},
+    @staticmethod
+    def _fake_streaming_response(*args, **kwargs) -> StreamingResponse:
+        """Return a Vercel AI-format StreamingResponse with fixed content."""
+
+        async def _frames():
+            yield '0:"Global "\n'
+            yield '0:"response!"\n'
+            yield 'e:{"finishReason":"stop","usage":{"promptTokens":5,"completionTokens":3}}\n'
+            yield 'd:{"finishReason":"stop"}\n'
+
+        return StreamingResponse(
+            _frames(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     async def test_admin_can_stream_global_conversation(
@@ -630,10 +649,17 @@ class TestStreamGlobalConversation:
 
         assert admin_user.id is not None
         conv = await _make_global_conversation(db, admin_user.id, "Stream test")
+        fake_run = _make_fake_prepared_run(conv.id)
 
-        with patch(
-            "src.routes.chat.ChatService.stream",
-            new=self._fake_stream,
+        with (
+            patch(
+                "src.routes.chat.ChatService.prepare_run",
+                new=AsyncMock(return_value=fake_run),
+            ),
+            patch(
+                "src.routes.chat._build_streaming_response",
+                new=self._fake_streaming_response,
+            ),
         ):
             response = await client.post(
                 f"/api/v1/chat/conversations/{conv.id}/stream",
@@ -644,8 +670,7 @@ class TestStreamGlobalConversation:
         assert response.status_code == 200
         assert "text/event-stream" in response.headers["content-type"]
         body = response.text
-        assert '"type":"delta"' in body
-        assert '"type":"done"' in body
+        assert "Global" in body
 
     async def test_non_admin_can_stream_own_global_conversation(
         self,
@@ -660,10 +685,17 @@ class TestStreamGlobalConversation:
 
         assert test_user.id is not None
         conv = await _make_global_conversation(db, test_user.id, "My stream conv")
+        fake_run = _make_fake_prepared_run(conv.id)
 
-        with patch(
-            "src.routes.chat.ChatService.stream",
-            new=self._fake_stream,
+        with (
+            patch(
+                "src.routes.chat.ChatService.prepare_run",
+                new=AsyncMock(return_value=fake_run),
+            ),
+            patch(
+                "src.routes.chat._build_streaming_response",
+                new=self._fake_streaming_response,
+            ),
         ):
             response = await client.post(
                 f"/api/v1/chat/conversations/{conv.id}/stream",
@@ -674,8 +706,7 @@ class TestStreamGlobalConversation:
         assert response.status_code == 200
         assert "text/event-stream" in response.headers["content-type"]
         body = response.text
-        assert '"type":"delta"' in body
-        assert '"type":"done"' in body
+        assert "Global" in body
 
     async def test_non_admin_cannot_stream_other_users_conversation(
         self,

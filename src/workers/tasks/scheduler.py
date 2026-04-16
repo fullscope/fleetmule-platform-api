@@ -9,22 +9,54 @@ from src.workers.celery_app import app
 
 logger = structlog.get_logger()
 
+LOCK_KEY = "poll_due_tasks:lock"
+LOCK_TTL_SECONDS = 50  # shorter than the 60s Beat interval
+
 
 def _calculate_next_run(task) -> datetime:
     """Calculate the next run time based on interval_minutes."""
     return datetime.now(UTC) + timedelta(minutes=task.interval_minutes)
 
 
-@app.task(name="src.workers.tasks.scheduler.poll_due_tasks")
+@app.task(
+    name="src.workers.tasks.scheduler.poll_due_tasks",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
 def poll_due_tasks():
-    """Runs every 60s via Celery Beat. Finds due ScheduledTasks and dispatches them."""
-    run_async(_poll_due_tasks_async())
+    """Runs every 60s via Celery Beat. Finds due ScheduledTasks and dispatches them.
+
+    Uses a Redis distributed lock to prevent double-fire on rolling deploys.
+    """
+    import redis
+
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        logger.warning("poll_due_tasks_skipped_no_redis")
+        return
+
+    r = redis.from_url(settings.REDIS_URL)
+    if not r.set(LOCK_KEY, "1", nx=True, ex=LOCK_TTL_SECONDS):
+        logger.info("poll_due_tasks_skipped_locked")
+        return
+
+    try:
+        run_async(_poll_due_tasks_async())
+    finally:
+        try:
+            r.delete(LOCK_KEY)
+        except Exception:
+            pass  # Lock will expire via TTL anyway
 
 
 async def _poll_due_tasks_async():
-    from sqlmodel import select
-
-    from src.db.models.scheduled_task import (
+    from fleetmule_core.models.scheduled_task import (
         RunStatus,
         ScheduledTask,
         ScheduledTaskRun,
@@ -32,6 +64,7 @@ async def _poll_due_tasks_async():
         ScheduledTaskType,
         TriggeredBy,
     )
+    from sqlmodel import select
 
     now = datetime.now(UTC)
     async with get_async_db() as db:

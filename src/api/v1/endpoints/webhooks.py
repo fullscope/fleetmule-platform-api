@@ -4,10 +4,10 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
-from src.db.models.driver import Driver
 
 logger = structlog.get_logger()
 
@@ -45,7 +45,9 @@ async def checkr_webhook(
         await driver.save(db)
 
         # In-app notification for background check result
-        from src.services.notification_service import notify_screening_complete
+        from fleetmule_core.services.notification_service import (
+            notify_screening_complete,
+        )
 
         await notify_screening_complete(
             client_id=driver.client_id,
@@ -57,7 +59,7 @@ async def checkr_webhook(
         )
 
         # SMS temporarily disabled — uncomment when ready to enable
-        # from src.services.sms_service import get_sms_service
+        # from fleetmule_core.integrations.sms import get_sms_service
         # sms_service = get_sms_service()
         # if sms_service.is_configured() and driver.phone:
         #     sms_type = (
@@ -91,7 +93,9 @@ async def checkr_webhook(
         await driver.save(db)
 
         # In-app notification for MVR result
-        from src.services.notification_service import notify_screening_complete
+        from fleetmule_core.services.notification_service import (
+            notify_screening_complete,
+        )
 
         await notify_screening_complete(
             client_id=driver.client_id,
@@ -103,7 +107,7 @@ async def checkr_webhook(
         )
 
         # SMS temporarily disabled — uncomment when ready to enable
-        # from src.services.sms_service import get_sms_service
+        # from fleetmule_core.integrations.sms import get_sms_service
         # sms_service = get_sms_service()
         # if sms_service.is_configured() and driver.phone:
         #     sms_type = "mvr_passed" if mvr_result == "clear" else "mvr_failed"
@@ -210,7 +214,9 @@ async def tazworks_webhook(
         passed = normalized_status == "clear"
 
         # In-app notification
-        from src.services.notification_service import notify_screening_complete
+        from fleetmule_core.services.notification_service import (
+            notify_screening_complete,
+        )
 
         await notify_screening_complete(
             client_id=driver.client_id,
@@ -222,7 +228,7 @@ async def tazworks_webhook(
         )
 
         # SMS temporarily disabled — uncomment when ready to enable
-        # from src.services.sms_service import get_sms_service
+        # from fleetmule_core.integrations.sms import get_sms_service
         # sms_service = get_sms_service()
         # if sms_service.is_configured() and driver.phone:
         #     sms_type = "mvr_passed" if passed else "mvr_failed"
@@ -282,7 +288,7 @@ async def agentphone_sms_webhook(
     # Prefer the auto-discovered secret from the service instance (populated by
     # _ensure_webhook() at startup); fall back to the static config value for
     # manual/legacy setups.
-    from src.services.sms_service import get_agentphone_sms_service
+    from fleetmule_core.integrations.sms import get_agentphone_sms_service
 
     svc = get_agentphone_sms_service()
     webhook_secret = svc.webhook_secret
