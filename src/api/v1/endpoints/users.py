@@ -6,6 +6,7 @@ from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum
+from fleetmule_core.rbac.system_role_service import get_system_permissions_for
 from fleetmule_core.services import user_service
 from sqlmodel import select
 
@@ -34,8 +35,11 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     else:
         permissions = sorted(await get_user_permissions(db, current_user.id))
 
+    sys_perms = sorted(await get_system_permissions_for(db, current_user))
+
     user_data = UserPublic.model_validate(current_user).model_dump()
     user_data["permissions"] = permissions
+    user_data["system_permissions"] = sys_perms
     user_data["is_admin"] = is_admin
     user_data["roles"] = sorted(role_keys)
     membership_stmt = (
@@ -93,8 +97,11 @@ async def update_user_me(
     else:
         permissions = sorted(await get_user_permissions(db, current_user.id))
 
+    sys_perms = sorted(await get_system_permissions_for(db, current_user))
+
     user_data = UserPublic.model_validate(current_user).model_dump()
     user_data["permissions"] = permissions
+    user_data["system_permissions"] = sys_perms
     user_data["is_admin"] = is_admin
     user_data["roles"] = sorted(role_keys)
     membership_stmt = (

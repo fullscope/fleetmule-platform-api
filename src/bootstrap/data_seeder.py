@@ -283,13 +283,14 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
         logger.info("initial_admin_exists", email=email)
         return
 
+    from fleetmule_core.models.user import SystemRoleEnum
+
     raw_password = generate_password()
     user = User(
         email=email,
         first_name="Admin",
         last_name="",
-        # DP.7a: stop-write — do not set users.role; junction only.
-        # role=UserRole.super_admin,
+        role=SystemRoleEnum.super_admin,
         hashed_password=get_password_hash(raw_password),
         is_active=True,
     )

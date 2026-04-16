@@ -19,6 +19,7 @@ class UserPublic(UserBase):
     # DP.7c: role may be NULL once users.role column is dropped.
     role: UserRole | None = None
     permissions: list[str] = []
+    system_permissions: list[str] = []
     telegram_chat_id: str | None = None
     client_memberships: list[UserClientMembershipRead] = []
     # DP.7b: junction-computed fields — authoritative source for role checks.
