@@ -1,3 +1,4 @@
+import asyncio
 import secrets
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -1642,8 +1643,14 @@ async def refresh_mvr_status(
     if not candidate.mvr_order_id:
         raise HTTPException(status_code=400, detail="No MVR order to refresh")
 
-    if candidate.mvr_status not in (None, "pending"):
-        # Already terminal — nothing to poll
+    if (
+        candidate.mvr_status not in (None, "pending")
+        and candidate.mvr_report_document_id
+    ):
+        # Already terminal AND PDF already attached — nothing to do.
+        # If the status is terminal but mvr_report_document_id is still None
+        # (e.g., the PDF attach failed on the webhook postback), we fall through
+        # so the user-initiated poll can retry attaching the PDF.
         return candidate
 
     from src.services.mvr_service import get_mvr_service
@@ -1700,6 +1707,33 @@ async def refresh_mvr_status(
     if is_complete:
         candidate.mvr_completed_at = datetime.now(UTC)
     await candidate.save(db)
+
+    # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
+    # Guard against re-delivery: skip if a document is already attached.
+    if is_complete and not candidate.mvr_report_document_id:
+        try:
+            from src.services.screening_report_service import attach_screening_report
+
+            pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+            if pdf_bytes:
+                filename = f"MVR_{candidate.last_name}_{candidate.mvr_order_id}.pdf"
+                _, doc_id = await attach_screening_report(
+                    db,
+                    candidate,
+                    pdf_bytes,
+                    document_type="MVR Report",
+                    filename=filename,
+                    uploaded_by_id=str(current_user.id),  # user-initiated poll
+                )
+                candidate.mvr_report_document_id = doc_id
+                await candidate.save(db)
+        except Exception as exc:
+            logger.error(
+                "mvr_pdf_attach_failed",
+                driver_id=candidate.id,
+                order_guid=candidate.mvr_order_id,
+                error=str(exc),
+            )
 
     return candidate
 
@@ -1972,11 +2006,44 @@ async def run_psp(
     candidate.psp_completed_at = (
         now if order.status not in ("pending", "error") else None
     )
-    candidate.psp_report_url = order.report_url
+    if order.report_url and order.auth_code:
+        candidate.psp_report_url = f"{order.report_url}?authCode={order.auth_code}"
+    else:
+        candidate.psp_report_url = order.report_url
     candidate.psp_inspection_count = order.inspection_count
     candidate.psp_violation_count = order.violation_count
     candidate.psp_crash_count = order.crash_count
     candidate.psp_oos_rate = order.oos_rate
+    candidate.psp_raw_response = order.raw
+
+    try:
+        from src.services.psp_service.pdf import build_psp_pdf
+        from src.services.screening_report_service import attach_screening_report
+
+        if order.status in ("clear", "review"):
+            # Offload synchronous PDF rendering (WeasyPrint / xhtml2pdf) to a
+            # thread pool so it does not block the event loop.
+            pdf_bytes = await asyncio.to_thread(
+                build_psp_pdf, candidate, order.raw or {}, order
+            )
+            filename = f"PSP_{candidate.last_name or 'driver'}_{order.order_id}.pdf"
+            _, doc_id = await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type="PSP Report",
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+            candidate.psp_report_document_id = doc_id
+    except Exception as exc:
+        logger.error(
+            "psp_pdf_attach_failed",
+            candidate_id=candidate.id,
+            order_id=order.order_id,
+            error=str(exc),
+        )
+
     await candidate.save(db)
 
     # Audit trail
@@ -2004,6 +2071,147 @@ async def run_psp(
             passed=passed,
             db=db,
         )
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/regenerate-psp-pdf",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def regenerate_psp_pdf(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Rebuild the PSP PDF from the stored FMCSA response (zero cost — no FMCSA call)."""
+    from src.services.psp_service import get_psp_service  # noqa: F401
+    from src.services.psp_service.base import PspOrderResult
+    from src.services.psp_service.pdf import build_psp_pdf
+    from src.services.screening_report_service import attach_screening_report
+
+    if candidate.psp_raw_response is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No stored PSP response — re-run PSP to generate a fresh report.",
+        )
+
+    order = PspOrderResult(
+        status=candidate.psp_status or "",
+        order_id=candidate.psp_order_id or "",
+        report_url=candidate.psp_report_url,
+        inspection_count=candidate.psp_inspection_count,
+        violation_count=candidate.psp_violation_count,
+        crash_count=candidate.psp_crash_count,
+        oos_rate=candidate.psp_oos_rate,
+        raw=candidate.psp_raw_response,
+        auth_code=None,
+    )
+
+    try:
+        pdf_bytes = await asyncio.to_thread(
+            build_psp_pdf, candidate, candidate.psp_raw_response, order
+        )
+        filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
+        _, doc_id = await attach_screening_report(
+            db,
+            candidate,
+            pdf_bytes,
+            document_type="PSP Report",
+            filename=filename,
+            uploaded_by_id=str(current_user.id),
+        )
+    except Exception as exc:
+        logger.error(
+            "psp_pdf_regenerate_failed",
+            candidate_id=candidate.id,
+            order_id=candidate.psp_order_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"PDF regeneration failed: {exc}",
+        ) from exc
+
+    candidate.psp_report_document_id = doc_id
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="psp_pdf_regenerated",
+        description=(
+            f"PSP PDF regenerated by {current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={
+            "order_id": candidate.psp_order_id,
+            "document_id": doc_id,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/backfill-mvr-pdf",
+    response_model=DriverRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.HIRING_MANAGE))],
+)
+async def backfill_mvr_pdf(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Backfill the MVR PDF for a previously-completed TazWorks order."""
+    from src.services.mvr_service import get_mvr_service
+    from src.services.screening_report_service import attach_screening_report
+
+    if candidate.mvr_order_id is None:
+        raise HTTPException(status_code=400, detail="No MVR order on file.")
+
+    if candidate.mvr_report_document_id is not None:
+        # Already attached — return current state (idempotent)
+        return candidate
+
+    mvr_service = get_mvr_service()
+    pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+
+    if pdf_bytes is None:
+        raise HTTPException(
+            status_code=502,
+            detail="TazWorks report not available yet — try again shortly.",
+        )
+
+    filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
+    _, doc_id = await attach_screening_report(
+        db,
+        candidate,
+        pdf_bytes,
+        document_type="MVR Report",
+        filename=filename,
+        uploaded_by_id=str(current_user.id),
+    )
+
+    candidate.mvr_report_document_id = doc_id
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="mvr_pdf_backfilled",
+        description=(
+            f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={
+            "order_guid": candidate.mvr_order_id,
+            "document_id": doc_id,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
 
     return candidate
 

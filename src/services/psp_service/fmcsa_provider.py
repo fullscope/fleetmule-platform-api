@@ -300,17 +300,14 @@ class FmcsaPSPService(BasePSPService):
             oos_rate=oos_rate,
         )
 
-        raw = dict(record)
-        if auth_code:
-            raw["_authCode"] = auth_code
-
         return PspOrderResult(
             order_id=order_id,
             status=result_status,
             report_url=report_url,
+            auth_code=auth_code,
             inspection_count=inspection_count,
             violation_count=violation_count,
             crash_count=crash_count,
             oos_rate=oos_rate,
-            raw=raw,
+            raw=dict(record),
         )

@@ -19,6 +19,7 @@ class PspOrderResult:
     order_id: str
     status: str
     report_url: str | None = None
+    auth_code: str | None = None
     inspection_count: int | None = None  # 3 years of roadside inspections
     violation_count: int | None = None
     crash_count: int | None = None  # 5 years of crashes
