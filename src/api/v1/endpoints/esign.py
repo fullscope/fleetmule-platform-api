@@ -113,6 +113,10 @@ def _build_sample_values(fields_definition: dict | None) -> dict[str, str]:
 
     If a field has a ``sample_value`` key, that value is used directly.
     Otherwise a sensible default is generated from the field type and label.
+
+    For ``repeatable_group`` fields, emits ``{group_id}__count = "1"`` plus
+    ``{group_id}__0__{sub_field_id}`` entries for each declared sub-field so
+    that ``_compile_esign_html`` can expand REPEAT blocks in the preview.
     """
     if not fields_definition:
         return {}
@@ -124,6 +128,26 @@ def _build_sample_values(fields_definition: dict | None) -> dict[str, str]:
             field_id = field.get("id", "")
             field_type = field.get("type", "text")
             label = field.get("label", field_id)
+
+            if field_type == "repeatable_group":
+                # Emit count key so _expand_repeat_blocks produces one sample row.
+                samples[f"{field_id}__count"] = "1"
+                for sub_field in field.get("fields", []):
+                    sub_id = sub_field.get("id", "")
+                    sub_label = sub_field.get("label", sub_id)
+                    sub_type = sub_field.get("type", "text")
+                    if not sub_id:
+                        continue
+                    key = f"{field_id}__0__{sub_id}"
+                    if sub_type == "date":
+                        samples[key] = "03/07/2026"
+                    elif sub_type == "signature":
+                        samples[key] = f"<br/><hr/><i>{sub_label}</i>"
+                    elif sub_type == "checkbox":
+                        samples[key] = "[X]"
+                    else:
+                        samples[key] = sub_label
+                continue
 
             # Prefer explicit sample_value when provided
             sample_value = field.get("sample_value")
@@ -141,8 +165,18 @@ def _build_sample_values(fields_definition: dict | None) -> dict[str, str]:
 
 
 def _compile_esign_html(content_html: str, values: dict[str, str]) -> str:
-    """Replace {{field_id}} placeholders with values."""
+    """Replace {{field_id}} placeholders with values.
 
+    Also expands ``<!-- REPEAT:group_id -->...<!-- END:group_id -->`` blocks
+    so that the admin preview renders repeatable sections correctly.
+    """
+    # Import here to avoid a circular import between the two endpoint modules.
+    from src.api.v1.endpoints.public import _expand_repeat_blocks
+
+    # Phase 1: expand REPEAT blocks using the count values in samples.
+    content_html = _expand_repeat_blocks(content_html, values)
+
+    # Phase 2: replace {{field_id}} placeholders.
     def replacer(match: re.Match) -> str:
         key = match.group(1)
         return values.get(key, match.group(0))
