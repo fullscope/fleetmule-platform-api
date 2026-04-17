@@ -29,7 +29,7 @@ class TestPublicSigningDocument:
     """Test public document signing endpoints"""
 
     @pytest.mark.asyncio
-    async def test_get_esign_document_success(self, client: AsyncClient, db):
+    async def test_get_esign_document_success(self, client: AsyncClient, db, mock_s3):
         """Test fetching document info for signing"""
         # Create test data
         test_client = Client(
@@ -277,7 +277,9 @@ class TestPublicSigningDocument:
         assert response.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_sign_document_signer_name_mismatch(self, client: AsyncClient, db):
+    async def test_sign_document_signer_name_mismatch(
+        self, client: AsyncClient, db, mock_s3
+    ):
         """Test signing with wrong signer name"""
         test_client = Client(
             name="Mismatch Co",
@@ -329,7 +331,9 @@ class TestPublicSigningDocument:
         assert "mismatch" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
-    async def test_sign_document_out_of_order(self, client: AsyncClient, db):
+    async def test_sign_document_out_of_order(
+        self, client: AsyncClient, db, mock_s3
+    ):
         """Test signing out of order"""
         test_client = Client(
             name="Order Co",
