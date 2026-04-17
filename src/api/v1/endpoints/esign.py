@@ -1,3 +1,4 @@
+import copy
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -904,23 +905,26 @@ async def copy_template(
     template_id: int,
     client: ClientDep,
 ) -> Any:
-    """Deep-copy a template (including fields/schema JSON).
+    """Deep-copy a client-scoped template (including fields/schema JSON).
 
-    The copy is always unlocked regardless of the source template's lock state.
-    Scoping is preserved: client-specific templates copy to the same client_id;
-    global templates (client_id=None) produce a new global copy.
+    The copy is always unlocked regardless of the source template's lock state
+    and is always scoped to the current client (never global) — copying a
+    global template via this endpoint produces a client-scoped copy, not
+    another global. Creating/managing global templates is a separate
+    super-admin flow and requires ESIGN_GLOBAL_MANAGE.
     """
     template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
+    if template is None or (template.client_id != client.id and not template.is_global):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
         )
 
-    import copy as _copy
-
     new_template = EsignTemplate(
-        client_id=template.client_id,
-        is_global=template.is_global,
+        client_id=client.id,
+        # Copies are always client-scoped; see docstring. Prevents a holder of
+        # ESIGN_MANAGE from minting a new global template without
+        # ESIGN_GLOBAL_MANAGE.
+        is_global=False,
         is_importable=template.is_importable,
         name=f"{template.name} (Copy)",
         description=template.description,
@@ -928,9 +932,9 @@ async def copy_template(
         s3_key=template.s3_key,
         status=EsignStatus.active,
         content_html=template.content_html,
-        fields_definition=_copy.deepcopy(template.fields_definition),
+        fields_definition=copy.deepcopy(template.fields_definition),
         renderer_type=template.renderer_type,
-        overlay_config=_copy.deepcopy(template.overlay_config),
+        overlay_config=copy.deepcopy(template.overlay_config),
         # The copy is never locked
         locked_at=None,
         locked_by_id=None,
