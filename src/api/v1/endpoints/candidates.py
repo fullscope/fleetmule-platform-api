@@ -299,12 +299,14 @@ async def advance_stage(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     stage_in: StageUpdate,
+    client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
     """Advance candidate to next stage (with gating checks)."""
     return await hiring_service.advance_stage(
         db,
         actor=current_user,
+        client_id=client.id,
         candidate=candidate,
         new_stage=stage_in.stage,
         notes=stage_in.notes,

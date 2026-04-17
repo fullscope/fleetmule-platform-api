@@ -8,6 +8,7 @@ from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from fleetmule_core.rbac.carrier_role_service import get_carrier_permissions_for
 from fleetmule_core.rbac.system_role_service import get_system_permissions_for
 from fleetmule_core.services import user_service
 from sqlmodel import select
@@ -76,6 +77,7 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
                 "carrier_id": carrier_id,
                 "carrier_name": carrier_name,
                 "roles": [],
+                "permissions": [],
             }
         carrier_map[carrier_id]["roles"].append(role_name)
 
@@ -86,7 +88,13 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
                 "carrier_id": cm["client_id"],
                 "carrier_name": cm["client_name"],
                 "roles": [],
+                "permissions": [],
             }
+
+    # Populate per-carrier permissions (RBV2 task #9)
+    for cid, entry in carrier_map.items():
+        perms = await get_carrier_permissions_for(db, current_user, cid)
+        entry["permissions"] = sorted(perms)
 
     user_data["carriers"] = list(carrier_map.values())
 
@@ -169,6 +177,7 @@ async def update_user_me(
                 "carrier_id": carrier_id,
                 "carrier_name": carrier_name,
                 "roles": [],
+                "permissions": [],
             }
         carrier_map[carrier_id]["roles"].append(role_name)
 
@@ -178,7 +187,13 @@ async def update_user_me(
                 "carrier_id": cm["client_id"],
                 "carrier_name": cm["client_name"],
                 "roles": [],
+                "permissions": [],
             }
+
+    # Populate per-carrier permissions (RBV2 task #9)
+    for cid, entry in carrier_map.items():
+        perms = await get_carrier_permissions_for(db, current_user, cid)
+        entry["permissions"] = sorted(perms)
 
     user_data["carriers"] = list(carrier_map.values())
 
