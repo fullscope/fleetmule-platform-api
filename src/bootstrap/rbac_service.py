@@ -55,7 +55,7 @@ def _category_for_key(key: str) -> str:
     """Derive the permission category from the key prefix."""
     prefix = key.split(".")[0] if "." in key else key
     # Check PERMISSION_CATEGORIES values for a match
-    for cat_key, cat_val in PERMISSION_CATEGORIES.items():
+    for _cat_key, cat_val in PERMISSION_CATEGORIES.items():
         if cat_val == prefix or cat_val.lower() == prefix:
             return cat_val
     return prefix

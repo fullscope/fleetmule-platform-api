@@ -2,7 +2,7 @@ from uuid import UUID
 
 from fleetmule_core.models.user import UserBase
 from fleetmule_core.utils.phone import normalize_e164
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
 
@@ -18,6 +18,7 @@ class CarrierMembershipRead(SQLModel):
     carrier_id: int
     carrier_name: str
     roles: list[str] = []
+    permissions: list[str] = Field(default_factory=list)
 
 
 class UserPublic(UserBase):
