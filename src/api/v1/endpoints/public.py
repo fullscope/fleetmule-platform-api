@@ -39,6 +39,7 @@ from src.db.models.esign import (
     EsignAgreementStatus,
     EsignArtifact,
     EsignArtifactType,
+    EsignCategory,
     EsignEvent,
     EsignEventType,
     EsignSigner,
@@ -2186,13 +2187,18 @@ async def sign_esign_document(
 
     # 2b. Process field values (for form-based templates)
     if signature_in.field_values:
-        # Auto-fill date_signed with today's date if not provided
-        if "date_signed" not in signature_in.field_values:
+        form_template = await EsignTemplate.find(db, agreement.template_id)
+
+        # Auto-fill date_signed only for PEV templates.  Other template
+        # categories receive exactly the values the signer provided.
+        if (
+            "date_signed" not in signature_in.field_values
+            and form_template is not None
+            and form_template.category == EsignCategory.pev
+        ):
             signature_in.field_values["date_signed"] = datetime.now(UTC).strftime(
                 "%m/%d/%Y"
             )
-
-        form_template = await EsignTemplate.find(db, agreement.template_id)
 
         # Validate required fields for this signer's role
         if form_template and form_template.fields_definition:

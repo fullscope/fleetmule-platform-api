@@ -10,11 +10,14 @@ from httpx import AsyncClient
 
 from src.db.models.client import Client
 from src.db.models.driver import Driver
+from sqlmodel import select
+
 from src.db.models.esign import (
     EsignAgreement,
     EsignAgreementStatus,
     EsignArtifact,
     EsignArtifactType,
+    EsignCategory,
     EsignSigner,
     EsignStatus,
     EsignTemplate,
@@ -2605,3 +2608,159 @@ class TestSendCopyEmailOnSigning:
         )
         updated_signer = result.scalars().one()
         assert updated_signer.send_copy_email == "bob-stored@example.com"
+
+
+class TestDateSignedAutofillScope:
+    """Verify date_signed auto-fill is scoped to PEV templates only (API #9)."""
+
+    _FIELDS_WITH_DATE_SIGNED = {
+        "sections": [
+            {
+                "id": "main",
+                "title": "Main",
+                "order": 1,
+                "fields": [
+                    {
+                        "id": "driver_name",
+                        "label": "Full Name",
+                        "type": "text",
+                        "required": True,
+                        "signer_role": "driver",
+                        "order": 1,
+                    },
+                    {
+                        "id": "date_signed",
+                        "label": "Date Signed",
+                        "type": "date",
+                        "required": False,
+                        "signer_role": "driver",
+                        "order": 2,
+                    },
+                ],
+            }
+        ],
+        "signer_roles": [{"role": "driver", "label": "Driver", "order": 1}],
+    }
+
+    async def _create_template_agreement_signer(
+        self, db, *, category: EsignCategory, usdot: str
+    ):
+        test_client = Client(
+            name=f"DateSigned {usdot}",
+            usdot_number=usdot,
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Date Signed Test",
+            content_html="<p>{{driver_name}} — {{date_signed}}</p>",
+            fields_definition=self._FIELDS_WITH_DATE_SIGNED,
+            category=category,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Test Signer",
+            email="signer@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+        return agreement, signer
+
+    @pytest.mark.asyncio
+    async def test_non_pev_template_does_not_autofill_date_signed(
+        self, client: AsyncClient, db
+    ):
+        """Server must NOT inject date_signed for non-PEV templates."""
+        agreement, signer = await self._create_template_agreement_signer(
+            db,
+            category=EsignCategory.contract,
+            usdot="9871001",
+        )
+
+        payload = {
+            "signer_name": "Test Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            # date_signed intentionally omitted
+            "field_values": {"driver_name": "John Doe"},
+        }
+
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+
+        # Fetch the signed signer to check stored filled_fields
+        result = await db.execute(
+            select(EsignSigner).where(EsignSigner.id == signer.id)
+        )
+        updated_signer = result.scalars().one()
+        stored: dict = updated_signer.filled_fields or {}
+        # date_signed was not provided — server must NOT have injected it
+        assert "date_signed" not in stored
+
+    @pytest.mark.asyncio
+    async def test_pev_template_autofills_date_signed_when_omitted(
+        self, client: AsyncClient, db
+    ):
+        """Server MUST auto-fill date_signed for PEV templates when it is missing."""
+        agreement, signer = await self._create_template_agreement_signer(
+            db,
+            category=EsignCategory.pev,
+            usdot="9871002",
+        )
+
+        payload = {
+            "signer_name": "Test Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            # date_signed intentionally omitted
+            "field_values": {"driver_name": "John Doe"},
+        }
+
+        with (
+            patch("src.services.s3_service.get_s3_service", return_value=_mock_s3()),
+            patch("src.services.pdf_service.pdf_service", new=_mock_pdf()),
+            patch(
+                "src.services.email_service.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+
+        result = await db.execute(
+            select(EsignSigner).where(EsignSigner.id == signer.id)
+        )
+        updated_signer = result.scalars().one()
+        stored: dict = updated_signer.filled_fields or {}
+        # For PEV templates date_signed must be auto-injected when absent
+        assert "date_signed" in stored
+        assert stored["date_signed"] != ""
