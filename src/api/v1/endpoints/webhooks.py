@@ -207,6 +207,37 @@ async def tazworks_webhook(
     await driver.save(db)
 
     if is_complete:
+        # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
+        # Guard against re-delivery: skip if a document is already attached.
+        if not driver.mvr_report_document_id:
+            try:
+                from src.services.mvr_service import get_mvr_service
+                from src.services.screening_report_service import (
+                    attach_screening_report,
+                )
+
+                mvr_service = get_mvr_service()
+                pdf_bytes = await mvr_service.get_order_report_pdf(order_guid)
+                if pdf_bytes:
+                    filename = f"MVR_{driver.last_name}_{order_guid}.pdf"
+                    _, doc_id = await attach_screening_report(
+                        db,
+                        driver,
+                        pdf_bytes,
+                        document_type="MVR Report",
+                        filename=filename,
+                        uploaded_by_id=None,  # webhook-initiated, no user actor
+                    )
+                    driver.mvr_report_document_id = doc_id
+                    await driver.save(db)
+            except Exception as exc:
+                logger.error(
+                    "mvr_pdf_attach_failed",
+                    driver_id=driver.id,
+                    order_guid=order_guid,
+                    error=str(exc),
+                )
+
         passed = normalized_status == "clear"
 
         # In-app notification

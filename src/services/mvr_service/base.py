@@ -61,3 +61,12 @@ class BaseMVRService(ABC):
         raise NotImplementedError(
             f"{self.__class__.__name__} does not support order status polling"
         )
+
+    async def get_order_report_pdf(self, order_id: str) -> bytes | None:
+        """Fetch the completed report as a PDF binary (optional).
+
+        Returns the raw PDF bytes on success, or ``None`` if the report is
+        unavailable, the provider does not support PDF retrieval, or any
+        network / validation error occurs.  Implementations must never raise.
+        """
+        return None

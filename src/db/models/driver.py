@@ -329,6 +329,30 @@ class DriverBase(SQLModel):
     psp_violation_count: int | None = None
     psp_crash_count: int | None = None  # 5 years of crashes
     psp_oos_rate: float | None = None  # out-of-service rate percentage
+    psp_raw_response: dict | None = Field(
+        default=None,
+        sa_column=Column(sa.JSON, nullable=True),
+    )
+
+    # Document references for generated screening PDFs
+    psp_report_document_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("entity_documents.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    mvr_report_document_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("entity_documents.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
 
 
 class Driver(DriverBase, TimestampMixin, CRUDMixin, SQLModel, table=True):

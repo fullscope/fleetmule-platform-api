@@ -69,6 +69,123 @@ class TazWorksMVRService(BaseMVRService):
             f"/v1/clients/{self._client_guid}/orders/{order_id}/status",
         )
 
+    async def get_order_report_pdf(self, order_id: str) -> bytes | None:
+        """Fetch the completed MVR report as a PDF binary via a two-step flow.
+
+        Step 1 — authenticated JSON request:
+            GET {base_url}/v1/clients/{client_guid}/orders/{order_id}/resultsAsPdf
+            Headers: Authorization: Bearer <token>, Accept: application/json
+            Response: {"resultsUrl": "<signed-url>", "externalIdentifier": "..."}
+
+        Step 2 — anonymous signed-URL fetch:
+            GET <resultsUrl>  (URL carries auth via ``a=<token>`` query param)
+            Headers: Accept: application/pdf
+            Response: raw PDF bytes
+
+        Returns ``None`` and logs a warning for any of:
+        - Step-1 HTTP status >= 400
+        - Step-1 response missing / empty ``resultsUrl``
+        - Step-2 HTTP status >= 400
+        - Step-2 body is not a PDF (Content-Type != application/pdf AND body
+          does not start with the ``%PDF`` magic bytes)
+        - Any network / JSON decode exception
+
+        Never raises to the caller.
+        """
+        step1_path = f"/v1/clients/{self._client_guid}/orders/{order_id}/resultsAsPdf"
+        step1_url = f"{self._base_url}{step1_path}"
+
+        try:
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                # ----------------------------------------------------------
+                # Step 1: get the signed resultsUrl
+                # ----------------------------------------------------------
+                step1_headers = {
+                    "Authorization": f"Bearer {self._api_token}",
+                    "Accept": "application/json",
+                }
+                logger.info(
+                    "tazworks_pdf_step1_request",
+                    order_id=order_id,
+                    path=step1_path,
+                )
+                step1_resp = await client.get(step1_url, headers=step1_headers)
+
+                if step1_resp.status_code >= 400:
+                    logger.error(
+                        "tazworks_pdf_step1_error",
+                        order_id=order_id,
+                        status_code=step1_resp.status_code,
+                    )
+                    return None
+
+                try:
+                    step1_data = step1_resp.json()
+                except ValueError:
+                    logger.error(
+                        "tazworks_pdf_step1_invalid_json",
+                        order_id=order_id,
+                    )
+                    return None
+
+                results_url: str = step1_data.get("resultsUrl", "") or ""
+                if not results_url:
+                    logger.warning(
+                        "tazworks_pdf_step1_missing_results_url",
+                        order_id=order_id,
+                    )
+                    return None
+
+                # Log at debug level only — the URL contains a signed token
+                logger.debug(
+                    "tazworks_pdf_step1_ok",
+                    order_id=order_id,
+                    results_url_present=True,
+                )
+
+                # ----------------------------------------------------------
+                # Step 2: fetch the signed PDF URL (no Authorization header)
+                # ----------------------------------------------------------
+                step2_headers = {"Accept": "application/pdf"}
+                step2_resp = await client.get(results_url, headers=step2_headers)
+
+                if step2_resp.status_code >= 400:
+                    logger.error(
+                        "tazworks_pdf_step2_error",
+                        order_id=order_id,
+                        status_code=step2_resp.status_code,
+                    )
+                    return None
+
+                content_type: str = step2_resp.headers.get("content-type", "")
+                body: bytes = step2_resp.content
+
+                if "application/pdf" not in content_type and not body.startswith(
+                    b"%PDF"
+                ):
+                    logger.warning(
+                        "tazworks_pdf_step2_not_pdf",
+                        order_id=order_id,
+                        content_type=content_type,
+                        body_prefix=body[:16],
+                    )
+                    return None
+
+                logger.info(
+                    "tazworks_pdf_fetched",
+                    order_id=order_id,
+                    size_bytes=len(body),
+                )
+                return body
+
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.error(
+                "tazworks_pdf_fetch_exception",
+                order_id=order_id,
+                error=str(exc),
+            )
+            return None
+
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
