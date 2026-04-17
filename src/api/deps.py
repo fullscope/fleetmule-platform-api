@@ -464,7 +464,7 @@ async def get_client(
     - PermissionDenied → 403
     """
     try:
-        return await client_service.resolve_for_user(db, current_user, client_id)
+        return await client_service.resolve_for_user(db, current_user, hint=client_id)
     except NotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -495,7 +495,7 @@ async def get_carrier(
     per policy §8 (renamed in RBV2.7).
     """
     try:
-        return await client_service.resolve_for_user(db, current_user, carrier_id)
+        return await client_service.resolve_for_user(db, current_user, hint=carrier_id)
     except NotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

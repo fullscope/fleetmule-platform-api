@@ -149,6 +149,12 @@ async def lifespan(app: FastAPI):
         # Seed RBAC permissions and roles (idempotent)
         async with AsyncSessionPool() as db:
             await seed_rbac_v2(db)
+
+            # Bridge: also populate the legacy v1 roles/permissions tables
+            # so the admin dashboard and sync_user_role() continue to work.
+            from src.bootstrap.rbac_service import seed_legacy_rbac
+            await seed_legacy_rbac(db)
+
             _templates_dir = Path(__file__).parent / "templates" / "system"
             await sync_system_templates(db, templates_dir=_templates_dir)
 
@@ -240,7 +246,7 @@ from src.routes.chat import (  # noqa: E402
 
 app.include_router(
     conversation_router,
-    prefix="/api/v1/clients/{client_id}/chat/conversations",
+    prefix="/api/v1/carriers/{client_id}/chat/conversations",
     tags=["chat", "mcp_exclude"],
 )
 app.include_router(

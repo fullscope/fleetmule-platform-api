@@ -60,7 +60,7 @@ from fleetmule_core.models.esign import (
     EsignStatus,
     EsignTemplate,
 )
-from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -283,8 +283,6 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
         logger.info("initial_admin_exists", email=email)
         return
 
-    from fleetmule_core.models.user import SystemRoleEnum
-
     raw_password = generate_password()
     user = User(
         email=email,
@@ -400,12 +398,12 @@ async def seed_dev_data(db: AsyncSession) -> None:
             continue
 
         password = user_data.pop("password")
-        # DP.7a: stop-write — extract role for junction insert; do not set users.role.
         role_key = user_data.pop("role").value
         user = User(
             **user_data,
             hashed_password=get_password_hash(password),
             is_active=True,
+            role=SystemRoleEnum(role_key) if role_key in SystemRoleEnum.__members__ else SystemRoleEnum.user,
         )
         db.add(user)
         # We need to flush to get the ID for sync_user_role

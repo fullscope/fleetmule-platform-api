@@ -107,8 +107,7 @@ async def create_user(
         email=user_in.email,
         first_name=user_in.first_name,
         last_name=user_in.last_name,
-        # DP.7a: stop-write — do not set users.role; junction only.
-        # role=user_in.role,
+        role=user_in.role,
         hashed_password=hashed_pwd,
     )
     db.add(user)
@@ -203,8 +202,7 @@ async def update_user(
     role_changed = False
     new_role = None
     if user_in.role is not None:
-        # DP.7a: stop-write — do not set users.role; junction only.
-        # user.role = user_in.role
+        user.role = user_in.role
         new_role = user_in.role
         role_changed = True
 

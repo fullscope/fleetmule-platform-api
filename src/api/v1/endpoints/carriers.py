@@ -339,6 +339,30 @@ async def reset_required_documents(
 # ---------------------------------------------------------------------------
 
 
+@router.get(
+    "/{carrier_id}/members",
+    response_model=list[CarrierMemberRead],
+    dependencies=[Depends(require_carrier_permission("users.view"))],
+)
+async def list_members(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier: CarrierDep,
+) -> Any:
+    """List all members of the carrier with their carrier roles."""
+    members = await list_carrier_members(db, carrier.id)
+    return [
+        CarrierMemberRead(
+            user_id=u.id,
+            email=u.email,
+            first_name=u.first_name,
+            last_name=u.last_name,
+            roles=[r.name for r in roles],
+        )
+        for u, roles in members
+    ]
+
+
 @router.post(
     "/{carrier_id}/members/invite",
     response_model=CarrierMemberRead,
@@ -384,6 +408,7 @@ async def invite_member(
             email=data.email,
             first_name=data.email.split("@")[0],
             hashed_password=hashed_pwd,
+            role=SystemRoleEnum.user,
         )
         db.add(new_user)
         await db.flush()
@@ -399,6 +424,15 @@ async def invite_member(
         target_user = new_user
 
         captured_password = raw_password
+
+        # Log credentials in dev so you can test without real email delivery
+        log.info(
+            "carrier_invite_user_created",
+            email=data.email,
+            temporary_password=captured_password,
+            carrier_id=carrier.id,
+            carrier_role=data.carrier_role_name,
+        )
 
         async def _send_invite() -> None:
             try:
@@ -449,7 +483,7 @@ async def invite_member(
                 email=member_user.email,
                 first_name=member_user.first_name,
                 last_name=member_user.last_name,
-                carrier_roles=[r.name for r in member_roles],
+                roles=[r.name for r in member_roles],
             )
 
     # Fallback (role not yet in list_carrier_members due to flush timing)
@@ -458,7 +492,7 @@ async def invite_member(
         email=target_user.email,
         first_name=target_user.first_name,
         last_name=target_user.last_name,
-        carrier_roles=[data.carrier_role_name],
+        roles=[data.carrier_role_name],
     )
 
 
@@ -511,7 +545,7 @@ async def assign_member_role(
                 email=member_user.email,
                 first_name=member_user.first_name,
                 last_name=member_user.last_name,
-                carrier_roles=[r.name for r in member_roles],
+                roles=[r.name for r in member_roles],
             )
 
     return CarrierMemberRead(
@@ -519,7 +553,7 @@ async def assign_member_role(
         email=target_user.email,
         first_name=target_user.first_name,
         last_name=target_user.last_name,
-        carrier_roles=[data.carrier_role_name],
+        roles=[data.carrier_role_name],
     )
 
 
@@ -560,7 +594,7 @@ async def revoke_member_role(
         ) from exc
     except PermissionDenied as exc:
         # Last-owner guard translates to 409 Conflict.
-        if "last" in str(exc).lower() and "owner" in str(exc).lower():
+        if "owner" in str(exc).lower():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=str(exc),

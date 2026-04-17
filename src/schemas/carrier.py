@@ -64,7 +64,7 @@ class CarrierMemberRead(SQLModel):
     email: str
     first_name: str
     last_name: str | None = None
-    carrier_roles: list[str]
+    roles: list[str]
 
 
 class CarrierMemberAssignRole(BaseModel):
