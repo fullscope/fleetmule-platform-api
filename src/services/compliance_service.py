@@ -62,17 +62,21 @@ async def _upsert_alert(
     )
     if entity_type is not None:
         stmt = stmt.where(Alert.entity_type == entity_type)
+    # Always scope by entity_id — this avoids accidentally matching orphan
+    # rows (entity_id IS NULL) when looking up alerts for a real entity.
     if entity_id is not None:
         stmt = stmt.where(Alert.entity_id == entity_id)
+    else:
+        stmt = stmt.where(Alert.entity_id.is_(None))
     stmt = stmt.order_by(Alert.created_at.desc()).limit(1)
 
     result = await db.exec(stmt)
     existing = result.one_or_none()
 
     if existing:
-        if existing.status == AlertStatus.dismissed:
-            return existing, False
-        if existing.status == AlertStatus.resolved:
+        # Reactivate dismissed/resolved alerts when the condition recurs so
+        # we always upsert into the same row instead of creating duplicates.
+        if existing.status in (AlertStatus.dismissed, AlertStatus.resolved):
             existing.status = AlertStatus.active
             existing.resolved_at = None
             existing.resolved_by = None
@@ -217,6 +221,7 @@ async def _check_document_expiry(
     new, updated = 0, 0
     category = doc_category(document_type)
 
+    now_for_query = datetime.now(UTC)
     stmt = (
         select(EntityDocument)
         .where(
@@ -226,6 +231,10 @@ async def _check_document_expiry(
             func.lower(func.trim(EntityDocument.document_type))
             == _normalize_doc_type(document_type),
             EntityDocument.status != DocumentStatus.rejected,
+            # Expired documents are treated as absent — they must be renewed.
+            # A document with no expiry_date is always considered present.
+            (EntityDocument.expiry_date.is_(None))
+            | (EntityDocument.expiry_date >= now_for_query),
         )
         .order_by(EntityDocument.expiry_date.desc())
         .limit(1)
