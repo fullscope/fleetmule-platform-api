@@ -291,6 +291,12 @@ PERMISSION_DEFINITIONS: list[dict] = [
         "description": "Create, edit, and delete global eSign templates (admin only)",
         "category": PERMISSION_CATEGORIES["ESIGN"],
     },
+    {
+        "key": PERMISSIONS.ESIGN_TEMPLATES_LOCK,
+        "name": "Lock eSign Templates",
+        "description": "Lock eSign templates to prevent further edits or deletion",
+        "category": PERMISSION_CATEGORIES["ESIGN"],
+    },
     # Automation permissions
     {
         "key": PERMISSIONS.AUTOMATIONS_VIEW,
@@ -369,6 +375,7 @@ DEFAULT_ROLES: list[dict] = [
             PERMISSIONS.TEMPLATES_EDIT,
             PERMISSIONS.TEMPLATES_DELETE,
             PERMISSIONS.ESIGN_MANAGE,
+            PERMISSIONS.ESIGN_TEMPLATES_LOCK,
             PERMISSIONS.AUTOMATIONS_VIEW,
             PERMISSIONS.AUTOMATIONS_MANAGE,
             PERMISSIONS.SETTINGS_VIEW,

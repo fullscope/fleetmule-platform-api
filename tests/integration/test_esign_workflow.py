@@ -2476,3 +2476,178 @@ class TestCreatePackageWithFieldValues:
         )
 
         assert response.status_code == 201
+
+
+class TestEsignTemplateLockAndCopy:
+    """Tests for eSign template lock and copy endpoints (API #40)."""
+
+    async def _make_client_and_template(self, db, *, usdot: str, name: str = "Test Template") -> tuple:
+        test_client = Client(
+            name=f"Lock Test {usdot}",
+            usdot_number=usdot,
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name=name,
+            category="contract",
+            content_html="<p>Hello {{name}}</p>",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "S1",
+                        "fields": [
+                            {"id": "name", "label": "Name", "type": "text"}
+                        ],
+                    }
+                ],
+                "signer_roles": [],
+            },
+        )
+        await template.save(db)
+        return test_client, template
+
+    @pytest.mark.asyncio
+    async def test_lock_template_sets_locked_at(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """POST /lock sets locked_at and returns the template."""
+        test_client, template = await self._make_client_and_template(db, usdot="4010001")
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["locked_at"] is not None
+        assert data["locked_by_id"] == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_lock_template_idempotent(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Calling /lock twice returns 200 both times without error."""
+        test_client, template = await self._make_client_and_template(db, usdot="4010002")
+
+        for _ in range(2):
+            resp = await client.post(
+                f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_update_locked_template_returns_409(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """PATCH on a locked template must return 409 Conflict."""
+        test_client, template = await self._make_client_and_template(db, usdot="4010003")
+
+        # Lock the template
+        await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        # Try to update
+        response = await client.patch(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}",
+            json={"name": "New Name"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 409
+        assert "locked" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_delete_locked_template_returns_409(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """DELETE on a locked template must return 409 Conflict."""
+        test_client, template = await self._make_client_and_template(db, usdot="4010004")
+
+        # Lock the template
+        await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        response = await client.delete(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_copy_locked_template_produces_unlocked_clone(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """POST /copy on a locked template creates an unlocked copy."""
+        test_client, template = await self._make_client_and_template(
+            db, usdot="4010005", name="Locked Original"
+        )
+
+        # Lock the source
+        await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        # Copy it
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/copy",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["locked_at"] is None
+        assert data["locked_by_id"] is None
+        assert "Copy" in data["name"]
+        assert data["id"] != template.id
+
+    @pytest.mark.asyncio
+    async def test_copy_preserves_client_id(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Copy of a client-specific template preserves the same client_id."""
+        test_client, template = await self._make_client_and_template(db, usdot="4010006")
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/copy",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["client_id"] == test_client.id
+
+    @pytest.mark.asyncio
+    async def test_listing_includes_locked_at(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Template listing response includes locked_at field."""
+        test_client, template = await self._make_client_and_template(db, usdot="4010007")
+
+        # Lock the template
+        await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        response = await client.get(
+            f"/api/v1/clients/{test_client.id}/esign/templates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        found = next((t for t in items if t["id"] == template.id), None)
+        assert found is not None
+        assert found["locked_at"] is not None

@@ -156,6 +156,18 @@ class EsignTemplate(EsignTemplateBase, TimestampMixin, CRUDMixin, SQLModel, tabl
 
     id: int | None = Field(default=None, primary_key=True)
 
+    # Template locking — prevents edits/deletions once published
+    locked_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True))
+    locked_by_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True,
+        ),
+    )
+
 
 class EsignTemplatePackageBase(SQLModel):
     client_id: int = Field(

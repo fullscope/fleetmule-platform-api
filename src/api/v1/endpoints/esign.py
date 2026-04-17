@@ -737,6 +737,11 @@ async def update_template(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
         )
+    if template.locked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Template is locked and cannot be modified. Copy it first to make changes.",
+        )
     for key, value in template_in.model_dump(exclude_unset=True).items():
         setattr(template, key, value)
     await template.save(db)
@@ -850,9 +855,88 @@ async def delete_template(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
         )
+    if template.locked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Template is locked and cannot be deleted. Unlock or copy it first.",
+        )
     template.status = EsignStatus.archived
     await template.save(db)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/templates/{template_id}/lock",
+    response_model=EsignTemplateRead,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_TEMPLATES_LOCK))],
+)
+async def lock_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+    client: ClientDep,
+) -> Any:
+    """Lock a template to prevent further edits or deletion.
+
+    Idempotent — if already locked, returns the current state without error.
+    """
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or template.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+        )
+    if template.locked_at is None:
+        template.locked_at = datetime.now(UTC)
+        template.locked_by_id = current_user.id
+        await template.save(db)
+    return template
+
+
+@router.post(
+    "/templates/{template_id}/copy",
+    response_model=EsignTemplateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+)
+async def copy_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+    client: ClientDep,
+) -> Any:
+    """Deep-copy a template (including fields/schema JSON).
+
+    The copy is always unlocked regardless of the source template's lock state.
+    Scoping is preserved: client-specific templates copy to the same client_id;
+    global templates (client_id=None) produce a new global copy.
+    """
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or template.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+        )
+
+    import copy as _copy
+
+    new_template = EsignTemplate(
+        client_id=template.client_id,
+        is_global=template.is_global,
+        is_importable=template.is_importable,
+        name=f"{template.name} (Copy)",
+        description=template.description,
+        category=template.category,
+        s3_key=template.s3_key,
+        status=EsignStatus.active,
+        content_html=template.content_html,
+        fields_definition=_copy.deepcopy(template.fields_definition),
+        renderer_type=template.renderer_type,
+        overlay_config=_copy.deepcopy(template.overlay_config),
+        # The copy is never locked
+        locked_at=None,
+        locked_by_id=None,
+    )
+    await new_template.save(db)
+    return new_template
 
 
 @router.get(
