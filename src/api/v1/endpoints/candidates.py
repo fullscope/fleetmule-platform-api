@@ -2298,11 +2298,50 @@ async def refresh_psp(
     candidate.psp_completed_at = (
         now if order.status not in ("pending", "error") else None
     )
-    candidate.psp_report_url = order.report_url
+    # Compose the FMCSA portal URL with authCode so it actually loads
+    # when the recruiter clicks through (plain authCodeURL is not
+    # driver-specific and shows an empty portal view).
+    if order.report_url and order.auth_code:
+        candidate.psp_report_url = f"{order.report_url}?authCode={order.auth_code}"
+    else:
+        candidate.psp_report_url = order.report_url
     candidate.psp_inspection_count = order.inspection_count
     candidate.psp_violation_count = order.violation_count
     candidate.psp_crash_count = order.crash_count
     candidate.psp_oos_rate = order.oos_rate
+    # Persist the raw FMCSA response so the PDF can be regenerated
+    # later for free (see POST /regenerate-psp-pdf).
+    candidate.psp_raw_response = order.raw
+
+    # Build and attach the PSP PDF for terminal statuses.  Any failure here
+    # is non-fatal — the screening-status flow must not break because of a
+    # PDF glitch.  Mirrors the same block in run_psp above.
+    try:
+        from src.services.psp_service.pdf import build_psp_pdf
+        from src.services.screening_report_service import attach_screening_report
+
+        if order.status in ("clear", "review"):
+            pdf_bytes = await asyncio.to_thread(
+                build_psp_pdf, candidate, order.raw or {}, order
+            )
+            filename = f"PSP_{candidate.last_name or 'driver'}_{order.order_id}.pdf"
+            _, doc_id = await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type="PSP Report",
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+            candidate.psp_report_document_id = doc_id
+    except Exception as exc:
+        logger.error(
+            "psp_pdf_attach_failed_on_refresh",
+            candidate_id=candidate.id,
+            order_id=order.order_id,
+            error=str(exc),
+        )
+
     await candidate.save(db)
 
     # Audit trail
