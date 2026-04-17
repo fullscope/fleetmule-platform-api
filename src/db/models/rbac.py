@@ -101,6 +101,7 @@ class PERMISSIONS:
     # eSign permissions
     ESIGN_MANAGE = "esign.manage"
     ESIGN_GLOBAL_MANAGE = "esign.global_manage"
+    ESIGN_TEMPLATES_LOCK = "esign.templates.lock"
 
     # Automation permissions
     AUTOMATIONS_VIEW = "automations.view"

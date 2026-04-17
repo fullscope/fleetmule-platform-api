@@ -198,6 +198,7 @@ class EsignTemplateListRead(SQLModel):
     status: EsignStatus
     fields_definition: dict | None = None
     renderer_type: RendererType = RendererType.html
+    locked_at: datetime | None = None
     created_at: datetime
     updated_at: datetime | None = None
 
@@ -216,6 +217,8 @@ class EsignTemplateRead(SQLModel):
     fields_definition: dict | None = None
     renderer_type: RendererType = RendererType.html
     overlay_config: dict | None = None
+    locked_at: datetime | None = None
+    locked_by_id: int | None = None
     created_at: datetime
     updated_at: datetime | None = None
 
