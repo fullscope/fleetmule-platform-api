@@ -128,27 +128,29 @@ class FmcsaPSPService(BasePSPService):
         dob_str = driver.date_of_birth.strftime("%m/%d/%Y")  # type: ignore[union-attr]
         license_state = (driver.license_state or "").upper()[:2]
 
-        payload = [
-            {
-                "authCode": "",
-                "userIPAddress": "",
-                "driverFirstName": driver.first_name,
-                "driverLastName": driver.last_name,
-                "driverDOB": dob_str,
-                "motorCarrierId": "",
-                "internalRefId": str(uuid.uuid4()),
-                "driverConsent": True,
-                "dotNumber": dot_number,
-                "licenseQueries": [
-                    {
-                        "dlNum": driver.license_number,
-                        "dlFirstName": driver.first_name,
-                        "dlLastName": driver.last_name,
-                        "dlState": license_state,
-                    }
-                ],
-            }
-        ]
+        record: dict = {
+            "authCode": "",
+            "userIPAddress": "",
+            "driverFirstName": driver.first_name,
+            "driverLastName": driver.last_name,
+            "driverDOB": dob_str,
+            "motorCarrierId": "",
+            "internalRefId": str(uuid.uuid4()),
+            "driverConsent": True,
+            "dotNumber": dot_number,
+            "licenseQueries": [
+                {
+                    "dlNum": driver.license_number,
+                    "dlFirstName": driver.first_name,
+                    "dlLastName": driver.last_name,
+                    "dlState": license_state,
+                }
+            ],
+        }
+        if driver.middle_name:
+            record["driverMiddleName"] = driver.middle_name
+
+        payload = [record]
 
         url = f"{self._base_url}/Records"
         headers = {
