@@ -2481,7 +2481,9 @@ class TestCreatePackageWithFieldValues:
 class TestEsignTemplateLockAndCopy:
     """Tests for eSign template lock and copy endpoints (API #40)."""
 
-    async def _make_client_and_template(self, db, *, usdot: str, name: str = "Test Template") -> tuple:
+    async def _make_client_and_template(
+        self, db, *, usdot: str, name: str = "Test Template"
+    ) -> tuple:
         test_client = Client(
             name=f"Lock Test {usdot}",
             usdot_number=usdot,
@@ -2499,9 +2501,7 @@ class TestEsignTemplateLockAndCopy:
                     {
                         "id": "s1",
                         "title": "S1",
-                        "fields": [
-                            {"id": "name", "label": "Name", "type": "text"}
-                        ],
+                        "fields": [{"id": "name", "label": "Name", "type": "text"}],
                     }
                 ],
                 "signer_roles": [],
@@ -2515,7 +2515,9 @@ class TestEsignTemplateLockAndCopy:
         self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """POST /lock sets locked_at and returns the template."""
-        test_client, template = await self._make_client_and_template(db, usdot="4010001")
+        test_client, template = await self._make_client_and_template(
+            db, usdot="4010001"
+        )
 
         response = await client.post(
             f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
@@ -2532,7 +2534,9 @@ class TestEsignTemplateLockAndCopy:
         self, client: AsyncClient, db, admin_token: str
     ):
         """Calling /lock twice returns 200 both times without error."""
-        test_client, template = await self._make_client_and_template(db, usdot="4010002")
+        test_client, template = await self._make_client_and_template(
+            db, usdot="4010002"
+        )
 
         for _ in range(2):
             resp = await client.post(
@@ -2546,7 +2550,9 @@ class TestEsignTemplateLockAndCopy:
         self, client: AsyncClient, db, admin_token: str
     ):
         """PATCH on a locked template must return 409 Conflict."""
-        test_client, template = await self._make_client_and_template(db, usdot="4010003")
+        test_client, template = await self._make_client_and_template(
+            db, usdot="4010003"
+        )
 
         # Lock the template
         await client.post(
@@ -2569,7 +2575,9 @@ class TestEsignTemplateLockAndCopy:
         self, client: AsyncClient, db, admin_token: str
     ):
         """DELETE on a locked template must return 409 Conflict."""
-        test_client, template = await self._make_client_and_template(db, usdot="4010004")
+        test_client, template = await self._make_client_and_template(
+            db, usdot="4010004"
+        )
 
         # Lock the template
         await client.post(
@@ -2617,7 +2625,9 @@ class TestEsignTemplateLockAndCopy:
         self, client: AsyncClient, db, admin_token: str
     ):
         """Copy of a client-specific template preserves the same client_id."""
-        test_client, template = await self._make_client_and_template(db, usdot="4010006")
+        test_client, template = await self._make_client_and_template(
+            db, usdot="4010006"
+        )
 
         response = await client.post(
             f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/copy",
@@ -2633,7 +2643,9 @@ class TestEsignTemplateLockAndCopy:
         self, client: AsyncClient, db, admin_token: str
     ):
         """Template listing response includes locked_at field."""
-        test_client, template = await self._make_client_and_template(db, usdot="4010007")
+        test_client, template = await self._make_client_and_template(
+            db, usdot="4010007"
+        )
 
         # Lock the template
         await client.post(
@@ -2651,3 +2663,28 @@ class TestEsignTemplateLockAndCopy:
         found = next((t for t in items if t["id"] == template.id), None)
         assert found is not None
         assert found["locked_at"] is not None
+
+    @pytest.mark.asyncio
+    async def test_lock_template_without_permission_returns_403(
+        self, client: AsyncClient, db, test_user, test_token: str
+    ):
+        """A user with no ESIGN_TEMPLATES_LOCK permission gets 403 on /lock."""
+        test_client, template = await self._make_client_and_template(
+            db, usdot="4010008"
+        )
+        # Attach test_user to the client so ClientDep passes, but give no
+        # carrier role that grants esign.templates.lock.
+        from src.db.models.client import UserClientMembership
+
+        membership = UserClientMembership(
+            user_id=test_user.id,
+            client_id=test_client.id,
+        )
+        await membership.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 403
