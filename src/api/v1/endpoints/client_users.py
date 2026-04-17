@@ -4,7 +4,7 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.rbac import Role, UserRoleAssignment
-from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
 from fleetmule_core.services import user_service
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -177,15 +177,12 @@ async def invite_client_user(
         # Create new user + membership
         raw_password = generate_password()
         hashed_pwd = get_password_hash(raw_password)
-        # DP.7a stop-write invariant: do NOT set users.role on the constructor.
-        # The role is recorded via sync_user_role() into the UserRoleAssignment
-        # junction table below. Once DP.7c drops the column, this constructor
-        # would error if `role=...` were passed.
         user = User(
             email=data.email,
             first_name=data.first_name,
             last_name=data.last_name,
             hashed_password=hashed_pwd,
+            role=SystemRoleEnum.user,
         )
         db.add(user)
         await db.commit()

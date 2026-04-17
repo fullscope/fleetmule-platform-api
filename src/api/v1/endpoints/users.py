@@ -5,7 +5,9 @@ from fastapi import APIRouter, HTTPException, status
 from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.system_role_service import get_system_permissions_for
 from fleetmule_core.services import user_service
 from sqlmodel import select
@@ -41,6 +43,7 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     user_data["permissions"] = permissions
     user_data["system_permissions"] = sys_perms
     user_data["is_admin"] = is_admin
+    user_data["system_role"] = current_user.role.value if current_user.role else None
     user_data["roles"] = sorted(role_keys)
     membership_stmt = (
         select(UserClientMembership, Client.name)
@@ -48,7 +51,7 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
         .where(UserClientMembership.user_id == current_user.id)
     )
     membership_result = await db.execute(membership_stmt)
-    user_data["client_memberships"] = [
+    client_memberships = [
         {
             "client_id": row[0].client_id,
             "client_name": row[1],
@@ -56,6 +59,37 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
         }
         for row in membership_result.all()
     ]
+    user_data["client_memberships"] = client_memberships
+
+    # RBV2.6: build carriers list with carrier-tier roles
+    carrier_roles_stmt = (
+        select(UserCarrierRole.carrier_id, Client.name, CarrierRole.name)
+        .join(Client, Client.id == UserCarrierRole.carrier_id)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(UserCarrierRole.user_id == current_user.id)
+    )
+    carrier_roles_result = await db.execute(carrier_roles_stmt)
+    carrier_map: dict[int, dict] = {}
+    for carrier_id, carrier_name, role_name in carrier_roles_result.all():
+        if carrier_id not in carrier_map:
+            carrier_map[carrier_id] = {
+                "carrier_id": carrier_id,
+                "carrier_name": carrier_name,
+                "roles": [],
+            }
+        carrier_map[carrier_id]["roles"].append(role_name)
+
+    # Include carriers from legacy memberships that don't have v2 roles yet
+    for cm in client_memberships:
+        if cm["client_id"] not in carrier_map:
+            carrier_map[cm["client_id"]] = {
+                "carrier_id": cm["client_id"],
+                "carrier_name": cm["client_name"],
+                "roles": [],
+            }
+
+    user_data["carriers"] = list(carrier_map.values())
+
     return user_data
 
 
@@ -110,7 +144,7 @@ async def update_user_me(
         .where(UserClientMembership.user_id == current_user.id)
     )
     membership_result = await db.execute(membership_stmt)
-    user_data["client_memberships"] = [
+    client_memberships = [
         {
             "client_id": row[0].client_id,
             "client_name": row[1],
@@ -118,4 +152,34 @@ async def update_user_me(
         }
         for row in membership_result.all()
     ]
+    user_data["client_memberships"] = client_memberships
+
+    # RBV2.6: build carriers list with carrier-tier roles
+    carrier_roles_stmt = (
+        select(UserCarrierRole.carrier_id, Client.name, CarrierRole.name)
+        .join(Client, Client.id == UserCarrierRole.carrier_id)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(UserCarrierRole.user_id == current_user.id)
+    )
+    carrier_roles_result = await db.execute(carrier_roles_stmt)
+    carrier_map: dict[int, dict] = {}
+    for carrier_id, carrier_name, role_name in carrier_roles_result.all():
+        if carrier_id not in carrier_map:
+            carrier_map[carrier_id] = {
+                "carrier_id": carrier_id,
+                "carrier_name": carrier_name,
+                "roles": [],
+            }
+        carrier_map[carrier_id]["roles"].append(role_name)
+
+    for cm in client_memberships:
+        if cm["client_id"] not in carrier_map:
+            carrier_map[cm["client_id"]] = {
+                "carrier_id": cm["client_id"],
+                "carrier_name": cm["client_name"],
+                "roles": [],
+            }
+
+    user_data["carriers"] = list(carrier_map.values())
+
     return user_data

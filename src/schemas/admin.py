@@ -40,8 +40,7 @@ class UserAdminRead(SQLModel):
     email: str
     first_name: str
     last_name: str | None = None
-    # DP.7c: role may be NULL once users.role column is dropped.
-    role: UserRole | None = None
+    role: str | None = None
     is_active: bool
     created_at: datetime
     has_google_login: bool

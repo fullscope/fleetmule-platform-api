@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fleetmule_core.models.user import UserBase, UserRole
+from fleetmule_core.models.user import UserBase
 from fleetmule_core.utils.phone import normalize_e164
 from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
@@ -12,16 +12,27 @@ class UserClientMembershipRead(SQLModel):
     access_scope: str
 
 
+class CarrierMembershipRead(SQLModel):
+    """RBV2.6: carrier membership with carrier-tier roles."""
+
+    carrier_id: int
+    carrier_name: str
+    roles: list[str] = []
+
+
 class UserPublic(UserBase):
     id: int
     uuid: UUID
     google_picture: str | None
     # DP.7c: role may be NULL once users.role column is dropped.
-    role: UserRole | None = None
+    # str to accept both legacy UserRole and SystemRoleEnum values.
+    role: str | None = None
+    system_role: str | None = None
     permissions: list[str] = []
     system_permissions: list[str] = []
     telegram_chat_id: str | None = None
     client_memberships: list[UserClientMembershipRead] = []
+    carriers: list[CarrierMembershipRead] = []
     # DP.7b: junction-computed fields — authoritative source for role checks.
     is_admin: bool = False
     roles: list[str] = []

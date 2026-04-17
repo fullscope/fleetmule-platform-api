@@ -53,10 +53,10 @@ import structlog
 logger = structlog.get_logger(__name__)
 
 # ---------------------------------------------------------------------------
-# Regex to extract client_id from URL paths like /clients/42/drivers
+# Regex to extract client_id from URL paths like /carriers/42/drivers
 # ---------------------------------------------------------------------------
 
-_CLIENT_ID_PATH_RE = re.compile(r"/clients/(\d+)(?:/|$)")
+_CLIENT_ID_PATH_RE = re.compile(r"/carriers/(\d+)(?:/|$)")
 
 
 def _extract_client_id_from_path(path: str) -> int | None:
