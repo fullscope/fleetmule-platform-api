@@ -647,6 +647,90 @@ class TestTemplatePreviewEndpoint:
         assert "{{unknown_field}}" in data["html"]
         assert data["fields"] == []
 
+    @pytest.mark.asyncio
+    async def test_preview_template_repeat_blocks_expanded(
+        self, client: AsyncClient, db, admin_token: str
+    ):
+        """Admin preview must expand REPEAT blocks for repeatable_group fields.
+
+        The rendered HTML must not contain any literal REPEAT markers, and
+        must include the synthesised sample values for the sub-fields.
+        """
+        test_client = Client(
+            name="Repeat Preview Co",
+            usdot_number="9910001",
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+
+        fields_def = {
+            "sections": [
+                {
+                    "id": "main",
+                    "title": "Main",
+                    "fields": [
+                        {
+                            "id": "applicant_name",
+                            "label": "Applicant Name",
+                            "type": "text",
+                        },
+                        {
+                            "id": "accidents",
+                            "label": "Accidents",
+                            "type": "repeatable_group",
+                            "fields": [
+                                {
+                                    "id": "date",
+                                    "label": "Accident Date",
+                                    "type": "date",
+                                },
+                                {
+                                    "id": "location",
+                                    "label": "Location",
+                                    "type": "text",
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+            "signer_roles": [],
+        }
+
+        content_html = (
+            "<p>Name: {{applicant_name}}</p>"
+            "<!-- REPEAT:accidents -->"
+            "<tr><td>{{accidents__INDEX__date}}</td>"
+            "<td>{{accidents__INDEX__location}}</td></tr>"
+            "<!-- END:accidents -->"
+        )
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="PEV with Accidents",
+            category="pev",
+            content_html=content_html,
+            fields_definition=fields_def,
+        )
+        await template.save(db)
+
+        response = await client.post(
+            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        rendered_html: str = data["html"]
+
+        # No raw REPEAT markers must survive in the rendered output
+        assert "REPEAT" not in rendered_html
+        # The repeatable group generated a count of 1, so we should see the
+        # sample values for the first (index 0) row.
+        assert "03/07/2026" in rendered_html  # date sample value
+        assert "Location" in rendered_html  # text sample value (label)
+
 
 class TestListGlobalTemplatesEndpoint:
     """Test GET /esign/global-templates endpoint."""
