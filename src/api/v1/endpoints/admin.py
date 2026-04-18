@@ -10,14 +10,12 @@ from fleetmule_core.models.rbac import (
     RolePermission,
     UserRoleAssignment,
 )
-from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
-from fleetmule_core.services import user_service
+from fleetmule_core.models.user import SystemRoleEnum, User
 from sqlalchemy import func
 from sqlmodel import delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import generate_password, get_password_hash
 from src.deps.rbac import require_system_permission
 from src.schemas.admin import (
@@ -34,10 +32,6 @@ from src.schemas.admin import (
 )
 
 log = structlog.get_logger()
-
-# Role hierarchy rank — higher value = more privileged. Used to deterministically
-# pick the primary role when a user appears in multiple junction rows.
-_ROLE_RANK = {"super_admin": 4, "admin": 3, "manager": 2, "recruiter": 1, "user": 0}
 
 router = APIRouter()
 
@@ -93,8 +87,8 @@ async def create_user(
 
     # Prevent admin from creating admin or super_admin users
     if current_user.role != SystemRoleEnum.super_admin and user_in.role in {
-        UserRole.super_admin,
-        UserRole.admin,
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
     }:
         raise HTTPException(
             status_code=403,
@@ -113,8 +107,6 @@ async def create_user(
     db.add(user)
     await db.commit()
     await db.refresh(user)
-
-    await sync_user_role(db, user.id, user_in.role.value)
 
     async def _send_invite() -> None:
         try:
@@ -135,16 +127,8 @@ async def create_user(
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
-    # DP.7b: override role in response with junction-read value (user.role may be None).
-    role_keys = await user_service.get_user_role_keys(db, user)
-    if role_keys:
-        primary_role_key = next(iter(role_keys))
-        try:
-            u_dict["role"] = UserRole(primary_role_key)
-        except ValueError:
-            u_dict["role"] = user_in.role
-    else:
-        u_dict["role"] = user_in.role
+    # RBAC v2: system role is authoritative on users.system_role (user.role attr).
+    u_dict["role"] = user.role.value if user.role else user_in.role.value
     return UserAdminRead(**u_dict)
 
 
@@ -180,14 +164,14 @@ async def update_user(
             )
 
     # Only super_admin can promote to super_admin
-    if user_in.role == UserRole.super_admin and not current_user_is_super_admin:
+    if user_in.role == SystemRoleEnum.super_admin and not current_user_is_super_admin:
         raise HTTPException(
             status_code=403,
             detail="Only super_admin can assign super_admin role",
         )
 
     # Admin cannot promote to admin
-    if user_in.role == UserRole.admin and not current_user_is_super_admin:
+    if user_in.role == SystemRoleEnum.admin and not current_user_is_super_admin:
         raise HTTPException(
             status_code=403,
             detail="Only super_admin can assign admin role",
@@ -199,12 +183,8 @@ async def update_user(
     if target_user_is_super_admin and user_in.is_active is False:
         raise HTTPException(status_code=403, detail="Cannot deactivate super_admin")
 
-    role_changed = False
-    new_role = None
     if user_in.role is not None:
         user.role = user_in.role
-        new_role = user_in.role
-        role_changed = True
 
     if user_in.is_active is not None:
         user.is_active = user_in.is_active
@@ -219,21 +199,10 @@ async def update_user(
     await db.commit()
     await db.refresh(user)
 
-    if role_changed and new_role is not None:
-        await sync_user_role(db, user.id, new_role.value)
-
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
-    # DP.7b: populate role in response from the junction table (users.role may be NULL).
-    role_keys = await user_service.get_user_role_keys(db, user)
-    if role_keys:
-        # Return the first role key — single-role-per-user is the invariant enforced
-        # by sync_user_role. Prefer the most-specific known role.
-        primary_role_key = next(iter(role_keys))
-        try:
-            u_dict["role"] = UserRole(primary_role_key)
-        except ValueError:
-            pass  # unknown role key — leave model default
+    # RBAC v2: system role is authoritative on users.system_role (user.role attr).
+    u_dict["role"] = user.role.value if user.role else None
     return UserAdminRead(**u_dict)
 
 

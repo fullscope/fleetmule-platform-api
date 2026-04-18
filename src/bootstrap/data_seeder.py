@@ -64,7 +64,6 @@ from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import generate_password, get_password_hash
 
 logger = structlog.get_logger()
@@ -295,7 +294,6 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
     db.add(user)
     await db.flush()
     await db.refresh(user)
-    await sync_user_role(db, user.id, "super_admin")
     await db.commit()
 
     logger.info("initial_admin_created", email=email)
@@ -406,12 +404,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
             role=SystemRoleEnum(role_key) if role_key in SystemRoleEnum.__members__ else SystemRoleEnum.user,
         )
         db.add(user)
-        # We need to flush to get the ID for sync_user_role
         await db.flush()
         await db.refresh(user)
-
-        # assign RBAC role via junction only (DP.7a)
-        await sync_user_role(db, user.id, role_key)
 
         created_users[email] = user
         logger.info("seed_user_created", email=user.email, role=role_key)

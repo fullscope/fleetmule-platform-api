@@ -17,38 +17,7 @@ from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.bootstrap.rbac_service import sync_user_role
 from src.mcp.bot_auth_middleware import mint_mcp_jwt
-
-
-async def _seed_legacy_roles(db: AsyncSession) -> None:
-    """Seed the legacy ``roles`` table so that ``sync_user_role`` can resolve
-    system role keys like "admin" and "super_admin".
-
-    RBV2.7: ``seed_rbac_v2`` only populates the new system_roles/carrier_roles
-    tables.  The admin_bot endpoint still reads from the legacy
-    ``user_role_assignments → roles`` junction to detect admin bypass users.
-    Seeding the legacy table here ensures ``sync_user_role`` succeeds and
-    populates the junction table for test fixtures.
-    """
-    from fleetmule_core.models.rbac import Role
-    from sqlmodel import select
-
-    existing_result = await db.exec(select(Role.key))
-    existing_keys: set[str] = set(existing_result.all())
-
-    for key in ("admin", "super_admin", "manager", "user"):
-        if key not in existing_keys:
-            db.add(
-                Role(
-                    key=key,
-                    name=key.replace("_", " ").title(),
-                    description=f"System role {key}",
-                    is_system=True,
-                )
-            )
-    await db.commit()
-
 
 TEST_BOT_API_KEY = "test-admin-bot-api-key-secret"
 
@@ -198,14 +167,10 @@ class TestAdminBotDmCheckEndpoint:
     ):
         """Admin user linked via telegram_chat_id → allowed=True (bypass, no whitelist).
 
-        RBV2.7: The admin_bot endpoint reads the legacy user_role_assignments table
-        to detect admin bypass. We must seed the legacy roles table first so that
-        sync_user_role can populate the junction row for admin_user.
+        The admin_bot endpoint reads ``users.system_role`` directly to detect
+        admin bypass; the ``admin_user`` fixture already creates the user with
+        ``role=SystemRoleEnum.admin`` so no extra setup is needed.
         """
-        # Seed legacy roles table and populate junction entry for admin_user.
-        await _seed_legacy_roles(db)
-        await sync_user_role(db, admin_user.id, "admin")
-
         admin_user.telegram_chat_id = "admin_tg_id_bypass"
         await admin_user.save(db)
         token = _make_valid_jwt(surface="tgbot")
