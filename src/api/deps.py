@@ -21,7 +21,6 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services import client_service, user_service
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.bootstrap.rbac_service import get_user_permissions
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
 from src.settings import Settings, get_settings
 
@@ -363,31 +362,6 @@ CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 # ──────────────────────────────────────────────
 # Permission enforcement dependencies
 # ──────────────────────────────────────────────
-
-
-def require_permission(permission: str) -> Callable:
-    """
-    Dependency factory that enforces a specific permission.
-    Admin/super_admin system roles bypass all permission checks.
-    """
-
-    async def _check(
-        current_user: CurrentUser,
-        db: AsyncSessionDep,
-    ) -> User:
-        # Admin bypass — reads from the denormalized system_role column.
-        if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            return current_user
-
-        user_perms = await get_user_permissions(db, current_user.id)
-        if permission not in user_perms:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Permission denied",
-            )
-        return current_user
-
-    return _check
 
 
 async def get_admin_user(current_user: CurrentUser, db: AsyncSessionDep) -> User:

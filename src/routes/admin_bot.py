@@ -33,17 +33,15 @@ async def check_dm_allowed(
     2. The telegram_user_id is explicitly whitelisted in bot_allowed_dms for any client.
     """
     from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
-    from fleetmule_core.models.rbac import Role, UserRoleAssignment
-    from fleetmule_core.models.user import User
+    from fleetmule_core.models.user import SystemRoleEnum, User
 
-    # 1. Admin / super_admin bypass — DP.7b: read from junction table.
+    # 1. Admin / super_admin bypass — RBAC v2: read denormalized users.system_role.
     admin_result = await db.execute(
-        select(User)
-        .join(UserRoleAssignment, UserRoleAssignment.user_id == User.id)
-        .join(Role, Role.id == UserRoleAssignment.role_id)
-        .where(
+        select(User).where(
             User.telegram_chat_id == telegram_user_id,
-            Role.key.in_(["admin", "super_admin"]),
+            User.role.in_(
+                [SystemRoleEnum.super_admin, SystemRoleEnum.admin]
+            ),
             User.is_active == True,  # noqa: E712
         )
     )

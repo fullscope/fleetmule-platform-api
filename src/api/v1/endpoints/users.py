@@ -2,7 +2,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
-from fleetmule_core.auth.permissions import PERMISSIONS
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_role import CarrierRole
@@ -10,11 +9,9 @@ from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import get_carrier_permissions_for
 from fleetmule_core.rbac.system_role_service import get_system_permissions_for
-from fleetmule_core.services import user_service
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
-from src.bootstrap.rbac_service import get_user_permissions
 from src.core.security import get_password_hash, verify_password
 from src.schemas.user import UserPublic, UserUpdate
 
@@ -31,21 +28,15 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     await current_user.save(db)
 
     is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
-    role_keys = await user_service.get_user_role_keys(db, current_user)
-
-    if is_admin:
-        permissions = PERMISSIONS.all_keys()
-    else:
-        permissions = sorted(await get_user_permissions(db, current_user.id))
-
     sys_perms = sorted(await get_system_permissions_for(db, current_user))
 
     user_data = UserPublic.model_validate(current_user).model_dump()
-    user_data["permissions"] = permissions
+    # Legacy ``permissions`` flat list kept for FE back-compat; mirrors system_permissions.
+    user_data["permissions"] = sys_perms
     user_data["system_permissions"] = sys_perms
     user_data["is_admin"] = is_admin
     user_data["system_role"] = current_user.role.value if current_user.role else None
-    user_data["roles"] = sorted(role_keys)
+    user_data["roles"] = [current_user.role.value] if current_user.role else []
     membership_stmt = (
         select(UserClientMembership, Client.name)
         .join(Client, Client.id == UserClientMembership.client_id)
@@ -132,20 +123,14 @@ async def update_user_me(
     await current_user.save(db)
 
     is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
-    role_keys = await user_service.get_user_role_keys(db, current_user)
-
-    if is_admin:
-        permissions = PERMISSIONS.all_keys()
-    else:
-        permissions = sorted(await get_user_permissions(db, current_user.id))
-
     sys_perms = sorted(await get_system_permissions_for(db, current_user))
 
     user_data = UserPublic.model_validate(current_user).model_dump()
-    user_data["permissions"] = permissions
+    # Legacy ``permissions`` flat list kept for FE back-compat; mirrors system_permissions.
+    user_data["permissions"] = sys_perms
     user_data["system_permissions"] = sys_perms
     user_data["is_admin"] = is_admin
-    user_data["roles"] = sorted(role_keys)
+    user_data["roles"] = [current_user.role.value] if current_user.role else []
     membership_stmt = (
         select(UserClientMembership, Client.name)
         .join(Client, Client.id == UserClientMembership.client_id)

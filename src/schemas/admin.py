@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from fleetmule_core.models.user import UserRole
+from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.utils.phone import normalize_e164
 from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
@@ -51,14 +51,14 @@ class UserAdminCreate(SQLModel):
     email: str
     first_name: str
     last_name: str | None = None
-    role: UserRole
+    role: SystemRoleEnum
     password: str | None = None
 
 
 class UserAdminUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
-    role: UserRole | None = None
+    role: SystemRoleEnum | None = None
     is_active: bool | None = None
     first_name: str | None = None
     last_name: str | None = None

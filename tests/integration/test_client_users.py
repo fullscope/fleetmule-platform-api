@@ -1,17 +1,11 @@
 """
 Integration tests for client-scoped user endpoints.
-GET /api/v1/clients/{client_id}/users/
-POST /api/v1/clients/{client_id}/users/invite
+GET /api/v1/carriers/{client_id}/users/
+POST /api/v1/carriers/{client_id}/users/invite
 
-RBV2.7: User.role is now typed to SystemRoleEnum. The client_users endpoint
-reads from the legacy user_role_assignments junction table (via
-UserRoleAssignment) to exclude admin users from the list.
-
-Invite permission check (RBV2.7): user_service.get_user_role_keys now reads
-from users.system_role (user.role column) rather than the junction table.
-"manager" in SystemRoleEnum is the system-tier role that grants invite
-permission.  _make_user accepts an optional system_role parameter so that
-manager-role test users can be created correctly.
+Under RBAC v2 the invite endpoint gates on the carrier-tier ``members.invite``
+permission (admins bypass).  Admin/super_admin users are excluded from the list
+endpoint by filtering on ``users.system_role``.
 """
 
 from datetime import timedelta
@@ -19,11 +13,13 @@ from datetime import timedelta
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.user import SystemRoleEnum, User, UserRole
+from fleetmule_core.models.carrier_role import CarrierRole
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
-from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
@@ -55,20 +51,10 @@ async def _make_user(
     db: AsyncSession,
     *,
     email: str,
-    junction_role: str = "recruiter",
     system_role: SystemRoleEnum = SystemRoleEnum.user,
     is_active: bool = True,
 ) -> User:
-    """Create and persist a user.
-
-    RBV2.7: user_service.get_user_role_keys reads from users.system_role
-    (users.role column) rather than the junction table.  The *system_role*
-    parameter controls which SystemRoleEnum value is stored on users.role.
-
-    The *junction_role* still writes to the legacy user_role_assignments
-    table via sync_user_role so the list endpoint's admin-exclusion filter
-    (which reads that table) works correctly.
-    """
+    """Create and persist a user with the given system role (default ``user``)."""
     user = User(
         email=email,
         first_name="Test",
@@ -78,9 +64,25 @@ async def _make_user(
         is_active=is_active,
     )
     await user.save(db)
-    # Write legacy junction entry so list endpoint's admin-exclusion works.
-    await sync_user_role(db, user.id, junction_role)
     return user
+
+
+async def _assign_carrier_role(
+    db: AsyncSession, user: User, carrier: Client, role_name: str
+) -> None:
+    """Assign ``role_name`` (carrier-tier) to ``user`` on ``carrier``."""
+    result = await db.execute(
+        select(CarrierRole).where(CarrierRole.name == role_name)
+    )
+    role = result.scalar_one()
+    db.add(
+        UserCarrierRole(
+            user_id=user.id,
+            carrier_id=carrier.id,
+            carrier_role_id=role.id,
+        )
+    )
+    await db.commit()
 
 
 def _token_for(user: User) -> str:
@@ -88,12 +90,12 @@ def _token_for(user: User) -> str:
 
 
 # ===========================================================================
-# LIST  GET /api/v1/clients/{client_id}/users/
+# LIST  GET /api/v1/carriers/{client_id}/users/
 # ===========================================================================
 
 
 class TestListClientUsersEndpoint:
-    """GET /api/v1/clients/{client_id}/users/"""
+    """GET /api/v1/carriers/{client_id}/users/"""
 
     @pytest.mark.asyncio
     async def test_list_client_users_returns_only_non_admin_members(
@@ -103,34 +105,32 @@ class TestListClientUsersEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """List returns recruiter/manager members but NOT admin/super_admin."""
+        """List returns regular members but NOT admin/super_admin."""
         carrier = await _make_client_with_membership(db, admin_user, "8100001")
 
-        # Add a recruiter member (junction role = recruiter)
-        recruiter = await _make_user(
-            db, email="rec@carrier.com", junction_role="recruiter"
-        )
+        # Add a regular member
+        recruiter = await _make_user(db, email="rec@carrier.com")
         await UserClientMembership(
             user_id=recruiter.id, client_id=carrier.id, access_scope="full"
         ).save(db)
 
-        # Add a manager member (junction role = manager)
-        manager = await _make_user(db, email="mgr@carrier.com", junction_role="manager")
+        # Add a manager-system-role member (still a non-admin)
+        manager = await _make_user(
+            db, email="mgr@carrier.com", system_role=SystemRoleEnum.manager
+        )
         await UserClientMembership(
             user_id=manager.id, client_id=carrier.id, access_scope="full"
         ).save(db)
 
-        # admin_user is also a member but should be excluded (junction role=admin,
-        # seeded via conftest admin_user fixture + sync_user_role)
+        # admin_user is also a member but should be excluded.
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/users/",
+            f"/api/v1/carriers/{carrier.id}/users/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
         data = response.json()
         emails = {u["email"] for u in data["items"]}
-        # recruiter and manager are included
         assert "rec@carrier.com" in emails
         assert "mgr@carrier.com" in emails
         # admin is excluded
@@ -147,11 +147,9 @@ class TestListClientUsersEndpoint:
         """Inactive users are not returned."""
         carrier = await _make_client_with_membership(db, admin_user, "8100002")
 
-        active_user = await _make_user(
-            db, email="active@carrier.com", junction_role="recruiter", is_active=True
-        )
+        active_user = await _make_user(db, email="active@carrier.com", is_active=True)
         inactive_user = await _make_user(
-            db, email="inactive@carrier.com", junction_role="recruiter", is_active=False
+            db, email="inactive@carrier.com", is_active=False
         )
 
         for u in [active_user, inactive_user]:
@@ -160,7 +158,7 @@ class TestListClientUsersEndpoint:
             ).save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/users/",
+            f"/api/v1/carriers/{carrier.id}/users/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -182,7 +180,7 @@ class TestListClientUsersEndpoint:
         carrier = await _make_client_with_membership(db, admin_user, "8100003")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/users/",
+            f"/api/v1/carriers/{carrier.id}/users/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -200,7 +198,7 @@ class TestListClientUsersEndpoint:
         """Unauthenticated request returns 401."""
         carrier = await _make_client_with_membership(db, admin_user, "8100004")
 
-        response = await client.get(f"/api/v1/clients/{carrier.id}/users/")
+        response = await client.get(f"/api/v1/carriers/{carrier.id}/users/")
 
         assert response.status_code == 401
 
@@ -222,7 +220,7 @@ class TestListClientUsersEndpoint:
         await carrier.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/users/",
+            f"/api/v1/carriers/{carrier.id}/users/",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
@@ -230,12 +228,12 @@ class TestListClientUsersEndpoint:
 
 
 # ===========================================================================
-# INVITE  POST /api/v1/clients/{client_id}/users/invite
+# INVITE  POST /api/v1/carriers/{client_id}/users/invite
 # ===========================================================================
 
 
 class TestInviteClientUserEndpoint:
-    """POST /api/v1/clients/{client_id}/users/invite"""
+    """POST /api/v1/carriers/{client_id}/users/invite"""
 
     @pytest.mark.asyncio
     async def test_invite_user_creates_user_and_membership(
@@ -249,13 +247,13 @@ class TestInviteClientUserEndpoint:
         carrier = await _make_client_with_membership(db, admin_user, "8200001")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/users/invite",
+            f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "email": "newrecruiter@carrier.com",
                 "first_name": "New",
                 "last_name": "Recruiter",
-                "role": "recruiter",
+                "carrier_role": "recruiter",
             },
         )
 
@@ -266,8 +264,6 @@ class TestInviteClientUserEndpoint:
         assert data["id"] is not None
 
         # Verify the membership was created in DB
-        from sqlmodel import select
-
         membership_result = await db.execute(
             select(UserClientMembership).where(
                 UserClientMembership.client_id == carrier.id,
@@ -287,18 +283,15 @@ class TestInviteClientUserEndpoint:
         """Inviting an existing user (no membership yet) creates membership only, returns 201."""
         carrier = await _make_client_with_membership(db, admin_user, "8200002")
 
-        # Pre-create the user without a membership
-        existing = await _make_user(
-            db, email="existing@carrier.com", junction_role="recruiter"
-        )
+        existing = await _make_user(db, email="existing@carrier.com")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/users/invite",
+            f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "email": "existing@carrier.com",
                 "first_name": "Existing",
-                "role": "recruiter",
+                "carrier_role": "recruiter",
             },
         )
 
@@ -318,109 +311,88 @@ class TestInviteClientUserEndpoint:
         """Inviting a user who is already a member returns 409 Conflict."""
         carrier = await _make_client_with_membership(db, admin_user, "8200003")
 
-        # Create user with an existing membership
-        existing = await _make_user(
-            db, email="member@carrier.com", junction_role="recruiter"
-        )
+        existing = await _make_user(db, email="member@carrier.com")
         await UserClientMembership(
             user_id=existing.id, client_id=carrier.id, access_scope="full"
         ).save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/users/invite",
+            f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "email": "member@carrier.com",
                 "first_name": "Member",
-                "role": "recruiter",
+                "carrier_role": "recruiter",
             },
         )
 
         assert response.status_code == 409
 
     @pytest.mark.asyncio
-    async def test_recruiter_cannot_invite(
+    async def test_user_without_carrier_invite_permission_cannot_invite(
         self,
         client: AsyncClient,
         db: AsyncSession,
     ):
-        """A recruiter-role user gets 403 when trying to invite.
-
-        RBV2.7: user_service.get_user_role_keys reads from users.system_role.
-        A user with system_role=SystemRoleEnum.user has "user" in their
-        role_keys, which is NOT in _NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS =
-        {"manager", "client"}, so 403 is returned.
-        """
-        recruiter = await _make_user(
-            db, email="recruiter@carrier.com", junction_role="recruiter"
-        )
-        carrier = await _make_client_with_membership(db, recruiter, "8200004")
-        token = _token_for(recruiter)
+        """A plain user with no carrier role gets 403 when trying to invite."""
+        regular = await _make_user(db, email="plain@carrier.com")
+        carrier = await _make_client_with_membership(db, regular, "8200004")
+        token = _token_for(regular)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/users/invite",
+            f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {token}"},
             json={
                 "email": "someone@carrier.com",
                 "first_name": "Someone",
-                "role": "recruiter",
+                "carrier_role": "recruiter",
             },
         )
 
         assert response.status_code == 403
 
     @pytest.mark.asyncio
-    async def test_invite_only_allows_recruiter_role(
+    async def test_invite_rejects_unknown_carrier_role(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Sending role != recruiter in the payload returns 422 validation error."""
+        """Sending a carrier_role that is not seeded returns 400."""
         carrier = await _make_client_with_membership(db, admin_user, "8200005")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/users/invite",
+            f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
-                "email": "manager@carrier.com",
-                "first_name": "Manager",
-                "role": "manager",
+                "email": "nobody@carrier.com",
+                "first_name": "Nobody",
+                "carrier_role": "not_a_real_role",
             },
         )
 
-        assert response.status_code == 422
+        assert response.status_code == 400
 
     @pytest.mark.asyncio
-    async def test_invite_manager_role_can_invite(
+    async def test_carrier_admin_role_can_invite(
         self,
         client: AsyncClient,
         db: AsyncSession,
     ):
-        """A manager-role user is permitted to invite.
-
-        RBV2.7: user_service.get_user_role_keys reads from users.system_role.
-        A user with system_role=SystemRoleEnum.manager has "manager" in their
-        role_keys, which IS in _NON_ADMIN_INVITE_ALLOWED_ROLE_KEYS = {"manager",
-        "client"}, so 201 is returned.
-        """
-        manager = await _make_user(
-            db,
-            email="manager@carrier.com",
-            junction_role="manager",
-            system_role=SystemRoleEnum.manager,
-        )
-        carrier = await _make_client_with_membership(db, manager, "8200006")
-        token = _token_for(manager)
+        """A carrier_admin (carrier-tier role with ``members.invite``) can invite."""
+        inviter = await _make_user(db, email="ca@carrier.com")
+        carrier = await _make_client_with_membership(db, inviter, "8200006")
+        await _assign_carrier_role(db, inviter, carrier, "carrier_admin")
+        token = _token_for(inviter)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/users/invite",
+            f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {token}"},
             json={
                 "email": "newrec@carrier.com",
                 "first_name": "New",
-                "role": "recruiter",
+                "carrier_role": "recruiter",
             },
         )
 
@@ -438,11 +410,11 @@ class TestInviteClientUserEndpoint:
         carrier = await _make_client_with_membership(db, admin_user, "8200007")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/users/invite",
+            f"/api/v1/carriers/{carrier.id}/users/invite",
             json={
                 "email": "anon@carrier.com",
                 "first_name": "Anon",
-                "role": "recruiter",
+                "carrier_role": "recruiter",
             },
         )
 
@@ -460,7 +432,7 @@ class TestInviteClientUserEndpoint:
         carrier = await _make_client_with_membership(db, admin_user, "8200008")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/users/invite",
+            f"/api/v1/carriers/{carrier.id}/users/invite",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"first_name": "NoEmail"},
         )

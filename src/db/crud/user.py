@@ -46,9 +46,8 @@ async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User | None:
     await user.save(db)
     assert user.id is not None  # save() always populates the PK
 
-    # DP.7b: role assignments are read from the junction. The junction should
-    # already exist from initial user creation. No sync needed here — the
-    # junction is the authoritative source and was written by assign_role /
-    # sync_user_role at creation time.
+    # RBAC v2: the system role lives on ``users.system_role`` (the ``role``
+    # attribute) and is written at creation time.  No junction-table sync
+    # is required.
 
     return user

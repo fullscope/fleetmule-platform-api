@@ -4,9 +4,8 @@ from datetime import timedelta
 
 import pytest
 import pytest_asyncio
-from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.seed import seed_rbac_v2
-from fleetmule_core.services import user_service
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -15,43 +14,10 @@ from sqlalchemy.ext.asyncio import (
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.bootstrap.rbac_service import sync_user_role
-from src.core.security import create_access_token, get_password_hash
+from src.core.security import get_password_hash
 from src.db import get_db
 from src.main import app
 from src.settings import Settings, get_settings
-
-
-async def _seed_legacy_roles_once(session: AsyncSession) -> None:
-    """Seed the legacy ``roles`` table with system role keys.
-
-    RBV2.7: ``seed_rbac_v2`` only populates the new system_roles/carrier_roles
-    tables.  Several src/ endpoints and the ``sync_user_role`` helper still read
-    from the legacy ``roles`` / ``user_role_assignments`` junction tables
-    (e.g. admin_bot.py and client_users.py).  Seeding the legacy table at
-    session scope ensures ``sync_user_role`` can populate junction entries for
-    the test fixtures (admin_user, super_admin_user, etc.).
-    """
-    from fleetmule_core.models.rbac import Role
-    from sqlmodel import select
-
-    existing_result = await session.exec(select(Role.key))
-    existing_keys: set[str] = set(existing_result.all())
-
-    # Seed both the 4 new system roles AND the legacy UserRole values so that
-    # sync_user_role and the various junction-reading endpoints all work.
-    all_keys = {v.value for v in UserRole} | {"user"}
-    for key in all_keys:
-        if key not in existing_keys:
-            session.add(
-                Role(
-                    key=key,
-                    name=key.replace("_", " ").title(),
-                    description=f"Role {key}",
-                    is_system=True,
-                )
-            )
-    await session.commit()
 
 
 @pytest.fixture(scope="session")
@@ -114,17 +80,10 @@ async def engine(test_settings: Settings):
 
     # Seed RBAC v2 two-tier data (system roles, carrier roles, permissions)
     # once for the session so that admin_user / super_admin_user fixtures
-    # can add junction entries.  Runs OUTSIDE the per-test transaction so
-    # the seeded data persists.
+    # work against the authoritative tables.  Runs OUTSIDE the per-test
+    # transaction so the seeded data persists.
     async with AsyncSession(bind=engine, expire_on_commit=False) as seed_session:
         await seed_rbac_v2(seed_session)
-
-    # Seed the legacy ``roles`` table with all known role keys so that
-    # ``sync_user_role`` (called by admin_user / super_admin_user fixtures)
-    # can write the junction entries expected by src/ endpoints that still
-    # read from user_role_assignments (admin_bot.py, client_users.py, etc.).
-    async with AsyncSession(bind=engine, expire_on_commit=False) as legacy_session:
-        await _seed_legacy_roles_once(legacy_session)
 
     yield engine
 
@@ -182,7 +141,7 @@ async def test_user(db: AsyncSession):
         first_name="Test",
         last_name="User",
         hashed_password=get_password_hash("test_password_123"),
-        role=UserRole.manager,
+        role=SystemRoleEnum.manager,
         is_active=True,
     )
     await user.save(db)
@@ -191,35 +150,39 @@ async def test_user(db: AsyncSession):
 
 @pytest_asyncio.fixture
 async def admin_user(db: AsyncSession):
-    """Create a test admin user with a junction role assignment (DP.7b)."""
+    """Create a test admin user.
+
+    Under RBAC v2 the system role is stored directly on ``users.system_role``
+    (mapped to ``User.role``).  No junction row is needed.
+    """
     admin = User(
         email="admin@example.com",
         first_name="Admin",
         last_name="User",
         hashed_password=get_password_hash("admin_password_123"),
-        role=UserRole.admin,
+        role=SystemRoleEnum.admin,
         is_active=True,
     )
     await admin.save(db)
-    # DP.7b: also assign via junction so admin checks work.
-    await sync_user_role(db, admin.id, "admin")
     return admin
 
 
 @pytest_asyncio.fixture
 async def super_admin_user(db: AsyncSession):
-    """Create a test super admin user with a junction role assignment (DP.7b)."""
+    """Create a test super admin user.
+
+    Under RBAC v2 the system role is stored directly on ``users.system_role``
+    (mapped to ``User.role``).  No junction row is needed.
+    """
     super_admin = User(
         email="superadmin@example.com",
         first_name="Super",
         last_name="Admin",
         hashed_password=get_password_hash("super_admin_123"),
-        role=UserRole.super_admin,
+        role=SystemRoleEnum.super_admin,
         is_active=True,
     )
     await super_admin.save(db)
-    # DP.7b: also assign via junction so super_admin checks work.
-    await sync_user_role(db, super_admin.id, "super_admin")
     return super_admin
 
 

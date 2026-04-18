@@ -150,11 +150,6 @@ async def lifespan(app: FastAPI):
         async with AsyncSessionPool() as db:
             await seed_rbac_v2(db)
 
-            # Bridge: also populate the legacy v1 roles/permissions tables
-            # so the admin dashboard and sync_user_role() continue to work.
-            from src.bootstrap.rbac_service import seed_legacy_rbac
-            await seed_legacy_rbac(db)
-
             _templates_dir = Path(__file__).parent / "templates" / "system"
             await sync_system_templates(db, templates_dir=_templates_dir)
 

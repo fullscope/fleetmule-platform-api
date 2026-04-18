@@ -13,7 +13,6 @@ Covers vulnerabilities addressed in the security audit:
 
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
-from uuid import uuid4
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
@@ -24,43 +23,10 @@ from fleetmule_core.models.esign import (
     EsignStatus,
     EsignTemplate,
 )
-from fleetmule_core.models.rbac import Role, UserRoleAssignment
-from fleetmule_core.models.user import SystemRoleEnum, User, UserRole  # noqa: F401
+from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
-from sqlmodel import select
 
-from src.bootstrap.rbac_service import sync_user_role
 from src.core.security import create_access_token
-
-
-async def _seed_legacy_roles(db) -> None:
-    """Seed the legacy ``roles`` table with rows for all known role key values.
-
-    Covers both the legacy ``UserRole`` enum values and the new v2 system role
-    names (e.g. ``"user"``) so that ``sync_user_role`` can resolve any key.
-    """
-    from fleetmule_core.models.rbac import Role
-    from sqlmodel import select
-
-    existing_result = await db.exec(select(Role.key))
-    existing_keys: set[str] = set(existing_result.all())
-
-    # Legacy UserRole enum values
-    all_keys = {v.value for v in UserRole}
-    # v2 system role names not present in the legacy enum
-    all_keys |= {"user"}
-
-    for key in all_keys:
-        if key not in existing_keys:
-            db.add(
-                Role(
-                    key=key,
-                    name=key.replace("_", " ").title(),
-                    description=f"Role for {key}",
-                    is_system=True,
-                )
-            )
-    await db.commit()
 
 
 _MINIMAL_PDF = (
@@ -145,7 +111,7 @@ class TestCrossTenantTemplateAccess:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{client_b.id}/esign/agreements",
+            f"/api/v1/carriers/{client_b.id}/esign/agreements",
             json=agreement_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -173,7 +139,7 @@ class TestIsGlobalPrivilegeEscalation:
         await test_client.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates",
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Attempted Global Template",
                 "s3_key": "templates/test.pdf",
@@ -401,7 +367,7 @@ class TestAgreementListTokenLeak:
         await signer.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -466,7 +432,7 @@ class TestPackageListTokenLeak:
         await agreement.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/packages",
+            f"/api/v1/carriers/{test_client.id}/esign/packages",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -515,7 +481,7 @@ class TestPackageListTokenLeak:
         await package.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/packages/{package.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/packages/{package.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -551,64 +517,40 @@ class TestStaleRoleAssignmentDoesNotEscalate:
     """
     Regression test for the ruzimboy privilege-escalation bug.
 
-    Before the sync_user_role rewrite, demoting a user left the stale
-    super_admin row in user_roles, granting ESIGN_GLOBAL_MANAGE to a
-    client-role user. The rewrite enforces single-row-per-user semantics.
+    Under RBAC v2 the authoritative system role is the denormalized
+    ``users.system_role`` column (mapped to ``User.role``).  Admin bypass is
+    decided purely from that column, so demoting a user by assigning a
+    non-admin ``SystemRoleEnum`` value revokes privileges atomically without
+    any junction-row cleanup.  This regression test pins that behaviour.
     """
 
     @pytest.mark.asyncio
-    async def test_demoted_user_loses_admin_via_sync_user_role(
+    async def test_demoted_user_loses_admin_bypass(
         self, db, client: AsyncClient
     ):
-        # Populate roles/permissions tables.
-        await _seed_legacy_roles(db)
-
         # 1. Create user as super_admin.
         user = User(
             email="ruzimboy-regression@example.com",
             first_name="Ruzimboy",
             last_name="Regression",
-            role=UserRole.super_admin,
+            role=SystemRoleEnum.super_admin,
             is_active=True,
         )
         await user.save(db)
 
-        # 2. Sync super_admin role.
-        await sync_user_role(db, user.id, "super_admin")
-
-        # 3. Assert exactly one role row: super_admin.
-        stmt = (
-            select(Role.key)
-            .join(UserRoleAssignment, UserRoleAssignment.role_id == Role.id)
-            .where(UserRoleAssignment.user_id == user.id)
-        )
-        roles_after_promote = (await db.execute(stmt)).scalars().all()
-        assert sorted(roles_after_promote) == ["super_admin"], (
-            f"Expected ['super_admin'] after promote, got {sorted(roles_after_promote)}"
-        )
-
-        # 4. Demote: update system role to "user" (the new system-tier non-admin
-        #    equivalent), then sync the legacy role junction to "user" key.
+        # 2. Demote by setting the authoritative column directly.
         user.role = SystemRoleEnum.user
         await user.save(db)
-        await sync_user_role(db, user.id, "user")
 
-        # 5. Re-query — must see ONLY user, NOT both.
-        roles_after_demote = (await db.execute(stmt)).scalars().all()
-        assert sorted(roles_after_demote) == ["user"], (
-            f"Expected ['user'] after demote, got {sorted(roles_after_demote)}. "
-            "Stale super_admin row was not cleaned up — ruzimboy bug reproduced."
-        )
-
-        # 6. The demoted user must get 403 on ESIGN_GLOBAL_MANAGE-gated endpoint.
+        # 3. The demoted user must get 403 on an admin-only endpoint.
         token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
         response = await client.get(
             "/api/v1/esign/global-templates",
             headers={"Authorization": f"Bearer {token}"},
         )
         assert response.status_code == 403, (
-            f"Expected 403 for demoted client user, got {response.status_code}. "
-            "ESIGN_GLOBAL_MANAGE is still reachable via stale role row."
+            f"Expected 403 for demoted user, got {response.status_code}. "
+            "Admin bypass is still granted after system_role demotion."
         )
 
 
