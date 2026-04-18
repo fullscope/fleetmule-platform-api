@@ -88,7 +88,7 @@ async def _make_candidate(
 
 
 class TestBackfillMvrPdf:
-    """POST /api/v1/clients/{client_id}/candidates/{candidate_id}/backfill-mvr-pdf"""
+    """POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/backfill-mvr-pdf"""
 
     @pytest.mark.asyncio
     async def test_backfill_happy_path_attaches_document(
@@ -119,7 +119,7 @@ class TestBackfillMvrPdf:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -186,7 +186,7 @@ class TestBackfillMvrPdf:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -223,7 +223,7 @@ class TestBackfillMvrPdf:
         )
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -250,7 +250,7 @@ class TestBackfillMvrPdf:
             return_value=mock_mvr,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -285,7 +285,7 @@ class TestBackfillMvrPdf:
         )
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
             headers={"Authorization": f"Bearer {token}"},
         )
 
@@ -320,7 +320,7 @@ class TestBackfillMvrPdf:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -350,7 +350,7 @@ class TestBackfillMvrPdf:
         candidate = await _make_candidate(db, carrier.id, last_name="NoAuth")
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
         )
 
         assert resp.status_code == 401

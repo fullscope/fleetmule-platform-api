@@ -125,7 +125,7 @@ async def _make_candidate_no_raw(
 
 
 class TestRegeneratePspPdf:
-    """POST /api/v1/clients/{client_id}/candidates/{candidate_id}/regenerate-psp-pdf"""
+    """POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/regenerate-psp-pdf"""
 
     @pytest.mark.asyncio
     async def test_regenerate_with_stored_raw_returns_200_and_attaches_doc(
@@ -147,7 +147,7 @@ class TestRegeneratePspPdf:
             return_value=mock_s3,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -192,7 +192,7 @@ class TestRegeneratePspPdf:
         candidate = await _make_candidate_no_raw(db, carrier.id, last_name="NoRaw")
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -219,7 +219,7 @@ class TestRegeneratePspPdf:
             return_value=mock_s3,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -265,7 +265,7 @@ class TestRegeneratePspPdf:
         )
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
             headers={"Authorization": f"Bearer {token}"},
         )
 
@@ -283,7 +283,7 @@ class TestRegeneratePspPdf:
         candidate = await _make_candidate(db, carrier.id, last_name="NoAuth")
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
         )
 
         assert resp.status_code == 401

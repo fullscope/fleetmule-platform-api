@@ -92,7 +92,7 @@ async def _make_candidate(
 
 
 class TestRunPspPersistsRaw:
-    """POST /api/v1/clients/{client_id}/candidates/{candidate_id}/run-psp"""
+    """POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/run-psp"""
 
     @pytest.mark.asyncio
     async def test_run_psp_stores_raw_response_on_driver(
@@ -127,7 +127,7 @@ class TestRunPspPersistsRaw:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/run-psp",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -176,7 +176,7 @@ class TestRunPspPersistsRaw:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/run-psp",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
