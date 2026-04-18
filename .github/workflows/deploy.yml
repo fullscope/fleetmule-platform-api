@@ -214,13 +214,15 @@ jobs:
           REGISTRY=${{ steps.ecr-login.outputs.registry }}
           IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
 
-          # Update image, merge env vars from Terraform (SSM), and override command for alembic
+          # Update image, merge env vars from Terraform (SSM), and override command for alembic.
+          # Migrations live in fleetmule-core (the domain package); we invoke them via the
+          # fleetmule-core-alembic console script exposed by that package.
           jq --arg IMAGE "$IMAGE" \
              --slurpfile CONFIG container-config.json \
             '.containerDefinitions[0].image = $IMAGE |
              .containerDefinitions[0].secrets = $CONFIG[0].secrets |
              .containerDefinitions[0].environment = $CONFIG[0].environment |
-             .containerDefinitions[0].command = ["alembic", "upgrade", "head"] |
+             .containerDefinitions[0].command = ["fleetmule-core-alembic", "upgrade", "head"] |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
             task-def.json > migration-task-def.json
 
