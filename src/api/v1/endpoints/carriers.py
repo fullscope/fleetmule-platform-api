@@ -24,6 +24,7 @@ from fleetmule_core.rbac.carrier_role_service import (
 from fleetmule_core.rbac.errors import PermissionDenied, RoleNotFound
 from fleetmule_core.services.client_service import list_clients_for_user
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 
@@ -141,10 +142,71 @@ async def create_carrier(
     initial carrier insert fails (role assignment, membership, compliance tasks),
     the carrier row is rolled back and no orphan is left in the DB.
     """
+    # Pre-flight uniqueness checks — USDOT and MC numbers are uniquely indexed
+    # at the DB level (``ix_clients_usdot_number``, ``ix_clients_mc_number``).
+    # Without an explicit check Postgres raises ``IntegrityError`` inside
+    # ``db.flush()`` which bubbles up as an opaque 500. We return a single
+    # generic 409 message (the real reason is logged server-side so an
+    # administrator can investigate) — we intentionally do NOT leak whether
+    # it was the USDOT or MC number that collided, since that would let an
+    # unauthenticated probe enumerate which DOT numbers already have
+    # accounts on the platform.
+    GENERIC_ERROR = "Couldn't create carrier. Please contact your administrator."
+
+    usdot = (carrier_in.usdot_number or "").strip()
+    mc = (carrier_in.mc_number or "").strip() if carrier_in.mc_number else ""
+    if usdot:
+        existing = (
+            await db.execute(select(Client.id).where(Client.usdot_number == usdot))
+        ).first()
+        if existing:
+            log.warning(
+                "carrier_create_conflict",
+                field="usdot_number",
+                value=usdot,
+                user_id=current_user.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=GENERIC_ERROR,
+            )
+    if mc:
+        existing_mc = (
+            await db.execute(select(Client.id).where(Client.mc_number == mc))
+        ).first()
+        if existing_mc:
+            log.warning(
+                "carrier_create_conflict",
+                field="mc_number",
+                value=mc,
+                user_id=current_user.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=GENERIC_ERROR,
+            )
+
     # Use db.add + db.flush so carrier.id is populated without committing.
     carrier = Client(**carrier_in.model_dump())
     db.add(carrier)
-    await db.flush()  # populates carrier.id without committing
+    try:
+        await db.flush()  # populates carrier.id without committing
+    except IntegrityError as exc:
+        # Race-condition safety net — if two requests slip past the pre-check
+        # above between the SELECT and the INSERT, Postgres still rejects the
+        # duplicate. Translate the low-level DB error into the same generic
+        # 409 so the UI doesn't see a 500. Log the underlying reason for
+        # administrators.
+        await db.rollback()
+        log.warning(
+            "carrier_create_integrity_error",
+            error=str(getattr(exc, "orig", exc)),
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=GENERIC_ERROR,
+        ) from exc
 
     # Auto-assign the creating user as carrier_owner (idempotent).
     # Runs in the same uncommitted transaction — any failure rolls back carrier.
