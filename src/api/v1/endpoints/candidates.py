@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -1339,14 +1340,106 @@ async def refresh_mvr_status(
     candidate: DriverDep,
 ) -> Any:
     """Poll the MVR provider for the latest order status and update the DB."""
+    if not candidate.mvr_order_id:
+        raise HTTPException(status_code=400, detail="No MVR order to refresh")
+
+    if (
+        candidate.mvr_status not in (None, "pending")
+        and candidate.mvr_report_document_id
+    ):
+        # Already terminal AND PDF already attached — nothing to do.
+        # If the status is terminal but mvr_report_document_id is still None
+        # (e.g., the PDF attach failed on the webhook postback), we fall through
+        # so the user-initiated poll can retry attaching the PDF.
+        return candidate
+
+    from fleetmule_core.services.mvr_service import get_mvr_service
+
+    mvr_service = get_mvr_service()
     try:
-        return await hiring_service.refresh_mvr_status(
-            db, actor=current_user, candidate=candidate
-        )
-    except DomainValidationError as exc:
-        msg = str(exc)
-        code = 502 if "Unable to fetch" in msg else 400
-        raise HTTPException(status_code=code, detail=msg) from exc
+        status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
+    except (ValueError, NotImplementedError):
+        raise HTTPException(
+            status_code=502, detail="Unable to fetch status from MVR provider"
+        ) from None
+
+    # The status polling endpoint returns nested: {"orderDetail": {"status": ..., "reportUrl": ...}}
+    # while the webhook postback sends flat: {"orderStatus": ..., "reportUrl": ...}
+    order_detail = status_data.get("orderDetail") or {}
+    raw_status: str = (
+        (order_detail.get("status") or status_data.get("orderStatus") or "")
+        .strip()
+        .lower()
+    )
+
+    STATUS_MAP: dict[str, str] = {
+        "new": "pending",
+        "pending": "pending",
+        "app-pending": "pending",
+        "app-ready": "pending",
+        "dispatched qc": "pending",
+        "draft": "pending",
+        "end-user": "pending",
+        "pre-pull": "pending",
+        "pending review": "pending",
+        "qa review": "pending",
+        "client message": "pending",
+        "archived": "pending",
+        "complete": "clear",
+        "internal-error": "error",
+        "canceled": "cancelled",
+    }
+    normalized = STATUS_MAP.get(raw_status, "pending")
+    is_complete = raw_status == "complete"
+    report_url: str | None = (
+        order_detail.get("reportUrl") or status_data.get("reportUrl") or None
+    )
+
+    candidate.mvr_status = normalized
+    if normalized == "clear":
+        candidate.mvr_result = "pass"
+    elif normalized in ("error", "cancelled"):
+        candidate.mvr_result = None
+    elif normalized != "pending":
+        candidate.mvr_result = "review"
+    if report_url:
+        candidate.mvr_report_url = report_url
+    if is_complete:
+        candidate.mvr_completed_at = datetime.now(UTC)
+    await candidate.save(db)
+
+    # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
+    # Guard against re-delivery: skip if a document is already attached.
+    if is_complete and not candidate.mvr_report_document_id:
+        try:
+            from fleetmule_core.services.mvr_service import get_mvr_service as _get_mvr
+            from fleetmule_core.services.screening_report_service import (
+                attach_screening_report,
+            )
+
+            _mvr_service = _get_mvr()
+            pdf_bytes = await _mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+            if pdf_bytes:
+                filename = f"MVR_{candidate.last_name}_{candidate.mvr_order_id}.pdf"
+                _, doc_id = await attach_screening_report(
+                    db,
+                    candidate,
+                    pdf_bytes,
+                    document_type="MVR Report",
+                    filename=filename,
+                    uploaded_by_id=str(current_user.id),  # user-initiated poll
+                )
+                candidate.mvr_report_document_id = doc_id
+                await candidate.save(db)
+        except Exception as exc:
+            logger.error(
+                "mvr_pdf_attach_failed",
+                driver_id=candidate.id,
+                order_guid=candidate.mvr_order_id,
+                error=str(exc),
+            )
+
+    return candidate
 
 
 @router.get(
@@ -1482,19 +1575,236 @@ async def run_psp(
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
     from fleetmule_core.services.notification_service import notify_screening_complete
+    from fleetmule_core.services.psp_service import get_psp_service
+    from fleetmule_core.services.psp_service.pdf import build_psp_pdf
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    psp_svc = get_psp_service()
+    try:
+        order = await psp_svc.order_psp(candidate, dot_number=client.usdot_number)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    psp_provider = settings.psp_default_provider
+    now = datetime.now(UTC)
+
+    candidate.psp_provider = psp_provider
+    candidate.psp_order_id = order.order_id
+    candidate.psp_status = order.status
+    candidate.psp_result = (
+        "pass"
+        if order.status == "clear"
+        else ("review" if order.status == "review" else None)
+    )
+    candidate.psp_ordered_at = now
+    # PSP is synchronous — completed immediately
+    candidate.psp_completed_at = (
+        now if order.status not in ("pending", "error") else None
+    )
+    if order.report_url and order.auth_code:
+        candidate.psp_report_url = f"{order.report_url}?authCode={order.auth_code}"
+    else:
+        candidate.psp_report_url = order.report_url
+    candidate.psp_inspection_count = order.inspection_count
+    candidate.psp_violation_count = order.violation_count
+    candidate.psp_crash_count = order.crash_count
+    candidate.psp_oos_rate = order.oos_rate
+    candidate.psp_raw_response = order.raw
 
     try:
-        return await hiring_service.run_psp(
-            db,
-            actor=current_user,
-            candidate=candidate,
-            dot_number=client.usdot_number,
-            notify_fn=notify_screening_complete,
+        if order.status in ("clear", "review"):
+            # Offload synchronous PDF rendering (WeasyPrint / xhtml2pdf) to a
+            # thread pool so it does not block the event loop.
+            pdf_bytes = await asyncio.to_thread(
+                build_psp_pdf, candidate, order.raw or {}, order
+            )
+            filename = f"PSP_{candidate.last_name or 'driver'}_{order.order_id}.pdf"
+            _, doc_id = await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type="PSP Report",
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+            candidate.psp_report_document_id = doc_id
+    except Exception as exc:
+        logger.error(
+            "psp_pdf_attach_failed",
+            candidate_id=candidate.id,
+            order_id=order.order_id,
+            error=str(exc),
         )
-    except DomainValidationError as exc:
-        msg = str(exc)
-        code = 503 if "not configured" in msg else 400
-        raise HTTPException(status_code=code, detail=msg) from exc
+
+    await candidate.save(db)
+
+    # Audit trail
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="psp_check_initiated",
+        description=f"PSP check initiated by {current_user.first_name} {current_user.last_name}",
+        metadata_={
+            "order_id": order.order_id,
+            "status": order.status,
+            "provider": psp_provider,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    # In-app notification for terminal statuses
+    if order.status in ("clear", "review", "not-found", "error"):
+        passed = order.status == "clear"
+        await notify_screening_complete(
+            client_id=candidate.client_id,
+            candidate_id=candidate.id,
+            candidate_name=f"{candidate.first_name} {candidate.last_name}",
+            screening_type="PSP",
+            passed=passed,
+            db=db,
+        )
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/regenerate-psp-pdf",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+)
+async def regenerate_psp_pdf(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Rebuild the PSP PDF from the stored FMCSA response (zero cost — no FMCSA call)."""
+    from fleetmule_core.services.psp_service.base import PspOrderResult
+    from fleetmule_core.services.psp_service.pdf import build_psp_pdf
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    if candidate.psp_raw_response is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No stored PSP response — re-run PSP to generate a fresh report.",
+        )
+
+    order = PspOrderResult(
+        status=candidate.psp_status or "",
+        order_id=candidate.psp_order_id or "",
+        report_url=candidate.psp_report_url,
+        inspection_count=candidate.psp_inspection_count,
+        violation_count=candidate.psp_violation_count,
+        crash_count=candidate.psp_crash_count,
+        oos_rate=candidate.psp_oos_rate,
+        raw=candidate.psp_raw_response,
+        auth_code=None,
+    )
+
+    try:
+        pdf_bytes = await asyncio.to_thread(
+            build_psp_pdf, candidate, candidate.psp_raw_response, order
+        )
+        filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
+        _, doc_id = await attach_screening_report(
+            db,
+            candidate,
+            pdf_bytes,
+            document_type="PSP Report",
+            filename=filename,
+            uploaded_by_id=str(current_user.id),
+        )
+    except Exception as exc:
+        logger.error(
+            "psp_pdf_regenerate_failed",
+            candidate_id=candidate.id,
+            order_id=candidate.psp_order_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"PDF regeneration failed: {exc}",
+        ) from exc
+
+    candidate.psp_report_document_id = doc_id
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="psp_pdf_regenerated",
+        description=(
+            f"PSP PDF regenerated by {current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={
+            "order_id": candidate.psp_order_id,
+            "document_id": doc_id,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/backfill-mvr-pdf",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+)
+async def backfill_mvr_pdf(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Backfill the MVR PDF for a previously-completed TazWorks order."""
+    from fleetmule_core.services.mvr_service import get_mvr_service
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    if candidate.mvr_order_id is None:
+        raise HTTPException(status_code=400, detail="No MVR order on file.")
+
+    if candidate.mvr_report_document_id is not None:
+        # Already attached — return current state (idempotent)
+        return candidate
+
+    mvr_service = get_mvr_service()
+    pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+
+    if pdf_bytes is None:
+        raise HTTPException(
+            status_code=502,
+            detail="TazWorks report not available yet — try again shortly.",
+        )
+
+    filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
+    _, doc_id = await attach_screening_report(
+        db,
+        candidate,
+        pdf_bytes,
+        document_type="MVR Report",
+        filename=filename,
+        uploaded_by_id=str(current_user.id),
+    )
+
+    candidate.mvr_report_document_id = doc_id
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="mvr_pdf_backfilled",
+        description=(
+            f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={
+            "order_guid": candidate.mvr_order_id,
+            "document_id": doc_id,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
 
 
 @router.get(
@@ -1534,17 +1844,82 @@ async def refresh_psp(
     candidate: DriverDep,
 ) -> Any:
     """Re-query the PSP provider for updated data."""
+    from fleetmule_core.services.psp_service import get_psp_service
+    from fleetmule_core.services.psp_service.pdf import build_psp_pdf
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    psp_svc = get_psp_service()
     try:
-        return await hiring_service.refresh_psp(
-            db,
-            actor=current_user,
-            candidate=candidate,
-            dot_number=client.usdot_number,
+        order = await psp_svc.order_psp(candidate, dot_number=client.usdot_number)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    now = datetime.now(UTC)
+
+    candidate.psp_order_id = order.order_id
+    candidate.psp_status = order.status
+    candidate.psp_result = (
+        "pass"
+        if order.status == "clear"
+        else ("review" if order.status == "review" else None)
+    )
+    candidate.psp_completed_at = (
+        now if order.status not in ("pending", "error") else None
+    )
+    # Compose the FMCSA portal URL with authCode so it actually loads
+    # when the recruiter clicks through (plain authCodeURL is not
+    # driver-specific and shows an empty portal view).
+    if order.report_url and order.auth_code:
+        candidate.psp_report_url = f"{order.report_url}?authCode={order.auth_code}"
+    else:
+        candidate.psp_report_url = order.report_url
+    candidate.psp_inspection_count = order.inspection_count
+    candidate.psp_violation_count = order.violation_count
+    candidate.psp_crash_count = order.crash_count
+    candidate.psp_oos_rate = order.oos_rate
+    # Persist the raw FMCSA response so the PDF can be regenerated
+    # later for free (see POST /regenerate-psp-pdf).
+    candidate.psp_raw_response = order.raw
+
+    # Build and attach the PSP PDF for terminal statuses.  Any failure here
+    # is non-fatal — the screening-status flow must not break because of a
+    # PDF glitch.  Mirrors the same block in run_psp above.
+    try:
+        if order.status in ("clear", "review"):
+            pdf_bytes = await asyncio.to_thread(
+                build_psp_pdf, candidate, order.raw or {}, order
+            )
+            filename = f"PSP_{candidate.last_name or 'driver'}_{order.order_id}.pdf"
+            _, doc_id = await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type="PSP Report",
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+            candidate.psp_report_document_id = doc_id
+    except Exception as exc:
+        logger.error(
+            "psp_pdf_attach_failed_on_refresh",
+            candidate_id=candidate.id,
+            order_id=order.order_id,
+            error=str(exc),
         )
-    except DomainValidationError as exc:
-        msg = str(exc)
-        code = 503 if "not configured" in msg else 400
-        raise HTTPException(status_code=code, detail=msg) from exc
+
+    await candidate.save(db)
+
+    # Audit trail
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="psp_check_refreshed",
+        description=f"PSP check refreshed by {current_user.first_name} {current_user.last_name}",
+        metadata_={"order_id": order.order_id, "status": order.status},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
 
 
 @router.post(
