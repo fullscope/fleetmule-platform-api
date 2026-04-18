@@ -192,6 +192,10 @@ class DriverRead(SQLModel):
     psp_crash_count: int | None = None
     psp_oos_rate: float | None = None
 
+    # Document references for generated screening PDFs
+    psp_report_document_id: int | None = None
+    mvr_report_document_id: int | None = None
+
 
 class DriverTerminateRequest(SQLModel):
     termination_date: date

@@ -1191,6 +1191,7 @@ async def list_agreements(
     client: ClientDep,
     sort: SortParams = Depends(),
     archived: bool = False,
+    standalone: bool = False,
     search: str | None = Query(None),
 ) -> Any:
     """List eSign agreements for the client."""
@@ -1206,6 +1207,8 @@ async def list_agreements(
         stmt = stmt.where(EsignAgreement.archived_at.is_not(None))
     else:
         stmt = stmt.where(EsignAgreement.archived_at.is_(None))
+    if standalone:
+        stmt = stmt.where(EsignAgreement.package_id.is_(None))
     if search:
         pattern = f"%{search}%"
         matching_ids = (
