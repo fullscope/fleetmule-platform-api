@@ -335,6 +335,7 @@ async def send_application(
         result = await hiring_service.send_application_link(
             db,
             actor=current_user,
+            client_id=client.id,
             candidate=candidate,
             client_name=client.name,
             frontend_base_url=settings.FRONTEND_BASE_URL,
@@ -390,6 +391,7 @@ async def send_consents(
         result = await hiring_service.send_consent_link(
             db,
             actor=current_user,
+            client_id=client.id,
             candidate=candidate,
             client_name=client.name,
             frontend_base_url=settings.FRONTEND_BASE_URL,
@@ -1001,7 +1003,9 @@ async def run_mvr(
 ) -> Any:
     """Initiate an MVR (Motor Vehicle Report) check."""
     try:
-        return await hiring_service.run_mvr(db, actor=current_user, candidate=candidate)
+        return await hiring_service.run_mvr(
+            db, actor=current_user, client_id=client.id, candidate=candidate
+        )
     except DomainValidationError as exc:
         msg = str(exc)
         code = 503 if "not configured" in msg else 400
@@ -1498,6 +1502,7 @@ async def get_clearinghouse_status(
 async def cdl_review(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     candidate: DriverDep,
     body: CdlReviewUpdate,
 ) -> Any:
@@ -1505,6 +1510,7 @@ async def cdl_review(
     return await hiring_service.record_cdl_review(
         db,
         actor=current_user,
+        client_id=client.id,
         candidate=candidate,
         status=body.status,
         notes=body.notes,
@@ -1533,6 +1539,7 @@ async def schedule_drug_test(
     return await hiring_service.schedule_drug_test(
         db,
         actor=current_user,
+        client_id=client.id,
         candidate=candidate,
         client_name=client.name,
         scheduling_url=body.scheduling_url,
@@ -1549,6 +1556,7 @@ async def schedule_drug_test(
 async def record_drug_test_result(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     candidate: DriverDep,
     body: DrugTestResultRequest,
 ) -> Any:
@@ -1556,6 +1564,7 @@ async def record_drug_test_result(
     return await hiring_service.record_drug_test_result(
         db,
         actor=current_user,
+        client_id=client.id,
         candidate=candidate,
         result=body.result,
         notes=body.notes,
@@ -1930,6 +1939,7 @@ async def refresh_psp(
 async def complete_step_manually(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     candidate: DriverDep,
     body: MarkStepCompleteRequest,
 ) -> Any:
@@ -1937,6 +1947,7 @@ async def complete_step_manually(
     return await hiring_service.complete_step_manually(
         db,
         actor=current_user,
+        client_id=client.id,
         candidate=candidate,
         step=body.step,
         notes=body.notes,
@@ -1951,6 +1962,7 @@ async def complete_step_manually(
 async def schedule_orientation(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     candidate: DriverDep,
     body: OrientationScheduleRequest,
 ) -> Any:
@@ -1958,6 +1970,7 @@ async def schedule_orientation(
     return await hiring_service.schedule_orientation(
         db,
         actor=current_user,
+        client_id=client.id,
         candidate=candidate,
         scheduled_date=body.scheduled_date,
         notes=body.notes,
@@ -1972,6 +1985,7 @@ async def schedule_orientation(
 async def record_orientation_result(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     candidate: DriverDep,
     body: OrientationResultRequest,
 ) -> Any:
@@ -1979,6 +1993,7 @@ async def record_orientation_result(
     return await hiring_service.record_orientation_result(
         db,
         actor=current_user,
+        client_id=client.id,
         candidate=candidate,
         result=body.result,
         notes=body.notes,
@@ -1993,6 +2008,7 @@ async def record_orientation_result(
 async def schedule_road_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     candidate: DriverDep,
     body: RoadTestScheduleRequest,
 ) -> Any:
@@ -2000,6 +2016,7 @@ async def schedule_road_test(
     return await hiring_service.schedule_road_test(
         db,
         actor=current_user,
+        client_id=client.id,
         candidate=candidate,
         scheduled_date=body.scheduled_date,
         notes=body.notes,
@@ -2014,6 +2031,7 @@ async def schedule_road_test(
 async def record_road_test_result(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     candidate: DriverDep,
     body: RoadTestResultRequest,
 ) -> Any:
@@ -2021,6 +2039,7 @@ async def record_road_test_result(
     return await hiring_service.record_road_test_result(
         db,
         actor=current_user,
+        client_id=client.id,
         candidate=candidate,
         result=body.result,
         notes=body.notes,
