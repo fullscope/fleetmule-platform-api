@@ -87,7 +87,7 @@ _COMPLETE_STATUS_RESPONSE = {
 
 
 class TestRefreshMvrAttachesPdf:
-    """POST /api/v1/clients/{client_id}/candidates/{candidate_id}/refresh-mvr"""
+    """POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/refresh-mvr"""
 
     @pytest.mark.asyncio
     async def test_refresh_mvr_complete_status_attaches_document(
@@ -119,7 +119,7 @@ class TestRefreshMvrAttachesPdf:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -186,7 +186,7 @@ class TestRefreshMvrAttachesPdf:
             ),
         ):
             resp1 = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
         assert resp1.status_code == 200
@@ -198,7 +198,7 @@ class TestRefreshMvrAttachesPdf:
         # Second call: status is already terminal ("clear") and doc is attached
         # — endpoint returns early without polling or re-attaching
         resp2 = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert resp2.status_code == 200
@@ -235,7 +235,7 @@ class TestRefreshMvrAttachesPdf:
         await driver.save(db)
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/refresh-mvr",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/refresh-mvr",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -269,7 +269,7 @@ class TestRefreshMvrAttachesPdf:
             return_value=mock_mvr,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -302,7 +302,7 @@ class TestRefreshMvrAttachesPdf:
             return_value=mock_mvr,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -342,7 +342,7 @@ class TestRefreshMvrAttachesPdf:
         )
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
             headers={"Authorization": f"Bearer {token}"},
         )
 
@@ -362,7 +362,7 @@ class TestRefreshMvrAttachesPdf:
         )
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
         )
 
         assert resp.status_code == 401

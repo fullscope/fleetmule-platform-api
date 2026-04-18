@@ -126,7 +126,7 @@ async def _make_candidate(
 
 
 class TestRunPspAttachesDocument:
-    """POST /api/v1/clients/{client_id}/candidates/{candidate_id}/run-psp"""
+    """POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/run-psp"""
 
     @pytest.mark.asyncio
     async def test_run_psp_clear_result_attaches_pdf_document(
@@ -162,7 +162,7 @@ class TestRunPspAttachesDocument:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/run-psp",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -248,7 +248,7 @@ class TestRunPspAttachesDocument:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/run-psp",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -302,7 +302,7 @@ class TestRunPspAttachesDocument:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/run-psp",
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -354,7 +354,7 @@ class TestRunPspAttachesDocument:
             return_value=mock_psp,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/run-psp",
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/run-psp",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -372,7 +372,7 @@ class TestRunPspAttachesDocument:
         candidate = await _make_candidate(db, carrier.id, last_name="NoAuth")
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/run-psp",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
         )
 
         assert resp.status_code == 401
@@ -406,7 +406,7 @@ class TestRunPspAttachesDocument:
         )
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{candidate.id}/run-psp",
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
             headers={"Authorization": f"Bearer {token}"},
         )
 
