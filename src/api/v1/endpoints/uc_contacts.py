@@ -4,17 +4,17 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_contact_inbox import UcContactInbox
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import UcMessage
 from pydantic import BaseModel
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import AccountScope, CurrentUser, get_uc_db, get_uc_dispatcher
-from src.db.models.uc_contact import UcContact
-from src.db.models.uc_contact_inbox import UcContactInbox
-from src.db.models.uc_conversation import UcConversation
-from src.db.models.uc_conversation_participant import UcConversationParticipant
-from src.db.models.uc_inbox import UcInbox
-from src.db.models.uc_message import UcMessage
+from src.api.deps import CarrierScope, CurrentUser, get_uc_db, get_uc_dispatcher
 from src.events.types import UcEventType
 from src.schemas.uc_contact import (
     ContactCreate,
@@ -31,7 +31,7 @@ router = APIRouter()
 @router.get("/", response_model=list[ContactRead])
 async def list_contacts(
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     search: str | None = None,
     contact_type: str | None = Query(
         None, description="Filter by type: 'client', 'driver', or 'guest'"
@@ -48,8 +48,8 @@ async def list_contacts(
     else:
         stmt = select(UcContact).where(UcContact.is_blocked == False)  # noqa: E712
 
-    if account_scope is not None:
-        stmt = stmt.where(UcContact.account_id.in_(account_scope))
+    if carrier_scope is not None:
+        stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
 
     if search:
         stmt = stmt.where(
@@ -62,7 +62,7 @@ async def list_contacts(
     if contact_type == "client":
         stmt = stmt.where(
             UcContact.is_guest == False,  # noqa: E712
-            UcContact.account_id.isnot(None),
+            UcContact.carrier_id.isnot(None),
             UcContact.driver_id.is_(None),
         )
     elif contact_type == "driver":
@@ -90,18 +90,18 @@ async def list_contacts(
 async def create_contact(
     body: ContactCreate,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Create a new contact.
 
     Requires a contact_type ('client' or 'driver') and the corresponding
-    account_id or driver_id.  Manually created contacts are never guests.
+    carrier_id or driver_id.  Manually created contacts are never guests.
     """
     if (
-        body.account_id
-        and account_scope is not None
-        and body.account_id not in account_scope
+        body.carrier_id
+        and carrier_scope is not None
+        and body.carrier_id not in carrier_scope
     ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -109,8 +109,8 @@ async def create_contact(
         )
 
     # Validate that the referenced client or driver exists
-    if body.account_id:
-        client = await Client.find(db, body.account_id)
+    if body.carrier_id:
+        client = await Client.find(db, body.carrier_id)
         if not client:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -132,7 +132,7 @@ async def create_contact(
         "contact_created",
         contact_id=contact.id,
         contact_type=body.contact_type.value,
-        account_id=body.account_id,
+        carrier_id=body.carrier_id,
         driver_id=body.driver_id,
     )
     return contact
@@ -142,7 +142,7 @@ async def create_contact(
 async def get_contact(
     contact_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Get a single contact by ID."""
@@ -151,7 +151,7 @@ async def get_contact(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
-    if account_scope is not None and contact.account_id not in account_scope:
+    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
@@ -164,7 +164,7 @@ async def update_contact(
     contact_id: int,
     body: ContactUpdate,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -174,7 +174,7 @@ async def update_contact(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
-    if account_scope is not None and contact.account_id not in account_scope:
+    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
@@ -182,9 +182,9 @@ async def update_contact(
     data = body.model_dump(exclude_unset=True)
 
     # When assigning a client, auto-populate contact fields from the client record
-    new_account_id = data.get("account_id")
-    if new_account_id is not None and new_account_id != contact.account_id:
-        client = await Client.find(db, new_account_id)
+    new_carrier_id = data.get("carrier_id")
+    if new_carrier_id is not None and new_carrier_id != contact.carrier_id:
+        client = await Client.find(db, new_carrier_id)
         if not client:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -230,7 +230,7 @@ async def merge_contacts(
     contact_id: int,
     body: ContactMerge,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -259,10 +259,10 @@ async def merge_contacts(
             status.HTTP_400_BAD_REQUEST, detail="Cannot merge a contact into itself"
         )
 
-    if account_scope is not None:
+    if carrier_scope is not None:
         if (
-            target.account_id not in account_scope
-            or source.account_id not in account_scope
+            target.carrier_id not in carrier_scope
+            or source.carrier_id not in carrier_scope
         ):
             raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -431,7 +431,7 @@ async def merge_contacts(
 async def block_contact(
     contact_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -439,7 +439,7 @@ async def block_contact(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
-    if account_scope is not None and contact.account_id not in account_scope:
+    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     contact.is_blocked = True
@@ -461,7 +461,7 @@ async def block_contact(
 async def unblock_contact(
     contact_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -469,7 +469,7 @@ async def unblock_contact(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
-    if account_scope is not None and contact.account_id not in account_scope:
+    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     contact.is_blocked = False
@@ -491,7 +491,7 @@ async def unblock_contact(
 async def list_contact_messages(
     contact_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -500,7 +500,7 @@ async def list_contact_messages(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
-    if account_scope is not None and contact.account_id not in account_scope:
+    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     # Get all conversation IDs for this contact
@@ -557,7 +557,7 @@ async def initiate_contact_call(
     contact_id: int,
     body: CallCreate,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -568,7 +568,7 @@ async def initiate_contact_call(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Contact not found")
-    if account_scope is not None and contact.account_id not in account_scope:
+    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
     if contact.is_blocked:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Contact is blocked")
@@ -592,7 +592,7 @@ async def initiate_contact_call(
     )
 
     base_event = {
-        "account_id": conversation.account_id,
+        "carrier_id": conversation.carrier_id,
         "inbox_id": inbox.id,
         "conversation_id": conversation.id,
         "message_id": message.id,
@@ -619,7 +619,7 @@ async def initiate_contact_call(
     await dispatcher.dispatch(
         _Evt.INBOX_UPDATED,
         {
-            "account_id": conversation.account_id,
+            "carrier_id": conversation.carrier_id,
             "inbox_id": inbox.id,
             "event": _Evt.INBOX_UPDATED.value,
         },

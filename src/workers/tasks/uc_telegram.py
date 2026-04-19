@@ -32,10 +32,10 @@ async def _process_telegram_event_async(payload: dict):
         logger.error("telegram_task_no_chat_id")
         return
 
+    from fleetmule_core.models.uc_inbox import UcInbox
     from redis.asyncio import Redis
     from sqlmodel import select
 
-    from src.db.models.uc_inbox import UcInbox
     from src.events.dispatcher import UcEventDispatcher
     from src.events.listeners import register_listeners
     from src.services.unifiedchat_service.telegram.incoming import (
@@ -99,10 +99,9 @@ async def _migrate_group_chat(
 ):
     """Update ChannelTelegram and UcConversation records when a Telegram
     group is upgraded to a supergroup."""
+    from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
+    from fleetmule_core.models.uc_conversation import UcConversation
     from sqlmodel import select
-
-    from src.db.models.uc_channel_telegram import ChannelTelegram
-    from src.db.models.uc_conversation import UcConversation
 
     # Update ChannelTelegram
     result = await db.exec(

@@ -712,7 +712,7 @@ async def get_carrier_ids(
     current_user: CurrentUser,
     db: AsyncSessionDep,
 ) -> list[int] | None:
-    """Resolve which carrier_ids (account_ids) the current user can access.
+    """Resolve which carrier_ids the current user can access.
 
     Returns None for admins (meaning "all carriers, no filter").
     Returns a list of carrier_ids for non-admin users.
@@ -733,6 +733,3 @@ async def get_carrier_ids(
 
 
 CarrierScope = Annotated[list[int] | None, Depends(get_carrier_ids)]
-
-# Legacy alias (used by endpoint files that import AccountScope from deps)
-AccountScope = CarrierScope

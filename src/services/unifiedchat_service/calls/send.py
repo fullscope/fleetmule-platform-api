@@ -1,18 +1,18 @@
 import structlog
 from fastapi import HTTPException, status
 from fleetmule_core.integrations.sms.base import BaseSmsService
-from sqlmodel.ext.asyncio.session import AsyncSession
-
-from src.db.models.uc_contact import UcContact
-from src.db.models.uc_conversation import UcConversation
-from src.db.models.uc_inbox import UcInbox
-from src.db.models.uc_message import (
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import (
     ChannelType,
     ContentType,
     MessageStatus,
     MessageType,
     UcMessage,
 )
+from sqlmodel.ext.asyncio.session import AsyncSession
+
 from src.services.call_service import get_twilio_call_service
 from src.services.call_service.base import (
     CallAuthenticationError,
@@ -76,7 +76,7 @@ class InitiateCallService:
             db=self.db,
             inbox_id=self.inbox.id,
             contact_id=self.contact.id,
-            account_id=self.contact.account_id,
+            carrier_id=self.contact.carrier_id,
             lock_to_single=self.inbox.lock_to_single_conversation,
         )
         conversation, _ = await builder.find_or_create()
@@ -113,7 +113,7 @@ class InitiateCallService:
 
         msg_builder = MessageBuilder(
             db=self.db,
-            account_id=conversation.account_id,
+            carrier_id=conversation.carrier_id,
             conversation_id=conversation.id,
             inbox_id=self.inbox.id,
         )

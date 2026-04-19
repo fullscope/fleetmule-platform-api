@@ -2,11 +2,11 @@ import httpx
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
+from fleetmule_core.models.uc_message import UcMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import get_uc_db
-from src.db.models.uc_message import UcMessage
 from src.settings import settings
 
 logger = structlog.get_logger(__name__)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from src.db.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
@@ -88,7 +88,7 @@ class TestConversationBuilderFindOrCreate:
 
         with patch.object(UcConversation, "save", new_callable=AsyncMock) as mock_save:
             builder = ConversationBuilder(
-                db=db, inbox_id=10, contact_id=20, account_id=3
+                db=db, inbox_id=10, contact_id=20, carrier_id=3
             )
             conv, created = await builder.find_or_create(
                 status=ConversationStatus.pending,
@@ -98,7 +98,7 @@ class TestConversationBuilderFindOrCreate:
         assert created is True
         assert conv.inbox_id == 10
         assert conv.contact_id == 20
-        assert conv.account_id == 3
+        assert conv.carrier_id == 3
         assert conv.display_id == 5
         assert conv.status == ConversationStatus.pending
         assert conv.additional_attributes == {"source": "sms"}

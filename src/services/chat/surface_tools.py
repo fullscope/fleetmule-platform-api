@@ -21,12 +21,12 @@ import structlog
 from fleetmule_agents.core.deps import PlatformDeps
 from pydantic_ai import RunContext
 from sqlmodel import select
-
-from src.core.security import ADMIN_ROLES
 from src.db.models.chat import ChatConversation
 from src.db.models.client import Client, UserClientMembership
 from src.db.models.user import User
 from src.db.session import AsyncSessionPool
+
+from src.core.security import ADMIN_ROLES
 
 logger = structlog.get_logger(__name__)
 

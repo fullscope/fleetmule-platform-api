@@ -1,8 +1,7 @@
 import structlog
+from fleetmule_core.models.uc_message import UcMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-
-from src.db.models.uc_message import UcMessage
 
 logger = structlog.get_logger(__name__)
 

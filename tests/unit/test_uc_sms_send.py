@@ -8,9 +8,9 @@ import pytest
 from fastapi import HTTPException
 from twilio.base.exceptions import TwilioRestException
 
-from src.db.models.uc_contact import UcContact
-from src.db.models.uc_conversation import UcConversation
-from src.db.models.uc_message import (
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_message import (
     ChannelType,
     ContentType,
     MessageStatus,
@@ -22,10 +22,10 @@ from src.services.unifiedchat_service.sms import send as send_module
 from src.services.unifiedchat_service.sms.send import SendSmsService
 
 
-def make_conversation(account_id: int = 5) -> MagicMock:
+def make_conversation(carrier_id: int = 5) -> MagicMock:
     conv = MagicMock(spec=UcConversation)
     conv.id = 1
-    conv.account_id = account_id
+    conv.carrier_id = carrier_id
     conv.contact_id = 20
     return conv
 

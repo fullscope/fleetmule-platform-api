@@ -4,15 +4,15 @@ from typing import Any
 import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import UcMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import AccountScope, CurrentUser, get_uc_db, get_uc_dispatcher
-from src.db.models.uc_contact import UcContact
-from src.db.models.uc_conversation import ConversationStatus, UcConversation
-from src.db.models.uc_conversation_participant import UcConversationParticipant
-from src.db.models.uc_inbox import UcInbox
-from src.db.models.uc_message import UcMessage
+from src.api.deps import CarrierScope, CurrentUser, get_uc_db, get_uc_dispatcher
 from src.events.types import UcEventType
 from src.schemas.uc_contact import ContactRead
 from src.schemas.uc_conversation import (
@@ -132,7 +132,7 @@ async def _gather_conversation_meta(
 @router.get("/", response_model=list[ConversationRead])
 async def list_conversations(
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     inbox_id: int | None = None,
     status_filter: str | None = None,
     assignee_id: int | None = None,
@@ -143,7 +143,7 @@ async def list_conversations(
     """List conversations scoped by the user's role.
 
     contact_type filters by the associated contact:
-      - "client": is_guest=False, account_id IS NOT NULL, driver_id IS NULL
+      - "client": is_guest=False, carrier_id IS NOT NULL, driver_id IS NULL
       - "driver": is_guest=False, driver_id IS NOT NULL
       - "guest": is_guest=True
 
@@ -152,9 +152,9 @@ async def list_conversations(
     """
     stmt = select(UcConversation)
 
-    # Admin: no account filter. Non-admin: filter to their clients.
-    if account_scope is not None:
-        stmt = stmt.where(UcConversation.account_id.in_(account_scope))
+    # Admin: no carrier filter. Non-admin: filter to their carriers.
+    if carrier_scope is not None:
+        stmt = stmt.where(UcConversation.carrier_id.in_(carrier_scope))
 
     if inbox_id is not None:
         stmt = stmt.where(UcConversation.inbox_id == inbox_id)
@@ -174,7 +174,7 @@ async def list_conversations(
             if contact_type == "client":
                 stmt = stmt.where(
                     UcContact.is_guest.is_(False),
-                    UcContact.account_id.isnot(None),
+                    UcContact.carrier_id.isnot(None),
                     UcContact.driver_id.is_(None),
                     UcContact.is_blocked.is_(False),
                 )
@@ -247,7 +247,7 @@ async def list_conversations(
 async def get_conversation(
     conversation_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Get a single conversation by ID."""
@@ -257,7 +257,7 @@ async def get_conversation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if account_scope is not None and conversation.account_id not in account_scope:
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
@@ -288,7 +288,7 @@ async def update_conversation(
     conversation_id: int,
     body: ConversationUpdate,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -299,7 +299,7 @@ async def update_conversation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if account_scope is not None and conversation.account_id not in account_scope:
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
@@ -315,7 +315,7 @@ async def update_conversation(
         await dispatcher.dispatch(
             UcEventType.CONVERSATION_STATUS_CHANGED,
             {
-                "account_id": conversation.account_id,
+                "carrier_id": conversation.carrier_id,
                 "conversation_id": conversation.id,
                 "old_status": old_status,
                 "new_status": conversation.status,
@@ -326,7 +326,7 @@ async def update_conversation(
     await dispatcher.dispatch(
         UcEventType.INBOX_UPDATED,
         {
-            "account_id": conversation.account_id,
+            "carrier_id": conversation.carrier_id,
             "inbox_id": conversation.inbox_id,
             "event": UcEventType.INBOX_UPDATED.value,
         },
@@ -363,7 +363,7 @@ async def update_conversation(
 async def mark_conversation_read(
     conversation_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> None:
     """Mark a conversation as read for the current user (sets last_seen_at to now)."""
@@ -373,7 +373,7 @@ async def mark_conversation_read(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if account_scope is not None and conversation.account_id not in account_scope:
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
@@ -410,7 +410,7 @@ async def mark_conversation_read(
 async def restore_conversation(
     conversation_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -421,7 +421,7 @@ async def restore_conversation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if account_scope is not None and conversation.account_id not in account_scope:
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
@@ -439,7 +439,7 @@ async def restore_conversation(
     await dispatcher.dispatch(
         UcEventType.CONVERSATION_STATUS_CHANGED,
         {
-            "account_id": conversation.account_id,
+            "carrier_id": conversation.carrier_id,
             "conversation_id": conversation.id,
             "old_status": old_status,
             "new_status": conversation.status,
@@ -449,7 +449,7 @@ async def restore_conversation(
     await dispatcher.dispatch(
         UcEventType.INBOX_UPDATED,
         {
-            "account_id": conversation.account_id,
+            "carrier_id": conversation.carrier_id,
             "inbox_id": conversation.inbox_id,
             "event": UcEventType.INBOX_UPDATED.value,
         },
@@ -482,7 +482,7 @@ async def restore_conversation(
 async def delete_conversation(
     conversation_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> None:
@@ -493,20 +493,20 @@ async def delete_conversation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if account_scope is not None and conversation.account_id not in account_scope:
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
         )
 
     inbox_id = conversation.inbox_id
-    account_id = conversation.account_id
+    carrier_id = conversation.carrier_id
     await conversation.delete(db)
 
     await dispatcher.dispatch(
         UcEventType.INBOX_UPDATED,
         {
-            "account_id": account_id,
+            "carrier_id": carrier_id,
             "inbox_id": inbox_id,
             "event": UcEventType.INBOX_UPDATED.value,
         },

@@ -1,8 +1,8 @@
 from datetime import datetime
 
+from fleetmule_core.models.uc_conversation import ConversationStatus
 from pydantic import BaseModel, ConfigDict
 
-from src.db.models.uc_conversation import ConversationStatus
 from src.schemas.uc_contact import ContactRead
 from src.schemas.uc_inbox import InboxRead
 from src.schemas.uc_message import MessageRead
@@ -30,7 +30,7 @@ class ConversationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    account_id: int | None
+    carrier_id: int | None
     inbox_id: int
     contact_id: int
     assignee_id: int | None

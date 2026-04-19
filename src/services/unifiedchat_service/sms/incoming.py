@@ -1,12 +1,12 @@
 import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
+from fleetmule_core.models.uc_channel_phone import ChannelPhone
+from fleetmule_core.models.uc_conversation import ConversationStatus
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import ChannelType, ContentType
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.db.models.uc_channel_phone import ChannelPhone
-from src.db.models.uc_conversation import ConversationStatus
-from src.db.models.uc_inbox import UcInbox
-from src.db.models.uc_message import ChannelType, ContentType
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
@@ -88,7 +88,7 @@ class SmsIncomingMessageService:
         )
 
         event_payload = {
-            "account_id": conversation.account_id,
+            "carrier_id": conversation.carrier_id,
             "inbox_id": self.inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
@@ -105,7 +105,7 @@ class SmsIncomingMessageService:
         await self.dispatcher.dispatch(
             UcEventType.INBOX_UPDATED,
             {
-                "account_id": conversation.account_id,
+                "carrier_id": conversation.carrier_id,
                 "inbox_id": self.inbox.id,
                 "event": UcEventType.INBOX_UPDATED.value,
             },

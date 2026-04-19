@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from src.db.models.uc_contact import UcContact
-from src.db.models.uc_contact_inbox import UcContactInbox
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_contact_inbox import UcContactInbox
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
     ContactInboxBuilder,
 )
@@ -55,7 +55,7 @@ class TestContactInboxBuilderFindOrCreate:
         with patch.object(UcContact, "save", new_callable=AsyncMock):
             with patch.object(UcContactInbox, "save", new_callable=AsyncMock):
                 builder = ContactInboxBuilder(
-                    db=db, inbox_id=10, source_id="src1", account_id=5
+                    db=db, inbox_id=10, source_id="src1", carrier_id=5
                 )
                 contact, ci = await builder.find_or_create(
                     name="John", email="john@test.com", telegram_id="tg123"
@@ -64,7 +64,7 @@ class TestContactInboxBuilderFindOrCreate:
         assert contact.name == "John"
         assert contact.email == "john@test.com"
         assert contact.telegram_id == "tg123"
-        assert contact.account_id == 5
+        assert contact.carrier_id == 5
         assert ci.inbox_id == 10
         assert ci.source_id == "src1"
 

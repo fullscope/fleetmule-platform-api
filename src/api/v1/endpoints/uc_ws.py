@@ -23,9 +23,9 @@ async def _resolve_ws_user(
     websocket: WebSocket, token: str
 ) -> tuple[User | None, list[int] | None]:
     """
-    Validate JWT and resolve the user + their accessible account_ids.
+    Validate JWT and resolve the user + their accessible carrier_ids.
 
-    Returns (user, account_ids) where account_ids is None for admins (no filter).
+    Returns (user, carrier_ids) where carrier_ids is None for admins (no filter).
     Returns (None, None) on auth failure.
     """
     settings = get_settings()
@@ -47,15 +47,15 @@ async def _resolve_ws_user(
             return None, None
 
         if user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            return user, None  # Admin sees all — no account filter
+            return user, None  # Admin sees all — no carrier filter
 
         result = await db.exec(
             select(UserCarrierRole.carrier_id).where(
                 UserCarrierRole.user_id == user.id
             )
         )
-        account_ids = list(result.all())
-        return user, account_ids
+        carrier_ids = list(result.all())
+        return user, carrier_ids
 
 
 @router.websocket("")
@@ -64,7 +64,7 @@ async def inbox_ws(websocket: WebSocket):
     WebSocket endpoint that bridges Redis pub/sub events to the browser.
 
     Auth: the client sends a JWT token as the first message after connecting.
-    Events are filtered by the user's role-based account scope.
+    Events are filtered by the user's role-based carrier scope.
     """
     await websocket.accept()
 
@@ -80,7 +80,7 @@ async def inbox_ws(websocket: WebSocket):
         await websocket.close(code=4001, reason="Auth timeout or invalid payload")
         return
 
-    user, account_ids = await _resolve_ws_user(websocket, token)
+    user, carrier_ids = await _resolve_ws_user(websocket, token)
     if not user:
         await websocket.close(code=4003, reason="Invalid token")
         return
@@ -89,7 +89,7 @@ async def inbox_ws(websocket: WebSocket):
         "ws_connected",
         user_id=user.id,
         is_admin=user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin),
-        account_scope=account_ids,
+        carrier_scope=carrier_ids,
     )
 
     # --- Subscribe to Redis pub/sub ---
@@ -108,16 +108,16 @@ async def inbox_ws(websocket: WebSocket):
                 except (json.JSONDecodeError, TypeError):
                     continue
 
-                # Admin (account_ids=None) sees all events.
-                # Non-admin: only events for their accounts. Guest contacts
-                # have account_id=None — forward those too, since they
+                # Admin (carrier_ids=None) sees all events.
+                # Non-admin: only events for their carriers. Guest contacts
+                # have carrier_id=None — forward those too, since they
                 # originate from shared inboxes the user already has access
                 # to (e.g. an inbound call from an unknown number).
-                event_account = data.get("account_id")
+                event_carrier = data.get("carrier_id")
                 if (
-                    account_ids is not None
-                    and event_account is not None
-                    and event_account not in account_ids
+                    carrier_ids is not None
+                    and event_carrier is not None
+                    and event_carrier not in carrier_ids
                 ):
                     continue
 

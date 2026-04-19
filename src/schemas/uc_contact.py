@@ -11,7 +11,7 @@ class ContactType(StrEnum):
 
 class ContactCreate(BaseModel):
     contact_type: ContactType
-    account_id: int | None = None
+    carrier_id: int | None = None
     driver_id: int | None = None
     name: str | None = None
     email: str | None = None
@@ -24,8 +24,8 @@ class ContactCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_contact_type_id(self):
-        if self.contact_type == ContactType.client and not self.account_id:
-            raise ValueError("account_id is required when contact_type is 'client'")
+        if self.contact_type == ContactType.client and not self.carrier_id:
+            raise ValueError("carrier_id is required when contact_type is 'client'")
         if self.contact_type == ContactType.driver and not self.driver_id:
             raise ValueError("driver_id is required when contact_type is 'driver'")
         return self
@@ -34,7 +34,7 @@ class ContactCreate(BaseModel):
 class ContactUpdate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    account_id: int | None = None
+    carrier_id: int | None = None
     driver_id: int | None = None
     name: str | None = None
     email: str | None = None
@@ -50,7 +50,7 @@ class ContactRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    account_id: int | None
+    carrier_id: int | None
     driver_id: int | None
     name: str | None
     email: str | None
