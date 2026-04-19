@@ -128,6 +128,7 @@ class MessageRead(BaseModel):
     input_tokens: int | None
     output_tokens: int | None
     created_at: datetime
+    attachments: list[dict[str, str]] | None = None
 
 
 class FilePartInput(BaseModel):
@@ -153,10 +154,10 @@ class StreamRequest(BaseModel):
     model_spec: str | None = None
     """Deprecated — ignored by the server.
 
-    All requests use the fallback chain configured in
-    ``src/settings/chat.py::CHAT_FALLBACK_CHAIN``.  This field is kept on the
-    request body for back-compat so existing clients sending ``model_spec``
-    do not receive a validation error (see ticket 48).
+    All requests use the fallback chain sourced from
+    ``AgentsConfig.orchestrator_models`` (``APP_AGENTS_CONFIG``).  This field
+    is kept on the request body for back-compat so existing clients sending
+    ``model_spec`` do not receive a validation error (see ticket 48).
     """
     files: list[FilePartInput] | None = Field(
         default=None,
@@ -330,6 +331,7 @@ async def list_messages(
             input_tokens=m.input_tokens,
             output_tokens=m.output_tokens,
             created_at=m.created_at,
+            attachments=m.attachments,
         )
         for m in msgs
     ]
@@ -367,6 +369,11 @@ async def stream_conversation(
         user=current_user,
         conversation_id=conversation_id,
         message=body.message,
+        files=[
+            {"filename": f.filename or "", "mediaType": f.mediaType} for f in body.files
+        ]
+        if body.files
+        else None,
     )
 
     return _build_streaming_response(db, service, run, file_parts=body.files)
@@ -565,6 +572,7 @@ async def list_global_messages(
             input_tokens=m.input_tokens,
             output_tokens=m.output_tokens,
             created_at=m.created_at,
+            attachments=m.attachments,
         )
         for m in msgs
     ]
@@ -593,6 +601,11 @@ async def stream_global_conversation(
         user=current_user,
         conversation_id=conversation_id,
         message=body.message,
+        files=[
+            {"filename": f.filename or "", "mediaType": f.mediaType} for f in body.files
+        ]
+        if body.files
+        else None,
     )
 
     return _build_streaming_response(db, service, run, file_parts=body.files)

@@ -37,20 +37,10 @@ class ChatSettings(BaseSettings):
     CHAT_MAX_HISTORY_MESSAGES: int = 20
     CHAT_MAX_HISTORY_TOKENS: int = 16000
 
-    # ── Fallback chain for Molly web chat (ticket 48) ────────────────────
-    # Ordered list of model specs tried for every Molly chat request.
-    # Each spec is attempted up to CHAT_PER_MODEL_RETRIES times (with
-    # exponential backoff) before the chain moves to the next leg.
-    # Default matches the orchestrator chain in AgentsConfig defaults.
-    CHAT_FALLBACK_CHAIN: list[str] = Field(
-        default=[
-            "openai:gpt-5",
-            "anthropic:claude-opus-4-6",
-            "google-gla:gemini-2.5-pro",
-            "anthropic:claude-sonnet-4-6",
-            "google-gla:gemini-2.5-flash",
-        ],
-    )
+    # ── Retry policy for Molly web chat ────────────────────────────────
+    # The fallback chain itself is sourced from AgentsConfig.orchestrator_models
+    # (APP_AGENTS_CONFIG). Each leg is attempted up to CHAT_PER_MODEL_RETRIES
+    # times (with exponential backoff) before the chain moves to the next leg.
     CHAT_PER_MODEL_RETRIES: int = Field(default=3, ge=1, le=10)
     CHAT_RETRY_BACKOFF_MS: float = Field(default=200.0, ge=0.0, le=5000.0)
 
