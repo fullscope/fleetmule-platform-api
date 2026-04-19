@@ -40,9 +40,15 @@ async def receive_email(
     """
     raw_body = await request.body()
 
-    if x_agentmail_signature and not _verify_signature(raw_body, x_agentmail_signature):
-        logger.warning("agentmail_webhook_invalid_signature")
-        raise HTTPException(status_code=403, detail="Invalid webhook signature")
+    secret = _get_webhook_secret()
+    if secret:
+        # When a secret is configured, signature header is REQUIRED
+        if not x_agentmail_signature:
+            logger.warning("agentmail_webhook_missing_signature")
+            raise HTTPException(status_code=403, detail="Missing webhook signature")
+        if not _verify_signature(raw_body, x_agentmail_signature):
+            logger.warning("agentmail_webhook_invalid_signature")
+            raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
     payload: dict = json.loads(raw_body)
 

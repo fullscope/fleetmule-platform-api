@@ -209,6 +209,11 @@ async def lifespan(app: FastAPI):
         yield
 
         logger.info("application_shutdown")
+
+        # Close UnifiedChat Redis connection
+        if hasattr(app.state, "unifiedchat_redis"):
+            await app.state.unifiedchat_redis.aclose()
+
         from fleetmule_core.services.chat.chat_service import (  # noqa: PLC0415
             reset_web_orchestrator,
         )
