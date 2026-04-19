@@ -40,22 +40,17 @@ def _configure_agents() -> None:
     the package is never initialised (and its google_api_key requirement never
     triggers) in deployments that don't use the chat feature.
 
-    Fail-fast semantics: when CHAT_ENABLED=True, a missing GOOGLE_API_KEY is
-    treated as a configuration error. We log the reason and leave
-    ``_agents_configured`` False; chat endpoints will then return 503 instead
-    of failing at first LLM call with an opaque provider error.
+    Configuration is read from ``APP_AGENTS_CONFIG`` (a single JSON env var
+    whose keys map 1:1 to ``fleetmule_agents.AgentsConfig`` fields).  API keys
+    set as individual env vars (``APP_GOOGLE_API_KEY``, etc.) are merged in as
+    fallbacks when not present in the JSON.  Computed fields (``dev_mode``,
+    ``api_base_url``, ``redis_url``) are auto-filled from other settings when
+    not specified in the JSON.
     """
     global _agents_configured
 
     s = get_settings()
     if not s.CHAT_ENABLED:
-        return
-
-    if not s.GOOGLE_API_KEY:
-        logger.error(
-            "agents_configure_failed",
-            reason="GOOGLE_API_KEY is required when CHAT_ENABLED=True",
-        )
         return
 
     # Belt-and-suspenders guard: BOT_API_KEY must be non-empty when chat is
@@ -77,41 +72,52 @@ def _configure_agents() -> None:
     try:
         from fleetmule_agents import AgentsConfig, configure  # noqa: PLC0415
 
-        from src.api.deps import set_inproc_identity  # noqa: PLC0415
+        config_dict: dict[str, Any] = dict(s.AGENTS_CONFIG) if s.AGENTS_CONFIG else {}
 
-        configure(
-            AgentsConfig(
-                orchestrator_models=s.CHAT_ORCHESTRATOR_CHAIN,
-                domain_models=s.CHAT_DOMAIN_CHAIN,
-                enforce_models=s.CHAT_ENFORCE_CHAIN,
-                vision_models=s.CHAT_VISION_CHAIN,
-                audio_models=s.CHAT_AUDIO_CHAIN,
-                gemini_thinking_budget=s.CHAT_GEMINI_THINKING_BUDGET,
-                anthropic_thinking_budget=s.CHAT_ANTHROPIC_THINKING_BUDGET,
-                google_api_key=s.GOOGLE_API_KEY,
-                openai_api_key=s.OPENAI_API_KEY or None,
-                anthropic_api_key=s.ANTHROPIC_API_KEY or None,
-                deepseek_api_key=s.DEEPSEEK_API_KEY or None,
-                dev_mode=s.ENV != "prod",
-                mcp_server_url=s.CHAT_MCP_SERVER_URL,
-                api_base_url=f"http://localhost:{s.API_PORT or 8000}",
-                bot_api_key=s.BOT_API_KEY,
-                redis_url=s.REDIS_URL or None,
-                transport="inproc",
-                mcp_server=_mcp_server,
-                inproc_context_hook=set_inproc_identity,
-            )
+        # Merge individual API key env vars as fallbacks (secrets managers
+        # often inject keys as separate env vars rather than in a JSON blob).
+        for json_key, attr in (
+            ("google_api_key", "GOOGLE_API_KEY"),
+            ("openai_api_key", "OPENAI_API_KEY"),
+            ("anthropic_api_key", "ANTHROPIC_API_KEY"),
+            ("deepseek_api_key", "DEEPSEEK_API_KEY"),
+        ):
+            if json_key not in config_dict:
+                val = getattr(s, attr, None)
+                if val:
+                    config_dict[json_key] = val
+
+        # Auto-compute fields when not present in the JSON.
+        config_dict.setdefault("dev_mode", s.ENV != "prod")
+        config_dict.setdefault(
+            "api_base_url", f"http://localhost:{s.API_PORT or 8000}"
         )
+        config_dict.setdefault("redis_url", s.REDIS_URL or None)
+
+        # Coerce empty-string API keys to None.
+        for k in ("openai_api_key", "anthropic_api_key", "deepseek_api_key"):
+            if not config_dict.get(k):
+                config_dict[k] = None
+
+        # Fail-fast: google_api_key is required.
+        if not config_dict.get("google_api_key"):
+            logger.error(
+                "agents_configure_failed",
+                reason=(
+                    "google_api_key is required when CHAT_ENABLED=True. "
+                    "Set it in APP_AGENTS_CONFIG or APP_GOOGLE_API_KEY."
+                ),
+            )
+            return
+
+        configure(AgentsConfig(**config_dict))
         _agents_configured = True
         logger.info(
             "agents_configured",
             chat_enabled=True,
             env=s.ENV,
-            orchestrator_legs=s.CHAT_ORCHESTRATOR_CHAIN,
-            domain_legs=s.CHAT_DOMAIN_CHAIN,
-            enforce_legs=s.CHAT_ENFORCE_CHAIN,
-            vision_legs=s.CHAT_VISION_CHAIN,
-            audio_legs=s.CHAT_AUDIO_CHAIN,
+            orchestrator_legs=config_dict.get("orchestrator_models"),
+            domain_legs=config_dict.get("domain_models"),
         )
     except Exception:
         logger.error("agents_configure_failed", exc_info=True)
@@ -181,6 +187,11 @@ async def lifespan(app: FastAPI):
         yield
 
         logger.info("application_shutdown")
+        from fleetmule_core.services.chat.chat_service import (  # noqa: PLC0415
+            reset_web_orchestrator,
+        )
+
+        reset_web_orchestrator()
 
 
 app = FastAPI(
