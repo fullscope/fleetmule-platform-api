@@ -10,9 +10,6 @@ from __future__ import annotations
 import sys
 from unittest.mock import MagicMock, patch
 
-import pytest
-
-
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 
@@ -125,14 +122,13 @@ class TestAgentsConfigJson:
         assert kwargs["google_api_key"] == "json-key"
 
     def test_computed_fields_auto_filled(self):
-        """dev_mode, api_base_url, redis_url are auto-filled when not in JSON."""
+        """api_base_url, redis_url are auto-filled when not in JSON."""
         s = _build_settings_stub(
             agents_config={"google_api_key": "test"},
             redis_url="redis://host:6379/0",
         )
         kwargs = _run_configure(s)
         assert kwargs is not None
-        assert kwargs["dev_mode"] is True  # ENV=dev != "prod"
         assert kwargs["api_base_url"] == "http://localhost:8000"
         assert kwargs["redis_url"] == "redis://host:6379/0"
 
@@ -141,13 +137,11 @@ class TestAgentsConfigJson:
         s = _build_settings_stub(
             agents_config={
                 "google_api_key": "test",
-                "dev_mode": False,
                 "api_base_url": "https://custom:9000",
             },
         )
         kwargs = _run_configure(s)
         assert kwargs is not None
-        assert kwargs["dev_mode"] is False
         assert kwargs["api_base_url"] == "https://custom:9000"
 
     def test_empty_string_api_keys_become_none(self):
@@ -177,7 +171,6 @@ class TestNoAgentsConfig:
         kwargs = _run_configure(s)
         assert kwargs is not None
         assert kwargs["google_api_key"] == "test-key"
-        assert kwargs["dev_mode"] is True
         # orchestrator_models not in kwargs — AgentsConfig uses its own defaults
         assert "orchestrator_models" not in kwargs
 
