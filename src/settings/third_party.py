@@ -43,6 +43,7 @@ class ResendConfig(BaseModel):
 
 class AgentMailConfig(BaseModel):
     api_key: str = ""
+    webhook_secret: str = ""
     inboxes: EmailInboxes = Field(default_factory=EmailInboxes)
 
 
@@ -206,3 +207,5 @@ class ThirdPartySettings(BaseSettings):
     # Telegram
     TELEGRAM_BOT_TOKEN: str = Field("", validation_alias="TELEGRAM_BOT_TOKEN")
     TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")
+    # Webhook secret for validating X-Telegram-Bot-Api-Secret-Token header
+    TELEGRAM_WEBHOOK_SECRET: str = Field("", validation_alias="TELEGRAM_WEBHOOK_SECRET")
