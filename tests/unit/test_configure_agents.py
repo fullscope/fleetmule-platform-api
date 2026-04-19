@@ -109,6 +109,21 @@ class TestAgentsConfigJson:
         assert kwargs["google_api_key"] == "individual-key"
         assert kwargs["openai_api_key"] == "openai-individual"
 
+    def test_empty_json_key_falls_back_to_individual_env(self):
+        """Empty string in JSON is treated as unset — individual env var wins."""
+        s = _build_settings_stub(
+            agents_config={
+                "google_api_key": "",
+                "openai_api_key": "",
+            },
+            google_api_key="env-google-key",
+            openai_api_key="env-openai-key",
+        )
+        kwargs = _run_configure(s)
+        assert kwargs is not None
+        assert kwargs["google_api_key"] == "env-google-key"
+        assert kwargs["openai_api_key"] == "env-openai-key"
+
     def test_json_api_key_takes_precedence(self):
         """API key in JSON wins over individual env var."""
         s = _build_settings_stub(
