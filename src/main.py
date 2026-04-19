@@ -43,8 +43,8 @@ def _configure_agents() -> None:
     Configuration is read from ``APP_AGENTS_CONFIG`` (a single JSON env var
     whose keys map 1:1 to ``fleetmule_agents.AgentsConfig`` fields).  API keys
     set as individual env vars (``APP_GOOGLE_API_KEY``, etc.) are merged in as
-    fallbacks when not present in the JSON.  Computed fields (``dev_mode``,
-    ``api_base_url``, ``redis_url``) are auto-filled from other settings when
+    fallbacks when not present in the JSON.  Computed fields
+    (``api_base_url``, ``redis_url``) are auto-filled from other settings when
     not specified in the JSON.
     """
     global _agents_configured
@@ -88,7 +88,6 @@ def _configure_agents() -> None:
                     config_dict[json_key] = val
 
         # Auto-compute fields when not present in the JSON.
-        config_dict.setdefault("dev_mode", s.ENV != "prod")
         config_dict.setdefault(
             "api_base_url", f"http://localhost:{s.API_PORT or 8000}"
         )
