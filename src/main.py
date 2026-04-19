@@ -76,13 +76,15 @@ def _configure_agents() -> None:
 
         # Merge individual API key env vars as fallbacks (secrets managers
         # often inject keys as separate env vars rather than in a JSON blob).
+        # An empty string in the JSON is treated as "not set" so the
+        # individual env var can still override it.
         for json_key, attr in (
             ("google_api_key", "GOOGLE_API_KEY"),
             ("openai_api_key", "OPENAI_API_KEY"),
             ("anthropic_api_key", "ANTHROPIC_API_KEY"),
             ("deepseek_api_key", "DEEPSEEK_API_KEY"),
         ):
-            if json_key not in config_dict:
+            if not config_dict.get(json_key):
                 val = getattr(s, attr, None)
                 if val:
                     config_dict[json_key] = val
