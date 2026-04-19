@@ -59,16 +59,21 @@ class _StubModel(Model):
 
 
 def _make_fake_settings(
-    chain: list[str],
     retries: int = 3,
     backoff_ms: float = 200.0,
 ) -> MagicMock:
-    """Return a MagicMock that mimics the three chain-related settings fields."""
+    """Return a MagicMock that mimics the retry-related settings fields."""
     s = MagicMock()
-    s.CHAT_FALLBACK_CHAIN = chain
     s.CHAT_PER_MODEL_RETRIES = retries
     s.CHAT_RETRY_BACKOFF_MS = backoff_ms
     return s
+
+
+def _make_fake_config(chain: list[str]) -> MagicMock:
+    """Return a MagicMock that mimics AgentsConfig with orchestrator_models."""
+    cfg = MagicMock()
+    cfg.orchestrator_models = chain
+    return cfg
 
 
 _THREE_SPECS = ["provider:model-a", "provider:model-b", "provider:model-c"]
@@ -103,11 +108,12 @@ class TestGetChatModelChainCaching:
     def test_get_chat_model_chain_is_cached(self):
         """Same object returned on repeated calls; fresh object after reset."""
         stub = _StubModel()
-        fake_settings = _make_fake_settings(_THREE_SPECS)
+        fake_settings = _make_fake_settings()
+        fake_cfg = _make_fake_config(_THREE_SPECS)
 
         with (
             patch(_PATCH_BUILD, return_value=stub),
-            patch(_PATCH_CFG, return_value=MagicMock()),
+            patch(_PATCH_CFG, return_value=fake_cfg),
             patch(_PATCH_SETTINGS, return_value=fake_settings),
             patch(_PATCH_LOGGER),
         ):
@@ -123,11 +129,12 @@ class TestGetChatModelChainCaching:
     def test_reset_chat_model_chain_clears_cache(self):
         """build_chat_model_chain is called twice when reset between calls."""
         stub = _StubModel()
-        fake_settings = _make_fake_settings(_THREE_SPECS)
+        fake_settings = _make_fake_settings()
+        fake_cfg = _make_fake_config(_THREE_SPECS)
 
         with (
             patch(_PATCH_BUILD, return_value=stub),
-            patch(_PATCH_CFG, return_value=MagicMock()),
+            patch(_PATCH_CFG, return_value=fake_cfg),
             patch(_PATCH_SETTINGS, return_value=fake_settings),
             patch(_PATCH_LOGGER),
             patch(
@@ -148,11 +155,12 @@ class TestBuildChatModelChainHappyPath:
     def test_returns_fallback_model_with_retrying_legs(self):
         """FallbackModel is returned with one RetryingModel per spec."""
         stub = _StubModel()
-        fake_settings = _make_fake_settings(_THREE_SPECS)
+        fake_settings = _make_fake_settings()
+        fake_cfg = _make_fake_config(_THREE_SPECS)
 
         with (
             patch(_PATCH_BUILD, return_value=stub),
-            patch(_PATCH_CFG, return_value=MagicMock()),
+            patch(_PATCH_CFG, return_value=fake_cfg),
             patch(_PATCH_SETTINGS, return_value=fake_settings),
             patch(_PATCH_LOGGER),
         ):
@@ -167,11 +175,12 @@ class TestBuildChatModelChainHappyPath:
     def test_chat_chain_built_log_emitted(self):
         """chat_chain_built info log is emitted once on success."""
         stub = _StubModel()
-        fake_settings = _make_fake_settings(_THREE_SPECS)
+        fake_settings = _make_fake_settings()
+        fake_cfg = _make_fake_config(_THREE_SPECS)
 
         with (
             patch(_PATCH_BUILD, return_value=stub),
-            patch(_PATCH_CFG, return_value=MagicMock()),
+            patch(_PATCH_CFG, return_value=fake_cfg),
             patch(_PATCH_SETTINGS, return_value=fake_settings),
             patch(_PATCH_LOGGER) as mock_log,
         ):
@@ -194,11 +203,12 @@ class TestBuildChatModelChainSkippedLeg:
                 raise RuntimeError("missing API key")
             return good_stub
 
-        fake_settings = _make_fake_settings(_THREE_SPECS)
+        fake_settings = _make_fake_settings()
+        fake_cfg = _make_fake_config(_THREE_SPECS)
 
         with (
             patch(_PATCH_BUILD, side_effect=_build_side_effect),
-            patch(_PATCH_CFG, return_value=MagicMock()),
+            patch(_PATCH_CFG, return_value=fake_cfg),
             patch(_PATCH_SETTINGS, return_value=fake_settings),
             patch(_PATCH_LOGGER) as mock_log,
         ):
@@ -214,11 +224,12 @@ class TestBuildChatModelChainSkippedLeg:
 
     def test_all_legs_broken_raises_runtime_error(self):
         """RuntimeError raised when zero legs survive."""
-        fake_settings = _make_fake_settings(_THREE_SPECS)
+        fake_settings = _make_fake_settings()
+        fake_cfg = _make_fake_config(_THREE_SPECS)
 
         with (
             patch(_PATCH_BUILD, side_effect=RuntimeError("bad")),
-            patch(_PATCH_CFG, return_value=MagicMock()),
+            patch(_PATCH_CFG, return_value=fake_cfg),
             patch(_PATCH_SETTINGS, return_value=fake_settings),
             patch(_PATCH_LOGGER),
         ):
@@ -235,14 +246,14 @@ class TestBuildChatModelChainSettings:
         custom_retries = 5
         custom_backoff = 333.0
         fake_settings = _make_fake_settings(
-            ["spec:a", "spec:b"],
             retries=custom_retries,
             backoff_ms=custom_backoff,
         )
+        fake_cfg = _make_fake_config(["spec:a", "spec:b"])
 
         with (
             patch(_PATCH_BUILD, return_value=stub),
-            patch(_PATCH_CFG, return_value=MagicMock()),
+            patch(_PATCH_CFG, return_value=fake_cfg),
             patch(_PATCH_SETTINGS, return_value=fake_settings),
             patch(_PATCH_LOGGER),
         ):
