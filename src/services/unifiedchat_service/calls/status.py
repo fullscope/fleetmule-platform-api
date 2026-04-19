@@ -1,0 +1,121 @@
+import structlog
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.db.models.uc_contact import UcContact
+from src.db.models.uc_conversation import UcConversation
+from src.db.models.uc_message import MessageStatus, UcMessage
+from src.events.dispatcher import UcEventDispatcher
+from src.events.types import UcEventType
+
+logger = structlog.get_logger(__name__)
+
+# Twilio CallStatus → internal MessageStatus mapping
+_TERMINAL_STATUSES = {"completed", "failed", "busy", "no-answer", "canceled"}
+
+
+def _message_status_for(call_status: str) -> str:
+    if call_status in ("completed",):
+        return MessageStatus.delivered
+    if call_status in ("failed", "busy", "no-answer", "canceled"):
+        return MessageStatus.failed
+    # initiated, ringing, in-progress, answered → pending
+    return MessageStatus.pending
+
+
+class CallStatusService:
+    """Update an existing voice_call message based on a Twilio status callback."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        dispatcher: UcEventDispatcher,
+    ):
+        self.db = db
+        self.dispatcher = dispatcher
+
+    async def process(self, payload: dict) -> None:
+        call_sid = payload.get("CallSid")
+        call_status = (payload.get("CallStatus") or "").lower()
+        call_duration = payload.get("CallDuration")
+        direction = payload.get("Direction") or ""
+
+        if not call_sid:
+            logger.warning("call_status_missing_sid", payload_keys=list(payload))
+            return
+
+        message = await self._find_message(call_sid)
+        if not message:
+            logger.info("call_status_no_message", call_sid=call_sid, status=call_status)
+            return
+
+        try:
+            duration_int = int(call_duration) if call_duration else None
+        except (TypeError, ValueError):
+            duration_int = None
+
+        attrs = dict(message.content_attributes or {})
+        data = dict(attrs.get("data") or {})
+        data["status"] = call_status
+        if duration_int is not None:
+            data["call_duration"] = duration_int
+        if direction:
+            data["call_direction"] = (
+                "outbound" if direction.startswith("outbound") else "inbound"
+            )
+        attrs["data"] = data
+        message.content_attributes = attrs
+        message.status = _message_status_for(call_status)
+        await message.save(self.db)
+
+        conversation = await UcConversation.find(self.db, message.conversation_id)
+        contact = (
+            await UcContact.find(self.db, message.contact_id)
+            if message.contact_id
+            else None
+        )
+
+        event = {
+            "account_id": message.account_id,
+            "inbox_id": message.inbox_id,
+            "conversation_id": message.conversation_id,
+            "message_id": message.id,
+            "event": UcEventType.CALL_STATUS_UPDATED.value,
+            "call_sid": call_sid,
+            "call_status": call_status,
+            "call_direction": data.get("call_direction"),
+            "from": data.get("from"),
+            "to": data.get("to"),
+            "contact_name": contact.name if contact else None,
+            "contact_phone": contact.phone_number if contact else None,
+            "call_duration": duration_int,
+        }
+        await self.dispatcher.dispatch(UcEventType.CALL_STATUS_UPDATED, event)
+
+        # Also push a MESSAGE_UPDATED so the chat bubble status refreshes.
+        await self.dispatcher.dispatch(
+            UcEventType.MESSAGE_UPDATED,
+            {
+                "account_id": message.account_id,
+                "conversation_id": message.conversation_id,
+                "message_id": message.id,
+                "status": message.status,
+                "event": UcEventType.MESSAGE_UPDATED.value,
+            },
+        )
+
+        if conversation and call_status in _TERMINAL_STATUSES:
+            await self.dispatcher.dispatch(
+                UcEventType.INBOX_UPDATED,
+                {
+                    "account_id": conversation.account_id,
+                    "inbox_id": conversation.inbox_id,
+                    "event": UcEventType.INBOX_UPDATED.value,
+                },
+            )
+
+    async def _find_message(self, call_sid: str) -> UcMessage | None:
+        result = await self.db.exec(
+            select(UcMessage).where(UcMessage.source_id == call_sid)
+        )
+        return result.first()

@@ -1,0 +1,341 @@
+import httpx
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import Response
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.api.deps import get_uc_db
+from src.db.models.uc_message import UcMessage
+from src.settings import settings
+
+logger = structlog.get_logger(__name__)
+
+_TELEGRAM_API_BASE = "https://api.telegram.org"
+
+router = APIRouter()
+
+
+async def _require_auth(request: Request, token: str | None):
+    """Authenticate via Authorization header or ``token`` query param.
+
+    The query-param path is required because ``<img src>`` cannot send
+    custom headers.
+    """
+    from fleetmule_core.db.session import get_db
+
+    from src.api.deps import get_current_active_user, get_current_user
+    from src.settings import get_settings
+
+    app_settings = get_settings()
+    auth_header = request.headers.get("Authorization", "")
+    resolved_token = auth_header.removeprefix("Bearer ").strip() or token or None
+    if not resolved_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+
+    db_gen = get_db()
+    db = await db_gen.__anext__()
+    try:
+        user = await get_current_user(
+            db=db,
+            token=resolved_token,
+            settings=app_settings,
+            x_fleetmule_user_id=None,
+            x_telegram_user_id=None,
+            x_bot_api_key=None,
+            x_fleetmule_surface=None,
+        )
+        return await get_current_active_user(current_user=user)
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED) from None
+    finally:
+        try:
+            await db_gen.__anext__()
+        except StopAsyncIteration:
+            pass
+
+
+async def _lookup_cached_file_info(
+    db: AsyncSession, file_id: str
+) -> tuple[str | None, str | None, str | None]:
+    """Look up cached file info from the message content_attributes.
+
+    Returns ``(telegram_file_path, mime_type, file_name)``.
+    """
+    result = await db.exec(
+        select(UcMessage).where(
+            UcMessage.content_attributes["telegram_file_id"].as_string() == file_id
+        )
+    )
+    msg = result.first()
+    if msg:
+        attrs = msg.content_attributes or {}
+        return (
+            attrs.get("telegram_file_path"),
+            attrs.get("mime_type"),
+            attrs.get("file_name"),
+        )
+    return None, None, None
+
+
+async def _resolve_file_path(
+    http: httpx.AsyncClient, bot_token: str, file_id: str
+) -> str:
+    """Call Telegram getFile API to resolve file_id → file_path."""
+    get_file_url = f"{_TELEGRAM_API_BASE}/bot{bot_token}/getFile"
+    resp = await http.get(get_file_url, params={"file_id": file_id})
+    if resp.status_code != 200 or not resp.json().get("ok"):
+        logger.warning(
+            "telegram_get_file_failed",
+            file_id=file_id,
+            status_code=resp.status_code,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found on Telegram",
+        )
+    return resp.json()["result"]["file_path"]
+
+
+@router.get("/telegram/{file_id:path}")
+async def proxy_telegram_file(
+    file_id: str,
+    request: Request,
+    token: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_uc_db),
+):
+    """Proxy a Telegram file by its file_id.
+
+    Uses the cached ``telegram_file_path`` stored in the message
+    content_attributes when available, otherwise calls ``getFile``
+    to resolve it and persists the result for future requests.
+    """
+    await _require_auth(request, token)
+
+    bot_token = settings.TELEGRAM_BOT_TOKEN
+    if not bot_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telegram bot not configured",
+        )
+
+    # Try the DB cache first
+    file_path, stored_mime, stored_name = await _lookup_cached_file_info(db, file_id)
+
+    async with httpx.AsyncClient(timeout=30.0) as http:
+        if not file_path:
+            # Cache miss — call getFile and persist the result
+            file_path = await _resolve_file_path(http, bot_token, file_id)
+            await _persist_file_path(db, file_id, file_path)
+
+        # Download the file from Telegram using the cached file_path
+        download_url = f"{_TELEGRAM_API_BASE}/file/bot{bot_token}/{file_path}"
+        file_resp = await http.get(download_url)
+
+        # If the cached file_path is stale, re-resolve and retry once
+        if file_resp.status_code != 200:
+            file_path = await _resolve_file_path(http, bot_token, file_id)
+            await _persist_file_path(db, file_id, file_path)
+            download_url = f"{_TELEGRAM_API_BASE}/file/bot{bot_token}/{file_path}"
+            file_resp = await http.get(download_url)
+
+        if file_resp.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to download file from Telegram",
+            )
+
+        # Prefer the stored mime_type from the Telegram webhook payload;
+        # Telegram's file-download API often returns application/octet-stream.
+        tg_content_type = file_resp.headers.get(
+            "content-type", "application/octet-stream"
+        )
+        content_type = stored_mime or tg_content_type
+
+        # Serve inline so PDFs / images render in the browser instead of
+        # triggering a download.
+        disposition = "inline"
+        if stored_name:
+            disposition = f'inline; filename="{stored_name}"'
+
+        return Response(
+            content=file_resp.content,
+            media_type=content_type,
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "Content-Disposition": disposition,
+            },
+        )
+
+
+@router.get("/email/{attachment_id}")
+async def proxy_email_attachment(
+    attachment_id: str,
+    request: Request,
+    token: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_uc_db),
+):
+    """Proxy an email attachment by its AgentMail attachment_id.
+
+    Looks up the message that contains the attachment, then calls the
+    AgentMail API to obtain a temporary download URL and streams the
+    file content back to the client.
+    """
+    await _require_auth(request, token)
+
+    # Find the message containing this attachment via JSONB text search
+    import sqlalchemy as sa
+
+    result = await db.exec(
+        select(UcMessage).where(
+            sa.cast(UcMessage.content_attributes["attachments"], sa.Text).contains(
+                attachment_id
+            )
+        )
+    )
+    msg = result.first()
+
+    if not msg:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attachment not found",
+        )
+
+    attrs = msg.content_attributes or {}
+    agentmail_inbox_id = attrs.get("agentmail_inbox_id")
+    agentmail_message_id = attrs.get("agentmail_message_id")
+
+    if not agentmail_inbox_id or not agentmail_message_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Missing AgentMail metadata for attachment",
+        )
+
+    # Find attachment metadata for content-type / filename
+    att_meta = {}
+    att_index = -1
+    for idx, att in enumerate(attrs.get("attachments") or []):
+        if att.get("attachment_id") == attachment_id:
+            att_meta = att
+            att_index = idx
+            break
+
+    # Check for a cached download_url that hasn't expired yet
+    from datetime import UTC, datetime, timedelta
+
+    cached_url = att_meta.get("cached_download_url")
+    cached_expires = att_meta.get("cached_expires_at")
+    download_url = None
+
+    if cached_url and cached_expires:
+        try:
+            expires_at = datetime.fromisoformat(cached_expires)
+            # Use the cached URL if it expires more than 5 minutes from now
+            now = datetime.now(UTC)
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            if expires_at > now + timedelta(minutes=5):
+                download_url = cached_url
+        except (ValueError, TypeError):
+            pass
+
+    if not download_url:
+        # Cache miss or expired — call AgentMail API
+        from src.services.email_service import get_agentmail_email_service
+
+        try:
+            att_response = get_agentmail_email_service().get_unifiedchat_attachment(
+                inbox_id=agentmail_inbox_id,
+                message_id=agentmail_message_id,
+                attachment_id=attachment_id,
+            )
+            download_url = att_response.download_url
+
+            # Persist the download_url and expiry in content_attributes
+            if att_index >= 0:
+                attachments_list = list(attrs.get("attachments") or [])
+                attachments_list[att_index] = {
+                    **attachments_list[att_index],
+                    "cached_download_url": download_url,
+                    "cached_expires_at": att_response.expires_at.isoformat(),
+                }
+                updated_attrs = {**attrs, "attachments": attachments_list}
+                msg.content_attributes = updated_attrs
+                await msg.save(db)
+        except Exception as exc:
+            logger.warning(
+                "agentmail_get_attachment_failed",
+                attachment_id=attachment_id,
+                exc_info=True,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to retrieve attachment from AgentMail",
+            ) from exc
+
+    # Download the file from the (possibly cached) presigned URL
+    async with httpx.AsyncClient(timeout=30.0) as http:
+        file_resp = await http.get(download_url)
+
+        # If the cached URL is stale, re-resolve and retry once
+        if file_resp.status_code != 200 and cached_url:
+            from src.services.email_service import get_agentmail_email_service
+
+            try:
+                att_response = get_agentmail_email_service().get_unifiedchat_attachment(
+                    inbox_id=agentmail_inbox_id,
+                    message_id=agentmail_message_id,
+                    attachment_id=attachment_id,
+                )
+                download_url = att_response.download_url
+
+                if att_index >= 0:
+                    attachments_list = list(attrs.get("attachments") or [])
+                    attachments_list[att_index] = {
+                        **attachments_list[att_index],
+                        "cached_download_url": download_url,
+                        "cached_expires_at": att_response.expires_at.isoformat(),
+                    }
+                    updated_attrs = {**attrs, "attachments": attachments_list}
+                    msg.content_attributes = updated_attrs
+                    await msg.save(db)
+
+                file_resp = await http.get(download_url)
+            except Exception:
+                pass
+
+        if file_resp.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to download attachment",
+            )
+
+        content_type = att_meta.get("content_type") or file_resp.headers.get(
+            "content-type", "application/octet-stream"
+        )
+        filename = att_meta.get("filename", "attachment")
+        disposition = f'inline; filename="{filename}"'
+
+        return Response(
+            content=file_resp.content,
+            media_type=content_type,
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "Content-Disposition": disposition,
+            },
+        )
+
+
+async def _persist_file_path(db: AsyncSession, file_id: str, file_path: str) -> None:
+    """Update the cached telegram_file_path in the message content_attributes."""
+    result = await db.exec(
+        select(UcMessage).where(
+            UcMessage.content_attributes["telegram_file_id"].as_string() == file_id
+        )
+    )
+    msg = result.first()
+    if msg:
+        attrs = dict(msg.content_attributes or {})
+        attrs["telegram_file_path"] = file_path
+        msg.content_attributes = attrs
+        await msg.save(db)

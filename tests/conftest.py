@@ -7,15 +7,36 @@ import pytest_asyncio
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import JSON
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     create_async_engine,
 )
+from sqlalchemy.ext.compiler import compiles
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+
+@compiles(JSONB, "sqlite")
+def compile_jsonb_sqlite(type_, compiler, **kw):
+    return compiler.visit_JSON(JSON(), **kw)
+
 from src.core.security import get_password_hash
 from src.db import get_db
+from src.db.models import (  # noqa: F401 — registers UC tables with SQLModel.metadata
+    ChannelPhone,
+    ChannelTelegram,
+    ConversationStatus,
+    UcAutomationRule,
+    UcContact,
+    UcContactInbox,
+    UcConversation,
+    UcConversationParticipant,
+    UcInbox,
+    UcInboxMember,
+    UcMessage,
+)
 from src.main import app
 from src.settings import Settings, get_settings
 
