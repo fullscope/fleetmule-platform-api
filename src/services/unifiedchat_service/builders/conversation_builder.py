@@ -1,9 +1,8 @@
 import structlog
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from sqlalchemy import func
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-
-from src.db.models.uc_conversation import ConversationStatus, UcConversation
 
 logger = structlog.get_logger(__name__)
 
@@ -16,11 +15,11 @@ class ConversationBuilder:
         db: AsyncSession,
         inbox_id: int,
         contact_id: int,
-        account_id: int | None = None,
+        carrier_id: int | None = None,
         lock_to_single: bool = False,
     ):
         self.db = db
-        self.account_id = account_id
+        self.carrier_id = carrier_id
         self.inbox_id = inbox_id
         self.contact_id = contact_id
         self.lock_to_single = lock_to_single
@@ -39,7 +38,7 @@ class ConversationBuilder:
         display_id = await self._next_display_id()
 
         conversation = UcConversation(
-            account_id=self.account_id,
+            carrier_id=self.carrier_id,
             inbox_id=self.inbox_id,
             contact_id=self.contact_id,
             display_id=display_id,

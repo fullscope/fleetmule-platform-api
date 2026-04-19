@@ -1,9 +1,8 @@
 import structlog
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_contact_inbox import UcContactInbox
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-
-from src.db.models.uc_contact import UcContact
-from src.db.models.uc_contact_inbox import UcContactInbox
 
 logger = structlog.get_logger(__name__)
 
@@ -23,10 +22,10 @@ class ContactInboxBuilder:
         db: AsyncSession,
         inbox_id: int,
         source_id: str,
-        account_id: int | None = None,
+        carrier_id: int | None = None,
     ):
         self.db = db
-        self.account_id = account_id
+        self.carrier_id = carrier_id
         self.inbox_id = inbox_id
         self.source_id = source_id
 
@@ -59,7 +58,7 @@ class ContactInboxBuilder:
 
         if not contact:
             contact = UcContact(
-                account_id=self.account_id,
+                carrier_id=self.carrier_id,
                 name=name,
                 email=email,
                 phone_number=phone_number,

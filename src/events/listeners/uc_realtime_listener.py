@@ -13,5 +13,5 @@ async def on_realtime_event(payload: dict, ctx: UcEventContext):
     logger.debug(
         "realtime_event_published",
         channel=ctx.event_type.value,
-        account_id=payload.get("account_id"),
+        carrier_id=payload.get("carrier_id"),
     )

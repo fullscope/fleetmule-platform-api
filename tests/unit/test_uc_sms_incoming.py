@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from src.db.models.uc_conversation import ConversationStatus, UcConversation
-from src.db.models.uc_message import ChannelType, ContentType, UcMessage
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_message import ChannelType, ContentType, UcMessage
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
@@ -19,12 +19,12 @@ from src.services.unifiedchat_service.sms.incoming import SmsIncomingMessageServ
 
 
 def make_conversation(
-    account_id: int | None = None,
+    carrier_id: int | None = None,
     status: str = ConversationStatus.pending,
 ) -> MagicMock:
     conv = MagicMock(spec=UcConversation)
     conv.id = 1
-    conv.account_id = account_id
+    conv.carrier_id = carrier_id
     conv.status = status
     conv.save = AsyncMock()
     return conv
@@ -70,7 +70,7 @@ class TestSmsIncomingContactResolution:
 
         contact = MagicMock(id=100, name=None)
         contact_inbox_mock = AsyncMock(return_value=(contact, MagicMock()))
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (
@@ -104,7 +104,7 @@ class TestSmsIncomingContactResolution:
 
         contact = MagicMock(id=100, name="Dallas, TX")
         contact_inbox_mock = AsyncMock(return_value=(contact, MagicMock()))
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (
@@ -183,7 +183,7 @@ class TestSmsIncomingMessagePersistence:
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100, name=None)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
         create_mock = AsyncMock(return_value=msg)
 
@@ -223,7 +223,7 @@ class TestSmsIncomingMessagePersistence:
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100, name=None)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
         create_mock = AsyncMock(return_value=msg)
 
@@ -268,7 +268,7 @@ class TestSmsIncomingEventDispatch:
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100, name=None)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (
@@ -307,7 +307,7 @@ class TestSmsIncomingEventDispatch:
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100, name=None)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (

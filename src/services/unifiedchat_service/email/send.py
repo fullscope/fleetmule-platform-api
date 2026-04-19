@@ -2,18 +2,18 @@ import base64
 
 import structlog
 from fastapi import HTTPException, UploadFile, status
-from sqlmodel.ext.asyncio.session import AsyncSession
-
-from src.db.models.uc_contact import UcContact
-from src.db.models.uc_conversation import UcConversation
-from src.db.models.uc_inbox import UcInbox
-from src.db.models.uc_message import (
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import (
     ChannelType,
     ContentType,
     MessageStatus,
     MessageType,
     UcMessage,
 )
+from sqlmodel.ext.asyncio.session import AsyncSession
+
 from src.services.email_service import get_agentmail_email_service
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 
@@ -108,7 +108,7 @@ class SendEmailService:
 
         builder = MessageBuilder(
             db=self.db,
-            account_id=self.conversation.account_id,
+            carrier_id=self.conversation.carrier_id,
             conversation_id=self.conversation.id,
             inbox_id=self.inbox.id,
         )
@@ -232,7 +232,7 @@ class SendEmailService:
 
         builder = MessageBuilder(
             db=self.db,
-            account_id=self.conversation.account_id,
+            carrier_id=self.conversation.carrier_id,
             conversation_id=self.conversation.id,
             inbox_id=self.inbox.id,
         )

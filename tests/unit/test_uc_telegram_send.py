@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException, UploadFile
 
-from src.db.models.uc_contact import UcContact
-from src.db.models.uc_conversation import UcConversation
-from src.db.models.uc_message import (
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_message import (
     ChannelType,
     ContentType,
     MessageStatus,
@@ -25,11 +25,11 @@ _BOT_TOKEN = "test-bot-token"
 
 
 def make_conversation(
-    account_id: int = 5, additional_attributes: dict | None = None
+    carrier_id: int = 5, additional_attributes: dict | None = None
 ) -> MagicMock:
     conv = MagicMock(spec=UcConversation)
     conv.id = 1
-    conv.account_id = account_id
+    conv.carrier_id = carrier_id
     conv.contact_id = 20
     conv.additional_attributes = additional_attributes or {}
     return conv
@@ -79,7 +79,7 @@ class TestSendTextResolvesChatIdAndRequiresToken:
         assert exc.value.status_code == 503
 
     async def test_raises_400_when_chat_id_unresolvable(self):
-        conv = make_conversation(account_id=5, additional_attributes={})
+        conv = make_conversation(carrier_id=5, additional_attributes={})
         svc = _service(conversation=conv)
 
         with patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", _BOT_TOKEN):
@@ -96,7 +96,7 @@ class TestSendTextResolvesChatIdAndRequiresToken:
     async def test_falls_back_to_contact_telegram_id_when_additional_attrs_missing(
         self,
     ):
-        conv = make_conversation(account_id=5, additional_attributes={})
+        conv = make_conversation(carrier_id=5, additional_attributes={})
         svc = _service(conversation=conv)
 
         contact = MagicMock()

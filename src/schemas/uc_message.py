@@ -1,8 +1,7 @@
 from datetime import datetime
 
+from fleetmule_core.models.uc_message import ContentType, MessageType
 from pydantic import BaseModel, ConfigDict, model_validator
-
-from src.db.models.uc_message import ContentType, MessageType
 
 
 class MessageCreate(BaseModel):
@@ -20,7 +19,7 @@ class MessageRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    account_id: int | None
+    carrier_id: int | None
     conversation_id: int
     inbox_id: int
     sender_id: int | None

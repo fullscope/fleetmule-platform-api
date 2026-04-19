@@ -12,17 +12,17 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlmodel import select
-from sqlmodel.ext.asyncio.session import AsyncSession
-
-from src.api.deps import AccountScope, CurrentUser, get_uc_db, get_uc_dispatcher
-from src.db.models.uc_conversation import UcConversation
-from src.db.models.uc_conversation_participant import UcConversationParticipant
-from src.db.models.uc_inbox import UcInbox
-from src.db.models.uc_message import (
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import (
     ChannelType,
     UcMessage,
 )
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.api.deps import CarrierScope, CurrentUser, get_uc_db, get_uc_dispatcher
 from src.events.types import UcEventType
 from src.schemas.uc_message import MessageCreate, MessageRead
 from src.services.unifiedchat_service.email.send import SendEmailService
@@ -59,7 +59,7 @@ def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
 async def list_messages(
     conversation_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -71,7 +71,7 @@ async def list_messages(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if account_scope is not None and conversation.account_id not in account_scope:
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
@@ -102,7 +102,7 @@ async def create_message(
     conversation_id: int,
     body: MessageCreate,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -113,7 +113,7 @@ async def create_message(
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
-    if account_scope is not None and conversation.account_id not in account_scope:
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
 
     inbox = await UcInbox.find(db, conversation.inbox_id)
@@ -228,7 +228,7 @@ async def _create_email_message(
 async def create_file_message(
     conversation_id: int,
     current_user: CurrentUser,
-    account_scope: AccountScope,
+    carrier_scope: CarrierScope,
     file: list[UploadFile] = File(...),
     caption: str = Form(""),
     channel_type: str | None = Form(None),
@@ -243,7 +243,7 @@ async def create_file_message(
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
-    if account_scope is not None and conversation.account_id not in account_scope:
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
 
     inbox = await UcInbox.find(db, conversation.inbox_id)
@@ -330,7 +330,7 @@ async def _dispatch_message_events(dispatcher, conversation, message):
     await dispatcher.dispatch(
         UcEventType.MESSAGE_CREATED,
         {
-            "account_id": conversation.account_id,
+            "carrier_id": conversation.carrier_id,
             "conversation_id": conversation.id,
             "message_id": message.id,
             "event": UcEventType.MESSAGE_CREATED.value,
@@ -339,7 +339,7 @@ async def _dispatch_message_events(dispatcher, conversation, message):
     await dispatcher.dispatch(
         UcEventType.INBOX_UPDATED,
         {
-            "account_id": conversation.account_id,
+            "carrier_id": conversation.carrier_id,
             "inbox_id": conversation.inbox_id,
             "event": UcEventType.INBOX_UPDATED.value,
         },

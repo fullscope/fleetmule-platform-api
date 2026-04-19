@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from src.db.models.uc_channel_telegram import ChannelTelegram
-from src.db.models.uc_conversation import ConversationStatus, UcConversation
-from src.db.models.uc_message import ChannelType, UcMessage
+from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_message import ChannelType, UcMessage
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
@@ -22,13 +22,13 @@ from src.services.unifiedchat_service.telegram.incoming import (
 
 
 def make_conversation(
-    account_id: int | None = None,
+    carrier_id: int | None = None,
     status: str = ConversationStatus.pending,
     additional_attributes: dict | None = None,
 ) -> MagicMock:
     conv = MagicMock(spec=UcConversation)
     conv.id = 1
-    conv.account_id = account_id
+    conv.carrier_id = carrier_id
     conv.status = status
     conv.additional_attributes = additional_attributes or {}
     conv.telegram_chat_type = None
@@ -86,7 +86,7 @@ class TestTelegramProcessContactResolution:
 
         contact = MagicMock(id=100)
         contact_inbox_mock = AsyncMock(return_value=(contact, MagicMock()))
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (
@@ -139,7 +139,7 @@ class TestTelegramProcessContactResolution:
 
         contact = MagicMock(id=100)
         contact_inbox_mock = AsyncMock(return_value=(contact, MagicMock()))
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (
@@ -182,7 +182,7 @@ class TestTelegramProcessConversationRouting:
         )
 
         contact = MagicMock(id=100)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         # Mark conversation as newly created so group metadata persistence branch runs
         conv_mock = AsyncMock(return_value=(conv, True))
         msg = make_message()
@@ -259,7 +259,7 @@ class TestTelegramProcessMessageAttributes:
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         create_mock = AsyncMock(return_value=msg)
@@ -304,7 +304,7 @@ class TestTelegramProcessMessageAttributes:
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
         create_mock = AsyncMock(return_value=msg)
 
@@ -347,7 +347,7 @@ class TestTelegramProcessMessageAttributes:
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
         create_mock = AsyncMock(return_value=msg)
 
@@ -397,7 +397,7 @@ class TestTelegramProcessMessageAttributes:
         )
 
         contact = MagicMock(id=100)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
         create_mock = AsyncMock(return_value=msg)
 
@@ -443,7 +443,7 @@ class TestTelegramProcessEventDispatch:
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (
@@ -482,7 +482,7 @@ class TestTelegramProcessEventDispatch:
         svc = _service(dispatcher=dispatcher)
 
         contact = MagicMock(id=100)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (

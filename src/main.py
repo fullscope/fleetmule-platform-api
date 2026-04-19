@@ -203,9 +203,6 @@ async def lifespan(app: FastAPI):
         app.state.unifiedchat_db_session = _uc_session_factory
         app.state.unifiedchat_dispatcher = _uc_dispatcher
 
-        # Ensure UC models are registered in SQLModel metadata
-        import src.db.models  # noqa: F401
-
         yield
 
         logger.info("application_shutdown")

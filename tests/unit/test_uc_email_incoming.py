@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from src.db.models.uc_conversation import ConversationStatus, UcConversation
-from src.db.models.uc_message import ContentType, MessageStatus, MessageType, UcMessage
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_message import ContentType, MessageStatus, MessageType, UcMessage
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
@@ -18,10 +18,10 @@ from src.services.unifiedchat_service.builders.message_builder import MessageBui
 from src.services.unifiedchat_service.email.incoming import IncomingEmailService
 
 
-def make_conversation(account_id: int | None = None) -> MagicMock:
+def make_conversation(carrier_id: int | None = None) -> MagicMock:
     conv = MagicMock(spec=UcConversation)
     conv.id = 1
-    conv.account_id = account_id
+    conv.carrier_id = carrier_id
     conv.status = ConversationStatus.pending
     return conv
 
@@ -69,7 +69,7 @@ class TestIncomingEmailService:
 
         contact = MagicMock()
         contact.id = 100
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         create_mock = AsyncMock(return_value=msg)
@@ -174,7 +174,7 @@ class TestIncomingEmailService:
         svc = self._make_svc(dispatcher=dispatcher)
 
         contact = MagicMock(id=101)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (
@@ -208,7 +208,7 @@ class TestIncomingEmailService:
         svc = self._make_svc(dispatcher=dispatcher)
 
         contact = MagicMock(id=101)
-        conv = make_conversation(account_id=5)
+        conv = make_conversation(carrier_id=5)
         msg = make_message()
 
         with (

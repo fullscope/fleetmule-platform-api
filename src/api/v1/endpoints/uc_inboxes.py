@@ -2,11 +2,11 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.models.uc_inbox import UcInbox
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import CurrentUser, get_uc_db
-from src.db.models.uc_inbox import UcInbox
 from src.schemas.uc_inbox import InboxRead
 
 logger = structlog.get_logger(__name__)

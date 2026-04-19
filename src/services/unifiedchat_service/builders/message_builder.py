@@ -1,13 +1,12 @@
 import structlog
-from sqlmodel.ext.asyncio.session import AsyncSession
-
-from src.db.models.uc_conversation import ConversationStatus, UcConversation
-from src.db.models.uc_message import (
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_message import (
     ContentType,
     MessageStatus,
     MessageType,
     UcMessage,
 )
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = structlog.get_logger(__name__)
 
@@ -20,10 +19,10 @@ class MessageBuilder:
         db: AsyncSession,
         conversation_id: int,
         inbox_id: int,
-        account_id: int | None = None,
+        carrier_id: int | None = None,
     ):
         self.db = db
-        self.account_id = account_id
+        self.carrier_id = carrier_id
         self.conversation_id = conversation_id
         self.inbox_id = inbox_id
 
@@ -43,7 +42,7 @@ class MessageBuilder:
         sender_email: str | None = None,
     ) -> UcMessage:
         message = UcMessage(
-            account_id=self.account_id,
+            carrier_id=self.carrier_id,
             conversation_id=self.conversation_id,
             inbox_id=self.inbox_id,
             content=content,

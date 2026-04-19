@@ -68,9 +68,8 @@ async def _process_sms_event_async(payload: dict):
 async def _find_inbox_for_number(db, to_number: str | None):
     """Resolve the UcInbox whose phone_number matches Twilio's To field."""
     from fleetmule_core.integrations.sms.base import BaseSmsService
+    from fleetmule_core.models.uc_inbox import UcInbox
     from sqlmodel import select
-
-    from src.db.models.uc_inbox import UcInbox
 
     if to_number:
         formatted = BaseSmsService.format_phone_number(to_number)

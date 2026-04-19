@@ -1,10 +1,10 @@
 import structlog
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_message import MessageStatus, UcMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.db.models.uc_contact import UcContact
-from src.db.models.uc_conversation import UcConversation
-from src.db.models.uc_message import MessageStatus, UcMessage
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 
@@ -76,7 +76,7 @@ class CallStatusService:
         )
 
         event = {
-            "account_id": message.account_id,
+            "carrier_id": message.carrier_id,
             "inbox_id": message.inbox_id,
             "conversation_id": message.conversation_id,
             "message_id": message.id,
@@ -96,7 +96,7 @@ class CallStatusService:
         await self.dispatcher.dispatch(
             UcEventType.MESSAGE_UPDATED,
             {
-                "account_id": message.account_id,
+                "carrier_id": message.carrier_id,
                 "conversation_id": message.conversation_id,
                 "message_id": message.id,
                 "status": message.status,
@@ -108,7 +108,7 @@ class CallStatusService:
             await self.dispatcher.dispatch(
                 UcEventType.INBOX_UPDATED,
                 {
-                    "account_id": conversation.account_id,
+                    "carrier_id": conversation.carrier_id,
                     "inbox_id": conversation.inbox_id,
                     "event": UcEventType.INBOX_UPDATED.value,
                 },

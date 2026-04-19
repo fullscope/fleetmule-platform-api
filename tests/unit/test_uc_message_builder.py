@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from src.db.models.uc_conversation import ConversationStatus, UcConversation
-from src.db.models.uc_message import (
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_message import (
     ChannelType,
     ContentType,
     MessageStatus,
@@ -37,7 +37,7 @@ class TestMessageBuilderCreate:
                 MessageBuilder, "_update_conversation_status", new_callable=AsyncMock
             ):
                 builder = MessageBuilder(
-                    db=db, conversation_id=1, inbox_id=10, account_id=5
+                    db=db, conversation_id=1, inbox_id=10, carrier_id=5
                 )
                 msg = await builder.create(
                     content="hi",
@@ -52,7 +52,7 @@ class TestMessageBuilderCreate:
         assert msg.message_type == MessageType.incoming
         assert msg.source_id == "sid123"
         assert msg.contact_id == 20
-        assert msg.account_id == 5
+        assert msg.carrier_id == 5
         assert msg.conversation_id == 1
         assert msg.inbox_id == 10
         assert msg.status == MessageStatus.sent

@@ -1,18 +1,18 @@
 import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
-from sqlmodel import select
-from sqlmodel.ext.asyncio.session import AsyncSession
-
-from src.db.models.uc_channel_phone import ChannelPhone
-from src.db.models.uc_conversation import ConversationStatus
-from src.db.models.uc_inbox import UcInbox
-from src.db.models.uc_message import (
+from fleetmule_core.models.uc_channel_phone import ChannelPhone
+from fleetmule_core.models.uc_conversation import ConversationStatus
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import (
     ChannelType,
     ContentType,
     MessageStatus,
     MessageType,
     UcMessage,
 )
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
@@ -79,7 +79,7 @@ class CallIncomingService:
             db=self.db,
             inbox_id=self.inbox.id,
             contact_id=contact.id,
-            account_id=contact.account_id,
+            carrier_id=contact.carrier_id,
             lock_to_single=self.inbox.lock_to_single_conversation,
         )
         conversation, created = await builder.find_or_create()
@@ -96,7 +96,7 @@ class CallIncomingService:
 
         msg_builder = MessageBuilder(
             db=self.db,
-            account_id=conversation.account_id,
+            carrier_id=conversation.carrier_id,
             conversation_id=conversation.id,
             inbox_id=self.inbox.id,
         )
@@ -121,7 +121,7 @@ class CallIncomingService:
         )
 
         base_event = {
-            "account_id": conversation.account_id,
+            "carrier_id": conversation.carrier_id,
             "inbox_id": self.inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
@@ -153,7 +153,7 @@ class CallIncomingService:
         await self.dispatcher.dispatch(
             UcEventType.INBOX_UPDATED,
             {
-                "account_id": conversation.account_id,
+                "carrier_id": conversation.carrier_id,
                 "inbox_id": self.inbox.id,
                 "event": UcEventType.INBOX_UPDATED.value,
             },
