@@ -194,6 +194,10 @@ class ThirdPartySettings(BaseSettings):
     # API Key auth (recommended) — leave empty to fall back to Account SID + Auth Token
     TWILIO_API_KEY_SID: str = ""
     TWILIO_API_KEY_SECRET: str = ""
+    # Voice — publicly reachable base URL for Twilio webhooks (e.g. ngrok in dev)
+    TWILIO_VOICE_WEBHOOK_BASE_URL: str = ""
+    # Voice — TwiML App SID for browser Voice SDK outbound calls (starts with AP…)
+    TWILIO_TWIML_APP_SID: str = ""
 
     # SMS — provider selection + per-provider config
     sms_default_provider: Literal["twilio", "agentphone"] = "twilio"

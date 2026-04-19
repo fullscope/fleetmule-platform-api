@@ -1,0 +1,279 @@
+import base64
+
+import structlog
+from fastapi import HTTPException, UploadFile, status
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.db.models.uc_contact import UcContact
+from src.db.models.uc_conversation import UcConversation
+from src.db.models.uc_inbox import UcInbox
+from src.db.models.uc_message import (
+    ChannelType,
+    ContentType,
+    MessageStatus,
+    MessageType,
+    UcMessage,
+)
+from src.services.email_service import get_agentmail_email_service
+from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+
+logger = structlog.get_logger(__name__)
+
+
+def _resolve_content_type(mime_type: str) -> str:
+    """Return the ContentType for a MIME type."""
+    if mime_type.startswith("image/"):
+        return ContentType.image
+    if mime_type.startswith("audio/"):
+        return ContentType.audio
+    if mime_type.startswith("video/"):
+        return ContentType.video
+    return ContentType.file
+
+
+class SendEmailService:
+    """Send outbound messages via AgentMail and record the message."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        inbox: UcInbox,
+        conversation: UcConversation,
+    ):
+        self.db = db
+        self.inbox = inbox
+        self.conversation = conversation
+
+    async def send_text(
+        self,
+        content: str,
+        sender_id: int,
+        content_type: str = ContentType.text,
+        message_type: str = MessageType.outgoing,
+        content_attributes: dict | None = None,
+        private: bool = False,
+        sender_name: str | None = None,
+        sender_email: str | None = None,
+    ) -> UcMessage:
+        """Send an email and persist the outgoing message."""
+        mailbox_id = self._require_mailbox_id()
+        to_email = await self._resolve_to_email()
+
+        request_attrs = content_attributes or {}
+        conv_attrs = self.conversation.additional_attributes or {}
+        subject = (
+            request_attrs.get("subject")
+            or conv_attrs.get("last_subject")
+            or "(no subject)"
+        )
+        body_html = request_attrs.get("body_html") or content or ""
+
+        last_msg_attrs = conv_attrs.get("last_message_attributes") or {}
+        in_reply_to = (
+            request_attrs.get("in_reply_to")
+            or last_msg_attrs.get("message_id_header")
+            or last_msg_attrs.get("in_reply_to")
+        )
+
+        try:
+            result, _ = await get_agentmail_email_service().send_unifiedchat_email(
+                mailbox_id=mailbox_id,
+                to=to_email,
+                subject=subject,
+                body_html=body_html,
+                attachments=None,
+                in_reply_to=in_reply_to,
+            )
+            source_id = getattr(result, "message_id", None) or getattr(
+                result, "id", None
+            )
+        except Exception:
+            logger.exception(
+                "email_send_failed",
+                conversation_id=self.conversation.id,
+                to=to_email,
+            )
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                "Failed to send email",
+            ) from None
+
+        merged_attributes = {
+            **request_attrs,
+            "subject": subject,
+            "body_html": body_html,
+            "agentmail_inbox_id": mailbox_id,
+            "agentmail_message_id": str(source_id) if source_id else "",
+        }
+
+        builder = MessageBuilder(
+            db=self.db,
+            account_id=self.conversation.account_id,
+            conversation_id=self.conversation.id,
+            inbox_id=self.inbox.id,
+        )
+        message = await builder.create(
+            content=content,
+            content_type=content_type,
+            message_type=message_type,
+            private=private,
+            content_attributes=merged_attributes,
+            sender_id=sender_id,
+            channel_type=ChannelType.email,
+            source_id=str(source_id) if source_id else None,
+            status=MessageStatus.sent,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+
+        logger.info(
+            "email_message_created",
+            message_id=message.id,
+            conversation_id=self.conversation.id,
+        )
+        return message
+
+    async def send_files(
+        self,
+        files: list[UploadFile],
+        caption: str,
+        sender_id: int,
+        sender_name: str | None = None,
+        sender_email: str | None = None,
+    ) -> UcMessage:
+        """Send one or more files as attachments in a single email."""
+        mailbox_id = self._require_mailbox_id()
+        to_email = await self._resolve_to_email()
+
+        file_infos: list[dict] = []
+        attachment_payload: list[dict] = []
+        for f in files:
+            file_bytes = await f.read()
+            mime_type = f.content_type or "application/octet-stream"
+            file_name = f.filename or "attachment"
+            file_infos.append(
+                {
+                    "file_name": file_name,
+                    "mime_type": mime_type,
+                    "size": len(file_bytes),
+                }
+            )
+            attachment_payload.append(
+                {
+                    "content": base64.b64encode(file_bytes).decode(),
+                    "filename": file_name,
+                    "content_type": mime_type,
+                }
+            )
+
+        content_type = _resolve_content_type(file_infos[0]["mime_type"])
+        if len(files) > 1:
+            content_type = ContentType.file
+
+        conv_attrs = self.conversation.additional_attributes or {}
+        subject = (
+            caption or conv_attrs.get("last_subject") or file_infos[0]["file_name"]
+        )
+
+        last_msg_attrs = conv_attrs.get("last_message_attributes") or {}
+        in_reply_to = last_msg_attrs.get("message_id_header") or last_msg_attrs.get(
+            "in_reply_to"
+        )
+
+        try:
+            (
+                result,
+                sent_attachments,
+            ) = await get_agentmail_email_service().send_unifiedchat_email(
+                mailbox_id=mailbox_id,
+                to=to_email,
+                subject=subject,
+                body_html=caption or "",
+                attachments=attachment_payload,
+                in_reply_to=in_reply_to,
+            )
+            source_id = getattr(result, "message_id", None) or getattr(
+                result, "id", None
+            )
+        except Exception:
+            logger.exception(
+                "email_file_send_failed",
+                conversation_id=self.conversation.id,
+                to=to_email,
+            )
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                "Failed to send email with attachment",
+            ) from None
+
+        if sent_attachments:
+            attachments_meta = sent_attachments
+        else:
+            attachments_meta = [
+                {
+                    "filename": info["file_name"],
+                    "content_type": info["mime_type"],
+                    "size": info["size"],
+                }
+                for info in file_infos
+            ]
+
+        first_file = file_infos[0]
+        content_attributes: dict = {
+            "file_name": first_file["file_name"],
+            "mime_type": first_file["mime_type"],
+            "file_size": first_file["size"],
+            "subject": subject,
+            "body_html": caption or "",
+            "attachments": attachments_meta,
+            "agentmail_inbox_id": mailbox_id,
+            "agentmail_message_id": str(source_id) if source_id else "",
+        }
+
+        builder = MessageBuilder(
+            db=self.db,
+            account_id=self.conversation.account_id,
+            conversation_id=self.conversation.id,
+            inbox_id=self.inbox.id,
+        )
+        file_names = ", ".join(info["file_name"] for info in file_infos)
+        message = await builder.create(
+            content=caption or file_names,
+            content_type=content_type,
+            message_type=MessageType.outgoing,
+            sender_id=sender_id,
+            source_id=str(source_id) if source_id else None,
+            channel_type=ChannelType.email,
+            content_attributes=content_attributes,
+            status=MessageStatus.sent,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+
+        logger.info(
+            "email_file_message_created",
+            message_id=message.id,
+            conversation_id=self.conversation.id,
+            file_count=len(files),
+        )
+        return message
+
+    def _require_mailbox_id(self) -> str:
+        """Return the configured AgentMail mailbox ID or raise 503."""
+        mailbox_id = self.inbox.agentmail_mailbox_id
+        if not mailbox_id:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Email inbox is not configured",
+            )
+        return mailbox_id
+
+    async def _resolve_to_email(self) -> str:
+        """Resolve the recipient email for this conversation."""
+        contact = await UcContact.find(self.db, self.conversation.contact_id)
+        if not contact or not contact.email:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "Cannot resolve email address for this conversation",
+            )
+        return contact.email

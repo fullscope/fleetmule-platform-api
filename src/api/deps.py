@@ -5,7 +5,7 @@ from typing import Annotated, Any
 
 import jwt
 import structlog
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from fleetmule_core.db.session import get_db
 from fleetmule_core.exceptions import InactiveUser, NotFound, PermissionDenied
@@ -689,3 +689,50 @@ async def get_document_template(
 
 
 DocumentTemplateDep = Annotated[DocumentTemplate, Depends(get_document_template)]
+
+
+# ──────────────────────────────────────────────
+# UnifiedChat dependencies
+# ──────────────────────────────────────────────
+
+
+async def get_uc_dispatcher(request: Request):
+    """Return the UnifiedChat event dispatcher stored on app state."""
+    return request.app.state.unifiedchat_dispatcher
+
+
+async def get_uc_db(request: Request) -> AsyncSession:
+    """Yield a DB session from the host's session factory stored on app state."""
+    session_factory = request.app.state.unifiedchat_db_session
+    async with session_factory() as session:
+        yield session
+
+
+async def get_carrier_ids(
+    current_user: CurrentUser,
+    db: AsyncSessionDep,
+) -> list[int] | None:
+    """Resolve which carrier_ids (account_ids) the current user can access.
+
+    Returns None for admins (meaning "all carriers, no filter").
+    Returns a list of carrier_ids for non-admin users.
+    """
+    from sqlmodel import select
+
+    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        return None  # No filter — admin sees everything
+
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    result = await db.execute(
+        select(UserCarrierRole.carrier_id).where(
+            UserCarrierRole.user_id == current_user.id
+        )
+    )
+    return list(result.scalars().all())
+
+
+CarrierScope = Annotated[list[int] | None, Depends(get_carrier_ids)]
+
+# Legacy alias (used by endpoint files that import AccountScope from deps)
+AccountScope = CarrierScope

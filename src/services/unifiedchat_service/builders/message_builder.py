@@ -1,0 +1,93 @@
+import structlog
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.db.models.uc_conversation import ConversationStatus, UcConversation
+from src.db.models.uc_message import (
+    ContentType,
+    MessageStatus,
+    MessageType,
+    UcMessage,
+)
+
+logger = structlog.get_logger(__name__)
+
+
+class MessageBuilder:
+    """Create a unified message record."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        conversation_id: int,
+        inbox_id: int,
+        account_id: int | None = None,
+    ):
+        self.db = db
+        self.account_id = account_id
+        self.conversation_id = conversation_id
+        self.inbox_id = inbox_id
+
+    async def create(
+        self,
+        content: str | None = None,
+        content_type: str = ContentType.text,
+        message_type: str = MessageType.incoming,
+        source_id: str | None = None,
+        sender_id: int | None = None,
+        contact_id: int | None = None,
+        content_attributes: dict | None = None,
+        status: str = MessageStatus.sent,
+        private: bool = False,
+        channel_type: str | None = None,
+        sender_name: str | None = None,
+        sender_email: str | None = None,
+    ) -> UcMessage:
+        message = UcMessage(
+            account_id=self.account_id,
+            conversation_id=self.conversation_id,
+            inbox_id=self.inbox_id,
+            content=content,
+            content_type=content_type,
+            channel_type=channel_type,
+            message_type=message_type,
+            source_id=source_id,
+            sender_id=sender_id,
+            contact_id=contact_id,
+            content_attributes=content_attributes or {},
+            status=status,
+            private=private,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+        await message.save(self.db)
+
+        # Auto-transition conversation status based on message direction:
+        # incoming → pending (unattended), outgoing → open (attended)
+        await self._update_conversation_status(message_type)
+
+        logger.info(
+            "message_created",
+            message_id=message.id,
+            conversation_id=self.conversation_id,
+            content_type=content_type,
+        )
+        return message
+
+    async def _update_conversation_status(self, message_type: str) -> None:
+        """Set conversation to 'pending' on incoming, 'open' on outgoing."""
+        conversation = await UcConversation.find(self.db, self.conversation_id)
+        if not conversation:
+            return
+
+        if (
+            message_type == MessageType.incoming
+            and conversation.status != ConversationStatus.pending
+        ):
+            conversation.status = ConversationStatus.pending
+            await conversation.save(self.db)
+        elif (
+            message_type == MessageType.outgoing
+            and conversation.status == ConversationStatus.pending
+        ):
+            conversation.status = ConversationStatus.open
+            await conversation.save(self.db)
