@@ -88,9 +88,8 @@ def _configure_agents() -> None:
                     config_dict[json_key] = val
 
         # Auto-compute fields when not present in the JSON.
-        config_dict.setdefault(
-            "api_base_url", f"http://localhost:{s.API_PORT or 8000}"
-        )
+        config_dict.setdefault("api_base_url", f"http://localhost:{s.API_PORT or 8000}")
+        config_dict.setdefault("frontend_base_url", s.FRONTEND_BASE_URL)
         config_dict.setdefault("redis_url", s.REDIS_URL or None)
 
         # Coerce empty-string API keys to None.

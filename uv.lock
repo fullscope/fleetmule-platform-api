@@ -1309,13 +1309,13 @@ wheels = [
 
 [[package]]
 name = "fleetmule-agents"
-version = "0.2.11"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.2.11#8a0034a8884c9c72f689e6c0c089af440cd2491e" }
+version = "0.2.13"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.2.13#eb9bb4168d114a533af931ee9f35eb76968a3abd" }
 dependencies = [
-    { name = "httpx" },
+    { name = "fleetmule-core" },
     { name = "pydantic" },
-    { name = "pydantic-ai-slim", extra = ["anthropic", "duckduckgo", "google", "mcp", "openai"] },
-    { name = "pyjwt" },
+    { name = "pydantic-ai-slim", extra = ["anthropic", "duckduckgo", "google", "openai"] },
+    { name = "redis" },
     { name = "structlog" },
 ]
 
@@ -1402,8 +1402,8 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.129.0" },
     { name = "fastapi-pagination", extras = ["sqlmodel"], specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=2.0" },
-    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.2.11" },
-    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.2.0" },
+    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.2.13" },
+    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.4.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "humanize", specifier = ">=4.15.0" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
@@ -1441,8 +1441,8 @@ dev = [
 
 [[package]]
 name = "fleetmule-core"
-version = "0.1.0"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.2.0#7eb7b7e85b7d0f2f4aa8b27c8947bfb943cd23bd" }
+version = "0.4.0"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.4.0#fbdb8ff1db90dd23e54188bdb57591af41cbfc53" }
 dependencies = [
     { name = "agentmail" },
     { name = "agentphone" },
@@ -1451,6 +1451,7 @@ dependencies = [
     { name = "botocore" },
     { name = "cryptography" },
     { name = "httpx" },
+    { name = "jinja2" },
     { name = "mammoth" },
     { name = "pillow" },
     { name = "pydantic" },
@@ -1463,6 +1464,7 @@ dependencies = [
     { name = "sqlmodel" },
     { name = "structlog" },
     { name = "twilio" },
+    { name = "xhtml2pdf" },
 ]
 
 [[package]]

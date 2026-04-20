@@ -22,7 +22,9 @@ router = APIRouter()
 _ADMIN_SYSTEM_ROLES = (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
 
 
-async def _carrier_roles_for(db: AsyncSession, user_id: int, carrier_id: int) -> list[str]:
+async def _carrier_roles_for(
+    db: AsyncSession, user_id: int, carrier_id: int
+) -> list[str]:
     """Return the carrier-tier role names held by ``user_id`` for ``carrier_id``."""
     stmt = (
         select(CarrierRole.name)
