@@ -48,8 +48,6 @@ RUN --mount=type=secret,id=gh_token \
 COPY pyproject.toml uv.lock ./
 
 COPY src/ ./src
-COPY alembic/ ./alembic
-COPY alembic.ini ./
 
 RUN --mount=type=secret,id=gh_token \
     --mount=type=cache,target=/root/.cache/uv \
