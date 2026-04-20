@@ -187,6 +187,68 @@ class TestVehiclesListEndpoint:
         assert "ACTIVE-V" in unit_numbers
         assert "ARCH-V" not in unit_numbers
 
+    @pytest.mark.asyncio
+    async def test_list_vehicles_includes_current_driver_when_assigned(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """List endpoint populates current_driver for vehicles with an active primary assignment."""
+        tc = await _make_client(db, "VL666666", "List With Driver")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DRV-V001")
+        driver = await _make_driver(db, tc.id, "CurrentDriver", "curdrv@example.com")
+
+        assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=driver.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+
+        response = await client.get(
+            f"/api/v1/clients/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        matched = [v for v in items if v["unit_number"] == "DRV-V001"]
+        assert len(matched) == 1
+        current_driver = matched[0]["current_driver"]
+        assert current_driver is not None
+        assert current_driver["id"] == driver.id
+        assert current_driver["first_name"] == "CurrentDriver"
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_current_driver_null_when_unassigned(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """List endpoint returns current_driver as null for vehicles with no active primary assignment."""
+        tc = await _make_client(db, "VL777777", "List No Driver")
+        await _add_membership(db, admin_user, tc)
+        await _make_vehicle(db, tc.id, "NODRV-V001")
+
+        response = await client.get(
+            f"/api/v1/clients/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        matched = [v for v in items if v["unit_number"] == "NODRV-V001"]
+        assert len(matched) == 1
+        assert matched[0]["current_driver"] is None
+
 
 # ---------------------------------------------------------------------------
 # TestVehiclesCreateEndpoint

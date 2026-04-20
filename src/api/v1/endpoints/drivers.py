@@ -4,7 +4,7 @@ import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
-from fleetmule_core.services import driver_service
+from fleetmule_core.services import driver_service, fleet_service
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -21,6 +21,7 @@ from src.schemas.driver import (
     DriverTerminateRequest,
     DriverUpdate,
 )
+from src.schemas.vehicle import VehicleAssignmentRead
 
 logger = structlog.get_logger()
 
@@ -72,7 +73,13 @@ async def list_drivers(
         },
         default_column=Driver.created_at,
     )
-    return await paginate(db, stmt)
+
+    async def transform(items: list) -> list:
+        driver_dicts = [d.model_dump() for d in items]
+        enriched = await fleet_service.enrich_drivers_with_vehicle(db, driver_dicts)
+        return [DriverRead.model_validate(d) for d in enriched]
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post(
@@ -103,7 +110,28 @@ async def get_driver(
     driver: DriverDep,
 ) -> Any:
     """Get driver detail."""
-    return driver
+    vehicle_id, unit_number = await fleet_service.get_driver_current_vehicle(
+        db, driver.id
+    )
+    response_data = driver.model_dump()
+    response_data["current_vehicle_id"] = vehicle_id
+    response_data["current_vehicle_unit_number"] = unit_number
+    return DriverRead.model_validate(response_data)
+
+
+@router.get(
+    "/{driver_id}/vehicle-assignments",
+    response_model=list[VehicleAssignmentRead],
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
+)
+async def list_driver_vehicle_assignments(
+    driver: DriverDep,
+    client: ClientDep,
+    db: AsyncSessionDep,
+) -> Any:
+    """List all vehicle assignments for a driver."""
+    rows = await fleet_service.list_driver_assignments(db, driver.id, client.id)
+    return [VehicleAssignmentRead.model_validate(r) for r in rows]
 
 
 @router.patch(

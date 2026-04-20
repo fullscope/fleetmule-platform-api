@@ -71,7 +71,10 @@ async def list_vehicles(
         },
         default_column=Vehicle.created_at,
     )
-    return await paginate(db, stmt)
+    page = await paginate(db, stmt)
+    enriched = await fleet_service.enrich_vehicles_with_current_driver(db, page.items)
+    enriched_reads = [VehicleRead.model_validate(item) for item in enriched]
+    return page.model_copy(update={"items": enriched_reads})
 
 
 @router.post(
