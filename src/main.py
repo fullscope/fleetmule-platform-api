@@ -172,9 +172,7 @@ async def lifespan(app: FastAPI):
                     exc_info=True,
                 )
             except Exception:
-                logger.warning(
-                    "provider_probe_unexpected_error", exc_info=True
-                )
+                logger.warning("provider_probe_unexpected_error", exc_info=True)
 
         await init_db()
 

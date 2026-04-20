@@ -212,7 +212,13 @@ async def create_document(
     # Trigger OCR (async)
     # ocr_service.process_document.delay(document.id)
 
-    return document
+    # Reload with files relationship to avoid MissingGreenlet on serialization
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
 
 
 @router.post(
@@ -507,10 +513,16 @@ async def delete_document_label(
     dependencies=[Depends(require_carrier_permission("documents.view"))],
 )
 async def get_document(
+    db: AsyncSessionDep,
     document: DocumentDep,
 ) -> Any:
     """Get document details."""
-    return document
+    result = await db.execute(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.scalar_one()
 
 
 @router.patch(
