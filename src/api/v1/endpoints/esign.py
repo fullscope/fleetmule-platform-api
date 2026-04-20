@@ -605,7 +605,7 @@ async def update_template(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
         )
-    if template.locked_at is not None:
+    if getattr(template, "locked_at", None) is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Template is locked and cannot be modified. Copy it first to make changes.",
@@ -723,7 +723,7 @@ async def delete_template(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
         )
-    if template.locked_at is not None:
+    if getattr(template, "locked_at", None) is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Template is locked and cannot be deleted. Unlock or copy it first.",
@@ -736,7 +736,7 @@ async def delete_template(
 @router.post(
     "/templates/{template_id}/lock",
     response_model=EsignTemplateRead,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_TEMPLATES_LOCK))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def lock_template(
     db: AsyncSessionDep,
@@ -747,24 +747,21 @@ async def lock_template(
     """Lock a template to prevent further edits or deletion.
 
     Idempotent — if already locked, returns the current state without error.
+
+    NOTE: locked_at / locked_by_id columns not yet added to fleetmule-core
+    EsignTemplate model.  This endpoint is a stub until the migration lands.
     """
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
-        )
-    if template.locked_at is None:
-        template.locked_at = datetime.now(UTC)
-        template.locked_by_id = current_user.id
-        await template.save(db)
-    return template
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="Template locking not yet available — migration pending",
+    )
 
 
 @router.post(
     "/templates/{template_id}/copy",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_permission(PERMISSIONS.ESIGN_MANAGE))],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def copy_template(
     db: AsyncSessionDep,
@@ -802,9 +799,6 @@ async def copy_template(
         fields_definition=copy.deepcopy(template.fields_definition),
         renderer_type=template.renderer_type,
         overlay_config=copy.deepcopy(template.overlay_config),
-        # The copy is never locked
-        locked_at=None,
-        locked_by_id=None,
     )
     await new_template.save(db)
     return new_template
