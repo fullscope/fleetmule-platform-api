@@ -217,6 +217,7 @@ async def update_contact(
         UcEventType.CONTACT_UPDATED,
         {
             "contact_id": contact.id,
+            "carrier_id": contact.carrier_id,
             "event": UcEventType.CONTACT_UPDATED.value,
         },
     )
@@ -414,6 +415,7 @@ async def merge_contacts(
         UcEventType.CONTACT_UPDATED,
         {
             "contact_id": target.id,
+            "carrier_id": target.carrier_id,
             "event": UcEventType.CONTACT_UPDATED.value,
         },
     )
@@ -449,6 +451,7 @@ async def block_contact(
         UcEventType.CONTACT_UPDATED,
         {
             "contact_id": contact.id,
+            "carrier_id": contact.carrier_id,
             "event": UcEventType.CONTACT_UPDATED.value,
         },
     )
@@ -479,6 +482,7 @@ async def unblock_contact(
         UcEventType.CONTACT_UPDATED,
         {
             "contact_id": contact.id,
+            "carrier_id": contact.carrier_id,
             "event": UcEventType.CONTACT_UPDATED.value,
         },
     )
