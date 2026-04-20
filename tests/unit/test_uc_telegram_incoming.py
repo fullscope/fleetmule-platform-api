@@ -1,0 +1,567 @@
+"""Unit tests for TelegramIncomingMessageService.process flow."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
+from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_message import ChannelType, UcMessage
+from src.events.dispatcher import UcEventDispatcher
+from src.events.types import UcEventType
+from src.services.unifiedchat_service.builders.contact_inbox_builder import (
+    ContactInboxBuilder,
+)
+from src.services.unifiedchat_service.builders.conversation_builder import (
+    ConversationBuilder,
+)
+from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.telegram.incoming import (
+    TelegramIncomingMessageService,
+)
+
+
+def make_conversation(
+    carrier_id: int | None = None,
+    status: str = ConversationStatus.pending,
+    additional_attributes: dict | None = None,
+) -> MagicMock:
+    conv = MagicMock(spec=UcConversation)
+    conv.id = 1
+    conv.carrier_id = carrier_id
+    conv.status = status
+    conv.additional_attributes = additional_attributes or {}
+    conv.telegram_chat_type = None
+    conv.telegram_chat_title = None
+    conv.save = AsyncMock()
+    return conv
+
+
+def make_message() -> MagicMock:
+    msg = MagicMock(spec=UcMessage)
+    msg.id = 1
+    return msg
+
+
+def mock_db() -> AsyncMock:
+    db = AsyncMock()
+    db.exec = AsyncMock()
+    return db
+
+
+def mock_dispatcher() -> AsyncMock:
+    d = AsyncMock(spec=UcEventDispatcher)
+    d.dispatch = AsyncMock()
+    return d
+
+
+def mock_inbox() -> MagicMock:
+    inbox = MagicMock()
+    inbox.id = 10
+    inbox.lock_to_single_conversation = False
+    return inbox
+
+
+def _service(
+    chat_id: str = "12345",
+    chat_type: str = "private",
+    chat_title: str | None = None,
+    db=None,
+    dispatcher=None,
+) -> TelegramIncomingMessageService:
+    return TelegramIncomingMessageService(
+        db=db or mock_db(),
+        chat_id=chat_id,
+        chat_type=chat_type,
+        chat_title=chat_title,
+        inbox=mock_inbox(),
+        dispatcher=dispatcher or mock_dispatcher(),
+    )
+
+
+class TestTelegramProcessContactResolution:
+    async def test_extracts_sender_name_for_private_chat(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(dispatcher=dispatcher)
+
+        contact = MagicMock(id=100)
+        contact_inbox_mock = AsyncMock(return_value=(contact, MagicMock()))
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+
+        with (
+            patch.object(ContactInboxBuilder, "find_or_create", contact_inbox_mock),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, True),
+            ),
+            patch.object(
+                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
+            ),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {
+                        "id": 12345,
+                        "first_name": "John",
+                        "last_name": "Doe",
+                        "username": "johndoe",
+                    },
+                    "text": "hello",
+                    "message_id": 99,
+                }
+            )
+
+        kwargs = contact_inbox_mock.call_args[1]
+        assert kwargs["name"] == "John Doe"
+        # For private chats the telegram_id and source_id come from chat_id
+        assert kwargs["telegram_id"] == "12345"
+        assert kwargs["telegram_username"] == "johndoe"
+
+    async def test_returns_early_with_no_sender_id(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(dispatcher=dispatcher)
+        await svc.process({"from": {}, "text": "hi"})
+        dispatcher.dispatch.assert_not_called()
+
+    async def test_group_chat_uses_sender_id_for_contact(self):
+        """In group chats the contact is the sender, not the group itself."""
+        dispatcher = mock_dispatcher()
+        svc = _service(
+            chat_id="group_999",
+            chat_type="group",
+            chat_title="Team",
+            dispatcher=dispatcher,
+        )
+
+        contact = MagicMock(id=100)
+        contact_inbox_mock = AsyncMock(return_value=(contact, MagicMock()))
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+
+        with (
+            patch.object(ContactInboxBuilder, "find_or_create", contact_inbox_mock),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, True),
+            ),
+            patch.object(
+                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
+            ),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {
+                        "id": 5000,
+                        "first_name": "Alice",
+                        "username": "alice",
+                    },
+                    "text": "hi team",
+                    "message_id": 1,
+                }
+            )
+
+        kwargs = contact_inbox_mock.call_args[1]
+        assert kwargs["telegram_id"] == "5000"
+
+
+class TestTelegramProcessConversationRouting:
+    async def test_group_conversation_uses_chat_id_as_identifier(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(
+            chat_id="group_999",
+            chat_type="supergroup",
+            chat_title="Supers",
+            dispatcher=dispatcher,
+        )
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        # Mark conversation as newly created so group metadata persistence branch runs
+        conv_mock = AsyncMock(return_value=(conv, True))
+        msg = make_message()
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(ConversationBuilder, "find_or_create", conv_mock),
+            patch.object(
+                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
+            ),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 5000, "first_name": "Bob"},
+                    "text": "hey",
+                    "message_id": 2,
+                }
+            )
+
+        kwargs = conv_mock.call_args[1]
+        assert kwargs["identifier"] == "group_999"
+        # Group metadata stored on conversation
+        assert conv.telegram_chat_type == "supergroup"
+        assert conv.telegram_chat_title == "Supers"
+        assert conv.additional_attributes["telegram_chat_id"] == "group_999"
+        conv.save.assert_awaited()
+
+    async def test_ignores_archived_conversation(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(dispatcher=dispatcher)
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(status=ConversationStatus.archived)
+
+        create_msg = AsyncMock()
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(MessageBuilder, "create", create_msg),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 1, "first_name": "A"},
+                    "text": "ignored",
+                    "message_id": 3,
+                }
+            )
+
+        create_msg.assert_not_called()
+        dispatcher.dispatch.assert_not_called()
+
+
+class TestTelegramProcessMessageAttributes:
+    async def test_reply_to_message_stored_in_content_attributes(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(dispatcher=dispatcher)
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+
+        create_mock = AsyncMock(return_value=msg)
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 1, "first_name": "A"},
+                    "text": "reply body",
+                    "message_id": 50,
+                    "reply_to_message": {
+                        "message_id": 49,
+                        "from": {"first_name": "Bob", "last_name": "Smith"},
+                        "text": "original",
+                    },
+                }
+            )
+
+        attrs = create_mock.call_args[1]["content_attributes"]
+        assert attrs["reply_to_message"]["message_id"] == 49
+        assert attrs["reply_to_message"]["sender_name"] == "Bob Smith"
+        assert attrs["reply_to_message"]["text"] == "original"
+        assert "has_photo" not in attrs["reply_to_message"]
+
+    async def test_reply_to_photo_uses_caption_and_flags_has_photo(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(dispatcher=dispatcher)
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+        create_mock = AsyncMock(return_value=msg)
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 1, "first_name": "A"},
+                    "text": "nice pic",
+                    "message_id": 60,
+                    "reply_to_message": {
+                        "message_id": 59,
+                        "from": {"first_name": "Ann"},
+                        "caption": "beach",
+                        "photo": [{"file_id": "p1"}],
+                    },
+                }
+            )
+
+        reply = create_mock.call_args[1]["content_attributes"]["reply_to_message"]
+        assert reply["text"] == "beach"
+        assert reply["has_photo"] is True
+
+    async def test_quote_stored_in_content_attributes(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(dispatcher=dispatcher)
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+        create_mock = AsyncMock(return_value=msg)
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 1, "first_name": "A"},
+                    "text": "see this",
+                    "message_id": 70,
+                    "quote": {
+                        "text": "quoted text",
+                        "position": 4,
+                        "is_manual": True,
+                    },
+                }
+            )
+
+        attrs = create_mock.call_args[1]["content_attributes"]
+        assert attrs["quote"] == {
+            "text": "quoted text",
+            "position": 4,
+            "is_manual": True,
+        }
+
+    async def test_group_chat_stores_sender_attrs_and_sender_name(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(
+            chat_id="g1",
+            chat_type="group",
+            chat_title="Group",
+            dispatcher=dispatcher,
+        )
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+        create_mock = AsyncMock(return_value=msg)
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {
+                        "id": 77,
+                        "first_name": "Carl",
+                        "last_name": "Jones",
+                        "username": "cjones",
+                    },
+                    "text": "yo",
+                    "message_id": 80,
+                }
+            )
+
+        kwargs = create_mock.call_args[1]
+        assert kwargs["sender_name"] == "Carl Jones"
+        assert kwargs["channel_type"] == ChannelType.telegram
+        assert kwargs["content_attributes"]["sender_username"] == "cjones"
+        assert kwargs["content_attributes"]["sender_telegram_id"] == "77"
+
+
+class TestTelegramProcessEventDispatch:
+    async def test_dispatches_message_inbox_and_conversation_created_when_new(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(dispatcher=dispatcher)
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, True),
+            ),
+            patch.object(
+                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
+            ),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 1, "first_name": "A"},
+                    "text": "hello",
+                    "message_id": 1,
+                }
+            )
+
+        event_types = [c.args[0] for c in dispatcher.dispatch.await_args_list]
+        assert UcEventType.MESSAGE_CREATED in event_types
+        assert UcEventType.CONVERSATION_CREATED in event_types
+        assert UcEventType.INBOX_UPDATED in event_types
+
+    async def test_does_not_dispatch_conversation_created_when_reusing(self):
+        dispatcher = mock_dispatcher()
+        svc = _service(dispatcher=dispatcher)
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(
+                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
+            ),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 1, "first_name": "A"},
+                    "text": "hi again",
+                    "message_id": 2,
+                }
+            )
+
+        event_types = [c.args[0] for c in dispatcher.dispatch.await_args_list]
+        assert UcEventType.CONVERSATION_CREATED not in event_types
+
+
+class TestTelegramEnsureChannel:
+    async def test_creates_channel_when_missing(self):
+        db = mock_db()
+        svc = _service(db=db)
+
+        # db.exec().first() returns None — no existing channel
+        result = MagicMock()
+        result.first.return_value = None
+        db.exec.return_value = result
+
+        with patch.object(ChannelTelegram, "save", new_callable=AsyncMock) as mock_save:
+            await svc._ensure_channel_telegram()
+
+        mock_save.assert_awaited_once()
+
+    async def test_updates_channel_when_type_or_title_changed(self):
+        db = mock_db()
+        svc = _service(db=db, chat_id="123", chat_type="supergroup", chat_title="New")
+
+        existing = MagicMock(spec=ChannelTelegram)
+        existing.chat_type = "group"
+        existing.chat_title = "Old"
+        existing.save = AsyncMock()
+
+        result = MagicMock()
+        result.first.return_value = existing
+        db.exec.return_value = result
+
+        await svc._ensure_channel_telegram()
+
+        assert existing.chat_type == "supergroup"
+        assert existing.chat_title == "New"
+        existing.save.assert_awaited_once()
+
+    async def test_leaves_channel_alone_when_unchanged(self):
+        db = mock_db()
+        svc = _service(db=db, chat_id="123", chat_type="private", chat_title=None)
+
+        existing = MagicMock(spec=ChannelTelegram)
+        existing.chat_type = "private"
+        existing.chat_title = None
+        existing.save = AsyncMock()
+
+        result = MagicMock()
+        result.first.return_value = existing
+        db.exec.return_value = result
+
+        await svc._ensure_channel_telegram()
+
+        existing.save.assert_not_called()

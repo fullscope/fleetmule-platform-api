@@ -210,9 +210,34 @@ async def lifespan(app: FastAPI):
 
         get_sms_service()
 
+        # UnifiedChat — initialise event dispatcher and attach to app state
+        from redis.asyncio import Redis as AsyncRedis
+
+        from src.events.dispatcher import UcEventDispatcher
+        from src.events.listeners import register_listeners
+        from src.workers.celery_app import app as celery_app
+
+        _uc_session_factory = AsyncSessionPool
+        _uc_redis = AsyncRedis.from_url(settings.REDIS_URL or "redis://localhost:6379")
+        _uc_dispatcher = UcEventDispatcher(
+            redis=_uc_redis,
+            db_session_factory=_uc_session_factory,
+            celery=celery_app,
+        )
+        register_listeners(_uc_dispatcher)
+
+        app.state.unifiedchat_redis = _uc_redis
+        app.state.unifiedchat_db_session = _uc_session_factory
+        app.state.unifiedchat_dispatcher = _uc_dispatcher
+
         yield
 
         logger.info("application_shutdown")
+
+        # Close UnifiedChat Redis connection
+        if hasattr(app.state, "unifiedchat_redis"):
+            await app.state.unifiedchat_redis.aclose()
+
         from fleetmule_core.services.chat.chat_service import (  # noqa: PLC0415
             reset_web_orchestrator,
         )

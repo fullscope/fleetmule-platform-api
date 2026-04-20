@@ -1,0 +1,373 @@
+from datetime import UTC, datetime
+from typing import Any
+
+import structlog
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import (
+    ChannelType,
+    UcMessage,
+)
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.api.deps import CarrierScope, CurrentUser, get_uc_db, get_uc_dispatcher
+from src.events.types import UcEventType
+from src.schemas.uc_message import MessageCreate, MessageRead
+from src.services.unifiedchat_service.email.send import SendEmailService
+from src.services.unifiedchat_service.sms.send import SendSmsService
+from src.services.unifiedchat_service.telegram.send import SendTelegramService
+
+
+def _resolve_channel_type(inbox: UcInbox, explicit: str | None = None) -> str | None:
+    """Derive channel_type from the inbox when not explicitly provided."""
+    if explicit:
+        return explicit
+    if inbox.email or inbox.agentmail_mailbox_id:
+        return ChannelType.email
+    if inbox.telegram_id:
+        return ChannelType.telegram
+    if inbox.phone_number:
+        return ChannelType.sms
+    return None
+
+
+logger = structlog.get_logger(__name__)
+router = APIRouter()
+
+
+def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
+    """Return (sender_name, sender_email) from the authenticated user."""
+    parts = [getattr(user, "first_name", None), getattr(user, "last_name", None)]
+    name = " ".join(p for p in parts if p) or None
+    email = getattr(user, "email", None)
+    return name, email
+
+
+@router.get("/", response_model=list[MessageRead])
+async def list_messages(
+    conversation_id: int,
+    current_user: CurrentUser,
+    carrier_scope: CarrierScope,
+    db: AsyncSession = Depends(get_uc_db),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> Any:
+    """List messages for a conversation, newest first (paginated)."""
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied",
+        )
+
+    result = await db.exec(
+        select(UcMessage)
+        .where(UcMessage.conversation_id == conversation_id)
+        .order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    page_msgs = result.all()
+
+    messages = [MessageRead.model_validate(msg) for msg in page_msgs]
+    logger.info(
+        "messages_listed",
+        conversation_id=conversation_id,
+        count=len(messages),
+        limit=limit,
+        offset=offset,
+    )
+    return messages
+
+
+@router.post("/", response_model=MessageRead, status_code=status.HTTP_201_CREATED)
+async def create_message(
+    conversation_id: int,
+    body: MessageCreate,
+    current_user: CurrentUser,
+    carrier_scope: CarrierScope,
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> Any:
+    """Create a new outgoing message in a conversation.
+
+    The message is sent synchronously through the channel-specific service.
+    """
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
+
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if not inbox:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
+
+    channel_type = _resolve_channel_type(inbox, body.channel_type)
+
+    if channel_type == ChannelType.telegram:
+        return await _create_telegram_message(
+            conversation, inbox, current_user, body, db, dispatcher
+        )
+    if channel_type == ChannelType.email:
+        return await _create_email_message(
+            conversation, inbox, current_user, body, db, dispatcher
+        )
+    if channel_type == ChannelType.sms:
+        return await _create_sms_message(
+            conversation, inbox, current_user, body, db, dispatcher
+        )
+
+    raise HTTPException(
+        status.HTTP_400_BAD_REQUEST,
+        "Message sending is not supported for this channel type",
+    )
+
+
+async def _create_telegram_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    body: MessageCreate,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send a text message to a Telegram conversation via SendTelegramService."""
+    service = SendTelegramService(db=db, inbox=inbox, conversation=conversation)
+    fallback_name, fallback_email = _resolve_sender_info(current_user)
+
+    message = await service.send_text(
+        content=body.content or "",
+        sender_id=current_user.id,
+        content_attributes=body.content_attributes or {},
+        private=body.private,
+        sender_name=body.sender_name or fallback_name,
+        sender_email=body.sender_email or fallback_email,
+    )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_message_events(dispatcher, conversation, message)
+
+    return MessageRead.model_validate(message)
+
+
+async def _create_sms_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    body: MessageCreate,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send an SMS via Twilio and persist the outgoing message."""
+    service = SendSmsService(db=db, inbox=inbox, conversation=conversation)
+    fallback_name, fallback_email = _resolve_sender_info(current_user)
+
+    message = await service.send_text(
+        content=body.content or "",
+        sender_id=current_user.id,
+        content_attributes=body.content_attributes or {},
+        private=body.private,
+        sender_name=body.sender_name or fallback_name,
+        sender_email=body.sender_email or fallback_email,
+    )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_message_events(dispatcher, conversation, message)
+
+    return MessageRead.model_validate(message)
+
+
+async def _create_email_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    body: MessageCreate,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send a text message via AgentMail and persist the outgoing message."""
+    service = SendEmailService(db=db, inbox=inbox, conversation=conversation)
+    fallback_name, fallback_email = _resolve_sender_info(current_user)
+
+    message = await service.send_text(
+        content=body.content or "",
+        sender_id=current_user.id,
+        content_type=body.content_type,
+        message_type=body.message_type,
+        content_attributes=body.content_attributes or {},
+        private=body.private,
+        sender_name=body.sender_name or fallback_name,
+        sender_email=body.sender_email or fallback_email,
+    )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_message_events(dispatcher, conversation, message)
+
+    return MessageRead.model_validate(message)
+
+
+@router.post("/file", response_model=MessageRead, status_code=status.HTTP_201_CREATED)
+async def create_file_message(
+    conversation_id: int,
+    current_user: CurrentUser,
+    carrier_scope: CarrierScope,
+    file: list[UploadFile] = File(...),
+    caption: str = Form(""),
+    channel_type: str | None = Form(None),
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> Any:
+    """Send file(s) to a conversation.
+
+    For email: all files are bundled as attachments in a single email message.
+    For Telegram: multiple files are sent as a single grouped message via sendMediaGroup.
+    """
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
+
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if not inbox:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
+
+    channel_type = _resolve_channel_type(inbox, channel_type)
+    if channel_type == ChannelType.email:
+        return await _create_email_file_message(
+            conversation, inbox, current_user, file, caption, db, dispatcher
+        )
+    if channel_type == ChannelType.telegram:
+        return await _create_telegram_file_message(
+            conversation, inbox, current_user, file, caption, db, dispatcher
+        )
+
+    raise HTTPException(
+        status.HTTP_400_BAD_REQUEST,
+        "File upload is not supported for this channel type",
+    )
+
+
+async def _create_telegram_file_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    files: list[UploadFile],
+    caption: str,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send one or more files to a Telegram conversation via SendTelegramService."""
+    service = SendTelegramService(db=db, inbox=inbox, conversation=conversation)
+    sender_name, sender_email = _resolve_sender_info(current_user)
+
+    if len(files) == 1:
+        message = await service.send_file(
+            file=files[0],
+            caption=caption,
+            sender_id=current_user.id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+    else:
+        message = await service.send_media_group(
+            files=files,
+            caption=caption,
+            sender_id=current_user.id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_message_events(dispatcher, conversation, message)
+
+    return MessageRead.model_validate(message)
+
+
+async def _update_sender_last_seen(
+    db: AsyncSession, user_id: int, conversation_id: int
+):
+    """Update or create the sender's last_seen_at timestamp."""
+    stmt = select(UcConversationParticipant).where(
+        UcConversationParticipant.user_id == user_id,
+        UcConversationParticipant.conversation_id == conversation_id,
+    )
+    result = await db.exec(stmt)
+    participant = result.first()
+    now = datetime.now(UTC)
+    if participant:
+        participant.last_seen_at = now
+        await participant.save(db)
+    else:
+        participant = UcConversationParticipant(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            last_seen_at=now,
+        )
+        await participant.save(db)
+
+
+async def _dispatch_message_events(dispatcher, conversation, message):
+    """Dispatch MESSAGE_CREATED and INBOX_UPDATED events."""
+    await dispatcher.dispatch(
+        UcEventType.MESSAGE_CREATED,
+        {
+            "carrier_id": conversation.carrier_id,
+            "conversation_id": conversation.id,
+            "message_id": message.id,
+            "event": UcEventType.MESSAGE_CREATED.value,
+        },
+    )
+    await dispatcher.dispatch(
+        UcEventType.INBOX_UPDATED,
+        {
+            "carrier_id": conversation.carrier_id,
+            "inbox_id": conversation.inbox_id,
+            "event": UcEventType.INBOX_UPDATED.value,
+        },
+    )
+
+
+async def _create_email_file_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    files: list[UploadFile],
+    caption: str,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send one or more files as email attachments in a single email."""
+    service = SendEmailService(db=db, inbox=inbox, conversation=conversation)
+    sender_name, sender_email = _resolve_sender_info(current_user)
+
+    message = await service.send_files(
+        files=files,
+        caption=caption,
+        sender_id=current_user.id,
+        sender_name=sender_name,
+        sender_email=sender_email,
+    )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_message_events(dispatcher, conversation, message)
+
+    return MessageRead.model_validate(message)
