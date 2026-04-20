@@ -39,9 +39,7 @@ async def check_dm_allowed(
     admin_result = await db.execute(
         select(User).where(
             User.telegram_chat_id == telegram_user_id,
-            User.role.in_(
-                [SystemRoleEnum.super_admin, SystemRoleEnum.admin]
-            ),
+            User.role.in_([SystemRoleEnum.super_admin, SystemRoleEnum.admin]),
             User.is_active == True,  # noqa: E712
         )
     )

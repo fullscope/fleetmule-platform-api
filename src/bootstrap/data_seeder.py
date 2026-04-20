@@ -401,7 +401,9 @@ async def seed_dev_data(db: AsyncSession) -> None:
             **user_data,
             hashed_password=get_password_hash(password),
             is_active=True,
-            role=SystemRoleEnum(role_key) if role_key in SystemRoleEnum.__members__ else SystemRoleEnum.user,
+            role=SystemRoleEnum(role_key)
+            if role_key in SystemRoleEnum.__members__
+            else SystemRoleEnum.user,
         )
         db.add(user)
         await db.flush()
