@@ -492,6 +492,99 @@ class TestListDocumentsPermission:
 
 
 # ---------------------------------------------------------------------------
+# GET /{document_id}
+# ---------------------------------------------------------------------------
+
+
+class TestGetDocument:
+    """Test GET /api/v1/carriers/{client_id}/documents/{document_id}"""
+
+    @pytest.mark.asyncio
+    async def test_get_document_returns_document_with_files(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Happy path: returns document with nested files list (no MissingGreenlet)."""
+        c = await _make_client_with_membership(db, admin_user, usdot="6000001")
+        doc = await _make_unlinked_doc(db, c.id, with_file=True)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["id"] == doc.id
+        assert "files" in data
+        assert isinstance(data["files"], list)
+        assert len(data["files"]) == 1
+        assert data["files"][0]["filename"] == "file.pdf"
+
+    @pytest.mark.asyncio
+    async def test_get_document_with_no_files_returns_empty_list(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Document with no attached files returns an empty files list."""
+        c = await _make_client_with_membership(db, admin_user, usdot="6000002")
+        doc = await _make_unlinked_doc(db, c.id, with_file=False)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["id"] == doc.id
+        assert data["files"] == []
+
+    @pytest.mark.asyncio
+    async def test_get_document_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-existent document_id returns 404."""
+        c = await _make_client_with_membership(db, admin_user, usdot="6000003")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/999999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_document_permission_denied(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """User without documents.view permission is denied."""
+        c = await _make_client_with_membership(db, test_user, usdot="6000004")
+        doc = await _make_unlinked_doc(db, c.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
 # GET /required-types
 # ---------------------------------------------------------------------------
 
@@ -568,7 +661,6 @@ class TestRequiredDocumentTypesEndpoint:
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
-        admin_token: str,
     ):
         """No auth token returns 401."""
         c = await _make_client_with_membership(db, admin_user, usdot="5000003")
