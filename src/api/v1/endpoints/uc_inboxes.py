@@ -3,11 +3,14 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.user import SystemRoleEnum
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import CurrentUser, get_uc_db
 from src.schemas.uc_inbox import InboxRead
+
+ADMIN_ROLES = (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -55,7 +58,12 @@ async def create_inbox(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """Create a new inbox."""
+    """Create a new inbox. Admin-only."""
+    if current_user.role not in ADMIN_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only admins can create inboxes",
+        )
     inbox = UcInbox(**body.model_dump())
     await inbox.save(db)
     logger.info(
@@ -87,7 +95,12 @@ async def update_inbox(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """Update an existing inbox."""
+    """Update an existing inbox. Admin-only."""
+    if current_user.role not in ADMIN_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only admins can update inboxes",
+        )
     inbox = await UcInbox.find(db, inbox_id)
     if not inbox:
         raise HTTPException(
