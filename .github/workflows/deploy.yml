@@ -98,12 +98,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Load the deploy key so BuildKit SSH mount can forward it into the
-      # Docker build context for uv sync to clone private GitHub repos.
-      - name: Load SSH deploy key
-        uses: webfactory/ssh-agent@v0.9.0
+      # Mint a short-lived GitHub App installation token so BuildKit can
+      # clone private fleetmule-agents / fleetmule-core during `uv sync`.
+      - name: Mint GitHub App token for private deps
+        id: deps-token
+        uses: actions/create-github-app-token@v1
         with:
-          ssh-private-key: ${{ secrets.GH_DEPLOY_SSH_KEY }}
+          app-id: ${{ secrets.DEPS_APP_ID }}
+          private-key: ${{ secrets.DEPS_APP_PRIVATE_KEY }}
+          owner: fleetmule
+          repositories: |
+            fleetmule-agents
+            fleetmule-core
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -124,7 +130,8 @@ jobs:
           context: .
           file: Dockerfile
           push: true
-          ssh: default
+          secrets: |
+            gh_token=${{ steps.deps-token.outputs.token }}
           tags: |
             ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
             ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.ref_name }}
@@ -143,12 +150,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Load the deploy key so BuildKit SSH mount can forward it into the
-      # Docker build context for uv sync to clone private GitHub repos.
-      - name: Load SSH deploy key
-        uses: webfactory/ssh-agent@v0.9.0
+      # Mint a short-lived GitHub App installation token so BuildKit can
+      # clone private fleetmule-agents / fleetmule-core during `uv sync`.
+      - name: Mint GitHub App token for private deps
+        id: deps-token
+        uses: actions/create-github-app-token@v1
         with:
-          ssh-private-key: ${{ secrets.GH_DEPLOY_SSH_KEY }}
+          app-id: ${{ secrets.DEPS_APP_ID }}
+          private-key: ${{ secrets.DEPS_APP_PRIVATE_KEY }}
+          owner: fleetmule
+          repositories: |
+            fleetmule-agents
+            fleetmule-core
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -169,7 +182,8 @@ jobs:
           context: .
           file: Dockerfile.clearinghouse
           push: true
-          ssh: default
+          secrets: |
+            gh_token=${{ steps.deps-token.outputs.token }}
           tags: |
             ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_CLEARINGHOUSE }}:${{ github.sha }}
             ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_CLEARINGHOUSE }}:${{ github.ref_name }}
