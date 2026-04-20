@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.6
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -29,27 +28,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /application
 
-# Pin GitHub's SSH host key so uv-cloned private repos are verified, not silently
-# accepted via StrictHostKeyChecking=no. Run once; cached across uv.lock changes.
-RUN mkdir -p ~/.ssh && \
-    ssh-keyscan -t ed25519,rsa github.com >> ~/.ssh/known_hosts && \
-    chmod 600 ~/.ssh/known_hosts
-
-RUN --mount=type=ssh,id=github \
+# `uv sync` clones private github.com repos (fleetmule-agents, fleetmule-core)
+# via HTTPS. A short-lived GitHub App installation token is forwarded via
+# BuildKit's `--mount=type=secret,id=gh_token` (set by docker/build-push-action
+# `secrets:` in deploy.yml). The token is injected into the git config URL
+# rewrite for the duration of the RUN only, then unset so it never lands in
+# the final image layer.
+RUN --mount=type=secret,id=gh_token \
     --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=uv.lock,target=uv.lock \
-    uv sync --frozen --no-dev --no-install-project --extra db-all
+    TOKEN="$(cat /run/secrets/gh_token)" \
+    && git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "ssh://git@github.com/" \
+    && uv sync --frozen --no-dev --no-install-project --extra db-all \
+    && git config --global --remove-section "url.https://x-access-token:${TOKEN}@github.com/"
 
 COPY pyproject.toml uv.lock ./
 
 COPY src/ ./src
 
-RUN --mount=type=ssh,id=github \
+RUN --mount=type=secret,id=gh_token \
     --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --no-dev --extra db-all
+    TOKEN="$(cat /run/secrets/gh_token)" \
+    && git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "ssh://git@github.com/" \
+    && uv sync --frozen --no-dev --extra db-all \
+    && git config --global --remove-section "url.https://x-access-token:${TOKEN}@github.com/"
 
 RUN mkdir -p /application/data/logs
 
