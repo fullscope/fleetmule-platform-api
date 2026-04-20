@@ -1,0 +1,67 @@
+import hashlib
+import hmac
+import json
+
+import structlog
+from fastapi import APIRouter, Header, HTTPException, Request
+
+from src.settings import settings
+from src.workers.celery_app import app as celery_app
+
+logger = structlog.get_logger(__name__)
+router = APIRouter()
+
+
+def _get_webhook_secret() -> str:
+    """Resolve the webhook HMAC secret from config (empty = skip verification)."""
+    return settings.agentmail.webhook_secret
+
+
+def _verify_signature(raw_body: bytes, signature: str) -> bool:
+    """Verify AgentMail webhook HMAC-SHA256 signature."""
+    secret = _get_webhook_secret()
+    if not secret:
+        return True  # Skip verification if no secret configured
+    expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+
+@router.post("")
+async def receive_email(
+    request: Request,
+    x_agentmail_signature: str | None = Header(default=None),
+):
+    """Receive an inbound email from AgentMail webhook.
+
+    AgentMail sends a ``message.received`` event with the full ``Message``
+    object as the payload.  The handler verifies the HMAC-SHA256 signature
+    (when a secret is configured) then dispatches the payload to a Celery
+    background task for processing.
+    """
+    raw_body = await request.body()
+
+    secret = _get_webhook_secret()
+    if secret:
+        # When a secret is configured, signature header is REQUIRED
+        if not x_agentmail_signature:
+            logger.warning("agentmail_webhook_missing_signature")
+            raise HTTPException(status_code=403, detail="Missing webhook signature")
+        if not _verify_signature(raw_body, x_agentmail_signature):
+            logger.warning("agentmail_webhook_invalid_signature")
+            raise HTTPException(status_code=403, detail="Invalid webhook signature")
+
+    payload: dict = json.loads(raw_body)
+
+    celery_app.send_task(
+        "src.workers.tasks.uc_email.process_inbound_email",
+        args=[payload],
+    )
+    msg = payload.get("message") or {}
+    logger.info(
+        "agentmail_webhook_received",
+        event_type=payload.get("event_type"),
+        inbox_id=msg.get("inbox_id"),
+        from_=msg.get("from_") or msg.get("from"),
+        subject=msg.get("subject"),
+    )
+    return {"ok": True}

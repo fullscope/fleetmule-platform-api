@@ -23,6 +23,17 @@ from src.api.v1.endpoints import (
     scheduled_tasks,
     tasks,
     telegram_auth,
+    twilio_voice,
+    uc_attachments,
+    uc_contacts,
+    uc_conversations,
+    uc_inboxes,
+    uc_messages,
+    uc_webhook_agentmail,
+    uc_webhook_calls,
+    uc_webhook_sms,
+    uc_webhook_telegram,
+    uc_ws,
     users,
     vehicles,
     webhooks,
@@ -218,4 +229,67 @@ api_router.include_router(
 )
 api_router.include_router(
     research.router, prefix="/research", tags=["research", "mcp_exclude"]
+)
+
+# UnifiedChat — API routes
+api_router.include_router(
+    uc_conversations.router,
+    prefix="/unifiedchat/conversations",
+    tags=["unifiedchat-conversations", "mcp_exclude"],
+)
+api_router.include_router(
+    uc_contacts.router,
+    prefix="/unifiedchat/contacts",
+    tags=["unifiedchat-contacts", "mcp_exclude"],
+)
+api_router.include_router(
+    uc_inboxes.router,
+    prefix="/unifiedchat/inboxes",
+    tags=["unifiedchat-inboxes", "mcp_exclude"],
+)
+api_router.include_router(
+    uc_messages.router,
+    prefix="/unifiedchat/conversations/{conversation_id}/messages",
+    tags=["unifiedchat-messages", "mcp_exclude"],
+)
+api_router.include_router(
+    uc_attachments.router,
+    prefix="/unifiedchat/attachments",
+    tags=["unifiedchat-attachments", "mcp_exclude"],
+)
+
+# UnifiedChat — WebSocket
+api_router.include_router(
+    uc_ws.router,
+    prefix="/unifiedchat/ws",
+    tags=["unifiedchat-ws", "mcp_exclude"],
+)
+
+# UnifiedChat — Webhook routes
+api_router.include_router(
+    uc_webhook_telegram.router,
+    prefix="/unifiedchat/webhooks/telegram",
+    tags=["unifiedchat-webhooks", "mcp_exclude"],
+)
+api_router.include_router(
+    uc_webhook_agentmail.router,
+    prefix="/unifiedchat/webhooks/agentmail",
+    tags=["unifiedchat-webhooks", "mcp_exclude"],
+)
+api_router.include_router(
+    uc_webhook_sms.router,
+    prefix="/unifiedchat/webhooks/sms",
+    tags=["unifiedchat-webhooks", "mcp_exclude"],
+)
+api_router.include_router(
+    uc_webhook_calls.router,
+    prefix="/unifiedchat/webhooks/calls",
+    tags=["unifiedchat-webhooks", "mcp_exclude"],
+)
+
+# Twilio Voice SDK — browser client access tokens + outbound TwiML
+api_router.include_router(
+    twilio_voice.router,
+    prefix="/twilio",
+    tags=["twilio-voice", "mcp_exclude"],
 )

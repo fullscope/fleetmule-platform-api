@@ -1,0 +1,327 @@
+import httpx
+import structlog
+from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
+from fleetmule_core.models.uc_conversation import ConversationStatus
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import ChannelType, ContentType
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.events.dispatcher import UcEventDispatcher
+from src.events.types import UcEventType
+from src.services.unifiedchat_service.builders.contact_inbox_builder import (
+    ContactInboxBuilder,
+)
+from src.services.unifiedchat_service.builders.conversation_builder import (
+    ConversationBuilder,
+)
+from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.settings import settings as uc_settings
+
+logger = structlog.get_logger(__name__)
+
+_GROUP_CHAT_TYPES = {"group", "supergroup"}
+
+
+class TelegramIncomingMessageService:
+    """Process an incoming Telegram message into the unified inbox."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        chat_id: str,
+        chat_type: str,
+        chat_title: str | None,
+        inbox: UcInbox,
+        dispatcher: UcEventDispatcher,
+    ):
+        self.db = db
+        self.chat_id = chat_id
+        self.chat_type = chat_type
+        self.chat_title = chat_title
+        self.inbox = inbox
+        self.dispatcher = dispatcher
+        self.is_group = chat_type in _GROUP_CHAT_TYPES
+
+    async def process(self, message_data: dict):
+        sender = message_data.get("from", {})
+        if not sender.get("id"):
+            logger.warning(
+                "telegram_message_missing_sender_id", message_data=message_data
+            )
+            return
+
+        sender_id_str = str(sender["id"])
+
+        # For group/supergroup chats, the contact is identified by the
+        # sender's user ID, not the group chat_id.  For private chats
+        # chat_id == sender_id so behaviour is unchanged.
+        contact_telegram_id = sender_id_str if self.is_group else self.chat_id
+        contact_source_id = sender_id_str if self.is_group else self.chat_id
+
+        # Step 1: identify contact
+        contact, contact_inbox = await self._set_contact(
+            sender, contact_telegram_id, contact_source_id
+        )
+
+        # Step 2: find or create conversation
+        # For groups, key the conversation by the group chat_id so all
+        # members' messages land in the same conversation thread.
+        conversation, created = await self._set_conversation(
+            contact_id=contact.id,
+            identifier=self.chat_id if self.is_group else None,
+        )
+
+        if not created and conversation.status == ConversationStatus.archived:
+            logger.info(
+                "telegram_message_ignored_archived_conversation",
+                conversation_id=conversation.id,
+                chat_id=self.chat_id,
+            )
+            return
+
+        # Store group chat metadata on conversation columns
+        if self.is_group and created:
+            conversation.telegram_chat_type = self.chat_type
+            conversation.telegram_chat_title = self.chat_title
+            conversation.additional_attributes = {
+                **conversation.additional_attributes,
+                "telegram_chat_id": self.chat_id,
+            }
+            await conversation.save(self.db)
+
+        # Step 3: ensure ChannelTelegram record exists
+        await self._ensure_channel_telegram()
+
+        # Step 4: create message
+        content, content_type, media_attrs = await self._extract_content(message_data)
+        message_id = str(message_data.get("message_id", ""))
+
+        # For group chats, resolve sender name and store extra info
+        # in content_attributes for reference.
+        sender_name: str | None = None
+        content_attributes: dict = {}
+        if self.is_group:
+            sender_name_parts = [
+                sender.get("first_name", ""),
+                sender.get("last_name", ""),
+            ]
+            sender_name = " ".join(p for p in sender_name_parts if p) or None
+            content_attributes["sender_username"] = sender.get("username")
+            content_attributes["sender_telegram_id"] = sender_id_str
+
+        # Merge media attributes (photo file_id, etc.)
+        if media_attrs:
+            content_attributes.update(media_attrs)
+
+        # Extract reply-to and quote data from Telegram message
+        reply_to = message_data.get("reply_to_message")
+        if reply_to:
+            reply_sender = reply_to.get("from", {})
+            reply_name_parts = [
+                reply_sender.get("first_name", ""),
+                reply_sender.get("last_name", ""),
+            ]
+            # Resolve the best available text from the replied-to message:
+            # text > caption (photo/video replies) > forum topic name
+            reply_text = reply_to.get("text")
+            if not reply_text:
+                reply_text = reply_to.get("caption")
+            if not reply_text and reply_to.get("forum_topic_created"):
+                topic = reply_to["forum_topic_created"]
+                reply_text = f"Topic: {topic.get('name', '')}"
+
+            reply_attrs: dict = {
+                "message_id": reply_to.get("message_id"),
+                "sender_name": " ".join(p for p in reply_name_parts if p) or None,
+                "text": reply_text,
+            }
+            # Flag if the replied-to message had a photo
+            if reply_to.get("photo"):
+                reply_attrs["has_photo"] = True
+            content_attributes["reply_to_message"] = reply_attrs
+
+        quote_data = message_data.get("quote")
+        if quote_data:
+            content_attributes["quote"] = {
+                "text": quote_data.get("text"),
+                "position": quote_data.get("position"),
+                "is_manual": quote_data.get("is_manual", False),
+            }
+
+        builder = MessageBuilder(
+            db=self.db,
+            conversation_id=conversation.id,
+            inbox_id=self.inbox.id,
+        )
+        message = await builder.create(
+            content=content,
+            content_type=content_type,
+            source_id=message_id,
+            contact_id=contact.id,
+            channel_type=ChannelType.telegram,
+            content_attributes=content_attributes,
+            sender_name=sender_name,
+        )
+
+        # Step 5: dispatch events
+        payload = {
+            "carrier_id": conversation.carrier_id,
+            "inbox_id": self.inbox.id,
+            "conversation_id": conversation.id,
+            "message_id": message.id,
+            "event": UcEventType.MESSAGE_CREATED.value,
+        }
+        await self.dispatcher.dispatch(UcEventType.MESSAGE_CREATED, payload)
+
+        if created:
+            payload["event"] = UcEventType.CONVERSATION_CREATED.value
+            await self.dispatcher.dispatch(UcEventType.CONVERSATION_CREATED, payload)
+
+        await self.dispatcher.dispatch(
+            UcEventType.INBOX_UPDATED,
+            {
+                "carrier_id": conversation.carrier_id,
+                "inbox_id": self.inbox.id,
+                "event": UcEventType.INBOX_UPDATED.value,
+            },
+        )
+
+    async def _set_contact(self, sender: dict, telegram_id: str, source_id: str):
+        name_parts = [
+            sender.get("first_name", ""),
+            sender.get("last_name", ""),
+        ]
+        name = " ".join(p for p in name_parts if p) or None
+
+        builder = ContactInboxBuilder(
+            db=self.db,
+            inbox_id=self.inbox.id,
+            source_id=source_id,
+        )
+        return await builder.find_or_create(
+            name=name,
+            telegram_id=telegram_id,
+            avatar_url=None,
+            telegram_username=sender.get("username"),
+        )
+
+    async def _set_conversation(self, contact_id: int, identifier: str | None = None):
+        builder = ConversationBuilder(
+            db=self.db,
+            inbox_id=self.inbox.id,
+            contact_id=contact_id,
+            lock_to_single=self.inbox.lock_to_single_conversation,
+        )
+        additional_attributes = None
+        if self.is_group:
+            additional_attributes = {"telegram_chat_id": self.chat_id}
+        return await builder.find_or_create(
+            identifier=identifier,
+            additional_attributes=additional_attributes,
+        )
+
+    async def _ensure_channel_telegram(self):
+        """Create or update the ChannelTelegram record for this chat."""
+        result = await self.db.exec(
+            select(ChannelTelegram).where(
+                ChannelTelegram.chat_id == self.chat_id,
+            )
+        )
+        channel = result.first()
+        if channel:
+            if (
+                channel.chat_type != self.chat_type
+                or channel.chat_title != self.chat_title
+            ):
+                channel.chat_type = self.chat_type
+                channel.chat_title = self.chat_title
+                await channel.save(self.db)
+        else:
+            channel = ChannelTelegram(
+                chat_id=self.chat_id,
+                chat_type=self.chat_type,
+                chat_title=self.chat_title,
+                inbox_id=self.inbox.id,
+            )
+            await channel.save(self.db)
+
+    async def _extract_content(
+        self, message_data: dict
+    ) -> tuple[str | None, ContentType, dict | None]:
+        """Extract content, content_type, and optional media attributes."""
+        if text := message_data.get("text"):
+            return text, ContentType.text, None
+        if photos := message_data.get("photo"):
+            caption = message_data.get("caption", "")
+            # Pick the largest photo (last in the array) for display
+            largest = photos[-1] if photos else {}
+            file_id = largest.get("file_id")
+            media_attrs: dict = {
+                "telegram_file_id": file_id,
+                "telegram_file_unique_id": largest.get("file_unique_id"),
+                "image_width": largest.get("width"),
+                "image_height": largest.get("height"),
+            }
+            # Eagerly resolve file_path so the proxy can skip getFile later
+            if file_id:
+                file_path = await self._resolve_telegram_file_path(file_id)
+                if file_path:
+                    media_attrs["telegram_file_path"] = file_path
+            return caption or None, ContentType.image, media_attrs
+        if doc := message_data.get("document"):
+            file_id = doc.get("file_id")
+            media_attrs = {
+                "telegram_file_id": file_id,
+                "telegram_file_unique_id": doc.get("file_unique_id"),
+                "file_name": doc.get("file_name"),
+                "file_size": doc.get("file_size"),
+                "mime_type": doc.get("mime_type"),
+            }
+            if file_id:
+                file_path = await self._resolve_telegram_file_path(file_id)
+                if file_path:
+                    media_attrs["telegram_file_path"] = file_path
+            return (
+                message_data.get("caption") or doc.get("file_name", "Document"),
+                ContentType.file,
+                media_attrs,
+            )
+        if message_data.get("audio"):
+            return message_data.get("caption", "Audio"), ContentType.audio, None
+        if message_data.get("video"):
+            return message_data.get("caption", "Video"), ContentType.video, None
+        if message_data.get("voice"):
+            return "Voice message", ContentType.audio, None
+        if message_data.get("sticker"):
+            emoji = message_data["sticker"].get("emoji", "Sticker")
+            return emoji, ContentType.sticker, None
+        if message_data.get("contact"):
+            contact = message_data["contact"]
+            return contact.get("phone_number", "Contact"), ContentType.contact, None
+        if message_data.get("location"):
+            loc = message_data["location"]
+            return (
+                f"{loc.get('latitude')},{loc.get('longitude')}",
+                ContentType.location,
+                None,
+            )
+        return None, ContentType.text, None
+
+    @staticmethod
+    async def _resolve_telegram_file_path(file_id: str) -> str | None:
+        """Call Telegram getFile to resolve a file_id into a file_path."""
+        bot_token = uc_settings.TELEGRAM_BOT_TOKEN
+        if not bot_token:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as http:
+                resp = await http.get(
+                    f"https://api.telegram.org/bot{bot_token}/getFile",
+                    params={"file_id": file_id},
+                )
+                if resp.status_code == 200 and resp.json().get("ok"):
+                    return resp.json()["result"]["file_path"]
+        except Exception:
+            logger.warning("telegram_resolve_file_path_failed", file_id=file_id)
+        return None

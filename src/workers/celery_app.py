@@ -50,6 +50,11 @@ app.conf.include = [
     "src.workers.tasks.clearinghouse_consent_poll",
     "src.workers.tasks.clearinghouse_screenshot",
     "src.workers.tasks.clearinghouse_browser",
+    # UnifiedChat async task handlers
+    "src.workers.tasks.uc_calls",
+    "src.workers.tasks.uc_email",
+    "src.workers.tasks.uc_sms",
+    "src.workers.tasks.uc_telegram",
 ]
 
 app.conf.task_routes = {
