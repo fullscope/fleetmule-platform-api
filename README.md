@@ -1,3 +1,8 @@
+<!--
+Notes:
+
+-->
+
 # fleetmule-api
 
 FastAPI backend for the Fleetmule platform — AI-powered trucking safety and compliance. Manages driver hiring pipelines, DOT compliance monitoring, fleet maintenance, document management, and multi-tenant carrier operations.
