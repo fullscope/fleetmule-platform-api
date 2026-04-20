@@ -155,7 +155,14 @@ async def _make_document(
 
 
 class TestUpsertAlert:
-    async def test_dismissed_not_recreated(self, sqlmodel_db: AsyncSession):
+    async def test_dismissed_reactivated_on_recurrence(self, sqlmodel_db: AsyncSession):
+        """A previously dismissed alert must be reactivated when the condition recurs.
+
+        The old behaviour silently returned the dismissed row unchanged, which
+        caused a duplicate insert on the next run (the dismissed row was never
+        matched again because its status check returned early).  Now dismissed
+        rows are reactivated just like resolved rows.
+        """
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880001")
         existing = await _make_alert(
@@ -181,10 +188,11 @@ class TestUpsertAlert:
         )
         await db.flush()
 
+        # Must update in-place (no new row) and reactivate
         assert is_new is False
         assert alert.id == original_id
-        assert alert.status == AlertStatus.dismissed
-        assert alert.title == "Original Title"
+        assert alert.status == AlertStatus.active
+        assert alert.title == "New Title"
 
     async def test_resolved_reactivated(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
@@ -565,7 +573,12 @@ class TestCheckDocumentExpiry:
         alert = result.one()
         assert alert.severity == AlertSeverity.critical
 
-    async def test_critical_when_already_expired(self, sqlmodel_db: AsyncSession):
+    async def test_expired_doc_treated_as_missing(self, sqlmodel_db: AsyncSession):
+        """An expired document is treated as absent; alert title says 'Missing'.
+
+        Per API #33: expired documents must not be considered 'present' for
+        compliance purposes — the driver needs to upload a current version.
+        """
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880025")
         driver = await _make_driver(db, carrier.id)
@@ -597,8 +610,9 @@ class TestCheckDocumentExpiry:
             )
         )
         alert = result.one()
-        assert alert.severity == AlertSeverity.critical
-        assert "Expired" in alert.title
+        # Expired doc is treated as missing -> warning severity, "Missing" title
+        assert alert.severity == AlertSeverity.warning
+        assert "Missing" in alert.title
 
     async def test_skips_rejected_document(self, sqlmodel_db: AsyncSession):
         """All docs rejected -> fires a 'Missing' warning (rejected docs don't count)."""
@@ -964,3 +978,136 @@ class TestGenerateClientAlerts:
             assert alert.category.startswith("doc:")
             assert alert.metadata_ is not None
             assert alert.metadata_["check"] == "missing_document"
+
+
+# ---------------------------------------------------------------------------
+# Tests for phantom/duplicate compliance alert fixes (API #33)
+# ---------------------------------------------------------------------------
+
+
+class TestComplianceAlertDeduplication:
+    """Running generate_client_alerts twice must produce no new duplicate rows."""
+
+    async def test_two_runs_produce_no_duplicates(self, sqlmodel_db: AsyncSession):
+        """Running compliance scan twice yields zero net new alert rows."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "3300001")
+        driver = await _make_driver(
+            db,
+            carrier.id,
+            status=DriverStatus.active,
+            license_expiry=datetime.now(UTC) + timedelta(days=10),
+        )
+
+        await generate_client_alerts(carrier.id, db)
+        first_count_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.status == AlertStatus.active,
+            )
+        )
+        first_count = len(list(first_count_result.all()))
+
+        await generate_client_alerts(carrier.id, db)
+        second_count_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.status == AlertStatus.active,
+            )
+        )
+        second_count = len(list(second_count_result.all()))
+
+        assert second_count == first_count, (
+            f"Second run produced {second_count - first_count} extra alerts"
+        )
+
+
+class TestInactiveDriverSkipped:
+    """Alerts must NOT be generated for inactive or terminated drivers."""
+
+    async def test_inactive_driver_produces_no_cdl_alert(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "3300002")
+        _driver = await _make_driver(
+            db,
+            carrier.id,
+            status=DriverStatus.inactive,
+            license_expiry=datetime.now(UTC) + timedelta(days=5),
+        )
+
+        await generate_client_alerts(carrier.id, db)
+
+        cdl_alerts = list(
+            (
+                await db.exec(
+                    select(Alert).where(
+                        Alert.client_id == carrier.id,
+                        Alert.category == CDL_CATEGORY,
+                    )
+                )
+            ).all()
+        )
+        assert cdl_alerts == []
+
+    async def test_terminated_driver_produces_no_cdl_alert(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "3300003")
+        _driver = await _make_driver(
+            db,
+            carrier.id,
+            status=DriverStatus.terminated,
+            license_expiry=datetime.now(UTC) - timedelta(days=30),  # already expired
+        )
+
+        await generate_client_alerts(carrier.id, db)
+
+        cdl_alerts = list(
+            (
+                await db.exec(
+                    select(Alert).where(
+                        Alert.client_id == carrier.id,
+                        Alert.category == CDL_CATEGORY,
+                    )
+                )
+            ).all()
+        )
+        assert cdl_alerts == []
+
+
+class TestExpiredDocumentAsMissing:
+    """A document past its expiry_date must trigger a 'missing' alert."""
+
+    async def test_expired_doc_triggers_missing_alert(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "3300004")
+        driver = await _make_driver(db, carrier.id, status=DriverStatus.active)
+
+        doc_type = "Medical Card"
+
+        # Create a document that expired yesterday
+        await _make_document(
+            db,
+            carrier.id,
+            "driver",
+            driver.id,
+            doc_type,
+            expiry_date=datetime.now(UTC) - timedelta(days=1),
+            status=DocumentStatus.valid,
+        )
+
+        n, u = await _check_document_expiry(
+            db, carrier.id, "driver", driver.id, "Test Driver", doc_type
+        )
+
+        # An expired doc is treated as absent -> missing doc alert
+        category = doc_category(doc_type)
+        alert_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.category == category,
+                Alert.entity_id == driver.id,
+            )
+        )
+        alert = alert_result.one_or_none()
+        assert alert is not None
+        assert "missing" in alert.title.lower() or "Missing" in alert.title

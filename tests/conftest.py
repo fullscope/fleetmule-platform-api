@@ -2,11 +2,13 @@
 import os
 from datetime import timedelta
 
+import boto3
 import pytest
 import pytest_asyncio
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from httpx import ASGITransport, AsyncClient
+from moto import mock_aws
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     create_async_engine,
@@ -210,6 +212,27 @@ def super_admin_token(super_admin_user) -> str:
     return create_access_token(
         subject=super_admin_user.id, expires_delta=timedelta(hours=24)
     )
+
+
+@pytest.fixture
+def mock_s3(test_settings):
+    """Start a moto S3 mock and create the required bucket(s).
+
+    Yields a boto3 S3 client connected to the mock backend.  Consume this
+    fixture in any test that exercises code paths that call the real S3
+    service rather than patching it with MagicMock.
+    """
+    bucket_name = getattr(test_settings, "S3_BUCKET_NAME", "fleetmule-test-bucket")
+
+    with mock_aws():
+        # Moto requires valid-looking AWS credentials even for the mock backend.
+        os.environ.setdefault("AWS_ACCESS_KEY_ID", "testing")
+        os.environ.setdefault("AWS_SECRET_ACCESS_KEY", "testing")
+        os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
+
+        s3_client = boto3.client("s3", region_name="us-east-1")
+        s3_client.create_bucket(Bucket=bucket_name)
+        yield s3_client
 
 
 # **Test structure:**

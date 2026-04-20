@@ -165,6 +165,7 @@ class TestSendTelegramEndpoint:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        mock_s3,
     ):
         """Client with no documents returns sent_count=0, failed_count=0."""
         admin_user.telegram_chat_id = "123456789"
@@ -511,6 +512,7 @@ class TestSendDriverDocumentsToTelegram:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        mock_s3,
     ):
         """Driver with no documents returns sent_count=0, failed_count=0."""
         admin_user.telegram_chat_id = "123456789"
@@ -723,6 +725,7 @@ class TestSendVehicleDocumentsToTelegram:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        mock_s3,
     ):
         """Vehicle with no documents returns sent_count=0, failed_count=0."""
         admin_user.telegram_chat_id = "123456789"
