@@ -148,6 +148,34 @@ async def lifespan(app: FastAPI):
     async with _mcp_http_app.lifespan(app):
         logger.info("application_startup")
         _configure_agents()
+
+        # Probe providers to seed the health tracker so build_model() ranks
+        # unhealthy providers last in fallback chains (same pattern as tgbot).
+        if _agents_configured:
+            try:
+                from fleetmule_agents.core.config import (  # noqa: PLC0415
+                    _current_config,
+                )
+                from fleetmule_agents.core.model_factory import (  # noqa: PLC0415
+                    ModelFactoryError,
+                    probe_providers,
+                )
+
+                probe_results = await probe_providers(_current_config())
+                logger.info("provider_probe_startup", results=probe_results)
+            except ModelFactoryError as exc:
+                # All providers broken — chat feature will degrade but
+                # the rest of the API still works.
+                logger.error(
+                    "provider_probe_all_failed",
+                    error=str(exc),
+                    exc_info=True,
+                )
+            except Exception:
+                logger.warning(
+                    "provider_probe_unexpected_error", exc_info=True
+                )
+
         await init_db()
 
         # Seed RBAC permissions and roles (idempotent)
