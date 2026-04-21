@@ -249,6 +249,7 @@ async def update_candidate(
     return await hiring_service.update_candidate(
         db,
         actor=current_user,
+        client_id=candidate.client_id,
         candidate=candidate,
         data=candidate_in.model_dump(exclude_unset=True),
     )
@@ -265,7 +266,9 @@ async def archive_candidate(
     candidate: DriverDep,
 ) -> None:
     """Soft-delete: sets ``archived_at = utcnow()``."""
-    await hiring_service.archive_candidate(db, actor=current_user, candidate=candidate)
+    await hiring_service.archive_candidate(
+        db, actor=current_user, client_id=candidate.client_id, candidate=candidate
+    )
 
 
 @router.post(
@@ -283,7 +286,7 @@ async def restore_candidate(
     candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client.id)
     try:
         return await hiring_service.restore_candidate(
-            db, actor=current_user, candidate=candidate
+            db, actor=current_user, client_id=client.id, candidate=candidate
         )
     except DomainValidationError as exc:
         raise HTTPException(
