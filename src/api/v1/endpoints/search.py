@@ -6,7 +6,7 @@ Searches across Driver and Vehicle entities for a given carrier, returning
 typed results suitable for a command palette UI.
 """
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 import structlog
 from fastapi import APIRouter, Query
@@ -89,13 +89,17 @@ async def search_carrier(
     q: Annotated[str, Query(min_length=2)],
     type: Annotated[Literal["driver", "vehicle"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
-) -> Any:
+) -> SearchResponse:
     """Search across drivers and vehicles for a carrier.
 
     Returns typed results suitable for a command palette UI. Drivers are
     returned first, then vehicles. Each entity type is independently limited
     by the ``limit`` parameter. All statuses are included — archived entities
     are also returned.
+
+    No carrier-tier permission gate — any authenticated user with carrier
+    access (via ``ClientDep``) can search. This is intentional: the search
+    palette is a navigation aid, not a privileged operation.
     """
     pattern = f"%{q}%"
     results: list[SearchResultItem] = []
