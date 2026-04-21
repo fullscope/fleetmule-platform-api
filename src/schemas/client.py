@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from fleetmule_core.models.carrier import AuthorityStatus
+from fleetmule_core.schemas.pipeline import HiringPipelineStepConfig
 from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
@@ -80,11 +81,23 @@ class TelegramBotSettings(SQLModel):
     read_all_messages: bool = False
 
 
+class HiringPipelineSettings(SQLModel):
+    """Per-carrier hiring pipeline configuration for the settings API.
+
+    Re-exports the core schema fields so the API can read/write
+    the pipeline config within Carrier.settings["hiring_pipeline"].
+    """
+
+    steps: list[HiringPipelineStepConfig] | None = None
+    enforce_order: bool = True
+
+
 class ClientSettingsRead(SQLModel):
     """Response schema for client settings."""
 
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
+    hiring_pipeline: HiringPipelineSettings | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -93,3 +106,4 @@ class ClientSettingsUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
+    hiring_pipeline: HiringPipelineSettings | None = None
