@@ -8,7 +8,7 @@ from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-# Base URL pattern: /api/v1/clients/{client_id}/tasks
+# Base URL pattern: /api/v1/carriers/{client_id}/tasks
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +57,7 @@ async def _make_task(
 
 
 class TestTasksListEndpoint:
-    """Test GET /api/v1/clients/{client_id}/tasks/"""
+    """Test GET /api/v1/carriers/{client_id}/tasks/"""
 
     @pytest.mark.asyncio
     async def test_list_tasks_empty(
@@ -72,7 +72,7 @@ class TestTasksListEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -96,7 +96,7 @@ class TestTasksListEndpoint:
         await _make_task(db, carrier.id, title="Beta task")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -122,7 +122,7 @@ class TestTasksListEndpoint:
         await _make_task(db, carrier.id, title="Done task", status=TaskStatus.done)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             params={"status_filter": "todo"},
         )
@@ -153,7 +153,7 @@ class TestTasksListEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             params={"priority": "urgent"},
         )
@@ -180,7 +180,7 @@ class TestTasksListEndpoint:
         await _make_task(db, carrier.id, title="General task", module="general")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             params={"module": "drivers"},
         )
@@ -200,7 +200,7 @@ class TestTasksListEndpoint:
         carrier = await _make_carrier(db, "9990006")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
         )
 
         assert response.status_code == 401
@@ -224,7 +224,7 @@ class TestTasksListEndpoint:
         await _make_task(db, carrier.id, title="Unassigned task")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             params={"assignee_id": test_user.id},
         )
@@ -242,7 +242,7 @@ class TestTasksListEndpoint:
 
 
 class TestTasksCreateEndpoint:
-    """Test POST /api/v1/clients/{client_id}/tasks/"""
+    """Test POST /api/v1/carriers/{client_id}/tasks/"""
 
     @pytest.mark.asyncio
     async def test_create_task_minimal(
@@ -257,7 +257,7 @@ class TestTasksCreateEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"title": "Minimal task"},
         )
@@ -287,7 +287,7 @@ class TestTasksCreateEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "title": "Full task",
@@ -329,7 +329,7 @@ class TestTasksCreateEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"title": "Already done", "status": "done"},
         )
@@ -353,7 +353,7 @@ class TestTasksCreateEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"priority": "high"},
         )
@@ -370,7 +370,7 @@ class TestTasksCreateEndpoint:
         carrier = await _make_carrier(db, "9991005")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/tasks/",
+            f"/api/v1/carriers/{carrier.id}/tasks/",
             json={"title": "Ghost task"},
         )
 
@@ -383,7 +383,7 @@ class TestTasksCreateEndpoint:
 
 
 class TestTasksGetEndpoint:
-    """Test GET /api/v1/clients/{client_id}/tasks/{task_id}"""
+    """Test GET /api/v1/carriers/{client_id}/tasks/{task_id}"""
 
     @pytest.mark.asyncio
     async def test_get_task(
@@ -399,7 +399,7 @@ class TestTasksGetEndpoint:
         task = await _make_task(db, carrier.id, title="Fetch me", module="compliance")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -423,7 +423,7 @@ class TestTasksGetEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/999999",
+            f"/api/v1/carriers/{carrier.id}/tasks/999999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -448,7 +448,7 @@ class TestTasksGetEndpoint:
 
         # Attempt to fetch via carrier_b's URL
         response = await client.get(
-            f"/api/v1/clients/{carrier_b.id}/tasks/{task.id}",
+            f"/api/v1/carriers/{carrier_b.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -461,7 +461,7 @@ class TestTasksGetEndpoint:
 
 
 class TestTasksUpdateEndpoint:
-    """Test PUT /api/v1/clients/{client_id}/tasks/{task_id}"""
+    """Test PUT /api/v1/carriers/{client_id}/tasks/{task_id}"""
 
     @pytest.mark.asyncio
     async def test_update_task_title(
@@ -477,7 +477,7 @@ class TestTasksUpdateEndpoint:
         task = await _make_task(db, carrier.id, title="Original title")
 
         response = await client.put(
-            f"/api/v1/clients/{carrier.id}/tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"title": "Updated title"},
         )
@@ -503,7 +503,7 @@ class TestTasksUpdateEndpoint:
         )
 
         response = await client.put(
-            f"/api/v1/clients/{carrier.id}/tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"status": "done"},
         )
@@ -537,7 +537,7 @@ class TestTasksUpdateEndpoint:
         )
 
         response = await client.put(
-            f"/api/v1/clients/{carrier.id}/tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"status": "todo"},
         )
@@ -561,7 +561,7 @@ class TestTasksUpdateEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.put(
-            f"/api/v1/clients/{carrier.id}/tasks/999999",
+            f"/api/v1/carriers/{carrier.id}/tasks/999999",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"title": "Ghost update"},
         )
@@ -582,7 +582,7 @@ class TestTasksUpdateEndpoint:
         task = await _make_task(db, carrier.id, title="Stable task")
 
         response = await client.put(
-            f"/api/v1/clients/{carrier.id}/tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"title": "Clean update", "unknown_field": "should_be_ignored"},
         )
@@ -597,7 +597,7 @@ class TestTasksUpdateEndpoint:
 
 
 class TestTasksDeleteEndpoint:
-    """Test DELETE /api/v1/clients/{client_id}/tasks/{task_id}"""
+    """Test DELETE /api/v1/carriers/{client_id}/tasks/{task_id}"""
 
     @pytest.mark.asyncio
     async def test_delete_task(
@@ -613,14 +613,14 @@ class TestTasksDeleteEndpoint:
         task = await _make_task(db, carrier.id, title="Delete me")
 
         delete_resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert delete_resp.status_code == 204
 
         # Confirm it is gone
         get_resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_resp.status_code == 404
@@ -638,7 +638,7 @@ class TestTasksDeleteEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/tasks/999999",
+            f"/api/v1/carriers/{carrier.id}/tasks/999999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -654,7 +654,7 @@ class TestTasksDeleteEndpoint:
         carrier = await _make_carrier(db, "9994003")
 
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/tasks/1",
+            f"/api/v1/carriers/{carrier.id}/tasks/1",
         )
 
         assert response.status_code == 401
@@ -666,7 +666,7 @@ class TestTasksDeleteEndpoint:
 
 
 class TestTasksCompleteEndpoint:
-    """Test POST /api/v1/clients/{client_id}/tasks/{task_id}/complete"""
+    """Test POST /api/v1/carriers/{client_id}/tasks/{task_id}/complete"""
 
     @pytest.mark.asyncio
     async def test_complete_task(
@@ -682,7 +682,7 @@ class TestTasksCompleteEndpoint:
         task = await _make_task(db, carrier.id, title="To be completed")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/tasks/{task.id}/complete",
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/complete",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -716,7 +716,7 @@ class TestTasksCompleteEndpoint:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/tasks/{task.id}/complete",
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/complete",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -738,7 +738,7 @@ class TestTasksCompleteEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/tasks/999999/complete",
+            f"/api/v1/carriers/{carrier.id}/tasks/999999/complete",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -754,7 +754,7 @@ class TestTasksCompleteEndpoint:
         carrier = await _make_carrier(db, "9995004")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/tasks/1/complete",
+            f"/api/v1/carriers/{carrier.id}/tasks/1/complete",
         )
 
         assert response.status_code == 401

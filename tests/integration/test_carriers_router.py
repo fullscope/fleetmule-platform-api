@@ -391,7 +391,7 @@ class TestCrossTenantIsolation:
 
         # Recruiter tries to access carrier B's drivers — should 403.
         response = await client.get(
-            f"/api/v1/clients/{carrier_b.id}/drivers/",
+            f"/api/v1/carriers/{carrier_b.id}/drivers/",
             headers={"Authorization": f"Bearer {recruiter_token}"},
         )
         # Either 403 (permission denied) or 404 (no membership) is acceptable.

@@ -1,8 +1,8 @@
 """
-Integration tests for Vehicle CRUD endpoints under clients.
+Integration tests for Vehicle CRUD endpoints under carriers.
 
 Covers: list, create, get detail, update, archive, restore, assign driver,
-unassign driver — all routed under /api/v1/clients/{client_id}/vehicles.
+unassign driver — all routed under /api/v1/carriers/{client_id}/vehicles.
 """
 
 from datetime import UTC, datetime
@@ -81,7 +81,7 @@ async def _make_driver(
 
 
 class TestVehiclesListEndpoint:
-    """GET /api/v1/clients/{client_id}/vehicles/"""
+    """GET /api/v1/carriers/{client_id}/vehicles/"""
 
     @pytest.mark.asyncio
     async def test_list_vehicles_happy_path(
@@ -98,7 +98,7 @@ class TestVehiclesListEndpoint:
         await _make_vehicle(db, tc.id, "T-002")
 
         response = await client.get(
-            f"/api/v1/clients/{tc.id}/vehicles/",
+            f"/api/v1/carriers/{tc.id}/vehicles/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -124,7 +124,7 @@ class TestVehiclesListEndpoint:
             await _make_vehicle(db, tc.id, f"PAG-{i}")
 
         response = await client.get(
-            f"/api/v1/clients/{tc.id}/vehicles/",
+            f"/api/v1/carriers/{tc.id}/vehicles/",
             params={"size": 2, "page": 1},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -155,7 +155,7 @@ class TestVehiclesListEndpoint:
         await _make_vehicle(db, tc_b.id, "TENANT-B-1")
 
         response = await client.get(
-            f"/api/v1/clients/{tc_a.id}/vehicles/",
+            f"/api/v1/carriers/{tc_a.id}/vehicles/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -178,7 +178,7 @@ class TestVehiclesListEndpoint:
         await _make_vehicle(db, tc.id, "ARCH-V", archived=True)
 
         response = await client.get(
-            f"/api/v1/clients/{tc.id}/vehicles/",
+            f"/api/v1/carriers/{tc.id}/vehicles/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -212,7 +212,7 @@ class TestVehiclesListEndpoint:
         await assignment.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{tc.id}/vehicles/",
+            f"/api/v1/carriers/{tc.id}/vehicles/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -239,7 +239,7 @@ class TestVehiclesListEndpoint:
         await _make_vehicle(db, tc.id, "NODRV-V001")
 
         response = await client.get(
-            f"/api/v1/clients/{tc.id}/vehicles/",
+            f"/api/v1/carriers/{tc.id}/vehicles/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -256,7 +256,7 @@ class TestVehiclesListEndpoint:
 
 
 class TestVehiclesCreateEndpoint:
-    """POST /api/v1/clients/{client_id}/vehicles/"""
+    """POST /api/v1/carriers/{client_id}/vehicles/"""
 
     @pytest.mark.asyncio
     async def test_create_vehicle_happy_path(
@@ -267,7 +267,7 @@ class TestVehiclesCreateEndpoint:
         await _add_membership(db, admin_user, tc)
 
         response = await client.post(
-            f"/api/v1/clients/{tc.id}/vehicles/",
+            f"/api/v1/carriers/{tc.id}/vehicles/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "unit_number": "NEW-001",
@@ -292,7 +292,7 @@ class TestVehiclesCreateEndpoint:
         await _add_membership(db, admin_user, tc)
 
         response = await client.post(
-            f"/api/v1/clients/{tc.id}/vehicles/",
+            f"/api/v1/carriers/{tc.id}/vehicles/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"vin": "NOUNITNUMBER12345"},
         )
@@ -306,7 +306,7 @@ class TestVehiclesCreateEndpoint:
 
 
 class TestVehiclesGetEndpoint:
-    """GET /api/v1/clients/{client_id}/vehicles/{vehicle_id}"""
+    """GET /api/v1/carriers/{client_id}/vehicles/{vehicle_id}"""
 
     @pytest.mark.asyncio
     async def test_get_vehicle_happy_path(
@@ -321,7 +321,7 @@ class TestVehiclesGetEndpoint:
         vehicle = await _make_vehicle(db, tc.id, "GET-001", vin="GETVIN0000000001")
 
         response = await client.get(
-            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}",
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -347,7 +347,7 @@ class TestVehiclesGetEndpoint:
 
         # Admin can access tc_a, but vehicle_b belongs to tc_b — VehicleDep rejects it
         response = await client.get(
-            f"/api/v1/clients/{tc_a.id}/vehicles/{vehicle_b.id}",
+            f"/api/v1/carriers/{tc_a.id}/vehicles/{vehicle_b.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -360,7 +360,7 @@ class TestVehiclesGetEndpoint:
 
 
 class TestVehiclesUpdateEndpoint:
-    """PATCH /api/v1/clients/{client_id}/vehicles/{vehicle_id}"""
+    """PATCH /api/v1/carriers/{client_id}/vehicles/{vehicle_id}"""
 
     @pytest.mark.asyncio
     async def test_update_vehicle_success(
@@ -372,7 +372,7 @@ class TestVehiclesUpdateEndpoint:
         vehicle = await _make_vehicle(db, tc.id, "UPD-001")
 
         response = await client.patch(
-            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}",
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"unit_number": "UPD-002", "notes": "updated note"},
         )
@@ -389,7 +389,7 @@ class TestVehiclesUpdateEndpoint:
 
 
 class TestVehiclesArchiveEndpoint:
-    """POST /api/v1/clients/{client_id}/vehicles/{vehicle_id}/archive"""
+    """POST /api/v1/carriers/{client_id}/vehicles/{vehicle_id}/archive"""
 
     @pytest.mark.asyncio
     async def test_archive_vehicle_success(
@@ -401,7 +401,7 @@ class TestVehiclesArchiveEndpoint:
         vehicle = await _make_vehicle(db, tc.id, "ARCH-001")
 
         response = await client.post(
-            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/archive",
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/archive",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"reason": "decommissioned"},
         )
@@ -418,7 +418,7 @@ class TestVehiclesArchiveEndpoint:
 
 
 class TestVehiclesRestoreEndpoint:
-    """POST /api/v1/clients/{client_id}/vehicles/{vehicle_id}/restore"""
+    """POST /api/v1/carriers/{client_id}/vehicles/{vehicle_id}/restore"""
 
     @pytest.mark.asyncio
     async def test_restore_vehicle_success(
@@ -439,7 +439,7 @@ class TestVehiclesRestoreEndpoint:
         await archived.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{tc.id}/vehicles/{archived.id}/restore",
+            f"/api/v1/carriers/{tc.id}/vehicles/{archived.id}/restore",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -457,7 +457,7 @@ class TestVehiclesRestoreEndpoint:
         await _add_membership(db, admin_user, tc)
 
         response = await client.post(
-            f"/api/v1/clients/{tc.id}/vehicles/99999/restore",
+            f"/api/v1/carriers/{tc.id}/vehicles/99999/restore",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -470,7 +470,7 @@ class TestVehiclesRestoreEndpoint:
 
 
 class TestVehiclesAssignEndpoint:
-    """POST /api/v1/clients/{client_id}/vehicles/{vehicle_id}/assign"""
+    """POST /api/v1/carriers/{client_id}/vehicles/{vehicle_id}/assign"""
 
     @pytest.mark.asyncio
     async def test_assign_driver_success(
@@ -483,7 +483,7 @@ class TestVehiclesAssignEndpoint:
         driver = await _make_driver(db, tc.id, "Assign", "assign@example.com")
 
         response = await client.post(
-            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/assign",
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/assign",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"driver_id": driver.id, "role": "primary"},
         )
@@ -505,7 +505,7 @@ class TestVehiclesAssignEndpoint:
         vehicle = await _make_vehicle(db, tc.id, "ASG-V002")
 
         response = await client.post(
-            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/assign",
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/assign",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"driver_id": 99999, "role": "primary"},
         )
@@ -519,7 +519,7 @@ class TestVehiclesAssignEndpoint:
 
 
 class TestVehiclesUnassignEndpoint:
-    """POST /api/v1/clients/{client_id}/vehicles/{vehicle_id}/unassign"""
+    """POST /api/v1/carriers/{client_id}/vehicles/{vehicle_id}/unassign"""
 
     @pytest.mark.asyncio
     async def test_unassign_driver_success(
@@ -543,7 +543,7 @@ class TestVehiclesUnassignEndpoint:
         await assignment.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/unassign",
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/unassign",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"driver_id": driver.id, "notes": "driver left"},
         )
@@ -565,7 +565,7 @@ class TestVehiclesUnassignEndpoint:
         driver = await _make_driver(db, tc.id, "NoAssign", "noassign@example.com")
 
         response = await client.post(
-            f"/api/v1/clients/{tc.id}/vehicles/{vehicle.id}/unassign",
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/unassign",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"driver_id": driver.id},
         )
