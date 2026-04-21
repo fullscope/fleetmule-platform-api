@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 import sqlalchemy as sa
@@ -8,7 +9,8 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
-from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.uc_message import ChannelType, UcMessage
+from pydantic import BaseModel, model_validator
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -21,6 +23,11 @@ from src.schemas.uc_conversation import (
 )
 from src.schemas.uc_inbox import InboxRead
 from src.schemas.uc_message import MessageRead
+from src.services.unifiedchat_service.builders.conversation_builder import (
+    ConversationBuilder,
+)
+from src.services.unifiedchat_service.email.send import SendEmailService
+from src.services.unifiedchat_service.sms.send import SendSmsService
 
 logger = structlog.get_logger(__name__)
 
@@ -127,6 +134,85 @@ async def _gather_conversation_meta(
     unread_map = await _get_unread_counts(db, user_id, conversation_ids)
     last_msg_map = await _get_last_messages(db, conversation_ids)
     return unread_map, last_msg_map
+
+
+class NewConversationChannel(StrEnum):
+    email = "email"
+    phone = "phone"
+
+
+class ConversationStartRequest(BaseModel):
+    inbox_id: int
+    channel: NewConversationChannel
+    email: str | None = None
+    phone_number: str | None = None
+    name: str | None = None
+    initial_message: str | None = None
+
+    @model_validator(mode="after")
+    def validate_recipient(self):
+        if self.channel == NewConversationChannel.email:
+            if not (self.email and self.email.strip()):
+                raise ValueError("email is required when channel is 'email'")
+        elif self.channel == NewConversationChannel.phone:
+            if not (self.phone_number and self.phone_number.strip()):
+                raise ValueError(
+                    "phone_number is required when channel is 'phone'"
+                )
+        return self
+
+
+class ConversationStartResponse(BaseModel):
+    conversation: ConversationRead
+    created: bool
+
+
+async def _find_or_create_contact(
+    db: AsyncSession,
+    channel: NewConversationChannel,
+    email: str | None,
+    phone_number: str | None,
+    name: str | None,
+    carrier_scope: list[int] | None,
+) -> UcContact:
+    """Find an existing contact by email/phone or create a guest contact."""
+    stmt = select(UcContact)
+    if channel == NewConversationChannel.email:
+        normalized = (email or "").strip().lower()
+        stmt = stmt.where(sa.func.lower(UcContact.email) == normalized)
+    else:
+        normalized = (phone_number or "").strip()
+        stmt = stmt.where(UcContact.phone_number == normalized)
+
+    if carrier_scope is not None:
+        stmt = stmt.where(
+            sa.or_(
+                UcContact.carrier_id.in_(carrier_scope),
+                UcContact.carrier_id.is_(None),
+            )
+        )
+
+    result = await db.exec(stmt.limit(1))
+    existing = result.first()
+    if existing:
+        return existing
+
+    contact = UcContact(
+        name=(name or "").strip() or None,
+        email=email.strip() if channel == NewConversationChannel.email else None,
+        phone_number=phone_number.strip()
+        if channel == NewConversationChannel.phone
+        else None,
+        is_guest=True,
+        carrier_id=(carrier_scope[0] if carrier_scope else None),
+    )
+    await contact.save(db)
+    logger.info(
+        "uc_guest_contact_created",
+        contact_id=contact.id,
+        channel=channel.value,
+    )
+    return contact
 
 
 @router.get("/", response_model=list[ConversationRead])
@@ -241,6 +327,142 @@ async def list_conversations(
         contact_type=contact_type,
     )
     return items
+
+
+@router.post(
+    "/",
+    response_model=ConversationStartResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def start_conversation(
+    body: ConversationStartRequest,
+    current_user: CurrentUser,
+    carrier_scope: CarrierScope,
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> Any:
+    """Start a new conversation with a recipient by email or phone.
+
+    Finds or creates a contact by email/phone, finds or creates the
+    conversation in the given inbox, and optionally sends an initial
+    message. If a conversation already exists for this contact+inbox,
+    it is returned instead of creating a new one.
+
+    Telegram is not supported here because Telegram bots cannot
+    initiate chats with users who haven't first messaged the bot.
+    """
+    inbox = await UcInbox.find(db, body.inbox_id)
+    if not inbox:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Inbox not found")
+
+    if body.channel == NewConversationChannel.email:
+        if not (inbox.email or getattr(inbox, "agentmail_mailbox_id", None)):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "This inbox is not configured for email",
+            )
+        channel_type = ChannelType.email
+    else:
+        if not inbox.phone_number:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "This inbox is not configured for SMS",
+            )
+        channel_type = ChannelType.sms
+
+    contact = await _find_or_create_contact(
+        db=db,
+        channel=body.channel,
+        email=body.email,
+        phone_number=body.phone_number,
+        name=body.name,
+        carrier_scope=carrier_scope,
+    )
+
+    if contact.is_blocked:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Contact is blocked")
+
+    builder = ConversationBuilder(
+        db=db,
+        inbox_id=inbox.id,
+        contact_id=contact.id,
+        carrier_id=contact.carrier_id,
+        lock_to_single=inbox.lock_to_single_conversation,
+    )
+    conversation, created = await builder.find_or_create(
+        status=ConversationStatus.open,
+    )
+
+    if body.initial_message and body.initial_message.strip():
+        parts = [
+            getattr(current_user, "first_name", None),
+            getattr(current_user, "last_name", None),
+        ]
+        sender_name = " ".join(p for p in parts if p) or None
+        sender_email = getattr(current_user, "email", None)
+
+        if channel_type == ChannelType.email:
+            service = SendEmailService(
+                db=db, inbox=inbox, conversation=conversation
+            )
+            message = await service.send_text(
+                content=body.initial_message,
+                sender_id=current_user.id,
+                sender_name=sender_name,
+                sender_email=sender_email,
+            )
+        else:
+            service = SendSmsService(
+                db=db, inbox=inbox, conversation=conversation
+            )
+            message = await service.send_text(
+                content=body.initial_message,
+                sender_id=current_user.id,
+                sender_name=sender_name,
+                sender_email=sender_email,
+            )
+
+        await dispatcher.dispatch(
+            UcEventType.MESSAGE_CREATED,
+            {
+                "carrier_id": conversation.carrier_id,
+                "conversation_id": conversation.id,
+                "message_id": message.id,
+                "event": UcEventType.MESSAGE_CREATED.value,
+            },
+        )
+
+    await dispatcher.dispatch(
+        UcEventType.INBOX_UPDATED,
+        {
+            "carrier_id": conversation.carrier_id,
+            "inbox_id": inbox.id,
+            "event": UcEventType.INBOX_UPDATED.value,
+        },
+    )
+
+    logger.info(
+        "conversation_started",
+        user_id=current_user.id,
+        conversation_id=conversation.id,
+        contact_id=contact.id,
+        created=created,
+        channel=body.channel.value,
+        with_initial_message=bool(body.initial_message),
+    )
+
+    unread_map, last_msg_map = await _gather_conversation_meta(
+        db, current_user.id, [conversation.id]
+    )
+    data = _validate_conversation(conversation)
+    data.unread_count = unread_map.get(conversation.id, 0)
+    msg = last_msg_map.get(conversation.id)
+    if msg:
+        data.last_message = MessageRead.model_validate(msg)
+    data.contact = ContactRead.model_validate(contact)
+    data.inbox = InboxRead.model_validate(inbox)
+
+    return ConversationStartResponse(conversation=data, created=created)
 
 
 @router.get("/{conversation_id}", response_model=ConversationRead)
