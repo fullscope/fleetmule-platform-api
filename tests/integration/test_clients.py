@@ -1,7 +1,7 @@
 """
 Integration tests for Carrier CRUD endpoints.
 
-RBV2.7: The /api/v1/clients/* router was removed. All tests now use
+RBV2.7: The /api/v1/carriers/* router was removed. All tests now use
 /api/v1/carriers/* which is the sole canonical mount point.
 UserClientMembership is still used internally by list_clients_for_user
 and CarrierDep for non-admin tenant isolation.

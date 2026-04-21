@@ -87,7 +87,7 @@ async def _make_linked_doc(
 
 
 class TestListUnlinkedDocuments:
-    """Test GET /api/v1/clients/{client_id}/documents/unlinked"""
+    """Test GET /api/v1/carriers/{client_id}/documents/unlinked"""
 
     @pytest.mark.asyncio
     async def test_list_unlinked_returns_only_null_entity_id(
@@ -111,7 +111,7 @@ class TestListUnlinkedDocuments:
         await _make_linked_doc(db, c.id, driver.id)
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/unlinked",
+            f"/api/v1/carriers/{c.id}/documents/unlinked",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -134,7 +134,7 @@ class TestListUnlinkedDocuments:
         await _make_unlinked_doc(db, c.id, with_file=True)
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/unlinked",
+            f"/api/v1/carriers/{c.id}/documents/unlinked",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -171,7 +171,7 @@ class TestListUnlinkedDocuments:
         await _make_linked_doc(db, c.id, driver.id)
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/unlinked",
+            f"/api/v1/carriers/{c.id}/documents/unlinked",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -191,7 +191,7 @@ class TestListUnlinkedDocuments:
         c = await _make_client_with_membership(db, test_user, usdot="2000003")
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/unlinked",
+            f"/api/v1/carriers/{c.id}/documents/unlinked",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
@@ -204,7 +204,7 @@ class TestListUnlinkedDocuments:
 
 
 class TestLinkDocument:
-    """Test PATCH /api/v1/clients/{client_id}/documents/{doc_id}/link"""
+    """Test PATCH /api/v1/carriers/{client_id}/documents/{doc_id}/link"""
 
     @pytest.mark.asyncio
     async def test_link_document_happy_path(
@@ -227,7 +227,7 @@ class TestLinkDocument:
         doc = await _make_unlinked_doc(db, c.id, with_file=True)
 
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}/link",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"entity_type": "driver", "entity_id": driver.id},
         )
@@ -277,7 +277,7 @@ class TestLinkDocument:
         doc = await _make_unlinked_doc(db, c.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}/link",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"entity_type": "vehicle", "entity_id": vehicle.id},
         )
@@ -300,7 +300,7 @@ class TestLinkDocument:
         doc = await _make_unlinked_doc(db, c.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}/link",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"entity_type": "driver", "entity_id": 999999},
         )
@@ -339,7 +339,7 @@ class TestLinkDocument:
 
         # Try to link client_b's document via client_a's endpoint
         resp = await client.patch(
-            f"/api/v1/clients/{client_a.id}/documents/{doc.id}/link",
+            f"/api/v1/carriers/{client_a.id}/documents/{doc.id}/link",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"entity_type": "driver", "entity_id": driver.id},
         )
@@ -377,7 +377,7 @@ class TestLinkDocument:
         doc = await _make_unlinked_doc(db, client_a.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{client_a.id}/documents/{doc.id}/link",
+            f"/api/v1/carriers/{client_a.id}/documents/{doc.id}/link",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"entity_type": "driver", "entity_id": driver.id},
         )
@@ -414,7 +414,7 @@ class TestLinkDocument:
 
         # Re-link to driver2
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}/link",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"entity_type": "driver", "entity_id": driver2.id},
         )
@@ -438,7 +438,7 @@ class TestLinkDocument:
         doc = await _make_unlinked_doc(db, c.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/documents/{doc.id}/link",
+            f"/api/v1/carriers/{c.id}/documents/{doc.id}/link",
             headers={"Authorization": f"Bearer {test_token}"},
             json={"entity_type": "driver", "entity_id": 1},
         )
@@ -452,7 +452,7 @@ class TestLinkDocument:
 
 
 class TestListDocumentsPermission:
-    """Test that GET /api/v1/clients/{client_id}/documents/ requires DOCUMENTS_VIEW."""
+    """Test that GET /api/v1/carriers/{client_id}/documents/ requires DOCUMENTS_VIEW."""
 
     @pytest.mark.asyncio
     async def test_list_documents_permission_denied(
@@ -466,7 +466,7 @@ class TestListDocumentsPermission:
         c = await _make_client_with_membership(db, test_user, usdot="4000001")
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/",
+            f"/api/v1/carriers/{c.id}/documents/",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
@@ -484,7 +484,7 @@ class TestListDocumentsPermission:
         c = await _make_client_with_membership(db, admin_user, usdot="4000002")
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/",
+            f"/api/v1/carriers/{c.id}/documents/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -590,7 +590,7 @@ class TestGetDocument:
 
 
 class TestRequiredDocumentTypesEndpoint:
-    """Test GET /api/v1/clients/{client_id}/documents/required-types"""
+    """Test GET /api/v1/carriers/{client_id}/documents/required-types"""
 
     @pytest.mark.asyncio
     async def test_required_types_returns_global_defaults(
@@ -608,7 +608,7 @@ class TestRequiredDocumentTypesEndpoint:
         c = await _make_client_with_membership(db, admin_user, usdot="5000001")
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/required-types",
+            f"/api/v1/carriers/{c.id}/documents/required-types",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -640,7 +640,7 @@ class TestRequiredDocumentTypesEndpoint:
         await c.save(db)
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/required-types",
+            f"/api/v1/carriers/{c.id}/documents/required-types",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -666,7 +666,7 @@ class TestRequiredDocumentTypesEndpoint:
         c = await _make_client_with_membership(db, admin_user, usdot="5000003")
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/required-types",
+            f"/api/v1/carriers/{c.id}/documents/required-types",
         )
 
         assert resp.status_code == 401

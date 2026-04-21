@@ -155,7 +155,7 @@ def _fake_error_streaming_response(*args, **kwargs) -> StreamingResponse:
 
 
 class TestCreateConversation:
-    """POST /api/v1/clients/{client_id}/chat/conversations"""
+    """POST /api/v1/carriers/{client_id}/chat/conversations"""
 
     async def test_create_conversation_returns_id(
         self,
@@ -172,7 +172,7 @@ class TestCreateConversation:
         await _add_membership(db, test_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/chat/conversations",
+            f"/api/v1/carriers/{carrier.id}/chat/conversations",
             json={"title": "Hello World"},
             headers={"Authorization": f"Bearer {test_token}"},
         )
@@ -194,7 +194,7 @@ class TestCreateConversation:
         _chat_enabled_settings(test_settings)
         carrier = await _make_carrier(db, "CH0000003")
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/chat/conversations",
+            f"/api/v1/carriers/{carrier.id}/chat/conversations",
             json={},
         )
         assert response.status_code == 401
@@ -206,7 +206,7 @@ class TestCreateConversation:
 
 
 class TestListConversations:
-    """GET /api/v1/clients/{client_id}/chat/conversations"""
+    """GET /api/v1/carriers/{client_id}/chat/conversations"""
 
     async def test_list_conversations_filters_by_user_and_client(
         self,
@@ -231,7 +231,7 @@ class TestListConversations:
         await _make_conversation(db, carrier.id, admin_user.id, "Admin conv")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/chat/conversations",
+            f"/api/v1/carriers/{carrier.id}/chat/conversations",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
@@ -247,7 +247,7 @@ class TestListConversations:
 
 
 class TestArchiveConversation:
-    """DELETE /api/v1/clients/{client_id}/chat/conversations/{id}"""
+    """DELETE /api/v1/carriers/{client_id}/chat/conversations/{id}"""
 
     async def test_archive_sets_archived_at_and_excludes_from_list(
         self,
@@ -267,7 +267,7 @@ class TestArchiveConversation:
 
         # Archive it
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/chat/conversations/{conv.id}",
+            f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}",
             headers={"Authorization": f"Bearer {test_token}"},
         )
         assert resp.status_code == 204
@@ -278,7 +278,7 @@ class TestArchiveConversation:
 
         # Verify it no longer appears in list
         list_resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/chat/conversations",
+            f"/api/v1/carriers/{carrier.id}/chat/conversations",
             headers={"Authorization": f"Bearer {test_token}"},
         )
         assert list_resp.status_code == 200
@@ -292,7 +292,7 @@ class TestArchiveConversation:
 
 
 class TestStreamEndpoint:
-    """POST /api/v1/clients/{client_id}/chat/conversations/{id}/stream"""
+    """POST /api/v1/carriers/{client_id}/chat/conversations/{id}/stream"""
 
     async def test_stream_endpoint_yields_vercel_ai_frames(
         self,
@@ -321,7 +321,7 @@ class TestStreamEndpoint:
             ),
         ):
             response = await client.post(
-                f"/api/v1/clients/{carrier.id}/chat/conversations/{conv.id}/stream",
+                f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}/stream",
                 json={"message": "Hello"},
                 headers={"Authorization": f"Bearer {test_token}"},
             )
@@ -359,7 +359,7 @@ class TestStreamEndpoint:
             ),
         ):
             response = await client.post(
-                f"/api/v1/clients/{carrier.id}/chat/conversations/{conv.id}/stream",
+                f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}/stream",
                 json={"message": "Hi"},
                 headers={"Authorization": f"Bearer {test_token}"},
             )
@@ -384,7 +384,7 @@ class TestStreamEndpoint:
 
         some_id = uuid.uuid4()
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/chat/conversations/{some_id}/stream",
+            f"/api/v1/carriers/{carrier.id}/chat/conversations/{some_id}/stream",
             json={"message": "Hello"},
             headers={"Authorization": f"Bearer {test_token}"},
         )
@@ -408,7 +408,7 @@ class TestStreamEndpoint:
 
         # Empty message → 422
         empty_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/chat/conversations/{conv.id}/stream",
+            f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}/stream",
             json={"message": ""},
             headers={"Authorization": f"Bearer {test_token}"},
         )
@@ -416,7 +416,7 @@ class TestStreamEndpoint:
 
         # Oversized message (>32_000 chars) → 422
         huge_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/chat/conversations/{conv.id}/stream",
+            f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}/stream",
             json={"message": "x" * 32_001},
             headers={"Authorization": f"Bearer {test_token}"},
         )
@@ -454,7 +454,7 @@ class TestCrossTenantIsolation:
 
         # Attempt to archive via carrier_b's URL → must 404
         resp = await client.delete(
-            f"/api/v1/clients/{carrier_b.id}/chat/conversations/{conv.id}",
+            f"/api/v1/carriers/{carrier_b.id}/chat/conversations/{conv.id}",
             headers={"Authorization": f"Bearer {test_token}"},
         )
         assert resp.status_code == 404
@@ -481,7 +481,7 @@ class TestCrossTenantIsolation:
 
         # test_user tries to fetch admin's conversation → must 404
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/chat/conversations/{conv.id}",
+            f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}",
             headers={"Authorization": f"Bearer {test_token}"},
         )
         assert resp.status_code == 404

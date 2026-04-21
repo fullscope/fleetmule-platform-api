@@ -584,7 +584,7 @@ class TestGetTemplatePlaceholders:
 
 
 class TestGenerateDocument:
-    """Test POST /api/v1/clients/{client_id}/documents/generate"""
+    """Test POST /api/v1/carriers/{client_id}/documents/generate"""
 
     @pytest.mark.asyncio
     async def test_generate_document_happy_path(
@@ -622,7 +622,7 @@ class TestGenerateDocument:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/documents/generate",
+                f"/api/v1/carriers/{carrier.id}/documents/generate",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={
                     "template_id": t.id,
@@ -665,7 +665,7 @@ class TestGenerateDocument:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/documents/generate",
+                f"/api/v1/carriers/{carrier.id}/documents/generate",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"template_id": t.id},
             )
@@ -709,7 +709,7 @@ class TestGenerateDocument:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/documents/generate",
+                f"/api/v1/carriers/{carrier.id}/documents/generate",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"template_id": t.id, "vehicle_id": vehicle.id},
             )
@@ -736,7 +736,7 @@ class TestGenerateDocument:
             return_value=mock_s3,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/documents/generate",
+                f"/api/v1/carriers/{carrier.id}/documents/generate",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"template_id": 999999},
             )
@@ -777,7 +777,7 @@ class TestGenerateDocument:
             return_value=mock_s3,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier_a.id}/documents/generate",
+                f"/api/v1/carriers/{carrier_a.id}/documents/generate",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"template_id": t.id, "driver_id": driver.id},
             )
@@ -797,7 +797,7 @@ class TestGenerateDocument:
         t = await _make_template(db, name="Perm-Denied-Doc")
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/documents/generate",
+            f"/api/v1/carriers/{carrier.id}/documents/generate",
             headers={"Authorization": f"Bearer {test_token}"},
             json={"template_id": t.id},
         )
@@ -835,7 +835,7 @@ class TestGenerateDocument:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/documents/generate",
+                f"/api/v1/carriers/{carrier.id}/documents/generate",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={
                     "template_id": t.id,
