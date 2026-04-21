@@ -2673,7 +2673,7 @@ class TestEsignTemplateLockAndCopy:
         )
         # Attach test_user to the client so ClientDep passes, but give no
         # carrier role that grants esign.templates.lock.
-        from src.db.models.client import UserClientMembership
+        from fleetmule_core.models.carrier import UserClientMembership
 
         membership = UserClientMembership(
             user_id=test_user.id,
