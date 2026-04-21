@@ -48,6 +48,7 @@ from src.schemas.client import (
     ClientSettingsRead,
     ClientSettingsUpdate,
     ClientUpdate,
+    HiringPipelineSettings,
     RequiredDocumentsSettings,
     TelegramBotSettings,
 )
@@ -323,7 +324,14 @@ async def get_carrier_settings(
         if "telegram_bot" in raw
         else None
     )
-    return ClientSettingsRead(required_documents=rd, telegram_bot=tb)
+    hp = (
+        HiringPipelineSettings.model_validate(raw["hiring_pipeline"])
+        if "hiring_pipeline" in raw
+        else None
+    )
+    return ClientSettingsRead(
+        required_documents=rd, telegram_bot=tb, hiring_pipeline=hp
+    )
 
 
 @router.patch(
@@ -359,6 +367,13 @@ async def update_carrier_settings(
         else:
             current_settings["telegram_bot"] = tb_update
 
+    if "hiring_pipeline" in update_data:
+        hp_update = update_data["hiring_pipeline"]
+        if hp_update is None:
+            current_settings.pop("hiring_pipeline", None)
+        else:
+            current_settings["hiring_pipeline"] = hp_update
+
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
     await carrier.save(db)
@@ -374,7 +389,14 @@ async def update_carrier_settings(
         if "telegram_bot" in raw
         else None
     )
-    return ClientSettingsRead(required_documents=rd, telegram_bot=tb)
+    hp = (
+        HiringPipelineSettings.model_validate(raw["hiring_pipeline"])
+        if "hiring_pipeline" in raw
+        else None
+    )
+    return ClientSettingsRead(
+        required_documents=rd, telegram_bot=tb, hiring_pipeline=hp
+    )
 
 
 @router.delete(
