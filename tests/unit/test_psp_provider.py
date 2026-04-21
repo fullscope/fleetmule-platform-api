@@ -4,9 +4,13 @@ from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-from src.db.models.driver import Driver, DriverStatus, DriverType, LifecycleStage
-from src.services.psp_service.fmcsa_provider import FmcsaPSPService
+from fleetmule_core.models.driver import (
+    Driver,
+    DriverStatus,
+    DriverType,
+    LifecycleStage,
+)
+from fleetmule_core.services.psp_service.fmcsa_provider import FmcsaPSPService
 
 
 def _make_driver(middle_name: str | None = None) -> Driver:
@@ -62,7 +66,9 @@ class TestFmcsaPspMiddleName:
             mock_resp.json.return_value = _make_success_response()
             return mock_resp
 
-        with patch("src.services.psp_service.fmcsa_provider.get_settings") as ms:
+        with patch(
+            "fleetmule_core.services.psp_service.fmcsa_provider.get_settings"
+        ) as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
             svc = FmcsaPSPService()
@@ -73,7 +79,7 @@ class TestFmcsaPspMiddleName:
         mock_client.post = mock_post
 
         with patch(
-            "src.services.psp_service.fmcsa_provider.httpx.AsyncClient",
+            "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
             result = await svc.order_psp(driver, dot_number="1234567")
@@ -97,7 +103,9 @@ class TestFmcsaPspMiddleName:
             mock_resp.json.return_value = _make_success_response()
             return mock_resp
 
-        with patch("src.services.psp_service.fmcsa_provider.get_settings") as ms:
+        with patch(
+            "fleetmule_core.services.psp_service.fmcsa_provider.get_settings"
+        ) as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
             svc = FmcsaPSPService()
@@ -108,7 +116,7 @@ class TestFmcsaPspMiddleName:
         mock_client.post = mock_post
 
         with patch(
-            "src.services.psp_service.fmcsa_provider.httpx.AsyncClient",
+            "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
             result = await svc.order_psp(driver, dot_number="1234567")
@@ -131,7 +139,9 @@ class TestFmcsaPspMiddleName:
             mock_resp.json.return_value = _make_success_response()
             return mock_resp
 
-        with patch("src.services.psp_service.fmcsa_provider.get_settings") as ms:
+        with patch(
+            "fleetmule_core.services.psp_service.fmcsa_provider.get_settings"
+        ) as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
             svc = FmcsaPSPService()
@@ -142,10 +152,10 @@ class TestFmcsaPspMiddleName:
         mock_client.post = mock_post
 
         with patch(
-            "src.services.psp_service.fmcsa_provider.httpx.AsyncClient",
+            "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            result = await svc.order_psp(driver, dot_number="1234567")
+            await svc.order_psp(driver, dot_number="1234567")
 
         assert len(captured_payload) == 1
         assert "driverMiddleName" not in captured_payload[0]
