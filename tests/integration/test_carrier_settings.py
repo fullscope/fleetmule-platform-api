@@ -41,6 +41,75 @@ async def _make_carrier(
 # ---------------------------------------------------------------------------
 
 
+class TestCarrierSettingsAuth:
+    """Auth / permission boundary tests for carrier settings endpoints."""
+
+    @pytest.mark.asyncio
+    async def test_get_settings_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """GET settings without a Bearer token returns 401."""
+        carrier = await _make_carrier(db, usdot="7810001")
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+        )
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_patch_settings_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """PATCH settings without a Bearer token returns 401."""
+        carrier = await _make_carrier(db, usdot="7810002")
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            json={"hiring_pipeline": None},
+        )
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_get_settings_unpermissioned_user_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """GET settings with a user lacking settings.view returns 403.
+
+        test_user has system_role=manager which does NOT bypass
+        carrier permission checks; no carrier role membership is seeded,
+        so the permission gate should deny access.
+        """
+        carrier = await _make_carrier(db, usdot="7810003")
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_patch_settings_unpermissioned_user_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """PATCH settings with a user lacking settings.manage returns 403."""
+        carrier = await _make_carrier(db, usdot="7810004")
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"hiring_pipeline": None},
+        )
+        assert response.status_code == 403
+
+
 class TestCarrierSettingsGet:
     """GET /api/v1/carriers/{carrier_id}/settings — hiring_pipeline field."""
 
