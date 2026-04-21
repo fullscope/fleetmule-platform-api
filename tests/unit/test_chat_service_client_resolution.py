@@ -15,16 +15,12 @@ require a live agent, a real LLM, or a real MCP server.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-
-from src.db.models.chat import ChatConversation, ChatMessage
-from src.db.models.user import User, UserRole
-from src.services.chat.chat_service import ChatService
-from src.services.chat.events import ChatEvent
-
+from fleetmule_core.models.chat import ChatConversation
+from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.services.chat.chat_service import ChatService
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -66,34 +62,6 @@ def _captured_platform_deps() -> dict:
     return {}
 
 
-async def _make_fake_stream(captured: dict):
-    """Build a fake ChatService.stream replacement that records PlatformDeps
-    and iter_message without running a real agent."""
-
-    # We patch ChatService._run directly so we can inspect what effective
-    # client_id was resolved and what iter_message was built.
-    # _run is an async generator — we need to yield at least one event.
-    async def fake_run(
-        self_arg,
-        db,
-        client_id,
-        user,
-        conversation_id,
-        message,
-    ) -> AsyncIterator[ChatEvent]:
-        # Record the arguments for assertion
-        captured["client_id_arg"] = client_id
-        captured["user"] = user
-        captured["conversation_id"] = conversation_id
-        captured["message"] = message
-        yield ChatEvent(
-            type="done",
-            data={"message_id": str(uuid.uuid4()), "usage": {}},
-        )
-
-    return fake_run
-
-
 # ---------------------------------------------------------------------------
 # Test class
 # ---------------------------------------------------------------------------
@@ -107,9 +75,7 @@ class TestEffectiveClientIdResolution:
     #   → preamble is prepended, PlatformDeps.client_id=None              #
     # ------------------------------------------------------------------ #
 
-    async def test_none_route_and_none_conv_uses_none_and_adds_preamble(
-        self, db
-    ):
+    async def test_none_route_and_none_conv_uses_none_and_adds_preamble(self, db):
         """When both route and conversation have no client, effective is None.
 
         The accessible-clients preamble must be added to iter_message and
@@ -129,21 +95,19 @@ class TestEffectiveClientIdResolution:
         # Patch UserAgentBundle.__aenter__/__aexit__ and orchestrator.iter
         # to avoid real agent work.
 
-        from src.services.chat.chat_service import _build_user_clients_preamble
+        from fleetmule_core.services.chat.chat_service import (
+            _build_user_clients_preamble,
+        )
 
         async def fake_preamble(db_arg, user_arg):
             return "[PREAMBLE]"
 
-        fake_event = ChatEvent(
-            type="done", data={"message_id": str(uuid.uuid4()), "usage": {}}
-        )
-
         class FakeRun:
             def __init__(self):
                 self.result = MagicMock()
-                self.result.usage = MagicMock(return_value=MagicMock(
-                    input_tokens=10, output_tokens=5
-                ))
+                self.result.usage = MagicMock(
+                    return_value=MagicMock(input_tokens=10, output_tokens=5)
+                )
 
             async def __aenter__(self):
                 return self
@@ -174,8 +138,6 @@ class TestEffectiveClientIdResolution:
             async def __aexit__(self, *args):
                 pass
 
-        original_PlatformDeps = None
-
         from fleetmule_agents.core.deps import PlatformDeps as _PD
 
         class CapturingPlatformDeps(_PD):
@@ -185,19 +147,19 @@ class TestEffectiveClientIdResolution:
 
         with (
             patch(
-                "src.services.chat.chat_service._build_user_clients_preamble",
+                "fleetmule_core.services.chat.chat_service._build_user_clients_preamble",
                 new=fake_preamble,
             ),
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
+                "fleetmule_core.services.chat.chat_service.PlatformDeps",
                 new=CapturingPlatformDeps,
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
+                "fleetmule_core.services.chat.chat_service.UserAgentBundle",
                 return_value=FakeBundle(),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):
@@ -245,9 +207,9 @@ class TestEffectiveClientIdResolution:
         class FakeRun:
             def __init__(self):
                 self.result = MagicMock()
-                self.result.usage = MagicMock(return_value=MagicMock(
-                    input_tokens=10, output_tokens=5
-                ))
+                self.result.usage = MagicMock(
+                    return_value=MagicMock(input_tokens=10, output_tokens=5)
+                )
 
             async def __aenter__(self):
                 return self
@@ -287,19 +249,19 @@ class TestEffectiveClientIdResolution:
 
         with (
             patch(
-                "src.services.chat.chat_service._build_user_clients_preamble",
+                "fleetmule_core.services.chat.chat_service._build_user_clients_preamble",
                 new=fake_preamble,
             ),
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
+                "fleetmule_core.services.chat.chat_service.PlatformDeps",
                 new=CapturingPlatformDeps,
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
+                "fleetmule_core.services.chat.chat_service.UserAgentBundle",
                 return_value=FakeBundle(),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):
@@ -348,9 +310,9 @@ class TestEffectiveClientIdResolution:
         class FakeRun:
             def __init__(self):
                 self.result = MagicMock()
-                self.result.usage = MagicMock(return_value=MagicMock(
-                    input_tokens=10, output_tokens=5
-                ))
+                self.result.usage = MagicMock(
+                    return_value=MagicMock(input_tokens=10, output_tokens=5)
+                )
 
             async def __aenter__(self):
                 return self
@@ -390,19 +352,19 @@ class TestEffectiveClientIdResolution:
 
         with (
             patch(
-                "src.services.chat.chat_service._build_user_clients_preamble",
+                "fleetmule_core.services.chat.chat_service._build_user_clients_preamble",
                 new=fake_preamble,
             ),
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
+                "fleetmule_core.services.chat.chat_service.PlatformDeps",
                 new=CapturingPlatformDeps,
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
+                "fleetmule_core.services.chat.chat_service.UserAgentBundle",
                 return_value=FakeBundle(),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):

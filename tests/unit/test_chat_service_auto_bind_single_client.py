@@ -28,11 +28,11 @@ import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
-
-from src.db.models.chat import ChatConversation
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.user import User, UserRole
-from src.services.chat.chat_service import ChatService
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.chat import ChatConversation
+from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.services.chat.chat_service import ChatService
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -61,7 +61,9 @@ def _make_admin_user(user_id: int = 99) -> User:
     )
 
 
-def _make_conversation(conv_id: uuid.UUID, client_id: int | None, user_id: int) -> ChatConversation:
+def _make_conversation(
+    conv_id: uuid.UUID, client_id: int | None, user_id: int
+) -> ChatConversation:
     return ChatConversation(
         id=conv_id,
         client_id=client_id,
@@ -138,7 +140,12 @@ class TestAutoBindSingleClient:
         user = _make_non_admin_user(user_id=10)
 
         # Persist a client and a membership.
-        carrier = Client(name="Solo Carrier LLC", usdot_number="UC100001", driver_count=0, vehicle_count=0)
+        carrier = Client(
+            name="Solo Carrier LLC",
+            usdot_number="UC100001",
+            driver_count=0,
+            vehicle_count=0,
+        )
         await carrier.save(db)
         assert carrier.id is not None
 
@@ -164,15 +171,15 @@ class TestAutoBindSingleClient:
 
         with (
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
+                "fleetmule_core.services.chat.chat_service.PlatformDeps",
                 new=CapturingPlatformDeps,
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
+                "fleetmule_core.services.chat.chat_service.UserAgentBundle",
                 return_value=FakeBundle(captured_iter_message),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):
@@ -211,8 +218,18 @@ class TestAutoBindSingleClient:
         conv_id = uuid.uuid4()
         user = _make_non_admin_user(user_id=11)
 
-        carrier_a = Client(name="Carrier Alpha", usdot_number="UC200001", driver_count=0, vehicle_count=0)
-        carrier_b = Client(name="Carrier Beta", usdot_number="UC200002", driver_count=0, vehicle_count=0)
+        carrier_a = Client(
+            name="Carrier Alpha",
+            usdot_number="UC200001",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        carrier_b = Client(
+            name="Carrier Beta",
+            usdot_number="UC200002",
+            driver_count=0,
+            vehicle_count=0,
+        )
         await carrier_a.save(db)
         await carrier_b.save(db)
 
@@ -243,19 +260,19 @@ class TestAutoBindSingleClient:
 
         with (
             patch(
-                "src.services.chat.chat_service._build_user_clients_preamble",
+                "fleetmule_core.services.chat.chat_service._build_user_clients_preamble",
                 new=fake_preamble,
             ),
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
+                "fleetmule_core.services.chat.chat_service.PlatformDeps",
                 new=CapturingPlatformDeps,
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
+                "fleetmule_core.services.chat.chat_service.UserAgentBundle",
                 return_value=FakeBundle(captured_iter_message),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):
@@ -317,19 +334,19 @@ class TestAutoBindSingleClient:
 
         with (
             patch(
-                "src.services.chat.chat_service._build_user_clients_preamble",
+                "fleetmule_core.services.chat.chat_service._build_user_clients_preamble",
                 new=fake_preamble,
             ),
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
+                "fleetmule_core.services.chat.chat_service.PlatformDeps",
                 new=CapturingPlatformDeps,
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
+                "fleetmule_core.services.chat.chat_service.UserAgentBundle",
                 return_value=FakeBundle(captured_iter_message),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):
@@ -371,7 +388,12 @@ class TestAutoBindSingleClient:
         user = _make_admin_user(user_id=99)
 
         # One client in the DB (no membership needed — admin sees all).
-        carrier = Client(name="Admin's Only Client", usdot_number="UC300001", driver_count=0, vehicle_count=0)
+        carrier = Client(
+            name="Admin's Only Client",
+            usdot_number="UC300001",
+            driver_count=0,
+            vehicle_count=0,
+        )
         await carrier.save(db)
         assert carrier.id is not None
 
@@ -395,19 +417,19 @@ class TestAutoBindSingleClient:
 
         with (
             patch(
-                "src.services.chat.chat_service._build_user_clients_preamble",
+                "fleetmule_core.services.chat.chat_service._build_user_clients_preamble",
                 new=fake_preamble,
             ),
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
+                "fleetmule_core.services.chat.chat_service.PlatformDeps",
                 new=CapturingPlatformDeps,
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
+                "fleetmule_core.services.chat.chat_service.UserAgentBundle",
                 return_value=FakeBundle(captured_iter_message),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):
