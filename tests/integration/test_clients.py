@@ -32,7 +32,7 @@ class TestClientsListEndpoint:
 
     @pytest.mark.asyncio
     async def test_list_clients_with_data(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Test listing carriers when data exists"""
         # Create test carrier
@@ -44,9 +44,9 @@ class TestClientsListEndpoint:
         )
         await test_client.save(db)
 
-        # Create membership for test user (required by list_clients_for_user for non-admins)
+        # Create membership for admin user
         membership = UserClientMembership(
-            user_id=test_user.id,
+            user_id=admin_user.id,
             client_id=test_client.id,
             access_scope="full",
         )
@@ -54,7 +54,7 @@ class TestClientsListEndpoint:
 
         response = await client.get(
             "/api/v1/carriers/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -65,7 +65,7 @@ class TestClientsListEndpoint:
 
     @pytest.mark.asyncio
     async def test_list_clients_search(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Test searching carriers by name or USDOT"""
         # Create multiple carriers
@@ -87,7 +87,7 @@ class TestClientsListEndpoint:
         # Add memberships
         for c in [client1, client2]:
             m = UserClientMembership(
-                user_id=test_user.id,
+                user_id=admin_user.id,
                 client_id=c.id,
                 access_scope="full",
             )
@@ -96,7 +96,7 @@ class TestClientsListEndpoint:
         # Search by name
         response = await client.get(
             "/api/v1/carriers/?search=Acme",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -107,7 +107,7 @@ class TestClientsListEndpoint:
         # Search by USDOT
         response = await client.get(
             "/api/v1/carriers/?search=2222222",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -257,7 +257,7 @@ class TestClientsGetEndpoint:
 
     @pytest.mark.asyncio
     async def test_get_client_success(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Test getting a specific carrier"""
         # Create carrier
@@ -269,9 +269,9 @@ class TestClientsGetEndpoint:
         )
         await test_client.save(db)
 
-        # Add membership (required for non-admin tenant access via CarrierDep)
+        # Add membership
         membership = UserClientMembership(
-            user_id=test_user.id,
+            user_id=admin_user.id,
             client_id=test_client.id,
             access_scope="full",
         )
@@ -279,7 +279,7 @@ class TestClientsGetEndpoint:
 
         response = await client.get(
             f"/api/v1/carriers/{test_client.id}",
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
