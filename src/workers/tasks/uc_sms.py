@@ -8,7 +8,14 @@ from src.workers.celery_app import app
 logger = structlog.get_logger(__name__)
 
 
-@app.task(name="src.workers.tasks.uc_sms.process_sms_event")
+@app.task(
+    name="src.workers.tasks.uc_sms.process_sms_event",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+)
 def process_sms_event(payload: dict):
     """Celery task: process a Twilio SMS webhook event."""
     run_async(_process_sms_event_async(payload))
