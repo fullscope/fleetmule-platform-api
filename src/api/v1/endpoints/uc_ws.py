@@ -50,9 +50,7 @@ async def _resolve_ws_user(
             return user, None  # Admin sees all — no carrier filter
 
         result = await db.exec(
-            select(UserCarrierRole.carrier_id).where(
-                UserCarrierRole.user_id == user.id
-            )
+            select(UserCarrierRole.carrier_id).where(UserCarrierRole.user_id == user.id)
         )
         carrier_ids = list(result.all())
         return user, carrier_ids
