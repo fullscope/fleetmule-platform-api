@@ -82,9 +82,9 @@ class TestAuthLogin:
             },
         )
 
-        # Current implementation allows inactive users to login
-        # This should be updated if we add is_active validation
-        assert response.status_code == 200
+        # Inactive users must not receive a JWT — returns 403.
+        assert response.status_code == 403
+        assert response.json()["detail"] == "Account is inactive"
 
     @pytest.mark.asyncio
     async def test_login_missing_username(self, client: AsyncClient):
