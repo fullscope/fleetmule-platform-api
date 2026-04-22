@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 
 import structlog
 from fastapi import APIRouter, Query
+from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.driver import Driver, Vehicle
 from sqlalchemy import func
 from sqlmodel import or_, select
@@ -22,9 +23,7 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 
-def _escape_ilike(search: str) -> str:
-    """Escape SQL ILIKE wildcard characters."""
-    return search.replace("%", r"\%").replace("_", r"\_")
+_escape_ilike = escape_ilike  # re-export for backwards compat
 
 
 def _build_driver_result(driver: Driver, client_id: int) -> SearchResultItem:
