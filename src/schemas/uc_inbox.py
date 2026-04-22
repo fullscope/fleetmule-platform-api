@@ -15,4 +15,4 @@ class InboxRead(BaseModel):
     email: str | None = None
     phone_number: str | None = None
     telegram_id: str | None = None
-    twiml_app_sid: str | None = None
+    twiml_app_sid: str | None = None # TODO: check if this is not shared to client
