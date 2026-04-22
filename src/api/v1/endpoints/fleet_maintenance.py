@@ -930,7 +930,6 @@ async def list_vehicle_dvir_defects(
 @vin_router.get(
     "/vehicles/vin-decode",
     response_model=VINDecodeResult,
-    dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def vin_decode(
     current_user: CurrentUser,

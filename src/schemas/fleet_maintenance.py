@@ -39,7 +39,7 @@ class OdometerEventRead(SQLModel):
     source: OdometerSource
     source_ref_id: str | None = None
     reported_at: datetime
-    created_by: str | None = None
+    created_by: int | None = None
     created_at: datetime | None = None
 
 
@@ -145,7 +145,7 @@ class MaintenanceRecordRead(SQLModel):
     odometer_miles: int | None = None
     description: str | None = None
     cost_total: float
-    created_by: str | None = None
+    created_by: int | None = None
     created_at: datetime | None = None
 
     # Enrichment
@@ -205,7 +205,7 @@ class WorkOrderRead(SQLModel):
     priority: WorkOrderPriority
     source: WorkOrderSource = WorkOrderSource.manual
     source_ref_id: str | None = None
-    assigned_to: str | None = None
+    assigned_to: int | None = None
     vendor_name: str | None = None
     estimated_cost: float | None = None
     actual_cost: float | None = None
@@ -213,7 +213,7 @@ class WorkOrderRead(SQLModel):
     resolution_notes: str | None = None
     opened_at: datetime | None = None
     completed_at: datetime | None = None
-    created_by: str | None = None
+    created_by: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -229,7 +229,7 @@ class WorkOrderStatusEventRead(SQLModel):
     from_status: str | None = None
     to_status: str
     note: str | None = None
-    changed_by: str | None = None
+    changed_by: int | None = None
     changed_at: datetime
 
 
@@ -291,7 +291,7 @@ class DVIRDefectRead(SQLModel):
     requires_repair: bool
     status: DVIRDefectStatus
     work_order_id: int | None = None
-    created_by: str | None = None
+    created_by: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
