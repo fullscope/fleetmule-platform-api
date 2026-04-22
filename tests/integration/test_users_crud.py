@@ -401,6 +401,32 @@ class TestUsersDeleteEndpoint:
         assert response.status_code == 403
 
     @pytest.mark.asyncio
+    async def test_delete_as_super_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_token: str,
+    ):
+        """Test that super_admin can delete a regular user"""
+        target = User(
+            email="sa_deletes_me@example.com",
+            first_name="SA",
+            last_name="Target",
+            hashed_password=get_password_hash("password123"),
+            role=SystemRoleEnum.manager,
+            is_active=True,
+        )
+        await target.save(db)
+
+        response = await client.delete(
+            f"/api/v1/admin/users/{target.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {"message": "User deactivated"}
+
+    @pytest.mark.asyncio
     async def test_delete_super_admin_returns_403(
         self,
         client: AsyncClient,
