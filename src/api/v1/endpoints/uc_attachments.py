@@ -302,7 +302,7 @@ async def proxy_email_attachment(
 
                 file_resp = await http.get(download_url)
             except Exception:
-                pass
+                logger.warning("attachment_download_failed", exc_info=True)
 
         if file_resp.status_code != 200:
             raise HTTPException(

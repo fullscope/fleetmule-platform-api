@@ -268,7 +268,7 @@ def _enrich_inspection(
             try:
                 data.time_weight = float(tw)
             except (ValueError, TypeError):
-                pass
+                logger.debug("compliance_value_parse_failed", exc_info=True)
         data.county_code_state = insp.raw_payload.get("county_code_state")
 
         # Location & context
@@ -296,7 +296,7 @@ def _enrich_inspection(
             try:
                 data.gross_comb_veh_wt = int(gcvw)
             except (ValueError, TypeError):
-                pass
+                logger.debug("compliance_value_parse_failed", exc_info=True)
 
         # Unit 2 (trailer) details
         data.unit_type_desc2 = insp.raw_payload.get("unit_type_desc2")
@@ -319,7 +319,7 @@ def _enrich_inspection(
                 try:
                     setattr(data, field, int(val))
                 except (ValueError, TypeError):
-                    pass
+                    logger.debug("compliance_value_parse_failed", exc_info=True)
 
     # Denormalized driver/vehicle names from JOIN
     data.driver_name = f"{first_name} {last_name}".strip() if first_name else None
@@ -758,7 +758,7 @@ async def get_crashes(
                 try:
                     data.vehicles_in_accident = int(veh_count)
                 except (ValueError, TypeError):
-                    pass
+                    logger.debug("compliance_value_parse_failed", exc_info=True)
 
             # Vehicle license (fix existing logic - actual Socrata field names)
             data.vehicle_license_number = crash.raw_payload.get(

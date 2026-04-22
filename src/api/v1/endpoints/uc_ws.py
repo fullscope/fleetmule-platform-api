@@ -37,6 +37,7 @@ async def _resolve_ws_user(
         payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
         user_id = int(payload["sub"])
     except Exception:
+        logger.debug("ws_auth_failed", exc_info=True)
         return None, None
 
     # Get a DB session from the app's unifiedchat session factory

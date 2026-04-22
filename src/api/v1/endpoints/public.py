@@ -347,6 +347,7 @@ async def patch_consents(
                 await db.refresh(driver, ["client"])
                 client_name = driver.client.name if driver.client else "your carrier"
             except Exception:
+                logger.debug("client_name_lookup_failed", exc_info=True)
                 client_name = "your carrier"
             driver_name = f"{driver.first_name} {driver.last_name}"
             signed_date = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -1126,7 +1127,9 @@ async def sign_application(
                 if driver.client:
                     client_name = driver.client.name
             except Exception:
-                pass
+                logger.debug(
+                    "driver_client_refresh_failed", driver_id=driver.id, exc_info=True
+                )
 
             text = (
                 f"🚛 New Application Submitted!\n"
@@ -1142,7 +1145,7 @@ async def sign_application(
                     json={"chat_id": chat_id, "text": text},
                 )
         except Exception:
-            pass  # failure must not affect the response
+            logger.warning("telegram_notification_failed", exc_info=True)
 
     background_tasks.add_task(_send_telegram_notification)
 
