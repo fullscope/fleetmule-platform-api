@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.fleet_maintenance import (
     DVIRDefect,
     DVIRDefectCategory,
@@ -34,10 +34,6 @@ from fleetmule_core.models.fleet_maintenance import (
     MaintenanceAlert,
     MaintenanceAlertSeverity,
     MaintenanceAlertType,
-    PMSchedule,
-    WorkOrder,
-    WorkOrderPriority,
-    WorkOrderStatus,
 )
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
@@ -74,25 +70,6 @@ async def _make_vehicle(
     )
     await v.save(db)
     return v
-
-
-async def _make_driver(
-    db: AsyncSession,
-    client_id: int,
-    first_name: str = "Test",
-    email: str = "d@x.com",
-) -> Driver:
-    d = Driver(
-        client_id=client_id,
-        first_name=first_name,
-        last_name="Driver",
-        email=email,
-        status="active",
-        driver_type="company",
-        lifecycle_stage=LifecycleStage.active,
-    )
-    await d.save(db)
-    return d
 
 
 # ---------------------------------------------------------------------------
