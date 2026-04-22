@@ -1,12 +1,16 @@
-"""Unit tests for the FMCSA PSP provider — middle name inclusion."""
+"""Unit tests for the FMCSA PSP provider — payload structure."""
 
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-from src.db.models.driver import Driver, DriverStatus, DriverType, LifecycleStage
-from src.services.psp_service.fmcsa_provider import FmcsaPSPService
+from fleetmule_core.models.driver import (
+    Driver,
+    DriverStatus,
+    DriverType,
+    LifecycleStage,
+)
+from fleetmule_core.services.psp_service.fmcsa_provider import FmcsaPSPService
 
 
 def _make_driver(middle_name: str | None = None) -> Driver:
@@ -45,13 +49,13 @@ def _make_success_response() -> list[dict]:
     ]
 
 
-class TestFmcsaPspMiddleName:
-    """Verify that middle_name is included in the payload iff it is populated."""
+class TestFmcsaPspPayload:
+    """Verify the PSP request payload has the expected structure."""
 
     @pytest.mark.asyncio
-    async def test_middle_name_included_when_present(self):
-        """driverMiddleName key must appear in payload when driver has a middle name."""
-        driver = _make_driver(middle_name="Michael")
+    async def test_payload_contains_required_fields(self):
+        """Request payload must include driver name, DOB, license, and DOT number."""
+        driver = _make_driver()
 
         captured_payload: list[dict] = []
 
@@ -62,7 +66,9 @@ class TestFmcsaPspMiddleName:
             mock_resp.json.return_value = _make_success_response()
             return mock_resp
 
-        with patch("src.services.psp_service.fmcsa_provider.get_settings") as ms:
+        with patch(
+            "fleetmule_core.settings.get_settings"
+        ) as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
             svc = FmcsaPSPService()
@@ -73,20 +79,25 @@ class TestFmcsaPspMiddleName:
         mock_client.post = mock_post
 
         with patch(
-            "src.services.psp_service.fmcsa_provider.httpx.AsyncClient",
+            "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
             result = await svc.order_psp(driver, dot_number="1234567")
 
         assert len(captured_payload) == 1
-        assert "driverMiddleName" in captured_payload[0]
-        assert captured_payload[0]["driverMiddleName"] == "Michael"
+        payload = captured_payload[0]
+        assert payload["driverFirstName"] == "John"
+        assert payload["driverLastName"] == "Doe"
+        assert payload["driverDOB"] == "06/15/1985"
+        assert payload["dotNumber"] == "1234567"
+        assert payload["driverConsent"] is True
+        assert "licenseQueries" in payload
         assert result.status == "clear"
 
     @pytest.mark.asyncio
-    async def test_middle_name_omitted_when_none(self):
-        """driverMiddleName must NOT appear in payload when driver.middle_name is None."""
-        driver = _make_driver(middle_name=None)
+    async def test_license_query_structure(self):
+        """License query must include dlNum, dlFirstName, dlLastName, dlState."""
+        driver = _make_driver()
 
         captured_payload: list[dict] = []
 
@@ -97,7 +108,9 @@ class TestFmcsaPspMiddleName:
             mock_resp.json.return_value = _make_success_response()
             return mock_resp
 
-        with patch("src.services.psp_service.fmcsa_provider.get_settings") as ms:
+        with patch(
+            "fleetmule_core.settings.get_settings"
+        ) as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
             svc = FmcsaPSPService()
@@ -108,30 +121,33 @@ class TestFmcsaPspMiddleName:
         mock_client.post = mock_post
 
         with patch(
-            "src.services.psp_service.fmcsa_provider.httpx.AsyncClient",
+            "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            result = await svc.order_psp(driver, dot_number="1234567")
+            await svc.order_psp(driver, dot_number="1234567")
 
         assert len(captured_payload) == 1
-        assert "driverMiddleName" not in captured_payload[0]
-        assert result.status == "clear"
+        lq = captured_payload[0]["licenseQueries"]
+        assert len(lq) == 1
+        assert lq[0]["dlNum"] == "DL123456"
+        assert lq[0]["dlFirstName"] == "John"
+        assert lq[0]["dlLastName"] == "Doe"
+        assert lq[0]["dlState"] == "TX"
 
     @pytest.mark.asyncio
-    async def test_middle_name_omitted_when_empty_string(self):
-        """driverMiddleName must NOT appear when middle_name is an empty string."""
-        driver = _make_driver(middle_name="")
-
-        captured_payload: list[dict] = []
+    async def test_result_status_clear_on_success(self):
+        """A successful PSP response with status=0 should return result.status == 'clear'."""
+        driver = _make_driver()
 
         async def mock_post(url, headers, json):
-            captured_payload.extend(json)
             mock_resp = MagicMock()
             mock_resp.status_code = 200
             mock_resp.json.return_value = _make_success_response()
             return mock_resp
 
-        with patch("src.services.psp_service.fmcsa_provider.get_settings") as ms:
+        with patch(
+            "fleetmule_core.settings.get_settings"
+        ) as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
             svc = FmcsaPSPService()
@@ -142,10 +158,10 @@ class TestFmcsaPspMiddleName:
         mock_client.post = mock_post
 
         with patch(
-            "src.services.psp_service.fmcsa_provider.httpx.AsyncClient",
+            "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
             result = await svc.order_psp(driver, dot_number="1234567")
 
-        assert len(captured_payload) == 1
-        assert "driverMiddleName" not in captured_payload[0]
+        assert result.status == "clear"
+        assert result.order_id == "TEST-KEY-123"

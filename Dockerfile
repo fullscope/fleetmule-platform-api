@@ -6,12 +6,13 @@ ENV PYTHONUNBUFFERED=1 \
   UV_HTTP_TIMEOUT=60 \
   PATH="/application/.venv/bin:$PATH"
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# Pin uv to a specific version for reproducible builds.
+COPY --from=ghcr.io/astral-sh/uv:0.11.7 /uv /usr/local/bin/uv
 
-# Install build dependencies:
-# - pycairo build stack (required by xhtml2pdf -> svglib -> rlpycairo -> pycairo)
-# - WeasyPrint runtime (Pango/GObject for HTML+CSS→PDF rendering)
-# - git: required at build time for uv sync to clone fleetmule-agents and
+# Install build + runtime dependencies:
+# Build-only (removed after uv sync): gcc, git, pkg-config, libcairo2-dev, libffi-dev
+# Runtime (kept): Pango/GObject libs for WeasyPrint HTML+CSS→PDF rendering
+# git: required at build time for uv sync to clone fleetmule-agents and
 #   fleetmule-core from their GitHub repositories (pinned via [tool.uv.sources]).
 RUN apt-get update && apt-get install -y --no-install-recommends \
   gcc \
@@ -56,7 +57,18 @@ RUN --mount=type=secret,id=gh_token \
     && uv sync --frozen --no-dev --extra db-all \
     && git config --global --remove-section "url.https://x-access-token:${TOKEN}@github.com/"
 
-RUN mkdir -p /application/data/logs
+# Remove build-only packages (gcc, git, pkg-config, dev headers) to reduce
+# attack surface and image size. Runtime libs (libpango, libgdk-pixbuf, etc.)
+# are kept for WeasyPrint PDF rendering.
+RUN apt-get purge -y --auto-remove gcc git pkg-config libcairo2-dev libffi-dev \
+    && rm -rf /var/lib/apt/lists/* /root/.gitconfig
+
+# Create non-root user and give it ownership of the app directory.
+RUN useradd --create-home --uid 1000 app \
+    && mkdir -p /application/data/logs \
+    && chown -R app:app /application
+
+USER app
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()" || exit 1

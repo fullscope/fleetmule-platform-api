@@ -193,7 +193,7 @@ class TestPevSyncOnEmployerRename:
         )
 
         resp = await client.put(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "employer_name": "Renamed Co",
@@ -242,7 +242,7 @@ class TestPevSyncOnEmployerRename:
         )
 
         resp = await client.put(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "employer_name": "New Name Co",
@@ -291,7 +291,7 @@ class TestPevSyncOnEmployerRename:
         )
 
         resp = await client.put(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "employer_name": "Changed Co",
@@ -340,7 +340,7 @@ class TestPevSyncLegacyBackfill:
         # Deliberately do NOT create a PevRequest — simulates legacy data
 
         resp = await client.put(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "employer_name": "Legacy Co Updated",
@@ -421,7 +421,7 @@ class TestPevLazySyncRepair:
 
         # Calling the list endpoint triggers _sync_pev_with_employment
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -477,7 +477,7 @@ class TestPevLazySyncRepair:
 
         # Trigger the lazy sync via the list endpoint
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -525,7 +525,7 @@ class TestPevLazySyncRepair:
         db.expunge(pev)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -569,7 +569,7 @@ class TestPevLazySyncRepair:
         await _flush_and_expunge_app(db, app)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -619,7 +619,7 @@ class TestPevDeleteOnEntryRemoval:
         pev_id = pev.id
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -659,7 +659,7 @@ class TestPevDeleteOnEntryRemoval:
         pev_id = pev.id
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -704,7 +704,7 @@ class TestPevDeleteOnEntryRemoval:
         pev_id = pev.id
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -740,7 +740,7 @@ class TestPevDeleteOnEntryRemoval:
         # Deliberately no PevRequest created
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/application/employment/{entry_id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/application/employment/{entry_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -792,7 +792,7 @@ class TestPevOrphanPrune:
         db.expunge(orphan)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -831,7 +831,7 @@ class TestPevOrphanPrune:
         db.expunge(orphan)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -851,7 +851,7 @@ class TestPevOrphanPrune:
 
 
 class TestPevDeleteEndpoint:
-    """DELETE /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}
+    """DELETE /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}
 
     Covers all four statuses, 404 cases, tenant isolation, attempt cascade,
     and permission enforcement.
@@ -875,7 +875,7 @@ class TestPevDeleteEndpoint:
         pev_id = pev.id
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -904,7 +904,7 @@ class TestPevDeleteEndpoint:
         pev_id = pev.id
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -932,7 +932,7 @@ class TestPevDeleteEndpoint:
         pev_id = pev.id
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -960,7 +960,7 @@ class TestPevDeleteEndpoint:
         pev_id = pev.id
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -983,7 +983,7 @@ class TestPevDeleteEndpoint:
         driver, _app = await _make_driver_with_application(db, carrier.id)
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/999999",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/999999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1006,7 +1006,7 @@ class TestPevDeleteEndpoint:
 
         # Try to delete driver_a's PEV using driver_b's path
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver_b.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver_b.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1048,7 +1048,7 @@ class TestPevDeleteEndpoint:
         db.expunge(attempt)
 
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1090,7 +1090,7 @@ class TestPevDeleteEndpoint:
 
         # test_user is a 'manager' — no HIRING_MANAGE permission in RBAC seed
         resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 

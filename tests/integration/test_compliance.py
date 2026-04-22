@@ -149,7 +149,7 @@ async def _make_vehicle(db: AsyncSession, client_id: int, **kwargs) -> Vehicle:
 
 
 class TestGetInspectionsEndpoint:
-    """Test GET /api/v1/clients/{client_id}/compliance/inspections"""
+    """Test GET /api/v1/carriers/{client_id}/compliance/inspections"""
 
     @pytest.mark.asyncio
     async def test_get_inspections_empty_returns_empty_list(
@@ -164,7 +164,7 @@ class TestGetInspectionsEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -197,7 +197,7 @@ class TestGetInspectionsEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -225,7 +225,7 @@ class TestGetInspectionsEndpoint:
         await _make_inspection(db, other_carrier.id, report_number="OTHER-001")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -249,7 +249,7 @@ class TestGetInspectionsEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -279,7 +279,7 @@ class TestGetInspectionsEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -300,7 +300,7 @@ class TestGetInspectionsEndpoint:
 
 
 class TestGetInspectionViolationsEndpoint:
-    """Test GET /api/v1/clients/{client_id}/compliance/inspections/{id}/violations"""
+    """Test GET /api/v1/carriers/{client_id}/compliance/inspections/{id}/violations"""
 
     @pytest.mark.asyncio
     async def test_get_inspection_violations_returns_violations(
@@ -318,7 +318,7 @@ class TestGetInspectionViolationsEndpoint:
         await _make_violation(db, insp.id, violation_code="395.8")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -342,7 +342,7 @@ class TestGetInspectionViolationsEndpoint:
         insp = await _make_inspection(db, carrier.id)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -362,7 +362,7 @@ class TestGetInspectionViolationsEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/99999/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/99999/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -386,7 +386,7 @@ class TestGetInspectionViolationsEndpoint:
         await _make_violation(db, insp.id)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -414,7 +414,7 @@ class TestGetInspectionViolationsEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -433,7 +433,7 @@ class TestGetInspectionViolationsEndpoint:
 
 
 class TestGetCrashesEndpoint:
-    """Test GET /api/v1/clients/{client_id}/compliance/crashes"""
+    """Test GET /api/v1/carriers/{client_id}/compliance/crashes"""
 
     @pytest.mark.asyncio
     async def test_get_crashes_empty_returns_empty_list(
@@ -448,7 +448,7 @@ class TestGetCrashesEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/crashes",
+            f"/api/v1/carriers/{carrier.id}/compliance/crashes",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -475,7 +475,7 @@ class TestGetCrashesEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/crashes",
+            f"/api/v1/carriers/{carrier.id}/compliance/crashes",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -502,7 +502,7 @@ class TestGetCrashesEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/crashes",
+            f"/api/v1/carriers/{carrier.id}/compliance/crashes",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -531,7 +531,7 @@ class TestGetCrashesEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/crashes",
+            f"/api/v1/carriers/{carrier.id}/compliance/crashes",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -550,7 +550,7 @@ class TestGetCrashesEndpoint:
 
 
 class TestGetViolationsEndpoint:
-    """Test GET /api/v1/clients/{client_id}/compliance/violations"""
+    """Test GET /api/v1/carriers/{client_id}/compliance/violations"""
 
     @pytest.mark.asyncio
     async def test_get_violations_returns_all_client_violations(
@@ -568,7 +568,7 @@ class TestGetViolationsEndpoint:
         await _make_violation(db, insp.id, violation_code="395.8")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -594,7 +594,7 @@ class TestGetViolationsEndpoint:
         await _make_violation(db, insp2.id, violation_code="395.8")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/violations",
             params={"inspection_id": insp1.id},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -621,7 +621,7 @@ class TestGetViolationsEndpoint:
         await _make_violation(db, other_insp.id)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -641,7 +641,7 @@ class TestGetViolationsEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -655,7 +655,7 @@ class TestGetViolationsEndpoint:
 
 
 class TestGetSyncStatusEndpoint:
-    """Test GET /api/v1/clients/{client_id}/compliance/sync-status"""
+    """Test GET /api/v1/carriers/{client_id}/compliance/sync-status"""
 
     @pytest.mark.asyncio
     async def test_get_sync_status_empty_when_no_syncs(
@@ -670,7 +670,7 @@ class TestGetSyncStatusEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/sync-status",
+            f"/api/v1/carriers/{carrier.id}/compliance/sync-status",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -693,7 +693,7 @@ class TestGetSyncStatusEndpoint:
         await _make_sync_log(db, carrier.id, FmcsaDataType.crashes)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/sync-status",
+            f"/api/v1/carriers/{carrier.id}/compliance/sync-status",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -718,7 +718,7 @@ class TestGetSyncStatusEndpoint:
         await _make_sync_log(db, carrier.id, FmcsaDataType.violations)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/sync-status",
+            f"/api/v1/carriers/{carrier.id}/compliance/sync-status",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -739,7 +739,7 @@ class TestGetSyncStatusEndpoint:
 
 
 class TestPostSyncEndpoint:
-    """Test POST /api/v1/clients/{client_id}/compliance/sync"""
+    """Test POST /api/v1/carriers/{client_id}/compliance/sync"""
 
     @pytest.mark.asyncio
     async def test_sync_no_dot_returns_400(
@@ -758,7 +758,7 @@ class TestPostSyncEndpoint:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/compliance/sync",
+            f"/api/v1/carriers/{carrier.id}/compliance/sync",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -815,7 +815,7 @@ class TestPostSyncEndpoint:
             ),
         ):
             response = await client.post(
-                f"/api/v1/clients/{carrier.id}/compliance/sync",
+                f"/api/v1/carriers/{carrier.id}/compliance/sync",
                 params={"refresh": True},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
@@ -839,7 +839,7 @@ class TestPostSyncEndpoint:
         await _add_membership(db, test_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/compliance/sync",
+            f"/api/v1/carriers/{carrier.id}/compliance/sync",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
@@ -884,7 +884,7 @@ class TestPostSyncEndpoint:
             return_value=mock_service,
         ):
             response = await client.post(
-                f"/api/v1/clients/{carrier.id}/compliance/sync",
+                f"/api/v1/carriers/{carrier.id}/compliance/sync",
                 # refresh=False (default) — should detect recent sync
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
@@ -959,7 +959,7 @@ class TestInspectionEnrichmentNewFields:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1022,7 +1022,7 @@ class TestInspectionEnrichmentNewFields:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1045,7 +1045,7 @@ class TestInspectionEnrichmentNewFields:
         await _make_inspection(db, carrier.id, report_number="RPT-NORAW")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1106,7 +1106,7 @@ class TestCrashConditionDecoding:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/crashes",
+            f"/api/v1/carriers/{carrier.id}/compliance/crashes",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1160,7 +1160,7 @@ class TestCrashConditionDecoding:
         await _make_crash(db, carrier.id, report_number="CRASH-NORAW")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/crashes",
+            f"/api/v1/carriers/{carrier.id}/compliance/crashes",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1205,7 +1205,7 @@ class TestViolationCitationAndUnitNumber:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1231,7 +1231,7 @@ class TestViolationCitationAndUnitNumber:
         await _make_violation(db, insp.id, violation_code="395.8")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1262,7 +1262,7 @@ class TestViolationCitationAndUnitNumber:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/violations",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/violations",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1278,7 +1278,7 @@ class TestViolationCitationAndUnitNumber:
 
 
 class TestGetInspectionsFilterParams:
-    """Test GET /api/v1/clients/{client_id}/compliance/inspections with filters."""
+    """Test GET /api/v1/carriers/{client_id}/compliance/inspections with filters."""
 
     @pytest.mark.asyncio
     async def test_get_inspections_filter_by_driver_id(
@@ -1299,7 +1299,7 @@ class TestGetInspectionsFilterParams:
         await _make_inspection(db, carrier.id, report_number="RPT-FDRV-002")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             params={"driver_id": driver.id},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1328,7 +1328,7 @@ class TestGetInspectionsFilterParams:
         await _make_inspection(db, carrier.id, report_number="RPT-FVEH-002")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             params={"vehicle_id": vehicle.id},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1358,7 +1358,7 @@ class TestGetInspectionsFilterParams:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1385,7 +1385,7 @@ class TestGetInspectionsFilterParams:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1401,7 +1401,7 @@ class TestGetInspectionsFilterParams:
 
 
 class TestGetInspectionDetail:
-    """Test GET /api/v1/clients/{client_id}/compliance/inspections/{id}"""
+    """Test GET /api/v1/carriers/{client_id}/compliance/inspections/{id}"""
 
     @pytest.mark.asyncio
     async def test_get_inspection_detail_success(
@@ -1425,7 +1425,7 @@ class TestGetInspectionDetail:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1451,7 +1451,7 @@ class TestGetInspectionDetail:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/99999",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1475,7 +1475,7 @@ class TestGetInspectionDetail:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1488,7 +1488,7 @@ class TestGetInspectionDetail:
 
 
 class TestUpdateInspection:
-    """Test PATCH /api/v1/clients/{client_id}/compliance/inspections/{id}"""
+    """Test PATCH /api/v1/carriers/{client_id}/compliance/inspections/{id}"""
 
     @pytest.mark.asyncio
     async def test_update_inspection_notes_success(
@@ -1504,7 +1504,7 @@ class TestUpdateInspection:
         insp = await _make_inspection(db, carrier.id, report_number="RPT-UPD-001")
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}",
             json={"notes": "Reviewed by safety manager"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1527,7 +1527,7 @@ class TestUpdateInspection:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/99999",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/99999",
             json={"notes": "should not save"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1541,7 +1541,7 @@ class TestUpdateInspection:
 
 
 class TestLinkDriverToInspection:
-    """Test POST /api/v1/clients/{client_id}/compliance/inspections/{id}/link-driver"""
+    """Test POST /api/v1/carriers/{client_id}/compliance/inspections/{id}/link-driver"""
 
     @pytest.mark.asyncio
     async def test_link_driver_success(
@@ -1560,7 +1560,7 @@ class TestLinkDriverToInspection:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
             json={"driver_id": driver.id},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1586,7 +1586,7 @@ class TestLinkDriverToInspection:
         driver = await _make_driver(db, carrier.id)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/99999/link-driver",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/99999/link-driver",
             json={"driver_id": driver.id},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1607,7 +1607,7 @@ class TestLinkDriverToInspection:
         insp = await _make_inspection(db, carrier.id, report_number="RPT-LINK-003")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
             json={"driver_id": 99999},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1630,7 +1630,7 @@ class TestLinkDriverToInspection:
         other_driver = await _make_driver(db, other_carrier.id)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
             json={"driver_id": other_driver.id},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1644,7 +1644,7 @@ class TestLinkDriverToInspection:
 
 
 class TestUnlinkDriverFromInspection:
-    """Test DELETE /api/v1/clients/{client_id}/compliance/inspections/{id}/link-driver"""
+    """Test DELETE /api/v1/carriers/{client_id}/compliance/inspections/{id}/link-driver"""
 
     @pytest.mark.asyncio
     async def test_unlink_driver_success(
@@ -1669,7 +1669,7 @@ class TestUnlinkDriverFromInspection:
         await insp.save(db)
 
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1686,7 +1686,7 @@ class TestUnlinkDriverFromInspection:
 
 
 class TestLinkVehicleToInspection:
-    """Test POST /api/v1/clients/{client_id}/compliance/inspections/{id}/link-vehicle"""
+    """Test POST /api/v1/carriers/{client_id}/compliance/inspections/{id}/link-vehicle"""
 
     @pytest.mark.asyncio
     async def test_link_vehicle_success(
@@ -1703,7 +1703,7 @@ class TestLinkVehicleToInspection:
         vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-LVEH-001")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-vehicle",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-vehicle",
             json={"vehicle_id": vehicle.id},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1729,7 +1729,7 @@ class TestLinkVehicleToInspection:
         vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-LVEH-002")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/99999/link-vehicle",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/99999/link-vehicle",
             json={"vehicle_id": vehicle.id},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1750,7 +1750,7 @@ class TestLinkVehicleToInspection:
         insp = await _make_inspection(db, carrier.id, report_number="RPT-LVEH-003")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-vehicle",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-vehicle",
             json={"vehicle_id": 99999},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1764,7 +1764,7 @@ class TestLinkVehicleToInspection:
 
 
 class TestUnlinkVehicleFromInspection:
-    """Test DELETE /api/v1/clients/{client_id}/compliance/inspections/{id}/link-vehicle"""
+    """Test DELETE /api/v1/carriers/{client_id}/compliance/inspections/{id}/link-vehicle"""
 
     @pytest.mark.asyncio
     async def test_unlink_vehicle_success(
@@ -1788,7 +1788,7 @@ class TestUnlinkVehicleFromInspection:
         await insp.save(db)
 
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/compliance/inspections/{insp.id}/link-vehicle",
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-vehicle",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 

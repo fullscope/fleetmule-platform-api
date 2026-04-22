@@ -1,4 +1,4 @@
-"""Unit tests for SecuritySettings BOT_API_KEY model validator."""
+"""Unit tests for SecuritySettings secrets model validator."""
 
 from __future__ import annotations
 
@@ -9,47 +9,107 @@ from src.settings.security import SecuritySettings
 
 # A key that satisfies the minimum length requirement.
 _VALID_KEY = "a" * 32
+_VALID_SECRET = "s" * 32
+_VALID_ENCRYPTION_KEY = "e" * 32
 # A key that is too short.
 _SHORT_KEY = "short"
 
 
 @pytest.fixture(autouse=True)
 def strict_env(monkeypatch):
-    """Set APP_ENV=prod so the BOT_API_KEY validator fires.
+    """Set APP_ENV=prod and supply valid secrets by default.
 
-    SecuritySettings._validate_bot_api_key only enforces key length in
-    ``prod``/``staging`` environments.  These tests exercise the validator,
-    so we simulate a production environment.
+    SecuritySettings._validate_secrets only enforces key lengths in
+    ``prod``/``staging`` environments.  Individual tests override specific
+    env vars when they need to trigger a particular validation error.
     """
     monkeypatch.setenv("APP_ENV", "prod")
+    # Provide valid defaults so tests that focus on a single validator don't
+    # trip on the others.  ENCRYPTION_KEY uses validation_alias so it must
+    # be set via env var, not init kwarg.
+    monkeypatch.setenv("SECRET_KEY", _VALID_SECRET)
+    monkeypatch.setenv("APP_ENCRYPTION_KEY", _VALID_ENCRYPTION_KEY)
     yield
+
+
+# ── SECRET_KEY validation ────────────────────────────────────────────────────
+
+
+class TestSecretKeyValidator:
+    """SECRET_KEY must be ≥ 32 chars in prod/staging."""
+
+    def test_empty_secret_key_in_prod_raises(self, monkeypatch):
+        monkeypatch.setenv("SECRET_KEY", "")
+        with pytest.raises(ValidationError, match="SECRET_KEY must be at least"):
+            SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
+
+    def test_short_secret_key_in_prod_raises(self, monkeypatch):
+        monkeypatch.setenv("SECRET_KEY", "tooshort")
+        with pytest.raises(ValidationError, match="SECRET_KEY must be at least"):
+            SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
+
+    def test_valid_secret_key_no_raise(self):
+        s = SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
+        assert s.SECRET_KEY.get_secret_value() == _VALID_SECRET
+
+    def test_empty_secret_key_dev_env_no_raise(self, monkeypatch):
+        monkeypatch.setenv("APP_ENV", "dev")
+        monkeypatch.setenv("SECRET_KEY", "")
+        monkeypatch.setenv("APP_ENCRYPTION_KEY", "")
+        s = SecuritySettings(BOT_API_KEY="")
+        assert s.SECRET_KEY.get_secret_value() == ""
+
+
+# ── ENCRYPTION_KEY validation ────────────────────────────────────────────────
+
+
+class TestEncryptionKeyValidator:
+    """ENCRYPTION_KEY must be non-empty in prod/staging."""
+
+    def test_empty_encryption_key_in_prod_raises(self, monkeypatch):
+        monkeypatch.setenv("APP_ENCRYPTION_KEY", "")
+        with pytest.raises(ValidationError, match="ENCRYPTION_KEY must be non-empty"):
+            SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
+
+    def test_valid_encryption_key_no_raise(self):
+        s = SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
+        assert s.ENCRYPTION_KEY == _VALID_ENCRYPTION_KEY
+
+    def test_empty_encryption_key_dev_env_no_raise(self, monkeypatch):
+        monkeypatch.setenv("APP_ENV", "dev")
+        monkeypatch.setenv("SECRET_KEY", "")
+        monkeypatch.setenv("APP_ENCRYPTION_KEY", "")
+        s = SecuritySettings(BOT_API_KEY="")
+        assert s.ENCRYPTION_KEY == ""
+
+
+# ── BOT_API_KEY validation (via MCP_BASE_URL) ───────────────────────────────
 
 
 class TestBotApiKeyValidatorChatEnabled:
     """Validator fires when CHAT_ENABLED=True (via the full Settings class)."""
 
     def test_empty_bot_api_key_chat_enabled_true_raises(self):
-        """Empty BOT_API_KEY + CHAT_ENABLED=True → ValidationError.
-
-        CHAT_ENABLED is not a field on SecuritySettings; the validator
-        accesses it via ``getattr(self, 'CHAT_ENABLED', False)``.
-        We test through SecuritySettings directly — without CHAT_ENABLED
-        the MCP_BASE_URL path is used instead.
-        """
+        """Empty BOT_API_KEY + MCP_BASE_URL set → ValidationError."""
         with pytest.raises(ValidationError, match="BOT_API_KEY must be at least"):
-            SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="https://mcp.example.com")
+            SecuritySettings(
+                BOT_API_KEY="",
+                MCP_BASE_URL="https://mcp.example.com",
+            )
 
     def test_short_bot_api_key_chat_enabled_true_raises(self):
         """Short BOT_API_KEY + MCP_BASE_URL set → ValidationError."""
         with pytest.raises(ValidationError, match="BOT_API_KEY must be at least"):
             SecuritySettings(
-                BOT_API_KEY=_SHORT_KEY, MCP_BASE_URL="https://mcp.example.com"
+                BOT_API_KEY=_SHORT_KEY,
+                MCP_BASE_URL="https://mcp.example.com",
             )
 
     def test_valid_bot_api_key_chat_enabled_true_no_raise(self):
         """32-char BOT_API_KEY + MCP_BASE_URL set → no error."""
         s = SecuritySettings(
-            BOT_API_KEY=_VALID_KEY, MCP_BASE_URL="https://mcp.example.com"
+            BOT_API_KEY=_VALID_KEY,
+            MCP_BASE_URL="https://mcp.example.com",
         )
         assert s.BOT_API_KEY == _VALID_KEY
 
@@ -63,26 +123,27 @@ class TestBotApiKeyValidatorMcpBaseUrl:
     """Validator fires when MCP_BASE_URL is non-empty."""
 
     def test_mcp_base_url_set_short_key_raises(self):
-        """MCP_BASE_URL set + short BOT_API_KEY → ValidationError."""
         with pytest.raises(ValidationError, match="BOT_API_KEY must be at least"):
             SecuritySettings(
-                BOT_API_KEY=_SHORT_KEY, MCP_BASE_URL="https://api.example.com"
+                BOT_API_KEY=_SHORT_KEY,
+                MCP_BASE_URL="https://api.example.com",
             )
 
     def test_mcp_base_url_set_empty_key_raises(self):
-        """MCP_BASE_URL set + empty BOT_API_KEY → ValidationError."""
         with pytest.raises(ValidationError, match="BOT_API_KEY must be at least"):
-            SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="https://api.example.com")
+            SecuritySettings(
+                BOT_API_KEY="",
+                MCP_BASE_URL="https://api.example.com",
+            )
 
     def test_mcp_base_url_set_valid_key_no_raise(self):
-        """MCP_BASE_URL set + 32-char BOT_API_KEY → no error."""
         s = SecuritySettings(
-            BOT_API_KEY=_VALID_KEY, MCP_BASE_URL="https://api.example.com"
+            BOT_API_KEY=_VALID_KEY,
+            MCP_BASE_URL="https://api.example.com",
         )
         assert s.BOT_API_KEY == _VALID_KEY
 
     def test_mcp_base_url_empty_short_key_no_raise(self):
-        """MCP_BASE_URL not set + short key → no error from this validator."""
         s = SecuritySettings(BOT_API_KEY=_SHORT_KEY, MCP_BASE_URL="")
         assert s.BOT_API_KEY == _SHORT_KEY
 
@@ -93,12 +154,18 @@ class TestBotApiKeyValidatorErrorMessage:
     def test_error_message_includes_current_length(self):
         key = "abc"
         with pytest.raises(ValidationError) as exc_info:
-            SecuritySettings(BOT_API_KEY=key, MCP_BASE_URL="https://api.example.com")
+            SecuritySettings(
+                BOT_API_KEY=key,
+                MCP_BASE_URL="https://api.example.com",
+            )
         assert f"Current length: {len(key)}" in str(exc_info.value)
 
     def test_error_message_includes_generate_hint(self):
         with pytest.raises(ValidationError) as exc_info:
-            SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="https://api.example.com")
+            SecuritySettings(
+                BOT_API_KEY="",
+                MCP_BASE_URL="https://api.example.com",
+            )
         assert "secrets.token_urlsafe" in str(exc_info.value)
 
 
@@ -106,19 +173,31 @@ class TestBotApiKeyValidatorDevBypass:
     """Validator is skipped in non-strict (dev/test) environments."""
 
     def test_empty_key_mcp_base_url_set_dev_env_no_raise(self, monkeypatch):
-        """In APP_ENV=dev, even a missing key with MCP_BASE_URL set is allowed."""
         monkeypatch.setenv("APP_ENV", "dev")
+        monkeypatch.setenv("SECRET_KEY", "")
+        monkeypatch.setenv("APP_ENCRYPTION_KEY", "")
         s = SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="https://api.example.com")
         assert s.BOT_API_KEY == ""
 
     def test_empty_key_mcp_base_url_set_test_env_no_raise(self, monkeypatch):
-        """In APP_ENV=test, even a missing key with MCP_BASE_URL set is allowed."""
         monkeypatch.setenv("APP_ENV", "test")
+        monkeypatch.setenv("SECRET_KEY", "")
+        monkeypatch.setenv("APP_ENCRYPTION_KEY", "")
         s = SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="https://api.example.com")
         assert s.BOT_API_KEY == ""
 
     def test_empty_key_mcp_base_url_set_staging_env_raises(self, monkeypatch):
-        """In APP_ENV=staging, the validator fires (staging is a strict env)."""
         monkeypatch.setenv("APP_ENV", "staging")
         with pytest.raises(ValidationError, match="BOT_API_KEY must be at least"):
-            SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="https://api.example.com")
+            SecuritySettings(
+                BOT_API_KEY="",
+                MCP_BASE_URL="https://api.example.com",
+            )
+
+    def test_staging_all_valid_no_raise(self, monkeypatch):
+        monkeypatch.setenv("APP_ENV", "staging")
+        s = SecuritySettings(
+            BOT_API_KEY=_VALID_KEY,
+            MCP_BASE_URL="https://api.example.com",
+        )
+        assert s.BOT_API_KEY == _VALID_KEY

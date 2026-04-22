@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import structlog
 from fleetmule_agents.core.deps import PlatformDeps
+from fleetmule_core.db.session import AsyncSessionPool
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.chat import ChatConversation
+from fleetmule_core.models.user import User
 from pydantic_ai import RunContext
 from sqlmodel import select
-from src.db.models.chat import ChatConversation
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.user import User
-from src.db.session import AsyncSessionPool
 
 from src.core.security import ADMIN_ROLES
 

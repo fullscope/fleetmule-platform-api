@@ -18,11 +18,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.chat import ChatConversation
+from fleetmule_core.models.user import User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.models.chat import ChatConversation
-from src.db.models.client import Client, UserClientMembership
-from src.db.models.user import User, UserRole
 from src.services.chat.surface_tools import select_conversation_client
 
 # ---------------------------------------------------------------------------

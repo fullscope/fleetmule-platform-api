@@ -3,9 +3,6 @@ from fleetmule_core.models.user import User
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from src.settings import get_settings
-
-settings = get_settings()
 logger = structlog.get_logger(__name__)
 
 
@@ -39,9 +36,6 @@ async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User | None:
         if given_name:
             user.first_name = given_name
     user.google_picture = user_info.get("picture")
-
-    # if settings.DEBUG_GRANT_ADMIN_GOOGLE_LOGINS:
-    #     user.role = UserRole.super_admin
 
     await user.save(db)
     assert user.id is not None  # save() always populates the PK

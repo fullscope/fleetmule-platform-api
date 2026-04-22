@@ -12,7 +12,7 @@ from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-# Base URL pattern: /api/v1/clients/{client_id}/scheduled-tasks
+# Base URL pattern: /api/v1/carriers/{client_id}/scheduled-tasks
 
 
 # ---------------------------------------------------------------------------
@@ -46,7 +46,7 @@ async def _add_membership(db: AsyncSession, user: User, carrier: Client) -> None
 
 
 class TestScheduledTasksCreate:
-    """Test POST /api/v1/clients/{client_id}/scheduled-tasks"""
+    """Test POST /api/v1/carriers/{client_id}/scheduled-tasks"""
 
     @pytest.mark.asyncio
     async def test_create_compliance_scan_as_admin_returns_201(
@@ -57,7 +57,7 @@ class TestScheduledTasksCreate:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Daily Compliance Scan",
@@ -86,7 +86,7 @@ class TestScheduledTasksCreate:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Driver Status Report",
@@ -113,7 +113,7 @@ class TestScheduledTasksCreate:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "CDL Expiry Reminder",
@@ -137,7 +137,7 @@ class TestScheduledTasksCreate:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Bad Agent",
@@ -158,7 +158,7 @@ class TestScheduledTasksCreate:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Bad Agent No Tools",
@@ -179,7 +179,7 @@ class TestScheduledTasksCreate:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Too Frequent Agent",
@@ -201,7 +201,7 @@ class TestScheduledTasksCreate:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "4h Agent",
@@ -232,7 +232,7 @@ class TestScheduledTasksCreate:
         # Create 3 cron_agents — all should succeed
         for i in range(3):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+                f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={**base_payload, "name": f"Agent {i + 1}"},
             )
@@ -240,7 +240,7 @@ class TestScheduledTasksCreate:
 
         # 4th must be rejected
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={**base_payload, "name": "Agent 4"},
         )
@@ -254,7 +254,7 @@ class TestScheduledTasksCreate:
         carrier = await _make_carrier(db, "1230009")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             json={
                 "name": "No Auth Task",
                 "task_type": "compliance_scan",
@@ -273,7 +273,7 @@ class TestScheduledTasksCreate:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"name": "Incomplete Task"},  # missing task_type and interval_minutes
         )
@@ -282,7 +282,7 @@ class TestScheduledTasksCreate:
 
 
 class TestScheduledTasksList:
-    """Test GET /api/v1/clients/{client_id}/scheduled-tasks"""
+    """Test GET /api/v1/carriers/{client_id}/scheduled-tasks"""
 
     @pytest.mark.asyncio
     async def test_list_scheduled_tasks_returns_200_and_list(
@@ -294,7 +294,7 @@ class TestScheduledTasksList:
 
         # Create a task first
         await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "List Test Task",
@@ -304,7 +304,7 @@ class TestScheduledTasksList:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -323,7 +323,7 @@ class TestScheduledTasksList:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -338,14 +338,14 @@ class TestScheduledTasksList:
         carrier = await _make_carrier(db, "1231003")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
         )
 
         assert response.status_code == 401
 
 
 class TestScheduledTasksGet:
-    """Test GET /api/v1/clients/{client_id}/scheduled-tasks/{id}"""
+    """Test GET /api/v1/carriers/{client_id}/scheduled-tasks/{id}"""
 
     @pytest.mark.asyncio
     async def test_get_scheduled_task_returns_200(
@@ -356,7 +356,7 @@ class TestScheduledTasksGet:
         await _add_membership(db, admin_user, carrier)
 
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Get Test Task",
@@ -369,7 +369,7 @@ class TestScheduledTasksGet:
         task_id = create_resp.json()["id"]
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -388,7 +388,7 @@ class TestScheduledTasksGet:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/999999",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/999999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -406,7 +406,7 @@ class TestScheduledTasksGet:
 
         # Create task under carrier_a
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier_a.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier_a.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Cross-tenant Task",
@@ -418,7 +418,7 @@ class TestScheduledTasksGet:
 
         # Attempt to fetch it via carrier_b
         response = await client.get(
-            f"/api/v1/clients/{carrier_b.id}/scheduled-tasks/{task_id}",
+            f"/api/v1/carriers/{carrier_b.id}/scheduled-tasks/{task_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -426,7 +426,7 @@ class TestScheduledTasksGet:
 
 
 class TestScheduledTasksUpdate:
-    """Test PATCH /api/v1/clients/{client_id}/scheduled-tasks/{id}"""
+    """Test PATCH /api/v1/carriers/{client_id}/scheduled-tasks/{id}"""
 
     @pytest.mark.asyncio
     async def test_update_name_and_status_returns_200(
@@ -437,7 +437,7 @@ class TestScheduledTasksUpdate:
         await _add_membership(db, admin_user, carrier)
 
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Original Name",
@@ -448,7 +448,7 @@ class TestScheduledTasksUpdate:
         task_id = create_resp.json()["id"]
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"name": "Updated Name", "status": "paused"},
         )
@@ -467,7 +467,7 @@ class TestScheduledTasksUpdate:
         await _add_membership(db, admin_user, carrier)
 
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Interval Update Task",
@@ -479,7 +479,7 @@ class TestScheduledTasksUpdate:
         original_next_run_at = task["next_run_at"]
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task['id']}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task['id']}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"interval_minutes": 10080},
         )
@@ -499,7 +499,7 @@ class TestScheduledTasksUpdate:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/999999",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/999999",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"name": "Ghost Update"},
         )
@@ -515,7 +515,7 @@ class TestScheduledTasksUpdate:
         await _add_membership(db, admin_user, carrier)
 
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Ignore Extra Fields",
@@ -526,7 +526,7 @@ class TestScheduledTasksUpdate:
         task_id = create_resp.json()["id"]
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"name": "Clean Update", "unknown_field": "should_be_ignored"},
         )
@@ -536,7 +536,7 @@ class TestScheduledTasksUpdate:
 
 
 class TestScheduledTasksDelete:
-    """Test DELETE /api/v1/clients/{client_id}/scheduled-tasks/{id}"""
+    """Test DELETE /api/v1/carriers/{client_id}/scheduled-tasks/{id}"""
 
     @pytest.mark.asyncio
     async def test_delete_scheduled_task_returns_204_and_gone(
@@ -547,7 +547,7 @@ class TestScheduledTasksDelete:
         await _add_membership(db, admin_user, carrier)
 
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Delete Me",
@@ -558,14 +558,14 @@ class TestScheduledTasksDelete:
         task_id = create_resp.json()["id"]
 
         delete_resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert delete_resp.status_code == 204
 
         # Verify it is gone
         get_resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_resp.status_code == 404
@@ -579,7 +579,7 @@ class TestScheduledTasksDelete:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/999999",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/999999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -592,7 +592,7 @@ class TestScheduledTasksDelete:
 
 
 class TestScheduledTaskTrigger:
-    """Test POST /api/v1/clients/{client_id}/scheduled-tasks/{id}/trigger"""
+    """Test POST /api/v1/carriers/{client_id}/scheduled-tasks/{id}/trigger"""
 
     @pytest.mark.asyncio
     async def test_manual_trigger_creates_pending_run_returns_201(
@@ -603,7 +603,7 @@ class TestScheduledTaskTrigger:
         await _add_membership(db, admin_user, carrier)
 
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Trigger Test Task",
@@ -614,7 +614,7 @@ class TestScheduledTaskTrigger:
         task_id = create_resp.json()["id"]
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}/trigger",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/trigger",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -634,7 +634,7 @@ class TestScheduledTaskTrigger:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/999999/trigger",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/999999/trigger",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -649,7 +649,7 @@ class TestScheduledTaskTrigger:
         await _add_membership(db, admin_user, carrier)
 
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Auth Trigger Task",
@@ -660,7 +660,7 @@ class TestScheduledTaskTrigger:
         task_id = create_resp.json()["id"]
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}/trigger",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/trigger",
         )
 
         assert response.status_code == 401
@@ -672,7 +672,7 @@ class TestScheduledTaskTrigger:
 
 
 class TestScheduledTaskRuns:
-    """Test GET /api/v1/clients/{client_id}/scheduled-tasks/{id}/runs"""
+    """Test GET /api/v1/carriers/{client_id}/scheduled-tasks/{id}/runs"""
 
     @pytest.mark.asyncio
     async def test_list_runs_returns_200_and_list_after_trigger(
@@ -683,7 +683,7 @@ class TestScheduledTaskRuns:
         await _add_membership(db, admin_user, carrier)
 
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Runs History Task",
@@ -696,12 +696,12 @@ class TestScheduledTaskRuns:
         # Trigger twice
         for _ in range(2):
             await client.post(
-                f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}/trigger",
+                f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/trigger",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}/runs",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/runs",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -722,7 +722,7 @@ class TestScheduledTaskRuns:
         await _add_membership(db, admin_user, carrier)
 
         create_resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Never Triggered",
@@ -733,7 +733,7 @@ class TestScheduledTaskRuns:
         task_id = create_resp.json()["id"]
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task_id}/runs",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/runs",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -749,7 +749,7 @@ class TestScheduledTaskRuns:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/999999/runs",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/999999/runs",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -773,7 +773,7 @@ class TestScheduledTaskMetadata:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/available-tools",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/available-tools",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -795,7 +795,7 @@ class TestScheduledTaskMetadata:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/available-tools",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/available-tools",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -814,7 +814,7 @@ class TestScheduledTaskMetadata:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/task-types",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/task-types",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -836,7 +836,7 @@ class TestScheduledTaskMetadata:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/task-types",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/task-types",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -859,7 +859,7 @@ class TestScheduledTaskMetadata:
         carrier = await _make_carrier(db, "1237005")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/available-tools",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/available-tools",
         )
 
         assert response.status_code == 401
@@ -872,7 +872,7 @@ class TestScheduledTaskMetadata:
         carrier = await _make_carrier(db, "1237006")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/task-types",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/task-types",
         )
 
         assert response.status_code == 401
@@ -916,7 +916,7 @@ class TestSystemAutomationGuards:
         task = await _make_system_task(db, carrier)
 
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -933,7 +933,7 @@ class TestSystemAutomationGuards:
         task = await _make_system_task(db, carrier)
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"name": "Hacked Name"},
         )
@@ -951,7 +951,7 @@ class TestSystemAutomationGuards:
         task = await _make_system_task(db, carrier)
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"status": "paused"},
         )
@@ -969,7 +969,7 @@ class TestSystemAutomationGuards:
         task = await _make_system_task(db, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}/trigger",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}/trigger",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -985,7 +985,7 @@ class TestSystemAutomationGuards:
         task = await _make_system_task(db, carrier)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/{task.id}",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1002,7 +1002,7 @@ class TestSystemAutomationGuards:
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/scheduled-tasks/",
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "My Custom Scan",

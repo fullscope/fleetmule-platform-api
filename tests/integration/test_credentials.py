@@ -65,12 +65,12 @@ async def _create_credential(
 
 
 # ===========================================================================
-# LIST  GET /api/v1/clients/{client_id}/credentials/
+# LIST  GET /api/v1/carriers/{client_id}/credentials/
 # ===========================================================================
 
 
 class TestListCredentials:
-    """GET /api/v1/clients/{client_id}/credentials/"""
+    """GET /api/v1/carriers/{client_id}/credentials/"""
 
     @pytest.mark.asyncio
     async def test_list_credentials_empty_returns_empty_list(
@@ -83,7 +83,7 @@ class TestListCredentials:
         """Empty client returns an empty list."""
         carrier = await _create_client_with_membership(db, admin_user, "9100001")
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -103,7 +103,7 @@ class TestListCredentials:
         await _create_credential(db, carrier.id, portal_name="Clearinghouse")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -130,7 +130,7 @@ class TestListCredentials:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -161,7 +161,7 @@ class TestListCredentials:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/?status=verified",
+            f"/api/v1/carriers/{carrier.id}/credentials/?status=verified",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -189,7 +189,7 @@ class TestListCredentials:
         await _create_credential(db, carrier_b.id, portal_name="Other Portal")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier_a.id}/credentials/",
+            f"/api/v1/carriers/{carrier_a.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -206,7 +206,7 @@ class TestListCredentials:
         """Unauthenticated request is rejected."""
         carrier = await _create_client_with_membership(db, admin_user, "9100007")
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
         )
         assert response.status_code == 401
 
@@ -227,19 +227,19 @@ class TestListCredentials:
         await carrier.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {test_token}"},
         )
         assert response.status_code == 403
 
 
 # ===========================================================================
-# CREATE  POST /api/v1/clients/{client_id}/credentials/
+# CREATE  POST /api/v1/carriers/{client_id}/credentials/
 # ===========================================================================
 
 
 class TestCreateCredential:
-    """POST /api/v1/clients/{client_id}/credentials/"""
+    """POST /api/v1/carriers/{client_id}/credentials/"""
 
     @pytest.mark.asyncio
     async def test_create_credential_success(
@@ -262,7 +262,7 @@ class TestCreateCredential:
             "status": "missing",
         }
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json=payload,
         )
@@ -290,7 +290,7 @@ class TestCreateCredential:
         carrier = await _create_client_with_membership(db, admin_user, "9200002")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "portal_name": "Clearinghouse",
@@ -314,7 +314,7 @@ class TestCreateCredential:
         carrier = await _create_client_with_membership(db, admin_user, "9200003")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "portal_name": "ELD Portal",
@@ -339,7 +339,7 @@ class TestCreateCredential:
         """Omitting status defaults to 'missing'."""
         carrier = await _create_client_with_membership(db, admin_user, "9200004")
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "portal_name": "Drug Testing Portal",
@@ -361,7 +361,7 @@ class TestCreateCredential:
         """Missing required fields (portal_name, username, password) yield 422."""
         carrier = await _create_client_with_membership(db, admin_user, "9200005")
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"portal_name": "Only Portal Name"},
         )
@@ -378,7 +378,7 @@ class TestCreateCredential:
         """Unauthenticated request is rejected with 401."""
         carrier = await _create_client_with_membership(db, admin_user, "9200006")
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             json={
                 "portal_name": "Portal",
                 "username": "user",
@@ -389,12 +389,12 @@ class TestCreateCredential:
 
 
 # ===========================================================================
-# GET SINGLE  GET /api/v1/clients/{client_id}/credentials/{credential_id}
+# GET SINGLE  GET /api/v1/carriers/{client_id}/credentials/{credential_id}
 # ===========================================================================
 
 
 class TestGetCredential:
-    """GET /api/v1/clients/{client_id}/credentials/{credential_id}"""
+    """GET /api/v1/carriers/{client_id}/credentials/{credential_id}"""
 
     @pytest.mark.asyncio
     async def test_get_credential_success_includes_sensitive_fields(
@@ -415,7 +415,7 @@ class TestGetCredential:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential.id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -436,7 +436,7 @@ class TestGetCredential:
         """Non-existent credential_id returns 404."""
         carrier = await _create_client_with_membership(db, admin_user, "9300002")
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/99999",
+            f"/api/v1/carriers/{carrier.id}/credentials/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
@@ -461,7 +461,7 @@ class TestGetCredential:
         credential_b = await _create_credential(db, carrier_b.id)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier_a.id}/credentials/{credential_b.id}",
+            f"/api/v1/carriers/{carrier_a.id}/credentials/{credential_b.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
@@ -478,18 +478,18 @@ class TestGetCredential:
         carrier = await _create_client_with_membership(db, admin_user, "9300005")
         credential = await _create_credential(db, carrier.id)
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential.id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
         )
         assert response.status_code == 401
 
 
 # ===========================================================================
-# UPDATE  PATCH /api/v1/clients/{client_id}/credentials/{credential_id}
+# UPDATE  PATCH /api/v1/carriers/{client_id}/credentials/{credential_id}
 # ===========================================================================
 
 
 class TestUpdateCredential:
-    """PATCH /api/v1/clients/{client_id}/credentials/{credential_id}"""
+    """PATCH /api/v1/carriers/{client_id}/credentials/{credential_id}"""
 
     @pytest.mark.asyncio
     async def test_update_credential_partial_fields(
@@ -510,7 +510,7 @@ class TestUpdateCredential:
         )
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential.id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"portal_name": "New Portal", "username": "new_user"},
         )
@@ -536,7 +536,7 @@ class TestUpdateCredential:
         )
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential.id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"status": "verified"},
         )
@@ -560,7 +560,7 @@ class TestUpdateCredential:
         assert credential.last_rotated_at is None
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential.id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"password": "new_shiny_password"},
         )
@@ -582,7 +582,7 @@ class TestUpdateCredential:
         credential = await _create_credential(db, carrier.id)
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential.id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"notes": "Updated note", "nonexistent_field": "should be ignored"},
         )
@@ -600,7 +600,7 @@ class TestUpdateCredential:
         """Non-existent credential_id returns 404."""
         carrier = await _create_client_with_membership(db, admin_user, "9400005")
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/credentials/99999",
+            f"/api/v1/carriers/{carrier.id}/credentials/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"notes": "Something"},
         )
@@ -618,19 +618,19 @@ class TestUpdateCredential:
         carrier = await _create_client_with_membership(db, admin_user, "9400006")
         credential = await _create_credential(db, carrier.id)
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential.id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
             json={"notes": "X"},
         )
         assert response.status_code == 401
 
 
 # ===========================================================================
-# DELETE  DELETE /api/v1/clients/{client_id}/credentials/{credential_id}
+# DELETE  DELETE /api/v1/carriers/{client_id}/credentials/{credential_id}
 # ===========================================================================
 
 
 class TestDeleteCredential:
-    """DELETE /api/v1/clients/{client_id}/credentials/{credential_id}"""
+    """DELETE /api/v1/carriers/{client_id}/credentials/{credential_id}"""
 
     @pytest.mark.asyncio
     async def test_delete_credential_success_returns_204(
@@ -646,14 +646,14 @@ class TestDeleteCredential:
         credential_id = credential.id
 
         delete_resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential_id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert delete_resp.status_code == 204
 
         # Confirm it's gone
         get_resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential_id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_resp.status_code == 404
@@ -669,7 +669,7 @@ class TestDeleteCredential:
         """Deleting a non-existent credential returns 404."""
         carrier = await _create_client_with_membership(db, admin_user, "9500002")
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/credentials/99999",
+            f"/api/v1/carriers/{carrier.id}/credentials/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
@@ -686,7 +686,7 @@ class TestDeleteCredential:
         carrier = await _create_client_with_membership(db, admin_user, "9500003")
         credential = await _create_credential(db, carrier.id)
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/credentials/{credential.id}",
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
         )
         assert response.status_code == 401
 
@@ -716,7 +716,7 @@ class TestCredentialStatusEnum:
         usdot = f"960000{status_value[:1]}"
         carrier = await _create_client_with_membership(db, admin_user, usdot)
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/credentials/",
+            f"/api/v1/carriers/{carrier.id}/credentials/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "portal_name": f"Portal {status_value}",

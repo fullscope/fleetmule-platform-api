@@ -7,18 +7,27 @@ from datetime import UTC, datetime
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.driver import (
+    AssignmentRole,
+    AssignmentStatus,
+    Driver,
+    LifecycleStage,
+    Vehicle,
+    VehicleAssignment,
+    VehicleStatus,
+    VehicleType,
+)
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class TestDriversListEndpoint:
-    """Test GET /api/v1/clients/{client_id}/drivers/ endpoint"""
+    """Test GET /api/v1/carriers/{client_id}/drivers/ endpoint"""
 
     @pytest.mark.asyncio
     async def test_list_drivers_empty(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Test listing drivers when none exist"""
         # Create client
@@ -32,15 +41,15 @@ class TestDriversListEndpoint:
 
         # Add membership
         membership = UserClientMembership(
-            user_id=test_user.id,
+            user_id=admin_user.id,
             client_id=test_client.id,
             access_scope="full",
         )
         await membership.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/drivers/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -50,7 +59,7 @@ class TestDriversListEndpoint:
 
     @pytest.mark.asyncio
     async def test_list_drivers_with_data(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Test listing drivers when data exists"""
         # Create client
@@ -64,7 +73,7 @@ class TestDriversListEndpoint:
 
         # Add membership
         membership = UserClientMembership(
-            user_id=test_user.id,
+            user_id=admin_user.id,
             client_id=test_client.id,
             access_scope="full",
         )
@@ -93,8 +102,8 @@ class TestDriversListEndpoint:
         await driver2.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/drivers/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -105,7 +114,7 @@ class TestDriversListEndpoint:
 
     @pytest.mark.asyncio
     async def test_list_drivers_filters(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Test filtering drivers by status"""
         # Create client
@@ -119,7 +128,7 @@ class TestDriversListEndpoint:
 
         # Add membership
         membership = UserClientMembership(
-            user_id=test_user.id,
+            user_id=admin_user.id,
             client_id=test_client.id,
             access_scope="full",
         )
@@ -140,8 +149,8 @@ class TestDriversListEndpoint:
 
         # List all drivers (endpoint supports lifecycle_stage filter, not status)
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/drivers/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -151,7 +160,7 @@ class TestDriversListEndpoint:
 
 
 class TestDriversCreateEndpoint:
-    """Test POST /api/v1/clients/{client_id}/drivers/ endpoint"""
+    """Test POST /api/v1/carriers/{client_id}/drivers/ endpoint"""
 
     @pytest.mark.asyncio
     async def test_create_driver_success(
@@ -176,7 +185,7 @@ class TestDriversCreateEndpoint:
         await membership.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/drivers/",
+            f"/api/v1/carriers/{test_client.id}/drivers/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "first_name": "Robert",
@@ -217,7 +226,7 @@ class TestDriversCreateEndpoint:
         await membership.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/drivers/",
+            f"/api/v1/carriers/{test_client.id}/drivers/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "first_name": "Incomplete",
@@ -233,7 +242,7 @@ class TestDriversCreateEndpoint:
     ):
         """Test creating driver for non-existent client"""
         response = await client.post(
-            "/api/v1/clients/99999/drivers/",
+            "/api/v1/carriers/99999/drivers/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "first_name": "Test",
@@ -248,11 +257,11 @@ class TestDriversCreateEndpoint:
 
 
 class TestDriversGetEndpoint:
-    """Test GET /api/v1/clients/{client_id}/drivers//{driver_id} endpoint"""
+    """Test GET /api/v1/carriers/{client_id}/drivers//{driver_id} endpoint"""
 
     @pytest.mark.asyncio
     async def test_get_driver_success(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Test getting a specific driver"""
         # Create client
@@ -266,7 +275,7 @@ class TestDriversGetEndpoint:
 
         # Add membership
         membership = UserClientMembership(
-            user_id=test_user.id,
+            user_id=admin_user.id,
             client_id=test_client.id,
             access_scope="full",
         )
@@ -285,8 +294,8 @@ class TestDriversGetEndpoint:
         await driver.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/drivers/{driver.id}",
-            headers={"Authorization": f"Bearer {test_token}"},
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -297,7 +306,7 @@ class TestDriversGetEndpoint:
 
     @pytest.mark.asyncio
     async def test_get_driver_not_found(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Test getting non-existent driver"""
         # Create client
@@ -311,22 +320,22 @@ class TestDriversGetEndpoint:
 
         # Add membership
         membership = UserClientMembership(
-            user_id=test_user.id,
+            user_id=admin_user.id,
             client_id=test_client.id,
             access_scope="full",
         )
         await membership.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/drivers/99999",
-            headers={"Authorization": f"Bearer {test_token}"},
+            f"/api/v1/carriers/{test_client.id}/drivers/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 404
 
 
 class TestDriversUpdateEndpoint:
-    """Test PUT/PATCH /api/v1/clients/{client_id}/drivers//{driver_id} endpoint"""
+    """Test PUT/PATCH /api/v1/carriers/{client_id}/drivers//{driver_id} endpoint"""
 
     @pytest.mark.asyncio
     async def test_update_driver_success(
@@ -364,7 +373,7 @@ class TestDriversUpdateEndpoint:
 
         # Update driver
         response = await client.patch(
-            f"/api/v1/clients/{test_client.id}/drivers/{driver.id}",
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "first_name": "Updated",
@@ -383,7 +392,7 @@ class TestDriversUpdateEndpoint:
 
 
 class TestDriversDeleteEndpoint:
-    """Test DELETE /api/v1/clients/{client_id}/drivers//{driver_id} endpoint"""
+    """Test DELETE /api/v1/carriers/{client_id}/drivers//{driver_id} endpoint"""
 
     @pytest.mark.asyncio
     async def test_delete_driver_success(
@@ -427,7 +436,7 @@ class TestDriversDeleteEndpoint:
 
         # Delete driver
         response = await client.delete(
-            f"/api/v1/clients/{test_client.id}/drivers/{driver_id}",
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -436,7 +445,7 @@ class TestDriversDeleteEndpoint:
         # Verify driver is archived (soft delete - still accessible but marked as archived)
         # The API uses soft delete, so the driver entry still exists but is marked archived
         verify_response = await client.get(
-            f"/api/v1/clients/{test_client.id}/drivers/{driver_id}",
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         # After soft delete, get should either return 404 or 200 with archived_at set
@@ -444,7 +453,7 @@ class TestDriversDeleteEndpoint:
 
 
 class TestDriversArchiveFilterEndpoint:
-    """Test archive-filtering query params on GET /api/v1/clients/{client_id}/drivers/"""
+    """Test archive-filtering query params on GET /api/v1/carriers/{client_id}/drivers/"""
 
     async def _setup_client_with_membership(
         self, db: AsyncSession, user: User, usdot: str, name: str
@@ -489,11 +498,11 @@ class TestDriversArchiveFilterEndpoint:
 
     @pytest.mark.asyncio
     async def test_list_drivers_default_excludes_archived(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Default list (no params) must not include archived drivers."""
         test_client = await self._setup_client_with_membership(
-            db, test_user, "AF111111", "Archive Filter Default"
+            db, admin_user, "AF111111", "Archive Filter Default"
         )
         await self._create_driver(db, test_client.id, "Active", "active_af@example.com")
         await self._create_driver(
@@ -501,8 +510,8 @@ class TestDriversArchiveFilterEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/drivers/",
-            headers={"Authorization": f"Bearer {test_token}"},
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -513,11 +522,11 @@ class TestDriversArchiveFilterEndpoint:
 
     @pytest.mark.asyncio
     async def test_list_drivers_archived_only_returns_only_archived(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """archived_only=true must return only archived drivers."""
         test_client = await self._setup_client_with_membership(
-            db, test_user, "AF222222", "Archive Filter Archived Only"
+            db, admin_user, "AF222222", "Archive Filter Archived Only"
         )
         await self._create_driver(
             db, test_client.id, "Active2", "active2_af@example.com"
@@ -527,9 +536,9 @@ class TestDriversArchiveFilterEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/drivers/",
+            f"/api/v1/carriers/{test_client.id}/drivers/",
             params={"archived_only": "true"},
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -540,11 +549,11 @@ class TestDriversArchiveFilterEndpoint:
 
     @pytest.mark.asyncio
     async def test_list_drivers_include_archived_returns_all(
-        self, client: AsyncClient, db: AsyncSession, test_user: User, test_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """include_archived=true must return both archived and non-archived drivers."""
         test_client = await self._setup_client_with_membership(
-            db, test_user, "AF333333", "Archive Filter Include All"
+            db, admin_user, "AF333333", "Archive Filter Include All"
         )
         await self._create_driver(
             db, test_client.id, "Active3", "active3_af@example.com"
@@ -554,9 +563,9 @@ class TestDriversArchiveFilterEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/drivers/",
+            f"/api/v1/carriers/{test_client.id}/drivers/",
             params={"include_archived": "true"},
-            headers={"Authorization": f"Bearer {test_token}"},
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 200
@@ -567,7 +576,7 @@ class TestDriversArchiveFilterEndpoint:
 
 
 class TestDriversRestoreEndpoint:
-    """Test POST /api/v1/clients/{client_id}/drivers/{driver_id}/restore"""
+    """Test POST /api/v1/carriers/{client_id}/drivers/{driver_id}/restore"""
 
     async def _setup_client_with_membership(
         self, db: AsyncSession, user: User, usdot: str, name: str
@@ -609,7 +618,7 @@ class TestDriversRestoreEndpoint:
         await driver.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/drivers/{driver.id}/restore",
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}/restore",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -639,7 +648,7 @@ class TestDriversRestoreEndpoint:
         await driver.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/drivers/{driver.id}/restore",
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}/restore",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -656,8 +665,330 @@ class TestDriversRestoreEndpoint:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/drivers/99999/restore",
+            f"/api/v1/carriers/{test_client.id}/drivers/99999/restore",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         assert response.status_code == 404
+
+
+class TestDriverVehicleAssignments:
+    """Test GET /api/v1/carriers/{client_id}/drivers/{driver_id}/vehicle-assignments"""
+
+    async def _setup_carrier_with_admin_membership(
+        self, db: AsyncSession, user: User, usdot: str, name: str
+    ) -> Client:
+        carrier = Client(
+            name=name,
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=carrier.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        return carrier
+
+    async def _create_driver(
+        self, db: AsyncSession, client_id: int, email: str
+    ) -> Driver:
+        driver = Driver(
+            client_id=client_id,
+            first_name="Test",
+            last_name="Driver",
+            email=email,
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+        return driver
+
+    async def _create_vehicle(
+        self, db: AsyncSession, client_id: int, unit_number: str
+    ) -> Vehicle:
+        vehicle = Vehicle(
+            client_id=client_id,
+            unit_number=unit_number,
+            type=VehicleType.tractor,
+            status=VehicleStatus.active,
+        )
+        await vehicle.save(db)
+        return vehicle
+
+    async def _create_assignment(
+        self,
+        db: AsyncSession,
+        vehicle: Vehicle,
+        driver: Driver,
+        status: AssignmentStatus = AssignmentStatus.active,
+    ) -> VehicleAssignment:
+        assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=driver.id,
+            client_id=vehicle.client_id,
+            role=AssignmentRole.primary,
+            status=status,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+        return assignment
+
+    @pytest.mark.asyncio
+    async def test_list_assignments_returns_assignment_for_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Happy path: driver with one active assignment — endpoint returns it."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "VA111111", "Vehicle Assignment Test"
+        )
+        driver = await self._create_driver(
+            db, carrier.id, "va_driver1@example.com"
+        )
+        vehicle = await self._create_vehicle(db, carrier.id, "UNIT-VA-001")
+        await self._create_assignment(db, vehicle, driver)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/vehicle-assignments",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) == 1
+        row = data[0]
+        assert row["driver_id"] == driver.id
+        assert row["vehicle_id"] == vehicle.id
+        assert row["status"] == "active"
+        assert row["vehicle_unit_number"] == "UNIT-VA-001"
+        assert row["driver_first_name"] == "Test"
+        assert row["driver_last_name"] == "Driver"
+
+    @pytest.mark.asyncio
+    async def test_list_assignments_empty_when_driver_has_no_assignments(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Driver with no assignments returns an empty list."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "VA222222", "Vehicle Assignment Empty Test"
+        )
+        driver = await self._create_driver(
+            db, carrier.id, "va_driver2@example.com"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/vehicle-assignments",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data == []
+
+    @pytest.mark.asyncio
+    async def test_list_assignments_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unauthenticated request must return 401."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "VA333333", "Vehicle Assignment 401 Test"
+        )
+        driver = await self._create_driver(
+            db, carrier.id, "va_driver3@example.com"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/vehicle-assignments",
+        )
+
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_list_assignments_includes_ended_assignments(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """All assignments (active and ended) for a driver are returned."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "VA444444", "Vehicle Assignment History Test"
+        )
+        driver = await self._create_driver(
+            db, carrier.id, "va_driver4@example.com"
+        )
+        vehicle1 = await self._create_vehicle(db, carrier.id, "UNIT-VA-002")
+        vehicle2 = await self._create_vehicle(db, carrier.id, "UNIT-VA-003")
+
+        # Create one ended and one active assignment
+        ended_assignment = VehicleAssignment(
+            vehicle_id=vehicle1.id,
+            driver_id=driver.id,
+            client_id=carrier.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.ended,
+            start_date=datetime.now(UTC),
+            end_date=datetime.now(UTC),
+        )
+        await ended_assignment.save(db)
+        await self._create_assignment(db, vehicle2, driver, AssignmentStatus.active)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/vehicle-assignments",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 2
+        statuses = {row["status"] for row in data}
+        assert "active" in statuses
+        assert "ended" in statuses
+
+    @pytest.mark.asyncio
+    async def test_list_assignments_driver_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-existent driver_id must return 404."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "VA555555", "Vehicle Assignment 404 Test"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/99999/vehicle-assignments",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+class TestDriverGetEnrichment:
+    """Test GET /api/v1/carriers/{client_id}/drivers/{driver_id} enrichment fields."""
+
+    async def _setup_carrier_with_admin_membership(
+        self, db: AsyncSession, user: User, usdot: str, name: str
+    ) -> Client:
+        carrier = Client(
+            name=name,
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=carrier.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        return carrier
+
+    @pytest.mark.asyncio
+    async def test_get_driver_with_active_assignment_includes_current_vehicle_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """GET driver enriches response with current_vehicle_id when an active primary
+        assignment exists."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "DE111111", "Driver Enrichment Test"
+        )
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Enrich",
+            last_name="Driver",
+            email="enrich_driver@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="ENRICH-001",
+            type=VehicleType.tractor,
+            status=VehicleStatus.active,
+        )
+        await vehicle.save(db)
+
+        assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=driver.id,
+            client_id=carrier.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == driver.id
+        assert data["current_vehicle_id"] == vehicle.id
+        assert data["current_vehicle_unit_number"] == "ENRICH-001"
+
+    @pytest.mark.asyncio
+    async def test_get_driver_without_assignment_current_vehicle_fields_are_none(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """GET driver with no active assignment must return None for current vehicle
+        fields."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "DE222222", "Driver Enrichment None Test"
+        )
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="NoVehicle",
+            last_name="Driver",
+            email="no_vehicle_driver@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == driver.id
+        assert data["current_vehicle_id"] is None
+        assert data["current_vehicle_unit_number"] is None

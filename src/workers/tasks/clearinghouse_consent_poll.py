@@ -20,6 +20,11 @@ STALE_THRESHOLD_DAYS = 7
     soft_time_limit=540,
     time_limit=600,
     queue="clearinghouse",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
 )
 def poll_clearinghouse_consents():
     """Poll drivers awaiting Clearinghouse consent and update results when resolved.

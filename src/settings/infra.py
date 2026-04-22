@@ -1,6 +1,6 @@
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -45,7 +45,6 @@ class DebuggingSettings(BaseSettings):
     DEBUG_MOCK_EMAIL_SERVICE: bool = False
     DEBUG_MOCK_SMS_SERVICE: bool = False
     DEBUG_SEED_DEV_DUMMY_DATA: bool = False
-    DEBUG_GRANT_ADMIN_GOOGLE_LOGINS: bool = False
     INITIAL_ADMIN_EMAIL: str | None = None
 
 
@@ -72,6 +71,27 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     # dev, typically an ngrok/loca.lt tunnel. Leave empty to disable
     # auto-registration entirely.
     API_BASE_URL: str = Field("", validation_alias="APP_API_BASE_URL")
+
+    # Comma-separated list of trusted proxy IPs/CIDRs for ProxyHeadersMiddleware.
+    # Default "*" trusts all origins (common behind AWS ALB/ECS where the ALB IP
+    # is dynamic within the VPC CIDR).  In stricter deployments set this to the
+    # actual proxy/load-balancer addresses, e.g. "10.0.0.0/8,172.16.0.0/12".
+    # Env var: APP_PROXY_TRUSTED_HOSTS
+    PROXY_TRUSTED_HOSTS: str = "*"
+
+    @field_validator("PROXY_TRUSTED_HOSTS")
+    @classmethod
+    def _proxy_trusted_hosts_not_blank(cls, v: str) -> str:
+        """Reject blank strings — they produce an empty trusted-hosts list
+        which silently strips all X-Forwarded-For headers, breaking IP-based
+        rate limiting and audit logging with no visible startup error.
+        """
+        if not v.strip():
+            raise ValueError(
+                'PROXY_TRUSTED_HOSTS must not be blank. '
+                'Use "*" to trust all proxies, or provide specific IPs/CIDRs.'
+            )
+        return v
 
     fmcsa_clearinghouse_service_settings: FmcsaClearinghouseServiceSettings = Field(
         default_factory=FmcsaClearinghouseServiceSettings

@@ -73,7 +73,7 @@ class TestEsignAgreementCreation:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             json=agreement_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -131,7 +131,7 @@ class TestEsignAgreementCreation:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             json=agreement_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -173,7 +173,7 @@ class TestEsignAgreementCreation:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             json=agreement_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -226,7 +226,7 @@ class TestEsignAgreementDownload:
             )
 
             response = await client.get(
-                f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/download",
+                f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}/download",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -256,7 +256,7 @@ class TestEsignAgreementDownload:
         await agreement.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/download",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}/download",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -269,7 +269,7 @@ class TestEsignAgreementDownload:
     ):
         """Test downloading non-existent agreement"""
         response = await client.get(
-            "/api/v1/clients/1/esign/agreements/9999/download",
+            "/api/v1/carriers/1/esign/agreements/9999/download",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -302,7 +302,7 @@ class TestEsignGetAgreement:
         await agreement.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -315,7 +315,7 @@ class TestEsignGetAgreement:
     async def test_get_agreement_not_found(self, client: AsyncClient, admin_token: str):
         """Test getting non-existent agreement"""
         response = await client.get(
-            "/api/v1/clients/1/esign/agreements/9999",
+            "/api/v1/carriers/1/esign/agreements/9999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -339,7 +339,7 @@ class TestCreateTemplateValidation:
         await test_client.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates",
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={"name": "PDF Template", "s3_key": "templates/contract.pdf"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -363,7 +363,7 @@ class TestCreateTemplateValidation:
         await test_client.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates",
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={"name": "HTML Template", "content_html": "<p>Hello {{name}}</p>"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -387,7 +387,7 @@ class TestCreateTemplateValidation:
         await test_client.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates",
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={"name": "Bad Template"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -412,7 +412,7 @@ class TestCreateTemplateValidation:
         await test_client.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates",
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
             json={
                 "name": "Both Template",
                 "s3_key": "templates/doc.pdf",
@@ -466,7 +466,7 @@ class TestTemplatePreviewEndpoint:
         await template.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -515,7 +515,7 @@ class TestTemplatePreviewEndpoint:
         await template.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/preview",
             json={"custom_values": {"first_name": "John", "last_name": "Doe"}},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -548,7 +548,7 @@ class TestTemplatePreviewEndpoint:
         await template.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -569,7 +569,7 @@ class TestTemplatePreviewEndpoint:
         await test_client.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/99999/preview",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/99999/preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -607,7 +607,7 @@ class TestTemplatePreviewEndpoint:
 
         # Try to preview client_a's template via client_b's route
         response = await client.post(
-            f"/api/v1/clients/{client_b.id}/esign/templates/{template.id}/preview",
+            f"/api/v1/carriers/{client_b.id}/esign/templates/{template.id}/preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -636,7 +636,7 @@ class TestTemplatePreviewEndpoint:
         await template.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -715,7 +715,7 @@ class TestTemplatePreviewEndpoint:
         await template.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/preview",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -853,7 +853,7 @@ class TestImportGlobalTemplateEndpoint:
         await global_template.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/import/{global_template.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/import/{global_template.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -889,7 +889,7 @@ class TestImportGlobalTemplateEndpoint:
         await regular_template.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/import/{regular_template.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/import/{regular_template.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -910,7 +910,7 @@ class TestImportGlobalTemplateEndpoint:
         await test_client.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/import/99999",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/import/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -940,7 +940,7 @@ class TestImportGlobalTemplateEndpoint:
         await global_template.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/import/{global_template.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/import/{global_template.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -994,7 +994,7 @@ class TestDeleteAgreementEndpoint:
         await agreement.save(db)
 
         response = await client.delete(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1033,7 +1033,7 @@ class TestDeleteAgreementEndpoint:
         await agreement.save(db)
 
         response = await client.delete(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1072,7 +1072,7 @@ class TestDeleteAgreementEndpoint:
         await agreement.save(db)
 
         response = await client.delete(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1111,7 +1111,7 @@ class TestDeleteAgreementEndpoint:
         await agreement.save(db)
 
         response = await client.delete(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1132,7 +1132,7 @@ class TestDeleteAgreementEndpoint:
         await test_client.save(db)
 
         response = await client.delete(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/99999",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1179,7 +1179,7 @@ class TestDeleteAgreementEndpoint:
 
         # Try to delete client_a's agreement via client_b's route
         response = await client.delete(
-            f"/api/v1/clients/{client_b.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{client_b.id}/esign/agreements/{agreement.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1222,7 +1222,7 @@ class TestPatchAgreementEndpoint:
         await agreement.save(db)
 
         response = await client.patch(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}",
             json={"name": "Updated Agreement Name"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1265,7 +1265,7 @@ class TestPatchAgreementEndpoint:
         await agreement.save(db)
 
         response = await client.patch(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}",
             json={"name": None},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1306,7 +1306,7 @@ class TestPatchAgreementEndpoint:
         await agreement.save(db)
 
         response = await client.patch(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}",
             json={
                 "name": "New Name",
                 "status": "voided",
@@ -1336,7 +1336,7 @@ class TestPatchAgreementEndpoint:
         await test_client.save(db)
 
         response = await client.patch(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/99999",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/99999",
             json={"name": "Irrelevant"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1384,7 +1384,7 @@ class TestPatchAgreementEndpoint:
         await agreement.save(db)
 
         response = await client.patch(
-            f"/api/v1/clients/{client_b.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{client_b.id}/esign/agreements/{agreement.id}",
             json={"name": "Trying to hijack"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1442,7 +1442,7 @@ class TestAgreementNameField:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             json=agreement_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1497,7 +1497,7 @@ class TestAgreementNameField:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             json=agreement_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -1539,7 +1539,7 @@ class TestAgreementNameField:
         await agreement.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1583,7 +1583,7 @@ class TestArchiveRestoreAgreementEndpoints:
         await agreement.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/archive",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}/archive",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1625,7 +1625,7 @@ class TestArchiveRestoreAgreementEndpoints:
         await agreement.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/restore",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}/restore",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1667,7 +1667,7 @@ class TestArchiveRestoreAgreementEndpoints:
         await agreement.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/archive",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}/archive",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1706,7 +1706,7 @@ class TestArchiveRestoreAgreementEndpoints:
         await agreement.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements/{agreement.id}/restore",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements/{agreement.id}/restore",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1759,7 +1759,7 @@ class TestArchiveRestoreAgreementEndpoints:
         await archived_agreement.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1815,7 +1815,7 @@ class TestArchiveRestoreAgreementEndpoints:
         await archived_agreement.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements?archived=true",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements?archived=true",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1872,7 +1872,7 @@ class TestArchiveRestoreAgreementEndpoints:
         await agreement.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/packages/{package.id}/archive",
+            f"/api/v1/carriers/{test_client.id}/esign/packages/{package.id}/archive",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1881,7 +1881,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
         # Verify child agreement is also archived by fetching via API
         list_response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements?archived=true",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements?archived=true",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert list_response.status_code == 200
@@ -1940,7 +1940,7 @@ class TestArchiveRestoreAgreementEndpoints:
         await agreement.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/packages/{package.id}/restore",
+            f"/api/v1/carriers/{test_client.id}/esign/packages/{package.id}/restore",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1949,7 +1949,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
         # Verify child agreement is also restored — check via API (not archived)
         list_active_response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert list_active_response.status_code == 200
@@ -1957,7 +1957,7 @@ class TestArchiveRestoreAgreementEndpoints:
         assert agreement.id in active_ids
 
         list_archived_response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/agreements?archived=true",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements?archived=true",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert list_archived_response.status_code == 200
@@ -1991,7 +1991,7 @@ class TestSendPreviewEndpoint:
         await template.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/send-preview",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/send-preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -2056,7 +2056,7 @@ class TestSendPreviewEndpoint:
         await template.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/send-preview",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/send-preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -2133,7 +2133,7 @@ class TestSendPreviewEndpoint:
         await template.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/send-preview"
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/send-preview"
             f"?entity_type=driver&entity_id={driver.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -2162,7 +2162,7 @@ class TestSendPreviewEndpoint:
         await test_client.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/templates/99999/send-preview",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/99999/send-preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -2199,7 +2199,7 @@ class TestSendPreviewEndpoint:
         await template.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{requester_client.id}/esign/templates/{template.id}/send-preview",
+            f"/api/v1/carriers/{requester_client.id}/esign/templates/{template.id}/send-preview",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -2256,7 +2256,7 @@ class TestCreateAgreementWithFieldValues:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             json=agreement_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -2312,7 +2312,7 @@ class TestCreateAgreementWithFieldValues:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             json=agreement_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -2353,7 +2353,7 @@ class TestCreateAgreementWithFieldValues:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/agreements",
+            f"/api/v1/carriers/{test_client.id}/esign/agreements",
             json=agreement_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -2412,7 +2412,7 @@ class TestCreatePackageWithFieldValues:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/packages",
+            f"/api/v1/carriers/{test_client.id}/esign/packages",
             json=package_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -2469,7 +2469,7 @@ class TestCreatePackageWithFieldValues:
         }
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/packages",
+            f"/api/v1/carriers/{test_client.id}/esign/packages",
             json=package_data,
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -2519,7 +2519,7 @@ class TestEsignTemplateLockAndCopy:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/lock",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -2539,7 +2539,7 @@ class TestEsignTemplateLockAndCopy:
 
         for _ in range(2):
             resp = await client.post(
-                f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+                f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/lock",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
             assert resp.status_code == 200
@@ -2555,13 +2555,13 @@ class TestEsignTemplateLockAndCopy:
 
         # Lock the template
         await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/lock",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         # Try to update
         response = await client.patch(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}",
             json={"name": "New Name"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -2580,12 +2580,12 @@ class TestEsignTemplateLockAndCopy:
 
         # Lock the template
         await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/lock",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         response = await client.delete(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -2602,13 +2602,13 @@ class TestEsignTemplateLockAndCopy:
 
         # Lock the source
         await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/lock",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         # Copy it
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/copy",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/copy",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -2629,7 +2629,7 @@ class TestEsignTemplateLockAndCopy:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/copy",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/copy",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -2648,12 +2648,12 @@ class TestEsignTemplateLockAndCopy:
 
         # Lock the template
         await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/lock",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/templates",
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -2673,7 +2673,7 @@ class TestEsignTemplateLockAndCopy:
         )
         # Attach test_user to the client so ClientDep passes, but give no
         # carrier role that grants esign.templates.lock.
-        from src.db.models.client import UserClientMembership
+        from fleetmule_core.models.carrier import UserClientMembership
 
         membership = UserClientMembership(
             user_id=test_user.id,
@@ -2682,7 +2682,7 @@ class TestEsignTemplateLockAndCopy:
         await membership.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/templates/{template.id}/lock",
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}/lock",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
