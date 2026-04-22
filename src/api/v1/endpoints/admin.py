@@ -82,8 +82,8 @@ async def create_user(
     user_in: UserAdminCreate,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    existing = await db.execute(select(User).where(User.email == user_in.email))
-    if existing.scalar_one_or_none():
+    existing = await db.exec(select(User).where(User.email == user_in.email))
+    if existing.one_or_none():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A user with this email already exists",
@@ -400,8 +400,8 @@ async def update_role_permissions(
 async def create_role(
     *, db: AsyncSessionDep, current_user: AdminUser, data: RoleCreate
 ) -> Any:
-    existing = await db.execute(select(Role).where(Role.key == data.key))
-    if existing.scalar_one_or_none():
+    existing = await db.exec(select(Role).where(Role.key == data.key))
+    if existing.one_or_none():
         raise HTTPException(status_code=409, detail="Role key already exists")
 
     role = Role(

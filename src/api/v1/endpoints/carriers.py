@@ -544,19 +544,19 @@ async def invite_member(
     If not, creates a new user, sends an invite email, and assigns the role.
     """
     # Resolve or create the user.
-    result = await db.execute(select(User).where(User.email == data.email))
-    existing_user = result.scalar_one_or_none()
+    result = await db.exec(select(User).where(User.email == data.email))
+    existing_user = result.one_or_none()
 
     if existing_user:
         target_user = existing_user
         # Create legacy membership if not present.
-        membership_result = await db.execute(
+        membership_result = await db.exec(
             select(UserClientMembership).where(
                 UserClientMembership.user_id == existing_user.id,
                 UserClientMembership.client_id == carrier.id,
             )
         )
-        if not membership_result.scalar_one_or_none():
+        if not membership_result.one_or_none():
             membership = UserClientMembership(
                 user_id=existing_user.id,
                 client_id=carrier.id,

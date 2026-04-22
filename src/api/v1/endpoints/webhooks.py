@@ -53,10 +53,10 @@ async def checkr_webhook(
         if not report_id:
             return {"status": "received"}
 
-        result = await db.execute(
+        result = await db.exec(
             select(Driver).where(Driver.checkr_report_id == report_id)
         )
-        driver = result.scalar_one_or_none()
+        driver = result.one_or_none()
         if not driver:
             return {"status": "received"}  # idempotent
 
@@ -101,10 +101,10 @@ async def checkr_webhook(
         if not parent_report_id:
             return {"status": "received"}
 
-        result = await db.execute(
+        result = await db.exec(
             select(Driver).where(Driver.checkr_report_id == parent_report_id)
         )
-        driver = result.scalar_one_or_none()
+        driver = result.one_or_none()
         if not driver:
             return {"status": "received"}
 
@@ -226,8 +226,8 @@ async def tazworks_webhook(
     normalized_status = STATUS_MAP.get(raw_status, "pending")
     is_complete = raw_status == "complete"
 
-    result = await db.execute(select(Driver).where(Driver.mvr_order_id == order_guid))
-    driver = result.scalar_one_or_none()
+    result = await db.exec(select(Driver).where(Driver.mvr_order_id == order_guid))
+    driver = result.one_or_none()
     if not driver:
         return {"status": "received"}  # idempotent — unknown order GUID
 

@@ -135,8 +135,8 @@ async def get_application(
 
 async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
     """Lookup driver by application token with basic validation."""
-    result = await db.execute(select(Driver).where(Driver.application_token == token))
-    driver = result.scalars().one_or_none()
+    result = await db.exec(select(Driver).where(Driver.application_token == token))
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -2769,8 +2769,8 @@ async def chat_with_agent(
     from fleetmule_core.services.agents.application_agent import application_agent
     from fleetmule_core.services.docs.documents import process_document
 
-    result = await db.execute(select(Driver).where(Driver.application_token == token))
-    driver = result.scalars().one_or_none()
+    result = await db.exec(select(Driver).where(Driver.application_token == token))
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -2839,8 +2839,8 @@ async def link_telegram_account(
 ) -> Any:
     """Link a Telegram chat to a driver application."""
 
-    result = await db.execute(select(Driver).where(Driver.application_token == token))
-    driver = result.scalars().one_or_none()
+    result = await db.exec(select(Driver).where(Driver.application_token == token))
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -2870,18 +2870,18 @@ async def get_telegram_session(
     """Lookup telegram application context."""
     from fleetmule_core.models.driver_application import DriverApplication
 
-    result = await db.execute(
+    result = await db.exec(
         select(DriverApplication)
         .where(DriverApplication.telegram_chat_id == telegram_chat_id)
         .limit(1)
     )
-    app = result.scalars().one_or_none()
+    app = result.one_or_none()
 
     if not app:
         raise HTTPException(status_code=404, detail="Application context not found")
 
-    result = await db.execute(select(Driver).where(Driver.id == app.driver_id))
-    driver = result.scalars().one_or_none()
+    result = await db.exec(select(Driver).where(Driver.id == app.driver_id))
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Driver not found")
