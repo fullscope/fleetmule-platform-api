@@ -12,7 +12,11 @@ from fleetmule_core.rbac.system_role_service import get_system_permissions_for
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
-from src.core.security import get_password_hash, verify_password
+from src.core.security import (
+    get_password_hash,
+    validate_password_strength,
+    verify_password,
+)
 from src.schemas.user import UserPublic, UserUpdate
 
 router = APIRouter()  # Self-management (write) — UNTAGGED for agents
@@ -114,6 +118,13 @@ async def update_user_me(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Incorrect current password",
             )
+        try:
+            validate_password_strength(update_data["password"])
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
         current_user.hashed_password = get_password_hash(update_data["password"])
 
     for field, value in update_data.items():
