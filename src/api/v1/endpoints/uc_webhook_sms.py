@@ -2,7 +2,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request
 from twilio.request_validator import RequestValidator
 
-from src.settings import settings
+from src.settings.settings import get_settings
 from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
@@ -17,7 +17,7 @@ def _validate_twilio_signature(
     Returns True when signature is valid or when validation is disabled
     (no auth token configured — development mode).
     """
-    token = settings.TWILIO_AUTH_TOKEN
+    token = get_settings().TWILIO_AUTH_TOKEN
     if not token:
         return True
     if not signature:
