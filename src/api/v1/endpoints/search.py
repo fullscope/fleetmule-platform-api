@@ -92,7 +92,9 @@ async def search_carrier(
     current_user: CurrentUser,
     client: ClientDep,
     q: Annotated[str, Query(min_length=2)],
-    entity_type: Annotated[Literal["driver", "vehicle"] | None, Query(alias="type")] = None,
+    entity_type: Annotated[
+        Literal["driver", "vehicle"] | None, Query(alias="type")
+    ] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> SearchResponse:
     """Search across drivers and vehicles for a carrier.

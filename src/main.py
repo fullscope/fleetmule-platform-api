@@ -306,7 +306,9 @@ app.add_middleware(RequestIDMiddleware)
 # a single "*" string, or a list of IP/CIDR strings.
 _raw_trusted = settings.PROXY_TRUSTED_HOSTS.strip()
 _trusted_hosts: str | list[str] = (
-    "*" if _raw_trusted == "*" else [h.strip() for h in _raw_trusted.split(",") if h.strip()]
+    "*"
+    if _raw_trusted == "*"
+    else [h.strip() for h in _raw_trusted.split(",") if h.strip()]
 )
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=_trusted_hosts)
 # RBV2.4: Per-request RBAC permission-cache lifecycle middleware.
@@ -577,7 +579,11 @@ async def health_check():
         db_ok = False
 
     status = "healthy" if db_ok else "degraded"
-    return {"status": status, "version": app.version, "db": "ok" if db_ok else "unreachable"}
+    return {
+        "status": status,
+        "version": app.version,
+        "db": "ok" if db_ok else "unreachable",
+    }
 
 
 if __name__ == "__main__":
