@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from fleetmule_core.models.user import User
+from slowapi import Limiter
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
@@ -14,6 +15,12 @@ from src.settings import get_settings
 
 settings = get_settings()
 router = APIRouter()
+
+# Rate limiter keyed on the real client IP.
+# ProxyHeadersMiddleware (registered in main.py) already resolves the true IP
+# from X-Forwarded-For before requests reach the route layer, so
+# ``request.client.host`` always contains the correct client address in prod.
+limiter = Limiter(key_func=lambda request: request.client.host)
 
 
 oauth = OAuth()
@@ -27,7 +34,9 @@ oauth.register(
 
 
 @router.post("/login")
+@limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
 async def login(
+    request: Request,
     db: AsyncSessionDep,
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
 ):
@@ -59,12 +68,14 @@ async def login(
 
 
 @router.get("/google/login")
+@limiter.limit(lambda: settings.AUTH_RATE_LIMIT_OAUTH)
 async def google_login(request: Request):
     redirect_uri = request.url_for("auth_callback")
     return await oauth.google.authorize_redirect(request, redirect_uri)
 
 
 @router.get("/google/callback", name="auth_callback")
+@limiter.limit(lambda: settings.AUTH_RATE_LIMIT_OAUTH)
 async def auth_callback(request: Request, db: AsyncSessionDep):
     try:
         token = await oauth.google.authorize_access_token(request)
