@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -8,6 +10,7 @@ from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
+from src.settings.settings import get_settings
 
 logger = structlog.get_logger()
 
@@ -21,7 +24,25 @@ async def checkr_webhook(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Handle Checkr webhooks."""
-    payload = await request.json()
+    raw_body = await request.body()
+
+    # Verify Checkr HMAC-SHA256 signature when secret is configured
+    checkr_secret = get_settings().CHECKR_WEBHOOK_SECRET
+    if checkr_secret:
+        signature = request.headers.get("X-Checkr-Signature", "")
+        expected = hmac.new(
+            checkr_secret.encode(), raw_body, hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            logger.warning("checkr_webhook_invalid_signature")
+            raise HTTPException(status_code=403, detail="Invalid webhook signature")
+    else:
+        logger.warning(
+            "checkr_webhook_no_secret",
+            hint="Set APP_CHECKR_WEBHOOK_SECRET to enable webhook signature verification",
+        )
+
+    payload = json.loads(raw_body)
 
     event_type = payload.get("type")
     obj = payload.get("data", {}).get("object", {})
@@ -149,6 +170,20 @@ async def tazworks_webhook(
 
     Configure postback URL in TazWorks portal:  <base_url>/api/v1/webhooks/tazworks
     """
+    # Verify TazWorks webhook bearer token when configured
+    tazworks_settings = get_settings().tazworks
+    if tazworks_settings.webhook_token:
+        auth_header = request.headers.get("Authorization", "")
+        expected = f"Bearer {tazworks_settings.webhook_token}"
+        if not hmac.compare_digest(auth_header, expected):
+            logger.warning("tazworks_webhook_invalid_token")
+            raise HTTPException(status_code=403, detail="Invalid webhook token")
+    else:
+        logger.warning(
+            "tazworks_webhook_no_token",
+            hint="Set APP_TAZWORKS__WEBHOOK_TOKEN to enable webhook authentication",
+        )
+
     payload = await request.json()
     logger.info("tazworks_webhook_received", payload=payload)
 

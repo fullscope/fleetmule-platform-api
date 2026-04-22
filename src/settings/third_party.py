@@ -68,6 +68,7 @@ class TazWorksConfig(BaseModel):
     api_base_url: str = "https://api-sandbox.instascreen.net"
     client_guid: str = ""  # CRA client identifier — required in URL paths
     client_product_guid: str = ""  # MVR product GUID — sent in order body
+    webhook_token: str = ""  # Bearer token for webhook authentication
     optional_searches: list[str] = Field(
         default_factory=lambda: ["INSTANT_DRIVING"],
         description=(
@@ -180,6 +181,7 @@ class ThirdPartySettings(BaseSettings):
 
     # Background checks — Checkr (used for background screening)
     CHECKR_API_KEY: str = Field("", validation_alias="CHECKR_API_KEY")
+    CHECKR_WEBHOOK_SECRET: str = Field("", validation_alias="CHECKR_WEBHOOK_SECRET")
 
     # MVR screening — provider selection + per-provider config
     mvr_default_provider: Literal["tazworks"] = "tazworks"
