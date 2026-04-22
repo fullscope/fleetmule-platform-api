@@ -94,8 +94,6 @@ from src.schemas.driver_application import (
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 
-settings = get_settings()
-
 router = APIRouter()
 internal_router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -358,7 +356,7 @@ async def send_application(
             client_id=client.id,
             candidate=candidate,
             client_name=client.name,
-            frontend_base_url=settings.FRONTEND_BASE_URL,
+            frontend_base_url=get_settings().FRONTEND_BASE_URL,
             send_email=send_email,
             send_sms=send_sms,
         )
@@ -371,7 +369,7 @@ async def send_application(
     # Dispatch SMS via BackgroundTasks (FastAPI-layer concern)
     if send_sms and "sms_pending" in result.get("channels", []):
         application_link = (
-            f"{settings.FRONTEND_BASE_URL}/apply/{candidate.application_token}"
+            f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
         )
         sms_service = get_sms_service()
         if sms_service.is_configured():
@@ -414,7 +412,7 @@ async def send_consents(
             client_id=client.id,
             candidate=candidate,
             client_name=client.name,
-            frontend_base_url=settings.FRONTEND_BASE_URL,
+            frontend_base_url=get_settings().FRONTEND_BASE_URL,
             send_email=send_email,
             send_sms=send_sms,
         )
@@ -1614,7 +1612,7 @@ async def run_psp(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
-    psp_provider = settings.psp_default_provider
+    psp_provider = get_settings().psp_default_provider
     now = datetime.now(UTC)
 
     candidate.psp_provider = psp_provider
