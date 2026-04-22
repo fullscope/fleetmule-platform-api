@@ -156,9 +156,7 @@ class ConversationStartRequest(BaseModel):
                 raise ValueError("email is required when channel is 'email'")
         elif self.channel == NewConversationChannel.phone:
             if not (self.phone_number and self.phone_number.strip()):
-                raise ValueError(
-                    "phone_number is required when channel is 'phone'"
-                )
+                raise ValueError("phone_number is required when channel is 'phone'")
         return self
 
 
@@ -402,9 +400,7 @@ async def start_conversation(
         sender_email = getattr(current_user, "email", None)
 
         if channel_type == ChannelType.email:
-            service = SendEmailService(
-                db=db, inbox=inbox, conversation=conversation
-            )
+            service = SendEmailService(db=db, inbox=inbox, conversation=conversation)
             message = await service.send_text(
                 content=body.initial_message,
                 sender_id=current_user.id,
@@ -412,9 +408,7 @@ async def start_conversation(
                 sender_email=sender_email,
             )
         else:
-            service = SendSmsService(
-                db=db, inbox=inbox, conversation=conversation
-            )
+            service = SendSmsService(db=db, inbox=inbox, conversation=conversation)
             message = await service.send_text(
                 content=body.initial_message,
                 sender_id=current_user.id,

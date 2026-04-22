@@ -1334,8 +1334,6 @@ def _filter_sections_for_signer(
     return filtered
 
 
-
-
 def _compile_esign_html_public(
     content_html: str,
     values: dict,
