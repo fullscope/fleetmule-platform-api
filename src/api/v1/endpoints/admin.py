@@ -100,6 +100,11 @@ async def create_user(
         )
 
     raw_password = user_in.password or generate_password()
+    if user_in.password:
+        try:
+            validate_password_strength(raw_password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     hashed_pwd = get_password_hash(raw_password)
     user = User(
         email=user_in.email,

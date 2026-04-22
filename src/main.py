@@ -22,8 +22,11 @@ from src.settings import get_settings
 # Read the canonical version from pyproject.toml so the API, OpenAPI docs, and
 # the root health endpoint all report the same value automatically.
 _PROJECT_DIR = Path(__file__).resolve().parent.parent
-with (_PROJECT_DIR / "pyproject.toml").open("rb") as _f:
-    _APP_VERSION: str = tomllib.load(_f)["project"]["version"]
+try:
+    with (_PROJECT_DIR / "pyproject.toml").open("rb") as _f:
+        _APP_VERSION: str = tomllib.load(_f)["project"]["version"]
+except (FileNotFoundError, KeyError):
+    _APP_VERSION = "unknown"
 
 # Tracks whether fleetmule_agents was configured successfully at startup.
 # Chat endpoints must consult this flag and return 503 if it is False so that
