@@ -146,8 +146,8 @@ async def list_odometer_events(
         .where(OdometerEvent.vehicle_id == vehicle.id)
         .order_by(OdometerEvent.reported_at.desc())
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 # ══════════════════════════════════════════════
@@ -170,8 +170,8 @@ async def list_service_types(
         .where(MaintenanceServiceType.client_id == client.id)
         .order_by(MaintenanceServiceType.name)
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @client_router.post(
@@ -386,12 +386,12 @@ async def list_vehicle_work_orders(
     if status is not None:
         stmt = stmt.where(WorkOrder.status == status)
     stmt = stmt.order_by(WorkOrder.created_at.desc())
-    result = await db.execute(stmt)
+    result = await db.exec(stmt)
     return [
         WorkOrderRead.model_validate(
             fleet_service.enrich_work_order(wo, vehicle.unit_number)
         )
-        for wo in result.scalars().all()
+        for wo in result.all()
     ]
 
 
@@ -519,8 +519,8 @@ async def list_work_order_status_events(
         .where(WorkOrderStatusEvent.work_order_id == wo.id)
         .order_by(WorkOrderStatusEvent.changed_at.desc())
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @client_router.delete(
@@ -561,8 +561,8 @@ async def list_maintenance_alerts(
     if severity is not None:
         stmt = stmt.where(MaintenanceAlert.severity == severity)
     stmt = stmt.order_by(MaintenanceAlert.created_at.desc())
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @client_router.patch(
@@ -692,8 +692,8 @@ async def list_vehicle_dvir_reports(
         .where(DVIRReport.vehicle_id == vehicle.id)
         .order_by(DVIRReport.created_at.desc())
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @vehicle_router.post(
@@ -780,8 +780,8 @@ async def list_dvir_items(
         .where(DVIRItem.dvir_id == dvir.id)
         .order_by(DVIRItem.created_at)
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @client_router.get(
@@ -798,8 +798,8 @@ async def list_dvir_defects_by_inspection(
         .where(DVIRDefect.dvir_id == dvir.id)
         .order_by(DVIRDefect.created_at)
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @client_router.get(
@@ -819,14 +819,23 @@ async def list_dvir_defects(
     if vehicle_id is not None:
         stmt = stmt.where(DVIRDefect.vehicle_id == vehicle_id)
     stmt = stmt.order_by(DVIRDefect.created_at.desc())
-    result = await db.execute(stmt)
-    defects = result.scalars().all()
+    result = await db.exec(stmt)
+    defects = result.all()
+
+    # Batch vehicle lookup — one query instead of one per defect
+    vehicle_ids = list({d.vehicle_id for d in defects if d.vehicle_id is not None})
+    unit_map: dict[int, str | None] = {}
+    if vehicle_ids:
+        v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
+            Vehicle.id.in_(vehicle_ids)
+        )
+        v_result = await db.execute(v_stmt)
+        unit_map = {row[0]: row[1] for row in v_result.all()}
 
     enriched = []
     for d in defects:
         data = DVIRDefectRead.model_validate(d)
-        v = await Vehicle.find(db, d.vehicle_id)
-        data.vehicle_unit_number = v.unit_number if v else None
+        data.vehicle_unit_number = unit_map.get(d.vehicle_id)
         enriched.append(data)
     return enriched
 
@@ -918,8 +927,8 @@ async def list_vehicle_dvir_defects(
         .order_by(DVIRDefect.created_at.desc())
         .limit(limit)
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 # ══════════════════════════════════════════════
