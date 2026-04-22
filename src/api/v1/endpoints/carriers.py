@@ -298,6 +298,35 @@ async def delete_carrier(
 
 
 # ---------------------------------------------------------------------------
+# Hiring pipeline defaults
+# ---------------------------------------------------------------------------
+
+
+@router.get("/hiring/pipeline-defaults")
+async def get_pipeline_defaults(current_user: CurrentUser) -> Any:
+    """Return the platform default hiring pipeline step configuration.
+
+    No carrier permission needed — any authenticated user can read defaults.
+    Used by the frontend "Reset to Default" button so the source of truth
+    lives in the backend only.
+    """
+    from fleetmule_core.schemas.pipeline import DEFAULT_PIPELINE_STEPS, STEP_LABELS
+
+    return {
+        "steps": [
+            {
+                "id": s.id,
+                "label": STEP_LABELS.get(s.id, s.id),
+                "enabled": s.enabled,
+                "position": s.position,
+            }
+            for s in DEFAULT_PIPELINE_STEPS
+        ],
+        "enforce_order": True,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Carrier settings
 # ---------------------------------------------------------------------------
 

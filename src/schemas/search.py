@@ -19,4 +19,4 @@ class SearchResultItem(BaseModel):
 class SearchResponse(BaseModel):
     results: list[SearchResultItem]
     query: str
-    total: int
+    count: int

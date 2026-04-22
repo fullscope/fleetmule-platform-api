@@ -16,6 +16,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.sms import (
     SmsAuthenticationError,
@@ -246,13 +247,18 @@ async def update_candidate(
     candidate: DriverDep,
 ) -> Any:
     """Update a candidate."""
-    return await hiring_service.update_candidate(
-        db,
-        actor=current_user,
-        client_id=candidate.client_id,
-        candidate=candidate,
-        data=candidate_in.model_dump(exclude_unset=True),
-    )
+    try:
+        return await hiring_service.update_candidate(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            data=candidate_in.model_dump(exclude_unset=True),
+        )
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.delete(
@@ -266,9 +272,14 @@ async def archive_candidate(
     candidate: DriverDep,
 ) -> None:
     """Soft-delete: sets ``archived_at = utcnow()``."""
-    await hiring_service.archive_candidate(
-        db, actor=current_user, client_id=candidate.client_id, candidate=candidate
-    )
+    try:
+        await hiring_service.archive_candidate(
+            db, actor=current_user, client_id=candidate.client_id, candidate=candidate
+        )
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.post(
@@ -292,6 +303,10 @@ async def restore_candidate(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.post(
@@ -307,7 +322,7 @@ async def advance_stage(
     candidate: DriverDep,
 ) -> Any:
     """Advance candidate to next stage (with gating checks)."""
-    return await hiring_service.advance_stage(
+    result = await hiring_service.advance_stage(
         db,
         actor=current_user,
         client_id=client.id,
@@ -315,6 +330,8 @@ async def advance_stage(
         new_stage=stage_in.stage,
         notes=stage_in.notes,
     )
+    await db.commit()
+    return result
 
 
 @router.post(
