@@ -48,6 +48,7 @@ from src.schemas.client import (
     ClientSettingsRead,
     ClientSettingsUpdate,
     ClientUpdate,
+    HiringPipelineSettings,
     RequiredDocumentsSettings,
     TelegramBotSettings,
 )
@@ -297,6 +298,35 @@ async def delete_carrier(
 
 
 # ---------------------------------------------------------------------------
+# Hiring pipeline defaults
+# ---------------------------------------------------------------------------
+
+
+@router.get("/hiring/pipeline-defaults")
+async def get_pipeline_defaults(current_user: CurrentUser) -> Any:
+    """Return the platform default hiring pipeline step configuration.
+
+    No carrier permission needed — any authenticated user can read defaults.
+    Used by the frontend "Reset to Default" button so the source of truth
+    lives in the backend only.
+    """
+    from fleetmule_core.schemas.pipeline import DEFAULT_PIPELINE_STEPS, STEP_LABELS
+
+    return {
+        "steps": [
+            {
+                "id": s.id,
+                "label": STEP_LABELS.get(s.id, s.id),
+                "enabled": s.enabled,
+                "position": s.position,
+            }
+            for s in DEFAULT_PIPELINE_STEPS
+        ],
+        "enforce_order": True,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Carrier settings
 # ---------------------------------------------------------------------------
 
@@ -323,7 +353,14 @@ async def get_carrier_settings(
         if "telegram_bot" in raw
         else None
     )
-    return ClientSettingsRead(required_documents=rd, telegram_bot=tb)
+    hp = (
+        HiringPipelineSettings.model_validate(raw["hiring_pipeline"])
+        if "hiring_pipeline" in raw
+        else None
+    )
+    return ClientSettingsRead(
+        required_documents=rd, telegram_bot=tb, hiring_pipeline=hp
+    )
 
 
 @router.patch(
@@ -359,6 +396,13 @@ async def update_carrier_settings(
         else:
             current_settings["telegram_bot"] = tb_update
 
+    if "hiring_pipeline" in update_data:
+        hp_update = update_data["hiring_pipeline"]
+        if hp_update is None:
+            current_settings.pop("hiring_pipeline", None)
+        else:
+            current_settings["hiring_pipeline"] = hp_update
+
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
     await carrier.save(db)
@@ -374,7 +418,14 @@ async def update_carrier_settings(
         if "telegram_bot" in raw
         else None
     )
-    return ClientSettingsRead(required_documents=rd, telegram_bot=tb)
+    hp = (
+        HiringPipelineSettings.model_validate(raw["hiring_pipeline"])
+        if "hiring_pipeline" in raw
+        else None
+    )
+    return ClientSettingsRead(
+        required_documents=rd, telegram_bot=tb, hiring_pipeline=hp
+    )
 
 
 @router.delete(
