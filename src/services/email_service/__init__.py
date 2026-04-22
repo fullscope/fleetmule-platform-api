@@ -12,8 +12,6 @@ from src.services.email_service.base import BaseEmailService
 from src.services.email_service.resend_provider import ResendEmailService
 from src.settings import get_settings
 
-settings = get_settings()
-
 # Backwards-compat alias
 EmailService = ResendEmailService
 
@@ -40,7 +38,7 @@ def get_agentmail_email_service() -> AgentMailEmailService:
 
 def get_email_service() -> BaseEmailService:
     """Return the default email service based on ``email_default_provider``."""
-    provider = settings.email_default_provider.lower()
+    provider = get_settings().email_default_provider.lower()
     if provider == "resend":
         return get_resend_email_service()
     return get_agentmail_email_service()

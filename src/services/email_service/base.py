@@ -14,7 +14,6 @@ from src.settings import get_settings
 from src.settings.third_party import EmailInboxes
 
 logger = structlog.get_logger()
-settings = get_settings()
 
 
 class BaseEmailService(ABC):
@@ -30,7 +29,7 @@ class BaseEmailService(ABC):
 
     def __init__(self, provider_inboxes: EmailInboxes) -> None:
         self._provider_inboxes = provider_inboxes
-        if settings.DEBUG_MOCK_EMAIL_SERVICE:
+        if get_settings().DEBUG_MOCK_EMAIL_SERVICE:
             logger.warning(
                 "debug_skipped_ensure_inboxes_by_mock",
                 provider=self.__class__.__name__,
@@ -56,7 +55,7 @@ class BaseEmailService(ABC):
         if val:
             return val
         # 2. Global default with same name
-        val = settings.email_inboxes.get(name)
+        val = get_settings().email_inboxes.get(name)
         if val:
             return val
         # 3. Fall back to "default" (guard against infinite recursion)
@@ -121,7 +120,7 @@ class BaseEmailService(ABC):
             html_preview=html[:100] + "..." if len(html) > 100 else html,
         )
         try:
-            if settings.DEBUG_MOCK_EMAIL_SERVICE:
+            if get_settings().DEBUG_MOCK_EMAIL_SERVICE:
                 logger.warn(
                     "debug_skipped_email_sending_success_by_mock",
                     to=to,
@@ -161,7 +160,7 @@ class BaseEmailService(ABC):
         self, to_email: str, first_name: str, temporary_password: str
     ) -> dict | bool:
         """Send a platform invite email with temporary credentials."""
-        login_url = f"{settings.FRONTEND_BASE_URL}/login?email={to_email}"
+        login_url = f"{get_settings().FRONTEND_BASE_URL}/login?email={to_email}"
         html = (
             f"<p>Hello {first_name},</p>"
             f"<p>You have been invited to join Fleetmule. "
@@ -181,7 +180,7 @@ class BaseEmailService(ABC):
         )
 
     def send_application_link(self, driver: Driver, client_name: str):
-        link = f"{settings.FRONTEND_BASE_URL}/apply/{driver.application_token}"
+        link = f"{get_settings().FRONTEND_BASE_URL}/apply/{driver.application_token}"
         html = (
             f"<p>Hello {driver.first_name},</p>"
             f"<p>{client_name} invites you to apply. "
@@ -195,7 +194,7 @@ class BaseEmailService(ABC):
         )
 
     def send_application_reminder(self, driver: Driver, client_name: str):
-        link = f"{settings.FRONTEND_BASE_URL}/apply/{driver.application_token}"
+        link = f"{get_settings().FRONTEND_BASE_URL}/apply/{driver.application_token}"
         html = (
             f"<p>Hello {driver.first_name},</p>"
             f"<p>This is a reminder to complete your application for {client_name}. "
