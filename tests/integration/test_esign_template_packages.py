@@ -2,7 +2,7 @@
 Integration tests for the eSign template-package feature (PR #45).
 
 Covers the happy path and edge cases of the new send-via-`template_package_id`
-flow on `POST /api/v1/clients/{client_id}/esign/packages`:
+flow on `POST /api/v1/carriers/{client_id}/esign/packages`:
 
 - Happy path: a stored template package is expanded into agreements in the
   exact order defined when the template package was created.
@@ -109,7 +109,7 @@ class TestSendPackageViaTemplatePackageId:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/packages",
+            f"/api/v1/carriers/{test_client.id}/esign/packages",
             json={
                 "template_package_id": pkg.id,
                 "entity_type": "driver",
@@ -164,7 +164,7 @@ class TestSendPackageViaTemplatePackageId:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/packages",
+            f"/api/v1/carriers/{test_client.id}/esign/packages",
             json={
                 "template_package_id": pkg.id,
                 "entity_type": "driver",
@@ -214,7 +214,7 @@ class TestSendPackageViaTemplatePackageId:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/packages",
+            f"/api/v1/carriers/{test_client.id}/esign/packages",
             json={
                 "template_ids": [tpl_loose.id],
                 "template_package_id": pkg.id,
@@ -268,7 +268,7 @@ class TestSendPackageViaTemplatePackageId:
 
         # Tenant B tries to send using Tenant A's template package.
         response = await client.post(
-            f"/api/v1/clients/{client_b.id}/esign/packages",
+            f"/api/v1/carriers/{client_b.id}/esign/packages",
             json={
                 "template_package_id": pkg_a.id,
                 "entity_type": "driver",
@@ -324,7 +324,7 @@ class TestTemplatePackageCrudResponseShape:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{test_client.id}/esign/template-packages",
+            f"/api/v1/carriers/{test_client.id}/esign/template-packages",
             json={
                 "name": "New Pack",
                 "description": "A reusable pack",
@@ -379,7 +379,7 @@ class TestTemplatePackageCrudResponseShape:
         )
 
         response = await client.patch(
-            f"/api/v1/clients/{test_client.id}/esign/template-packages/{pkg.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/template-packages/{pkg.id}",
             json={
                 "name": "Renamed",
                 "template_ids": [tpl_z.id, tpl_x.id, tpl_y.id],
@@ -427,7 +427,7 @@ class TestTemplatePackageCrudResponseShape:
         )
 
         response = await client.patch(
-            f"/api/v1/clients/{test_client.id}/esign/template-packages/{pkg.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/template-packages/{pkg.id}",
             json={"description": "Updated description only"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -472,7 +472,7 @@ class TestTemplatePackageCrudResponseShape:
         )
 
         response = await client.delete(
-            f"/api/v1/clients/{test_client.id}/esign/template-packages/{pkg.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/template-packages/{pkg.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -515,7 +515,7 @@ class TestTemplatePackageCrudResponseShape:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/template-packages/{pkg.id}",
+            f"/api/v1/carriers/{test_client.id}/esign/template-packages/{pkg.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 

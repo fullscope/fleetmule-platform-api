@@ -2,10 +2,10 @@
 Integration tests for BotAllowedGroup CRUD endpoints.
 
 Endpoints under test:
-  GET    /api/v1/clients/{client_id}/bot-groups/
-  POST   /api/v1/clients/{client_id}/bot-groups/
-  PATCH  /api/v1/clients/{client_id}/bot-groups/{group_id}
-  DELETE /api/v1/clients/{client_id}/bot-groups/{group_id}
+  GET    /api/v1/carriers/{client_id}/bot-groups/
+  POST   /api/v1/carriers/{client_id}/bot-groups/
+  PATCH  /api/v1/carriers/{client_id}/bot-groups/{group_id}
+  DELETE /api/v1/carriers/{client_id}/bot-groups/{group_id}
 
 The bot-internal GET /api/v1/bot/groups/check endpoint was retired in
 favour of GET /api/v1/admin/bot/groups/check (signed JWT, surface=tgbot).
@@ -72,12 +72,12 @@ async def _make_bot_group(
 
 
 # ===========================================================================
-# GET /api/v1/clients/{client_id}/bot-groups/
+# GET /api/v1/carriers/{client_id}/bot-groups/
 # ===========================================================================
 
 
 class TestBotGroupsListEndpoint:
-    """Test GET /api/v1/clients/{client_id}/bot-groups/"""
+    """Test GET /api/v1/carriers/{client_id}/bot-groups/"""
 
     @pytest.mark.asyncio
     async def test_list_empty(
@@ -93,7 +93,7 @@ class TestBotGroupsListEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -123,7 +123,7 @@ class TestBotGroupsListEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -147,19 +147,19 @@ class TestBotGroupsListEndpoint:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/",
         )
 
         assert response.status_code == 401
 
 
 # ===========================================================================
-# POST /api/v1/clients/{client_id}/bot-groups/
+# POST /api/v1/carriers/{client_id}/bot-groups/
 # ===========================================================================
 
 
 class TestBotGroupsAddEndpoint:
-    """Test POST /api/v1/clients/{client_id}/bot-groups/"""
+    """Test POST /api/v1/carriers/{client_id}/bot-groups/"""
 
     @pytest.mark.asyncio
     async def test_add_group_success(
@@ -175,7 +175,7 @@ class TestBotGroupsAddEndpoint:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "telegram_group_id": "-100999888777",
@@ -213,7 +213,7 @@ class TestBotGroupsAddEndpoint:
 
         # Then attempt a second add via the API
         response = await client.post(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"telegram_group_id": "-100duplicate"},
         )
@@ -233,7 +233,7 @@ class TestBotGroupsAddEndpoint:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/",
             json={"telegram_group_id": "-100noauth"},
         )
 
@@ -262,7 +262,7 @@ class TestBotGroupsAddEndpoint:
         await membership.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/",
             headers={"Authorization": f"Bearer {test_token}"},
             json={"telegram_group_id": "-100forbidden"},
         )
@@ -271,12 +271,12 @@ class TestBotGroupsAddEndpoint:
 
 
 # ===========================================================================
-# PATCH /api/v1/clients/{client_id}/bot-groups/{group_id}
+# PATCH /api/v1/carriers/{client_id}/bot-groups/{group_id}
 # ===========================================================================
 
 
 class TestBotGroupsUpdateEndpoint:
-    """Test PATCH /api/v1/clients/{client_id}/bot-groups/{group_id}"""
+    """Test PATCH /api/v1/carriers/{client_id}/bot-groups/{group_id}"""
 
     @pytest.mark.asyncio
     async def test_update_group_success(
@@ -298,7 +298,7 @@ class TestBotGroupsUpdateEndpoint:
         )
 
         response = await client.patch(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/{group.id}",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/{group.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"is_active": False},
         )
@@ -329,7 +329,7 @@ class TestBotGroupsUpdateEndpoint:
         )
 
         response = await client.patch(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/{group.id}",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/{group.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"telegram_group_title": "New Title"},
         )
@@ -353,7 +353,7 @@ class TestBotGroupsUpdateEndpoint:
         )
 
         response = await client.patch(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/99999",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"is_active": False},
         )
@@ -362,12 +362,12 @@ class TestBotGroupsUpdateEndpoint:
 
 
 # ===========================================================================
-# DELETE /api/v1/clients/{client_id}/bot-groups/{group_id}
+# DELETE /api/v1/carriers/{client_id}/bot-groups/{group_id}
 # ===========================================================================
 
 
 class TestBotGroupsDeleteEndpoint:
-    """Test DELETE /api/v1/clients/{client_id}/bot-groups/{group_id}"""
+    """Test DELETE /api/v1/carriers/{client_id}/bot-groups/{group_id}"""
 
     @pytest.mark.asyncio
     async def test_delete_group_success(
@@ -389,7 +389,7 @@ class TestBotGroupsDeleteEndpoint:
         )
 
         response = await client.delete(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/{group.id}",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/{group.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -397,7 +397,7 @@ class TestBotGroupsDeleteEndpoint:
 
         # Verify the group is gone
         list_response = await client.get(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert list_response.status_code == 200
@@ -417,7 +417,7 @@ class TestBotGroupsDeleteEndpoint:
         )
 
         response = await client.delete(
-            f"/api/v1/clients/{fleet_client.id}/bot-groups/99999",
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 

@@ -62,7 +62,14 @@ def _normalize_payload(raw: dict) -> dict:
     }
 
 
-@app.task(name="src.workers.tasks.uc_email.process_inbound_email")
+@app.task(
+    name="src.workers.tasks.uc_email.process_inbound_email",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+)
 def process_inbound_email(payload: dict):
     """Celery task: process an inbound email from AgentMail."""
     run_async(_process_inbound_email_async(payload))

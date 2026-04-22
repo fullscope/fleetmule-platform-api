@@ -8,8 +8,10 @@ import pytest
 
 from src.core.security import (
     create_access_token,
+    generate_password,
     get_password_hash,
     password_hash,
+    validate_password_strength,
     verify_password,
 )
 
@@ -177,3 +179,60 @@ class TestTokenValidation:
         payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
 
         assert payload["type"] == "access"
+
+
+class TestValidatePasswordStrength:
+    """Test password complexity validation."""
+
+    def test_valid_password_accepted(self):
+        validate_password_strength("StrongPass1")  # no exception
+
+    def test_too_short_rejected(self):
+        with pytest.raises(ValueError, match="at least 8 characters"):
+            validate_password_strength("Ab1")
+
+    def test_exactly_min_length_accepted(self):
+        validate_password_strength("Abcdefg1")  # 8 chars
+
+    def test_no_uppercase_rejected(self):
+        with pytest.raises(ValueError, match="uppercase"):
+            validate_password_strength("alllower1")
+
+    def test_no_lowercase_rejected(self):
+        with pytest.raises(ValueError, match="lowercase"):
+            validate_password_strength("ALLUPPER1")
+
+    def test_no_digit_rejected(self):
+        with pytest.raises(ValueError, match="digit"):
+            validate_password_strength("NoDigitsHere")
+
+    def test_all_digits_rejected(self):
+        with pytest.raises(ValueError, match="uppercase"):
+            validate_password_strength("12345678")
+
+    def test_special_characters_accepted(self):
+        validate_password_strength("P@ssw0rd!")
+
+
+class TestGeneratePassword:
+    """Test auto-generated passwords meet complexity requirements."""
+
+    def test_generated_password_meets_requirements(self):
+        """Every generated password must pass validate_password_strength."""
+        for _ in range(200):
+            pwd = generate_password()
+            validate_password_strength(pwd)  # should not raise
+
+    def test_generated_password_default_length(self):
+        pwd = generate_password()
+        assert len(pwd) == 16
+
+    def test_generated_password_custom_length(self):
+        pwd = generate_password(length=24)
+        assert len(pwd) == 24
+        validate_password_strength(pwd)
+
+    def test_generated_password_respects_minimum(self):
+        pwd = generate_password(length=4)  # below minimum
+        assert len(pwd) >= 8
+        validate_password_strength(pwd)
