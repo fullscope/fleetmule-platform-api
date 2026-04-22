@@ -59,8 +59,25 @@ def get_password_hash(password: str) -> str:
 
 
 def generate_password(length: int = 16) -> str:
+    """Generate a random password guaranteed to meet complexity requirements.
+
+    The password will contain at least one uppercase letter, one lowercase
+    letter, and one digit, with the remainder drawn from the full printable
+    alphabet.
+    """
+    if length < _MIN_PASSWORD_LENGTH:
+        length = _MIN_PASSWORD_LENGTH
     alphabet = string.ascii_letters + string.digits + string.punctuation
-    return "".join(secrets.choice(alphabet) for _ in range(length))
+    # Guarantee at least one character from each required class.
+    required = [
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.digits),
+    ]
+    rest = [secrets.choice(alphabet) for _ in range(length - len(required))]
+    combined = required + rest
+    secrets.SystemRandom().shuffle(combined)
+    return "".join(combined)
 
 
 def create_access_token(subject: str | Any, expires_delta: timedelta | None = None):
