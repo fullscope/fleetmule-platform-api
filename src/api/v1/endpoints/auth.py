@@ -94,5 +94,7 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
 
     jwt_token = security.create_access_token(subject=user.id)
 
-    frontend_url = f"{settings.FRONTEND_BASE_URL}/auth/callback?token={jwt_token}"
+    # Use URL fragment (#) instead of query parameter (?) to avoid leaking
+    # the JWT in server logs, referrer headers, and browser history (issue #3).
+    frontend_url = f"{settings.FRONTEND_BASE_URL}/auth/callback#token={jwt_token}"
     return RedirectResponse(url=frontend_url)
