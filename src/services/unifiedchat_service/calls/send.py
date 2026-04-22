@@ -24,20 +24,8 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
-from src.settings.settings import get_settings
 
 logger = structlog.get_logger(__name__)
-
-
-def _webhook_base_url() -> str:
-    settings = get_settings()
-    base = (settings.TWILIO_VOICE_WEBHOOK_BASE_URL or "").rstrip("/")
-    if not base:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Voice webhook base URL is not configured",
-        )
-    return base
 
 
 class InitiateCallService:
@@ -84,16 +72,19 @@ class InitiateCallService:
         to_phone = BaseSmsService.format_phone_number(self.contact.phone_number)
         from_phone = self.inbox.phone_number or ""
 
-        base = _webhook_base_url()
-        voice_url = f"{base}/api/v1/unifiedchat/webhooks/calls/voice"
-        status_url = f"{base}/api/v1/unifiedchat/webhooks/calls/status"
+        application_sid = (self.inbox.twiml_app_sid or "").strip()
+        if not application_sid:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                f"Inbox {self.inbox.id} has no TwiML App SID — "
+                "voice is not provisioned for this inbox yet",
+            )
 
         try:
             call_sid = await provider.initiate_call(
                 to_phone=to_phone,
                 from_phone=from_phone,
-                voice_url=voice_url,
-                status_callback_url=status_url,
+                application_sid=application_sid,
             )
         except CallNotConfiguredError as exc:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc

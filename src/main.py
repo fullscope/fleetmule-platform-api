@@ -172,9 +172,7 @@ async def lifespan(app: FastAPI):
                     exc_info=True,
                 )
             except Exception:
-                logger.warning(
-                    "provider_probe_unexpected_error", exc_info=True
-                )
+                logger.warning("provider_probe_unexpected_error", exc_info=True)
 
         await init_db()
 
@@ -209,6 +207,14 @@ async def lifespan(app: FastAPI):
         from fleetmule_core.integrations.sms import get_sms_service
 
         get_sms_service()
+
+        # Register UnifiedChat third-party webhooks (AgentMail, Telegram,
+        # Twilio SMS + Voice) and upsert the platform's primary inbox.
+        # Idempotent; stores the resolved Twilio TwiML App SID on the
+        # primary inbox since it's created at runtime (no env home).
+        from src.bootstrap.uc_initialize import uc_initialize
+
+        await uc_initialize()
 
         # UnifiedChat — initialise event dispatcher and attach to app state
         from redis.asyncio import Redis as AsyncRedis

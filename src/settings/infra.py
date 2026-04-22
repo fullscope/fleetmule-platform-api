@@ -66,6 +66,12 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     FRONTEND_BASE_URL: str = Field(
         "http://localhost:5173", validation_alias="APP_FRONTEND_BASE_URL"
     )
+    # Publicly reachable base URL of this API, used when registering third-party
+    # webhooks (AgentMail, Telegram, Twilio SMS) at startup. In production this
+    # should be the HTTPS domain that receives inbound webhook POSTs. In local
+    # dev, typically an ngrok/loca.lt tunnel. Leave empty to disable
+    # auto-registration entirely.
+    API_BASE_URL: str = Field("", validation_alias="APP_API_BASE_URL")
 
     fmcsa_clearinghouse_service_settings: FmcsaClearinghouseServiceSettings = Field(
         default_factory=FmcsaClearinghouseServiceSettings
