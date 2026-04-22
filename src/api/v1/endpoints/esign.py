@@ -13,6 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models import Driver
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -1141,7 +1142,7 @@ async def list_template_packages(
         .options(selectinload(EsignTemplatePackage.items))
     )
     if search:
-        pattern = f"%{search}%"
+        pattern = f"%{escape_ilike(search)}%"
         stmt = stmt.where(EsignTemplatePackage.name.ilike(pattern))
 
     stmt = apply_sorting(
@@ -1298,7 +1299,7 @@ async def list_agreements(
     if standalone:
         stmt = stmt.where(EsignAgreement.package_id.is_(None))
     if search:
-        pattern = f"%{search}%"
+        pattern = f"%{escape_ilike(search)}%"
         matching_ids = (
             select(EsignAgreement.id)
             .outerjoin(
@@ -2252,7 +2253,7 @@ async def list_packages(
     else:
         stmt = stmt.where(EsignPackage.archived_at.is_(None))
     if search:
-        pattern = f"%{search}%"
+        pattern = f"%{escape_ilike(search)}%"
         stmt = stmt.where(
             or_(
                 EsignPackage.name.ilike(pattern),
