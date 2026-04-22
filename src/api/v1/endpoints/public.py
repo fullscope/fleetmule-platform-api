@@ -41,6 +41,9 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
     RendererType,
 )
+from fleetmule_core.services.docs.esign import (
+    expand_repeat_blocks as _expand_repeat_blocks,
+)
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
@@ -1331,10 +1334,6 @@ def _filter_sections_for_signer(
     return filtered
 
 
-# Re-export from core for backward compatibility
-from fleetmule_core.services.docs.esign import (  # noqa: E402
-    expand_repeat_blocks as _expand_repeat_blocks,
-)
 
 
 def _compile_esign_html_public(
