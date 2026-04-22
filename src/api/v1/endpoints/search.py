@@ -22,6 +22,11 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 
+def _escape_ilike(search: str) -> str:
+    """Escape SQL ILIKE wildcard characters."""
+    return search.replace("%", r"\%").replace("_", r"\_")
+
+
 def _build_driver_result(driver: Driver, client_id: int) -> SearchResultItem:
     """Build a SearchResultItem from a Driver instance."""
     title = f"{driver.first_name} {driver.last_name}"
@@ -87,7 +92,7 @@ async def search_carrier(
     current_user: CurrentUser,
     client: ClientDep,
     q: Annotated[str, Query(min_length=2)],
-    type: Annotated[Literal["driver", "vehicle"] | None, Query()] = None,
+    entity_type: Annotated[Literal["driver", "vehicle"] | None, Query(alias="type")] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> SearchResponse:
     """Search across drivers and vehicles for a carrier.
@@ -101,11 +106,11 @@ async def search_carrier(
     access (via ``ClientDep``) can search. This is intentional: the search
     palette is a navigation aid, not a privileged operation.
     """
-    pattern = f"%{q}%"
+    pattern = f"%{_escape_ilike(q)}%"
     results: list[SearchResultItem] = []
 
     # --- Driver search ---
-    if type in (None, "driver"):
+    if entity_type in (None, "driver"):
         full_name = func.concat(Driver.first_name, " ", Driver.last_name)
         driver_stmt = (
             select(Driver)
@@ -128,7 +133,7 @@ async def search_carrier(
             results.append(_build_driver_result(driver, client.id))
 
     # --- Vehicle search ---
-    if type in (None, "vehicle"):
+    if entity_type in (None, "vehicle"):
         vehicle_stmt = (
             select(Vehicle)
             .where(Vehicle.client_id == client.id)
@@ -152,12 +157,12 @@ async def search_carrier(
         "carrier_search",
         client_id=client.id,
         query=q,
-        entity_type=type,
+        entity_type=entity_type,
         result_count=len(results),
     )
 
     return SearchResponse(
         results=results,
         query=q,
-        total=len(results),
+        count=len(results),
     )

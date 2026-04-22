@@ -167,7 +167,7 @@ class TestSearchBasic:
         assert response.status_code == 200
         data = response.json()
         assert data["query"] == "Johnathan"
-        assert data["total"] >= 1
+        assert data["count"] >= 1
         driver_results = [r for r in data["results"] if r["entity_type"] == "driver"]
         assert any("Johnathan" in r["title"] for r in driver_results)
 
@@ -371,7 +371,7 @@ class TestSearchBasic:
         assert response.status_code == 200
         data = response.json()
         assert data["results"] == []
-        assert data["total"] == 0
+        assert data["count"] == 0
         assert data["query"] == "zzznomatch9999"
 
 
@@ -720,4 +720,4 @@ class TestSearchTenantIsolation:
         assert response.status_code == 200
         data = response.json()
         assert data["results"] == []
-        assert data["total"] == 0
+        assert data["count"] == 0
