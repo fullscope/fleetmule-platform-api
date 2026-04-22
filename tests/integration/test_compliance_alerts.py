@@ -17,7 +17,13 @@ from fleetmule_core.models.carrier import (
     Carrier as Client,
 )
 from fleetmule_core.models.document import DocumentStatus, EntityDocument
-from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage, Vehicle, VehicleStatus
+from fleetmule_core.models.driver import (
+    Driver,
+    DriverStatus,
+    LifecycleStage,
+    Vehicle,
+    VehicleStatus,
+)
 from fleetmule_core.services.compliance_service import (
     _auto_resolve_stale_alerts,
     _check_cdl_expiry,
@@ -1001,10 +1007,11 @@ class TestComplianceAlertDeduplication:
         """Running compliance scan twice yields zero net new alert rows."""
         db = sqlmodel_db
         carrier = await _make_carrier(db, "3300001")
-        driver = await _make_driver(
+        _driver = await _make_driver(
             db,
             carrier.id,
             status=DriverStatus.active,
+            lifecycle_stage=LifecycleStage.active,
             license_expiry=datetime.now(UTC) + timedelta(days=10),
         )
 
@@ -1041,6 +1048,7 @@ class TestInactiveDriverSkipped:
             db,
             carrier.id,
             status=DriverStatus.inactive,
+            lifecycle_stage=LifecycleStage.active,  # explicitly active lifecycle to test status guard
             license_expiry=datetime.now(UTC) + timedelta(days=5),
         )
 
@@ -1065,6 +1073,7 @@ class TestInactiveDriverSkipped:
             db,
             carrier.id,
             status=DriverStatus.terminated,
+            lifecycle_stage=LifecycleStage.active,  # explicitly active lifecycle to test status guard
             license_expiry=datetime.now(UTC) - timedelta(days=30),  # already expired
         )
 
