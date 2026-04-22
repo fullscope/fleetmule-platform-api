@@ -1,7 +1,7 @@
 """
 Integration tests for the dedicated signing-link endpoint.
 
-`GET /api/v1/clients/{client_id}/esign/packages/{package_id}/signing-link`
+`GET /api/v1/carriers/{client_id}/esign/packages/{package_id}/signing-link`
 exists so authenticated managers can fetch the signer URL for an existing
 package on demand. The token is intentionally absent from the package list
 and detail responses to keep the secret out of generic read flows, so this
@@ -89,7 +89,7 @@ class TestGetPackageSigningLink:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/packages/{package.id}/signing-link",
+            f"/api/v1/carriers/{test_client.id}/esign/packages/{package.id}/signing-link",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -135,7 +135,7 @@ class TestGetPackageSigningLink:
 
         # Tenant B tries to fetch tenant A's signing link.
         response = await client.get(
-            f"/api/v1/clients/{client_b.id}/esign/packages/{package_a.id}/signing-link",
+            f"/api/v1/carriers/{client_b.id}/esign/packages/{package_a.id}/signing-link",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -156,7 +156,7 @@ class TestGetPackageSigningLink:
         await test_client.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/packages/999999/signing-link",
+            f"/api/v1/carriers/{test_client.id}/esign/packages/999999/signing-link",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -184,7 +184,7 @@ class TestGetPackageSigningLink:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{test_client.id}/esign/packages/{package.id}/signing-link",
+            f"/api/v1/carriers/{test_client.id}/esign/packages/{package.id}/signing-link",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 

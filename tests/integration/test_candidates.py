@@ -85,7 +85,7 @@ async def _make_candidate_document(
 
 
 class TestAdvanceCandidateStage:
-    """Test POST /api/v1/clients/{client_id}/candidates/{candidate_id}/advance"""
+    """Test POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/advance"""
 
     @pytest.mark.asyncio
     async def test_advance_to_active_migrates_candidate_documents_to_driver(
@@ -105,7 +105,7 @@ class TestAdvanceCandidateStage:
         doc = await _make_candidate_document(db, c.id, candidate.id, doc_type="CDL")
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/advance",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"stage": "active"},
         )
@@ -141,7 +141,7 @@ class TestAdvanceCandidateStage:
 
         # Advance to active
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/advance",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"stage": "active"},
         )
@@ -149,7 +149,7 @@ class TestAdvanceCandidateStage:
 
         # Query documents with entity_type=driver and entity_id=candidate.id
         list_resp = await client.get(
-            f"/api/v1/clients/{c.id}/documents/",
+            f"/api/v1/carriers/{c.id}/documents/",
             headers={"Authorization": f"Bearer {admin_token}"},
             params={"entity_type": "driver", "entity_id": candidate.id},
         )
@@ -177,7 +177,7 @@ class TestAdvanceCandidateStage:
         doc = await _make_candidate_document(db, c.id, candidate.id, doc_type="CDL")
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/advance",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"stage": "screening"},
         )
@@ -216,7 +216,7 @@ class TestAdvanceCandidateStage:
 
         # Advance only candidate_a
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate_a.id}/advance",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate_a.id}/advance",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"stage": "active"},
         )
@@ -288,7 +288,7 @@ async def _make_candidate_with_application(
 
 
 class TestApplicationEditEndpoint:
-    """Test PATCH /api/v1/clients/{client_id}/candidates/{candidate_id}/application"""
+    """Test PATCH /api/v1/carriers/{client_id}/candidates/{candidate_id}/application"""
 
     @pytest.mark.asyncio
     async def test_patch_application_updates_fields(
@@ -303,7 +303,7 @@ class TestApplicationEditEndpoint:
         driver, app = await _make_candidate_with_application(db, c.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"first_name": "Updated", "last_name": "Name", "phone": "5551234567"},
         )
@@ -327,7 +327,7 @@ class TestApplicationEditEndpoint:
         driver, app = await _make_candidate_with_application(db, c.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "first_name": "AllowedUpdate",
@@ -358,7 +358,7 @@ class TestApplicationEditEndpoint:
         driver, app = await _make_candidate_with_application(db, c.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"first_name": "Modified"},
         )
@@ -382,7 +382,7 @@ class TestApplicationEditEndpoint:
         driver, app = await _make_candidate_with_application(db, c.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"first_name": "ActivityTest"},
         )
@@ -424,7 +424,7 @@ class TestApplicationEditEndpoint:
         driver, app = await _make_candidate_with_application(db, c.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
             headers={"Authorization": f"Bearer {test_token}"},
             json={"first_name": "ShouldFail"},
         )
@@ -453,7 +453,7 @@ class TestApplicationCollectionCRUD:
         driver, app = await _make_candidate_with_application(db, c.id)
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application/employment",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application/employment",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "employer_name": "Trucking Co",
@@ -492,7 +492,7 @@ class TestApplicationCollectionCRUD:
         await entry.save(db)
 
         resp = await client.put(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application/employment/{entry.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"employer_name": "New Company", "employer_city": "Austin"},
         )
@@ -524,7 +524,7 @@ class TestApplicationCollectionCRUD:
         await entry.save(db)
 
         resp = await client.delete(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application/employment/{entry.id}",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application/employment/{entry.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -545,7 +545,7 @@ class TestApplicationCollectionCRUD:
         driver, app = await _make_candidate_with_application(db, c.id)
 
         resp = await client.put(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application/employment/99999",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application/employment/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"employer_name": "Ghost Company"},
         )
@@ -578,7 +578,7 @@ async def _make_candidate_with_phone(
 
 
 class TestSendSmsEndpoint:
-    """Test POST /api/v1/clients/{client_id}/candidates/{candidate_id}/send-sms"""
+    """Test POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/send-sms"""
 
     @pytest.mark.asyncio
     async def test_send_sms_success_returns_200(
@@ -598,7 +598,7 @@ class TestSendSmsEndpoint:
         ) as mock_send:
             mock_send.return_value = None
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/send-sms",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"sms_type": "application_received"},
             )
@@ -626,7 +626,7 @@ class TestSendSmsEndpoint:
             side_effect=SmsNotConfiguredError("Twilio not configured"),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/send-sms",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"sms_type": "application_received"},
             )
@@ -654,7 +654,7 @@ class TestSendSmsEndpoint:
             side_effect=SmsInvalidNumberError("Invalid phone number"),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/send-sms",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"sms_type": "application_received"},
             )
@@ -682,7 +682,7 @@ class TestSendSmsEndpoint:
             side_effect=SmsAuthenticationError("Invalid credentials"),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/send-sms",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"sms_type": "application_received"},
             )
@@ -712,7 +712,7 @@ class TestSendSmsEndpoint:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/send-sms",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/send-sms",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"sms_type": "application_received"},
             )
@@ -798,7 +798,7 @@ class TestClearinghouseCheckEndpoints:
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
         )
 
         assert resp.status_code == 401
@@ -822,7 +822,7 @@ class TestClearinghouseCheckEndpoints:
         )
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -848,7 +848,7 @@ class TestClearinghouseCheckEndpoints:
         )
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -880,7 +880,7 @@ class TestClearinghouseCheckEndpoints:
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
 
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -920,7 +920,7 @@ class TestClearinghouseCheckEndpoints:
             mock_task.delay.return_value = mock_result
 
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -945,7 +945,7 @@ class TestClearinghouseCheckEndpoints:
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/some-task-id/status",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/some-task-id/status",
         )
 
         assert resp.status_code == 401
@@ -971,7 +971,7 @@ class TestClearinghouseCheckEndpoints:
             mock_async_result.return_value = mock_result
 
             resp = await client.get(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -997,7 +997,7 @@ class TestClearinghouseCheckEndpoints:
         fake_client_id = 999999
 
         resp = await client.post(
-            f"/api/v1/clients/{fake_client_id}/candidates/{candidate.id}/run-clearinghouse-check",
+            f"/api/v1/carriers/{fake_client_id}/candidates/{candidate.id}/run-clearinghouse-check",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1020,7 +1020,7 @@ class TestClearinghouseCheckEndpoints:
 
         # test_user has NO membership to this client
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
@@ -1048,7 +1048,7 @@ class TestClearinghouseCheckEndpoints:
             mock_async_result.return_value = mock_result
 
             resp = await client.get(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -1080,7 +1080,7 @@ class TestClearinghouseCheckEndpoints:
             mock_async_result.return_value = mock_result
 
             resp = await client.get(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -1106,7 +1106,7 @@ class TestClearinghouseCheckEndpoints:
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1132,7 +1132,7 @@ class TestClearinghouseCheckEndpoints:
         await candidate.save(db)
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1165,7 +1165,7 @@ class TestClearinghouseCheckEndpoints:
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
 
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -1207,7 +1207,7 @@ class TestClearinghouseCheckEndpoints:
             mock_task.delay.return_value = mock_result
 
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -1259,7 +1259,7 @@ class TestClearinghouseCheckEndpoints:
             mock_task.delay.return_value = mock_result
 
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -1279,7 +1279,7 @@ class TestClearinghouseCheckEndpoints:
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
         )
 
         assert resp.status_code == 401
@@ -1294,7 +1294,7 @@ _TEST_FERNET_KEY = "jwZvdSmfg9-EEDJYfwUqRYddSYVGZmo7hxm7ms-1cJg="
 
 
 class TestGetCandidateApplicationSsnLastFour:
-    """Test GET /api/v1/clients/{client_id}/candidates/{candidate_id}/application
+    """Test GET /api/v1/carriers/{client_id}/candidates/{candidate_id}/application
     SSN masking behaviour: only the last 4 digits are exposed."""
 
     @pytest.mark.asyncio
@@ -1322,7 +1322,7 @@ class TestGetCandidateApplicationSsnLastFour:
         _enc_mod._encryption_service = enc_service
         try:
             resp = await client.get(
-                f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+                f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
         finally:
@@ -1348,7 +1348,7 @@ class TestGetCandidateApplicationSsnLastFour:
         assert app.ssn_encrypted is None
 
         resp = await client.get(
-            f"/api/v1/clients/{c.id}/candidates/{driver.id}/application",
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 

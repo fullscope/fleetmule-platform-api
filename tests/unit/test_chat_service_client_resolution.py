@@ -1,97 +1,59 @@
-"""Unit tests for effective client_id resolution in ChatService._run().
+"""Unit tests for client_id resolution and preamble injection in ChatService.prepare_run().
 
-Covers the three core cases from ticket 50:
-  1. client_id=None (route) + conversation.client_id=None  →  preamble injected,
-     PlatformDeps.client_id=None.
-  2. client_id=None (route) + conversation.client_id=6     →  preamble omitted,
-     PlatformDeps.client_id=6.
-  3. client_id=3   (route) + conversation.client_id=6     →  URL wins,
-     PlatformDeps.client_id=3.
+Covers three core cases:
+  1. client_id=None → _build_user_clients_preamble called, preamble prepended to
+     iter_message, platform_deps.client_id=None.
+  2. client_id=None with no clients → preamble returns empty string, iter_message
+     equals raw message, platform_deps.client_id=None.
+  3. client_id=3 → _build_user_clients_preamble NOT called, iter_message equals
+     raw message, platform_deps.client_id=3.
 
-``UserAgentBundle`` and the orchestrator are mocked out so these tests do NOT
-require a live agent, a real LLM, or a real MCP server.
+All heavy dependencies (PlatformDeps, orchestrator, model chain, preamble helper)
+are mocked so no real agent, LLM, or MCP server is required.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-from src.db.models.chat import ChatConversation, ChatMessage
-from src.db.models.user import User, UserRole
-from src.services.chat.chat_service import ChatService
-from src.services.chat.events import ChatEvent
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.services.chat.chat_service import ChatService
 
 
 # ---------------------------------------------------------------------------
-# Helpers / fixtures
+# Helpers
 # ---------------------------------------------------------------------------
 
 
 def _make_user(user_id: int = 1) -> User:
-    """Create an in-memory User without hitting the DB."""
-    user = User(
+    return User(
         id=user_id,
         email=f"user{user_id}@test.com",
         first_name="Test",
         last_name="User",
-        role=UserRole.manager,
+        role=SystemRoleEnum.manager,
         is_active=True,
     )
-    return user
 
 
-def _make_conversation(
-    conv_id: uuid.UUID | None = None,
-    client_id: int | None = None,
-    user_id: int = 1,
-) -> ChatConversation:
-    """Create an in-memory ChatConversation without hitting the DB."""
-    if conv_id is None:
-        conv_id = uuid.uuid4()
-    conv = ChatConversation(
-        id=conv_id,
-        client_id=client_id,
-        user_id=user_id,
-        title="Test conversation",
-    )
-    return conv
+def _settings_mock() -> MagicMock:
+    s = MagicMock()
+    s.CHAT_MAX_HISTORY_MESSAGES = 50
+    s.API_PORT = 8000
+    return s
 
 
-def _captured_platform_deps() -> dict:
-    """Shared state dict populated by the fake bundle context."""
-    return {}
+def _platform_deps_capturing_factory(captured: dict):
+    """Return a MagicMock class whose constructor records kwargs into *captured*."""
 
+    class _CapturingDeps:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.client_id = kwargs.get("client_id")
 
-async def _make_fake_stream(captured: dict):
-    """Build a fake ChatService.stream replacement that records PlatformDeps
-    and iter_message without running a real agent."""
-
-    # We patch ChatService._run directly so we can inspect what effective
-    # client_id was resolved and what iter_message was built.
-    # _run is an async generator — we need to yield at least one event.
-    async def fake_run(
-        self_arg,
-        db,
-        client_id,
-        user,
-        conversation_id,
-        message,
-    ) -> AsyncIterator[ChatEvent]:
-        # Record the arguments for assertion
-        captured["client_id_arg"] = client_id
-        captured["user"] = user
-        captured["conversation_id"] = conversation_id
-        captured["message"] = message
-        yield ChatEvent(
-            type="done",
-            data={"message_id": str(uuid.uuid4()), "usage": {}},
-        )
-
-    return fake_run
+    return _CapturingDeps
 
 
 # ---------------------------------------------------------------------------
@@ -99,327 +61,175 @@ async def _make_fake_stream(captured: dict):
 # ---------------------------------------------------------------------------
 
 
-class TestEffectiveClientIdResolution:
-    """ChatService._run() resolves effective_client_id correctly."""
+class TestPrepareRunClientResolution:
+    """ChatService.prepare_run() resolves client_id and preamble correctly."""
 
     # ------------------------------------------------------------------ #
-    # Case 1: route client_id=None + conversation.client_id=None          #
-    #   → preamble is prepended, PlatformDeps.client_id=None              #
+    # Case 1: client_id=None → preamble prepended, platform_deps.client_id=None
     # ------------------------------------------------------------------ #
 
-    async def test_none_route_and_none_conv_uses_none_and_adds_preamble(
-        self, db
-    ):
-        """When both route and conversation have no client, effective is None.
+    async def test_none_client_id_preamble_prepended(self, db):
+        """When client_id=None and preamble is non-empty, it is prepended to iter_message.
 
-        The accessible-clients preamble must be added to iter_message and
-        PlatformDeps.client_id must remain None.
+        platform_deps.client_id must remain None.
         """
-        conv_id = uuid.uuid4()
-        conv = _make_conversation(conv_id=conv_id, client_id=None)
+        conversation_id = uuid.uuid4()
         user = _make_user()
-        await conv.save(db)
-
         captured_deps: dict = {}
-        captured_iter_message: list[str] = []
-
-        # Patch ChatConversation.find so it returns our in-memory conv.
-        # Patch _build_user_clients_preamble to return a known string.
-        # Patch PlatformDeps construction to capture client_id.
-        # Patch UserAgentBundle.__aenter__/__aexit__ and orchestrator.iter
-        # to avoid real agent work.
-
-        from src.services.chat.chat_service import _build_user_clients_preamble
-
-        async def fake_preamble(db_arg, user_arg):
-            return "[PREAMBLE]"
-
-        fake_event = ChatEvent(
-            type="done", data={"message_id": str(uuid.uuid4()), "usage": {}}
-        )
-
-        class FakeRun:
-            def __init__(self):
-                self.result = MagicMock()
-                self.result.usage = MagicMock(return_value=MagicMock(
-                    input_tokens=10, output_tokens=5
-                ))
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                raise StopAsyncIteration
-
-            def all_messages(self):
-                return []
-
-        class FakeOrchestrator:
-            def iter(self, iter_msg, **kwargs):
-                captured_iter_message.append(iter_msg)
-                return FakeRun()
-
-        class FakeBundle:
-            orchestrator = FakeOrchestrator()
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-        original_PlatformDeps = None
-
-        from fleetmule_agents.core.deps import PlatformDeps as _PD
-
-        class CapturingPlatformDeps(_PD):
-            def __init__(self, **kwargs):
-                captured_deps.update(kwargs)
-                super().__init__(**kwargs)
 
         with (
             patch(
-                "src.services.chat.chat_service._build_user_clients_preamble",
-                new=fake_preamble,
+                "fleetmule_core.services.chat.chat_service.get_settings",
+                return_value=_settings_mock(),
+            ),
+            patch.object(
+                ChatService,
+                "_load_history",
+                new=AsyncMock(return_value=[]),
             ),
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
-                new=CapturingPlatformDeps,
+                "fleetmule_core.services.chat.chat_service._build_user_clients_preamble",
+                new=AsyncMock(return_value="[PREAMBLE]\n\n"),
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
-                return_value=FakeBundle(),
+                "fleetmule_core.services.chat.chat_service._get_web_orchestrator",
+                new=AsyncMock(return_value=MagicMock()),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_agents.core.deps.PlatformDeps",
+                new=_platform_deps_capturing_factory(captured_deps),
+            ),
+            patch(
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):
-            # Persist a user message so the tombstone path works
             service = ChatService()
-            events = []
-            async for ev in service._run(
+            result = await service.prepare_run(
                 db=db,
                 client_id=None,
                 user=user,
-                conversation_id=conv_id,
+                conversation_id=conversation_id,
                 message="list drivers",
-            ):
-                events.append(ev)
+            )
 
-        assert captured_deps.get("client_id") is None
-        # The preamble must have been prepended
-        assert len(captured_iter_message) == 1
-        assert captured_iter_message[0].startswith("[PREAMBLE]")
+        assert result.iter_message.startswith("[PREAMBLE]")
+        assert "list drivers" in result.iter_message
+        assert result.platform_deps.client_id is None
 
     # ------------------------------------------------------------------ #
-    # Case 2: route client_id=None + conversation.client_id=6             #
-    #   → preamble omitted, PlatformDeps.client_id=6                      #
+    # Case 2: client_id=None, preamble empty → iter_message = raw message
     # ------------------------------------------------------------------ #
 
-    async def test_none_route_and_conv_has_client_uses_conv_client(self, db):
-        """When route has no client but conversation.client_id=6, use 6.
+    async def test_none_client_id_empty_preamble_no_prepend(self, db):
+        """When client_id=None but preamble is empty, iter_message equals raw message.
 
-        The accessible-clients preamble must NOT be prepended and
-        PlatformDeps.client_id must equal 6.
+        _build_user_clients_preamble is still called; platform_deps.client_id=None.
         """
-        conv_id = uuid.uuid4()
-        conv = _make_conversation(conv_id=conv_id, client_id=6)
+        conversation_id = uuid.uuid4()
         user = _make_user()
-        await conv.save(db)
-
         captured_deps: dict = {}
-        captured_iter_message: list[str] = []
-        preamble_called = []
+        preamble_calls: list = []
 
         async def fake_preamble(db_arg, user_arg):
-            preamble_called.append(True)
-            return "[PREAMBLE]"
-
-        class FakeRun:
-            def __init__(self):
-                self.result = MagicMock()
-                self.result.usage = MagicMock(return_value=MagicMock(
-                    input_tokens=10, output_tokens=5
-                ))
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                raise StopAsyncIteration
-
-            def all_messages(self):
-                return []
-
-        class FakeOrchestrator:
-            def iter(self, iter_msg, **kwargs):
-                captured_iter_message.append(iter_msg)
-                return FakeRun()
-
-        class FakeBundle:
-            orchestrator = FakeOrchestrator()
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-        from fleetmule_agents.core.deps import PlatformDeps as _PD
-
-        class CapturingPlatformDeps(_PD):
-            def __init__(self, **kwargs):
-                captured_deps.update(kwargs)
-                super().__init__(**kwargs)
+            preamble_calls.append(True)
+            return ""
 
         with (
             patch(
-                "src.services.chat.chat_service._build_user_clients_preamble",
+                "fleetmule_core.services.chat.chat_service.get_settings",
+                return_value=_settings_mock(),
+            ),
+            patch.object(
+                ChatService,
+                "_load_history",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch(
+                "fleetmule_core.services.chat.chat_service._build_user_clients_preamble",
                 new=fake_preamble,
             ),
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
-                new=CapturingPlatformDeps,
+                "fleetmule_core.services.chat.chat_service._get_web_orchestrator",
+                new=AsyncMock(return_value=MagicMock()),
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
-                return_value=FakeBundle(),
+                "fleetmule_agents.core.deps.PlatformDeps",
+                new=_platform_deps_capturing_factory(captured_deps),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):
             service = ChatService()
-            events = []
-            async for ev in service._run(
+            result = await service.prepare_run(
                 db=db,
                 client_id=None,
                 user=user,
-                conversation_id=conv_id,
+                conversation_id=conversation_id,
                 message="list drivers",
-            ):
-                events.append(ev)
+            )
 
-        assert captured_deps.get("client_id") == 6
-        # Preamble must NOT have been called
-        assert preamble_called == []
-        # iter_message must be the raw user message (no preamble prefix)
-        assert len(captured_iter_message) == 1
-        assert captured_iter_message[0] == "list drivers"
+        assert result.iter_message == "list drivers"
+        assert result.platform_deps.client_id is None
+        assert preamble_calls == [True]
 
     # ------------------------------------------------------------------ #
-    # Case 3: route client_id=3 + conversation.client_id=6                #
-    #   → URL wins; PlatformDeps.client_id=3                              #
+    # Case 3: client_id=3 → no preamble, client_id passed through
     # ------------------------------------------------------------------ #
 
-    async def test_route_client_id_wins_over_conv_client_id(self, db):
-        """When route provides client_id=3, it takes precedence over conv.client_id=6.
+    async def test_explicit_client_id_no_preamble_passed_through(self, db):
+        """When client_id=3 is passed, preamble is not called and client_id=3.
 
-        PlatformDeps.client_id must equal 3 (the URL value) and the
-        accessible-clients preamble must NOT be added.
+        _build_user_clients_preamble must NOT be called. iter_message equals the
+        raw message. platform_deps.client_id must equal 3.
         """
-        conv_id = uuid.uuid4()
-        conv = _make_conversation(conv_id=conv_id, client_id=6)
+        conversation_id = uuid.uuid4()
         user = _make_user()
-        await conv.save(db)
-
         captured_deps: dict = {}
-        captured_iter_message: list[str] = []
-        preamble_called = []
+        preamble_calls: list = []
 
         async def fake_preamble(db_arg, user_arg):
-            preamble_called.append(True)
-            return "[PREAMBLE]"
-
-        class FakeRun:
-            def __init__(self):
-                self.result = MagicMock()
-                self.result.usage = MagicMock(return_value=MagicMock(
-                    input_tokens=10, output_tokens=5
-                ))
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                raise StopAsyncIteration
-
-            def all_messages(self):
-                return []
-
-        class FakeOrchestrator:
-            def iter(self, iter_msg, **kwargs):
-                captured_iter_message.append(iter_msg)
-                return FakeRun()
-
-        class FakeBundle:
-            orchestrator = FakeOrchestrator()
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-        from fleetmule_agents.core.deps import PlatformDeps as _PD
-
-        class CapturingPlatformDeps(_PD):
-            def __init__(self, **kwargs):
-                captured_deps.update(kwargs)
-                super().__init__(**kwargs)
+            preamble_calls.append(True)
+            return "[PREAMBLE]\n\n"
 
         with (
             patch(
-                "src.services.chat.chat_service._build_user_clients_preamble",
+                "fleetmule_core.services.chat.chat_service.get_settings",
+                return_value=_settings_mock(),
+            ),
+            patch.object(
+                ChatService,
+                "_load_history",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch(
+                "fleetmule_core.services.chat.chat_service._build_user_clients_preamble",
                 new=fake_preamble,
             ),
             patch(
-                "src.services.chat.chat_service.PlatformDeps",
-                new=CapturingPlatformDeps,
+                "fleetmule_core.services.chat.chat_service._get_web_orchestrator",
+                new=AsyncMock(return_value=MagicMock()),
             ),
             patch(
-                "src.services.chat.chat_service.UserAgentBundle",
-                return_value=FakeBundle(),
+                "fleetmule_agents.core.deps.PlatformDeps",
+                new=_platform_deps_capturing_factory(captured_deps),
             ),
             patch(
-                "src.services.chat.model_chain.get_chat_model_chain",
+                "fleetmule_core.services.chat.model_chain.get_chat_model_chain",
                 return_value=MagicMock(),
             ),
         ):
             service = ChatService()
-            events = []
-            async for ev in service._run(
+            result = await service.prepare_run(
                 db=db,
-                client_id=3,  # URL takes precedence
+                client_id=3,
                 user=user,
-                conversation_id=conv_id,
+                conversation_id=conversation_id,
                 message="list drivers",
-            ):
-                events.append(ev)
+            )
 
-        assert captured_deps.get("client_id") == 3
-        # Preamble must NOT have been called (client_id is set)
-        assert preamble_called == []
-        # iter_message must be the raw user message
-        assert len(captured_iter_message) == 1
-        assert captured_iter_message[0] == "list drivers"
+        assert result.iter_message == "list drivers"
+        assert result.platform_deps.client_id == 3
+        assert preamble_calls == [], "_build_user_clients_preamble must not be called when client_id is set"

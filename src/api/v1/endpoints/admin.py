@@ -16,7 +16,11 @@ from sqlmodel import delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.core.security import generate_password, get_password_hash
+from src.core.security import (
+    generate_password,
+    get_password_hash,
+    validate_password_strength,
+)
 from src.deps.rbac import require_system_permission
 from src.schemas.admin import (
     PasswordReset,
@@ -96,6 +100,11 @@ async def create_user(
         )
 
     raw_password = user_in.password or generate_password()
+    if user_in.password:
+        try:
+            validate_password_strength(raw_password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     hashed_pwd = get_password_hash(raw_password)
     user = User(
         email=user_in.email,
@@ -279,6 +288,11 @@ async def reset_password(
             status_code=403,
             detail="Admins cannot reset admin-level passwords",
         )
+
+    try:
+        validate_password_strength(data.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     user.hashed_password = get_password_hash(data.new_password)
     db.add(user)

@@ -1,6 +1,7 @@
 """Celery task: process Twilio SMS webhook events."""
 
 import structlog
+from fleetmule_core.integrations.sms.base import SmsTerminalError
 
 from src.workers.async_bridge import get_async_db_with_factory, run_async
 from src.workers.celery_app import app
@@ -8,7 +9,15 @@ from src.workers.celery_app import app
 logger = structlog.get_logger(__name__)
 
 
-@app.task(name="src.workers.tasks.uc_sms.process_sms_event")
+@app.task(
+    name="src.workers.tasks.uc_sms.process_sms_event",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt, SmsTerminalError),
+)
 def process_sms_event(payload: dict):
     """Celery task: process a Twilio SMS webhook event."""
     run_async(_process_sms_event_async(payload))

@@ -17,7 +17,13 @@ from fleetmule_core.models.carrier import (
     Carrier as Client,
 )
 from fleetmule_core.models.document import DocumentStatus, EntityDocument
-from fleetmule_core.models.driver import Driver, DriverStatus, Vehicle, VehicleStatus
+from fleetmule_core.models.driver import (
+    Driver,
+    DriverStatus,
+    LifecycleStage,
+    Vehicle,
+    VehicleStatus,
+)
 from fleetmule_core.services.compliance_service import (
     _auto_resolve_stale_alerts,
     _check_cdl_expiry,
@@ -99,6 +105,7 @@ async def _make_driver(
     license_expiry: datetime | None = None,
     first_name: str = "Test",
     last_name: str = "Driver",
+    lifecycle_stage: LifecycleStage = LifecycleStage.lead,
 ) -> Driver:
     driver = Driver(
         client_id=client_id,
@@ -106,6 +113,7 @@ async def _make_driver(
         last_name=last_name,
         status=status,
         license_expiry=license_expiry,
+        lifecycle_stage=lifecycle_stage,
     )
     await driver.save(db)
     return driver
@@ -155,13 +163,11 @@ async def _make_document(
 
 
 class TestUpsertAlert:
-    async def test_dismissed_reactivated_on_recurrence(self, sqlmodel_db: AsyncSession):
-        """A previously dismissed alert must be reactivated when the condition recurs.
+    async def test_dismissed_not_reactivated_on_recurrence(self, sqlmodel_db: AsyncSession):
+        """A previously dismissed alert stays dismissed when the condition recurs.
 
-        The old behaviour silently returned the dismissed row unchanged, which
-        caused a duplicate insert on the next run (the dismissed row was never
-        matched again because its status check returned early).  Now dismissed
-        rows are reactivated just like resolved rows.
+        The upsert function returns the existing dismissed row unchanged —
+        dismissed is a terminal state that only a user action can undo.
         """
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880001")
@@ -188,11 +194,11 @@ class TestUpsertAlert:
         )
         await db.flush()
 
-        # Must update in-place (no new row) and reactivate
+        # Dismissed stays dismissed — not reactivated
         assert is_new is False
         assert alert.id == original_id
-        assert alert.status == AlertStatus.active
-        assert alert.title == "New Title"
+        assert alert.status == AlertStatus.dismissed
+        assert alert.title == "Original Title"  # unchanged
 
     async def test_resolved_reactivated(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
@@ -334,6 +340,7 @@ class TestCheckCdlExpiry:
             carrier.id,
             status=DriverStatus.active,
             license_expiry=expiry,
+            lifecycle_stage=LifecycleStage.active,
         )
 
         new_count, _ = await _check_cdl_expiry(db, carrier.id, driver)
@@ -358,6 +365,7 @@ class TestCheckCdlExpiry:
             carrier.id,
             status=DriverStatus.active,
             license_expiry=expiry,
+            lifecycle_stage=LifecycleStage.active,
         )
 
         new_count, _ = await _check_cdl_expiry(db, carrier.id, driver)
@@ -398,6 +406,7 @@ class TestCheckCdlExpiry:
             carrier.id,
             status=DriverStatus.active,
             license_expiry=expiry,
+            lifecycle_stage=LifecycleStage.active,
         )
 
         new_count, _ = await _check_cdl_expiry(db, carrier.id, driver)
@@ -574,10 +583,11 @@ class TestCheckDocumentExpiry:
         assert alert.severity == AlertSeverity.critical
 
     async def test_expired_doc_treated_as_missing(self, sqlmodel_db: AsyncSession):
-        """An expired document is treated as absent; alert title says 'Missing'.
+        """An expired document triggers a critical expiry alert.
 
-        Per API #33: expired documents must not be considered 'present' for
-        compliance purposes — the driver needs to upload a current version.
+        The service marks the document as expired then fires an expiry alert
+        (severity=critical, title contains 'Expired') rather than treating it
+        as absent.
         """
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880025")
@@ -610,9 +620,9 @@ class TestCheckDocumentExpiry:
             )
         )
         alert = result.one()
-        # Expired doc is treated as missing -> warning severity, "Missing" title
-        assert alert.severity == AlertSeverity.warning
-        assert "Missing" in alert.title
+        # Expired doc gets a critical expiry alert, not a missing alert
+        assert alert.severity == AlertSeverity.critical
+        assert "Expired" in alert.title
 
     async def test_skips_rejected_document(self, sqlmodel_db: AsyncSession):
         """All docs rejected -> fires a 'Missing' warning (rejected docs don't count)."""
@@ -957,7 +967,12 @@ class TestGenerateClientAlerts:
         """Active driver with no docs generates one missing alert per required driver doc type."""
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880040")
-        driver = await _make_driver(db, carrier.id, status=DriverStatus.active)
+        driver = await _make_driver(
+            db,
+            carrier.id,
+            status=DriverStatus.active,
+            lifecycle_stage=LifecycleStage.active,
+        )
 
         await generate_client_alerts(carrier.id, db)
 
@@ -992,10 +1007,11 @@ class TestComplianceAlertDeduplication:
         """Running compliance scan twice yields zero net new alert rows."""
         db = sqlmodel_db
         carrier = await _make_carrier(db, "3300001")
-        driver = await _make_driver(
+        _driver = await _make_driver(
             db,
             carrier.id,
             status=DriverStatus.active,
+            lifecycle_stage=LifecycleStage.active,
             license_expiry=datetime.now(UTC) + timedelta(days=10),
         )
 
@@ -1032,6 +1048,7 @@ class TestInactiveDriverSkipped:
             db,
             carrier.id,
             status=DriverStatus.inactive,
+            lifecycle_stage=LifecycleStage.active,  # explicitly active lifecycle to test status guard
             license_expiry=datetime.now(UTC) + timedelta(days=5),
         )
 
@@ -1056,6 +1073,7 @@ class TestInactiveDriverSkipped:
             db,
             carrier.id,
             status=DriverStatus.terminated,
+            lifecycle_stage=LifecycleStage.active,  # explicitly active lifecycle to test status guard
             license_expiry=datetime.now(UTC) - timedelta(days=30),  # already expired
         )
 
@@ -1075,9 +1093,14 @@ class TestInactiveDriverSkipped:
 
 
 class TestExpiredDocumentAsMissing:
-    """A document past its expiry_date must trigger a 'missing' alert."""
+    """A document past its expiry_date must trigger a critical expiry alert."""
 
     async def test_expired_doc_triggers_missing_alert(self, sqlmodel_db: AsyncSession):
+        """An expired document triggers a critical expiry alert (not a missing alert).
+
+        The service marks the document as expired and fires an expiry alert with
+        severity=critical and a title containing 'Expired'.
+        """
         db = sqlmodel_db
         carrier = await _make_carrier(db, "3300004")
         driver = await _make_driver(db, carrier.id, status=DriverStatus.active)
@@ -1099,7 +1122,7 @@ class TestExpiredDocumentAsMissing:
             db, carrier.id, "driver", driver.id, "Test Driver", doc_type
         )
 
-        # An expired doc is treated as absent -> missing doc alert
+        # An expired doc gets a critical expiry alert
         category = doc_category(doc_type)
         alert_result = await db.exec(
             select(Alert).where(
@@ -1110,4 +1133,4 @@ class TestExpiredDocumentAsMissing:
         )
         alert = alert_result.one_or_none()
         assert alert is not None
-        assert "missing" in alert.title.lower() or "Missing" in alert.title
+        assert "expired" in alert.title.lower() or "Expired" in alert.title

@@ -1,0 +1,657 @@
+"""Integration tests for public webhook endpoints.
+
+Covers:
+  POST /api/v1/webhooks/checkr        — Checkr background check and MVR completions
+  POST /api/v1/webhooks/tazworks      — TazWorks MVR order status postbacks
+  POST /api/v1/webhooks/resend        — Resend email event receipt
+  POST /api/v1/webhooks/agentphone/sms — AgentPhone inbound SMS
+
+All four endpoints are unauthenticated public POST endpoints (no bearer token
+required). External service calls (notify_screening_complete, MVR PDF fetch,
+S3) are mocked to keep tests isolated and fast.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import pytest_asyncio
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# ---------------------------------------------------------------------------
+# URL constants
+# ---------------------------------------------------------------------------
+
+_CHECKR_URL = "/api/v1/webhooks/checkr"
+_TAZWORKS_URL = "/api/v1/webhooks/tazworks"
+_RESEND_URL = "/api/v1/webhooks/resend"
+_AGENTPHONE_SMS_URL = "/api/v1/webhooks/agentphone/sms"
+
+_FAKE_PDF = b"%PDF-1.4\nfake pdf bytes"
+
+# ---------------------------------------------------------------------------
+# Shared fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def test_carrier(db: AsyncSession) -> Client:
+    """Create a test carrier (Client) for webhook tests."""
+    carrier = Client(
+        name="Webhook Test Carrier",
+        usdot_number="9990001",
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await carrier.save(db)
+    return carrier
+
+
+@pytest_asyncio.fixture
+async def test_driver(db: AsyncSession, test_carrier: Client) -> Driver:
+    """Create a test driver with Checkr report ID and TazWorks MVR order ID set."""
+    driver = Driver(
+        client_id=test_carrier.id,
+        first_name="John",
+        last_name="Doe",
+        email="john.doe@webhooktest.com",
+        checkr_report_id="rpt_test123",
+        mvr_order_id="ord_test456",
+        lifecycle_stage=LifecycleStage.background_check,
+    )
+    await driver.save(db)
+    return driver
+
+
+# ---------------------------------------------------------------------------
+# TestCheckrWebhook
+# ---------------------------------------------------------------------------
+
+
+class TestCheckrWebhook:
+    """POST /api/v1/webhooks/checkr"""
+
+    @pytest.mark.asyncio
+    async def test_report_completed_clear_updates_background_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """report.completed with result='clear' updates driver background status."""
+        payload = {
+            "type": "report.completed",
+            "data": {
+                "object": {
+                    "id": "rpt_test123",
+                    "result": "clear",
+                }
+            },
+        }
+
+        with patch(
+            "fleetmule_core.services.notification_service.notify_screening_complete",
+            new_callable=AsyncMock,
+        ):
+            resp = await client.post(_CHECKR_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+        await db.refresh(test_driver)
+        assert test_driver.checkr_background_status == "clear"
+        assert test_driver.checkr_background_result == "clear"
+
+    @pytest.mark.asyncio
+    async def test_report_completed_consider_updates_background_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """report.completed with result='consider' updates driver background status."""
+        payload = {
+            "type": "report.completed",
+            "data": {
+                "object": {
+                    "id": "rpt_test123",
+                    "result": "consider",
+                }
+            },
+        }
+
+        with patch(
+            "fleetmule_core.services.notification_service.notify_screening_complete",
+            new_callable=AsyncMock,
+        ):
+            resp = await client.post(_CHECKR_URL, json=payload)
+
+        assert resp.status_code == 200
+
+        await db.refresh(test_driver)
+        assert test_driver.checkr_background_status == "consider"
+        assert test_driver.checkr_background_result == "consider"
+
+    @pytest.mark.asyncio
+    async def test_mvr_completed_updates_mvr_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """motor_vehicle_report.completed updates driver MVR status fields."""
+        payload = {
+            "type": "motor_vehicle_report.completed",
+            "data": {
+                "object": {
+                    "report_id": "rpt_test123",
+                    "result": "clear",
+                }
+            },
+        }
+
+        with patch(
+            "fleetmule_core.services.notification_service.notify_screening_complete",
+            new_callable=AsyncMock,
+        ):
+            resp = await client.post(_CHECKR_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+        await db.refresh(test_driver)
+        assert test_driver.checkr_mvr_status == "clear"
+        assert test_driver.checkr_mvr_result == "clear"
+
+    @pytest.mark.asyncio
+    async def test_unknown_report_id_returns_200_idempotent(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """report.completed with an unknown report ID returns 200 (idempotent no-op)."""
+        payload = {
+            "type": "report.completed",
+            "data": {
+                "object": {
+                    "id": "rpt_does_not_exist",
+                    "result": "clear",
+                }
+            },
+        }
+
+        resp = await client.post(_CHECKR_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_missing_report_id_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """report.completed with no id in the object returns 200 early without error."""
+        payload = {
+            "type": "report.completed",
+            "data": {
+                "object": {
+                    "result": "clear",
+                    # no "id" field
+                }
+            },
+        }
+
+        resp = await client.post(_CHECKR_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_unknown_event_type_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Unhandled event types are silently ignored and return 200."""
+        payload = {
+            "type": "candidate.created",
+            "data": {"object": {"id": "cand_xyz"}},
+        }
+
+        resp = await client.post(_CHECKR_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_notify_screening_complete_called_on_report_completed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """report.completed triggers notify_screening_complete with correct args."""
+        payload = {
+            "type": "report.completed",
+            "data": {
+                "object": {
+                    "id": "rpt_test123",
+                    "result": "clear",
+                }
+            },
+        }
+
+        mock_notify = AsyncMock()
+        with patch(
+            "fleetmule_core.services.notification_service.notify_screening_complete",
+            mock_notify,
+        ):
+            resp = await client.post(_CHECKR_URL, json=payload)
+
+        assert resp.status_code == 200
+        mock_notify.assert_awaited_once()
+        call_kwargs = mock_notify.call_args.kwargs
+        assert call_kwargs["screening_type"] == "Background Check"
+        assert call_kwargs["passed"] is True
+
+    @pytest.mark.asyncio
+    async def test_mvr_completed_missing_report_id_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """motor_vehicle_report.completed with no report_id returns 200 early."""
+        payload = {
+            "type": "motor_vehicle_report.completed",
+            "data": {
+                "object": {
+                    "result": "clear",
+                    # no "report_id" field
+                }
+            },
+        }
+
+        resp = await client.post(_CHECKR_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+
+# ---------------------------------------------------------------------------
+# TestTazworksWebhook
+# ---------------------------------------------------------------------------
+
+
+class TestTazworksWebhook:
+    """POST /api/v1/webhooks/tazworks"""
+
+    @pytest.mark.asyncio
+    async def test_order_complete_sets_mvr_status_clear(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """TazWorks 'complete' postback sets mvr_status='clear', mvr_result='pass'."""
+        mock_mvr = MagicMock()
+        mock_mvr.get_order_report_pdf = AsyncMock(return_value=_FAKE_PDF)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.services.mvr_service.get_mvr_service",
+                return_value=mock_mvr,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                _TAZWORKS_URL,
+                json={
+                    "orderGuid": "ord_test456",
+                    "orderStatus": "complete",
+                    "reportUrl": "https://tazworks.example/report/ord_test456",
+                },
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_status == "clear"
+        assert test_driver.mvr_result == "pass"
+        assert test_driver.mvr_completed_at is not None
+
+    @pytest.mark.asyncio
+    async def test_order_pending_sets_mvr_status_pending(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """TazWorks 'pending' postback sets mvr_status='pending', no PDF fetch."""
+        resp = await client.post(
+            _TAZWORKS_URL,
+            json={
+                "orderGuid": "ord_test456",
+                "orderStatus": "pending",
+            },
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_status == "pending"
+
+    @pytest.mark.asyncio
+    async def test_order_internal_error_sets_mvr_status_error(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """TazWorks 'internal-error' postback sets mvr_status='error'."""
+        resp = await client.post(
+            _TAZWORKS_URL,
+            json={
+                "orderGuid": "ord_test456",
+                "orderStatus": "internal-error",
+            },
+        )
+
+        assert resp.status_code == 200
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_status == "error"
+
+    @pytest.mark.asyncio
+    async def test_unknown_order_guid_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Unknown orderGuid → 200 (idempotent no-op)."""
+        resp = await client.post(
+            _TAZWORKS_URL,
+            json={
+                "orderGuid": "GUID-DOES-NOT-EXIST-99999",
+                "orderStatus": "complete",
+            },
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_empty_order_guid_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Empty/missing orderGuid → early 200, no DB access."""
+        resp = await client.post(
+            _TAZWORKS_URL,
+            json={
+                "orderGuid": "",
+                "orderStatus": "complete",
+            },
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_no_order_guid_field_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Postback with no orderGuid field → early 200, no DB access."""
+        resp = await client.post(
+            _TAZWORKS_URL,
+            json={"orderStatus": "complete"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_order_complete_report_url_stored(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """'complete' postback with reportUrl stores it on the driver."""
+        expected_url = "https://tazworks.example/report/stored-url-test"
+
+        mock_mvr = MagicMock()
+        mock_mvr.get_order_report_pdf = AsyncMock(return_value=None)
+
+        with (
+            patch(
+                "fleetmule_core.services.mvr_service.get_mvr_service",
+                return_value=mock_mvr,
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                _TAZWORKS_URL,
+                json={
+                    "orderGuid": "ord_test456",
+                    "orderStatus": "complete",
+                    "reportUrl": expected_url,
+                },
+            )
+
+        assert resp.status_code == 200
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_report_url == expected_url
+
+    @pytest.mark.asyncio
+    async def test_order_canceled_sets_mvr_status_cancelled(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """TazWorks 'canceled' postback sets mvr_status='cancelled'."""
+        resp = await client.post(
+            _TAZWORKS_URL,
+            json={
+                "orderGuid": "ord_test456",
+                "orderStatus": "canceled",
+            },
+        )
+
+        assert resp.status_code == 200
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_status == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# TestResendWebhook
+# ---------------------------------------------------------------------------
+
+
+class TestResendWebhook:
+    """POST /api/v1/webhooks/resend"""
+
+    @pytest.mark.asyncio
+    async def test_resend_event_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Any Resend payload returns 200 {"status": "received"}."""
+        payload = {
+            "type": "email.delivered",
+            "data": {
+                "email_id": "email_abc123",
+                "to": ["recipient@example.com"],
+            },
+        }
+
+        resp = await client.post(_RESEND_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_resend_event_bounced_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """email.bounced event is accepted without error."""
+        payload = {
+            "type": "email.bounced",
+            "data": {"email_id": "email_xyz", "to": ["bounced@example.com"]},
+        }
+
+        resp = await client.post(_RESEND_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_resend_empty_payload_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Empty payload is accepted — endpoint never errors on missing fields."""
+        resp = await client.post(_RESEND_URL, json={})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_resend_no_auth_required(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Resend endpoint is public — no Authorization header needed."""
+        resp = await client.post(
+            _RESEND_URL,
+            json={"type": "email.opened"},
+            # No Authorization header
+        )
+
+        assert resp.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# TestAgentphoneSmsWebhook
+# ---------------------------------------------------------------------------
+
+
+class TestAgentphoneSmsWebhook:
+    """POST /api/v1/webhooks/agentphone/sms"""
+
+    @pytest.mark.asyncio
+    async def test_inbound_sms_no_secret_configured_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When no webhook secret is configured the request is logged and returns 200."""
+        # In the test environment APP_AGENTPHONE_SMS__WEBHOOK_SECRET is not set,
+        # and the AgentPhone service instance also has no secret — so the
+        # endpoint skips signature verification and logs a warning.
+        mock_svc = MagicMock()
+        mock_svc.webhook_secret = None
+
+        payload = {
+            "event": "agent.message",
+            "agent_id": "agent_001",
+            "conversation_id": "conv_abc",
+            "from": "+15551234567",
+            "body": "Hello, I need help with my load",
+        }
+
+        with patch(
+            "fleetmule_core.integrations.sms.get_agentphone_sms_service",
+            return_value=mock_svc,
+        ):
+            resp = await client.post(_AGENTPHONE_SMS_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_inbound_sms_no_auth_required(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """AgentPhone SMS endpoint is public — no Authorization header required."""
+        mock_svc = MagicMock()
+        mock_svc.webhook_secret = None
+
+        payload = {"event": "agent.message", "from": "+15559999999", "body": "Test"}
+
+        with patch(
+            "fleetmule_core.integrations.sms.get_agentphone_sms_service",
+            return_value=mock_svc,
+        ):
+            resp = await client.post(
+                _AGENTPHONE_SMS_URL,
+                json=payload,
+                # No Authorization header
+            )
+
+        assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_inbound_sms_with_secret_invalid_signature_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When a webhook secret is configured and the signature is wrong, return 403."""
+        mock_svc = MagicMock()
+        mock_svc.webhook_secret = "super_secret_key"
+
+        payload = {"event": "agent.message", "from": "+15559999999", "body": "Test"}
+
+        # Provide a deliberately wrong signature
+        from agentphone import WebhookVerificationError
+
+        with (
+            patch(
+                "fleetmule_core.integrations.sms.get_agentphone_sms_service",
+                return_value=mock_svc,
+            ),
+            patch(
+                "agentphone.verify_webhook",
+                side_effect=WebhookVerificationError("bad signature"),
+            ),
+        ):
+            resp = await client.post(
+                _AGENTPHONE_SMS_URL,
+                json=payload,
+                headers={"x-webhook-signature": "sha256=invalidsignature"},
+            )
+
+        assert resp.status_code == 403

@@ -8,17 +8,38 @@ from src.workers.celery_app import app
 logger = structlog.get_logger(__name__)
 
 
-@app.task(name="src.workers.tasks.uc_calls.process_incoming_call")
+@app.task(
+    name="src.workers.tasks.uc_calls.process_incoming_call",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+)
 def process_incoming_call(payload: dict):
     run_async(_process_incoming_call_async(payload))
 
 
-@app.task(name="src.workers.tasks.uc_calls.process_call_status")
+@app.task(
+    name="src.workers.tasks.uc_calls.process_call_status",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+)
 def process_call_status(payload: dict):
     run_async(_process_call_status_async(payload))
 
 
-@app.task(name="src.workers.tasks.uc_calls.process_call_recording")
+@app.task(
+    name="src.workers.tasks.uc_calls.process_call_recording",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+)
 def process_call_recording(payload: dict):
     run_async(_process_call_recording_async(payload))
 

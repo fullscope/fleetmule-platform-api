@@ -110,7 +110,7 @@ async def _make_assignment(
 
 
 class TestDriverTerminateSuccess:
-    """POST /api/v1/clients/{client_id}/drivers/{driver_id}/terminate — happy path"""
+    """POST /api/v1/carriers/{client_id}/drivers/{driver_id}/terminate — happy path"""
 
     @pytest.mark.asyncio
     async def test_terminate_driver_sets_status_and_lifecycle(
@@ -125,7 +125,7 @@ class TestDriverTerminateSuccess:
         driver = await _make_driver(db, carrier.id)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"termination_date": "2026-03-01"},
         )
@@ -151,7 +151,7 @@ class TestDriverTerminateSuccess:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"termination_date": "2026-03-01", "reason": "Voluntary resignation"},
         )
@@ -189,7 +189,7 @@ class TestDriverTerminateAlreadyTerminated:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"termination_date": "2026-03-01"},
         )
@@ -224,7 +224,7 @@ class TestDriverTerminateVehicleAssignments:
 
         termination_date = "2026-03-01"
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"termination_date": termination_date},
         )
@@ -265,7 +265,7 @@ class TestDriverTerminateVehicleAssignments:
         original_ended_by = ended_assignment.ended_by_user_id
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"termination_date": "2026-03-01"},
         )
@@ -293,7 +293,7 @@ class TestDriverTerminateVehicleAssignments:
         driver = await _make_driver(db, carrier.id)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"termination_date": "2026-03-01"},
         )
@@ -327,7 +327,7 @@ class TestDriverTerminateActivityLog:
         )
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"termination_date": "2026-03-01", "reason": "End of contract"},
         )
@@ -381,7 +381,7 @@ class TestDriverTerminateInsuranceEmail:
         await contact.save(db)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "termination_date": "2026-03-01",
@@ -405,7 +405,7 @@ class TestDriverTerminateInsuranceEmail:
         driver = await _make_driver(db, carrier.id)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "termination_date": "2026-03-01",
@@ -438,7 +438,7 @@ class TestDriverTerminatePermissions:
         driver = await _make_driver(db, carrier.id)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             json={"termination_date": "2026-03-01"},
         )
 
@@ -456,7 +456,7 @@ class TestDriverTerminatePermissions:
         carrier = await _make_client(db, admin_user, "9900011")
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/99999/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/99999/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"termination_date": "2026-03-01"},
         )
@@ -476,7 +476,7 @@ class TestDriverTerminatePermissions:
         driver = await _make_driver(db, carrier.id)
 
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/drivers/{driver.id}/terminate",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={},
         )

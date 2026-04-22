@@ -129,14 +129,14 @@ async def _drive(middleware, scope: dict) -> _Collector:
 
 
 class TestExtractClientIdFromPath:
-    def test_simple_clients_path(self):
-        assert _extract_client_id_from_path("/api/v1/clients/42/drivers") == 42
+    def test_simple_carriers_path(self):
+        assert _extract_client_id_from_path("/api/v1/carriers/42/drivers") == 42
 
-    def test_root_clients_path(self):
-        assert _extract_client_id_from_path("/clients/7") == 7
+    def test_root_carriers_path(self):
+        assert _extract_client_id_from_path("/carriers/7") == 7
 
     def test_trailing_slash(self):
-        assert _extract_client_id_from_path("/clients/99/") == 99
+        assert _extract_client_id_from_path("/carriers/99/") == 99
 
     def test_no_client_id(self):
         assert _extract_client_id_from_path("/api/v1/users") is None
@@ -145,7 +145,11 @@ class TestExtractClientIdFromPath:
         assert _extract_client_id_from_path("") is None
 
     def test_non_numeric_segment(self):
-        assert _extract_client_id_from_path("/clients/abc/drivers") is None
+        assert _extract_client_id_from_path("/carriers/abc/drivers") is None
+
+    def test_legacy_clients_path_not_matched(self):
+        """After RBV2.7, /clients/* paths are no longer matched."""
+        assert _extract_client_id_from_path("/api/v1/clients/42/drivers") is None
 
 
 class TestExtractClientIdFromHeaders:
@@ -307,7 +311,7 @@ class TestMiddlewareFreshSessionBinding:
         mw = MCPSessionClientBindingMiddleware(
             _passthrough_app, mode="enforce", store=store, session_ttl_seconds=300
         )
-        scope = _make_scope(path="/api/v1/clients/99/drivers", session_id="sess-path")
+        scope = _make_scope(path="/api/v1/carriers/99/drivers", session_id="sess-path")
         collector = await _drive(mw, scope)
         assert collector.status == 200
         assert await store.get("sess-path") == 99
@@ -411,7 +415,7 @@ class TestMiddlewareEnforceMode:
 
         await store.set("sess-path-mismatch", 5, 300)
 
-        scope = _make_scope(path="/clients/7/drivers", session_id="sess-path-mismatch")
+        scope = _make_scope(path="/carriers/7/drivers", session_id="sess-path-mismatch")
         c = await _drive(mw, scope)
         assert c.status == 403
 

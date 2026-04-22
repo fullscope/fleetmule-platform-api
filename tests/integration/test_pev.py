@@ -1,12 +1,12 @@
 """Integration tests for PEV (Previous Employment Verification) endpoints.
 
 Covers:
-  GET  /api/v1/clients/{client_id}/candidates/{driver_id}/pev/
-  GET  /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}
-  POST /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}/send
-  PATCH /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}
-  POST /api/v1/clients/{client_id}/candidates/{driver_id}/pev/send-all
-  GET  /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}/download
+  GET  /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/
+  GET  /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}
+  POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/send
+  PATCH /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}
+  POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/send-all
+  GET  /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/download
 """
 
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -159,7 +159,7 @@ def _next_usdot() -> str:
 
 
 class TestPevListEndpoint:
-    """GET /api/v1/clients/{client_id}/candidates/{driver_id}/pev/"""
+    """GET /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/"""
 
     @pytest.mark.asyncio
     async def test_list_pev_requests_as_admin(
@@ -176,7 +176,7 @@ class TestPevListEndpoint:
         pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -201,7 +201,7 @@ class TestPevListEndpoint:
         driver, _app = await _make_driver_with_application(db, carrier.id)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -221,7 +221,7 @@ class TestPevListEndpoint:
         driver, _app = await _make_driver_with_application(db, carrier.id)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
         )
 
         assert resp.status_code == 401
@@ -252,7 +252,7 @@ class TestPevListEndpoint:
         )
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver_a.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver_a.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -268,7 +268,7 @@ class TestPevListEndpoint:
 
 
 class TestPevDetailEndpoint:
-    """GET /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}"""
+    """GET /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}"""
 
     @pytest.mark.asyncio
     async def test_get_pev_detail(
@@ -297,7 +297,7 @@ class TestPevDetailEndpoint:
         )
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -326,7 +326,7 @@ class TestPevDetailEndpoint:
         driver, _app = await _make_driver_with_application(db, carrier.id)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/99999",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -353,7 +353,7 @@ class TestPevDetailEndpoint:
 
         # Request it via carrier_b / driver_b — must be 404
         resp = await client.get(
-            f"/api/v1/clients/{carrier_b.id}/candidates/{driver_b.id}/pev/{pev_a.id}",
+            f"/api/v1/carriers/{carrier_b.id}/candidates/{driver_b.id}/pev/{pev_a.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -390,7 +390,7 @@ class TestPevDetailEndpoint:
         db.expunge(pev)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -407,7 +407,7 @@ class TestPevDetailEndpoint:
 
 
 class TestPevSendEndpoint:
-    """POST /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}/send"""
+    """POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/send"""
 
     @pytest.mark.asyncio
     async def test_manual_send_creates_attempt_and_updates_status(
@@ -437,7 +437,7 @@ class TestPevSendEndpoint:
             mock_send.return_value = None
 
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/send",
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/send",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -477,7 +477,7 @@ class TestPevSendEndpoint:
             mock_send.return_value = None
 
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/send",
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/send",
                 headers={"Authorization": f"Bearer {admin_token}"},
                 json={"employer_email": "new@example.com"},
             )
@@ -522,7 +522,7 @@ class TestPevSendEndpoint:
             mock_send.return_value = None
 
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/send",
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/send",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -543,7 +543,7 @@ class TestPevSendEndpoint:
         driver, _app = await _make_driver_with_application(db, carrier.id)
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/99999/send",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/99999/send",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -564,7 +564,7 @@ class TestPevSendEndpoint:
         pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/send",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/send",
         )
 
         assert resp.status_code == 401
@@ -576,7 +576,7 @@ class TestPevSendEndpoint:
 
 
 class TestPevUpdateEndpoint:
-    """PATCH /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}"""
+    """PATCH /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}"""
 
     @pytest.mark.asyncio
     async def test_update_email_persists_on_pev_request(
@@ -601,7 +601,7 @@ class TestPevUpdateEndpoint:
         )
 
         resp = await client.patch(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"employer_email": "updated@example.com"},
         )
@@ -636,7 +636,7 @@ class TestPevUpdateEndpoint:
         )
 
         resp = await client.patch(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"employer_email": "synced@example.com"},
         )
@@ -661,7 +661,7 @@ class TestPevUpdateEndpoint:
         pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"employer_email": "not-a-valid-email"},
         )
@@ -681,7 +681,7 @@ class TestPevUpdateEndpoint:
         driver, _app = await _make_driver_with_application(db, carrier.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/99999",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"employer_email": "valid@example.com"},
         )
@@ -703,7 +703,7 @@ class TestPevUpdateEndpoint:
         pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
 
         resp = await client.patch(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             json={"employer_email": "noauth@example.com"},
         )
 
@@ -716,7 +716,7 @@ class TestPevUpdateEndpoint:
 
 
 class TestPevSendAllEndpoint:
-    """POST /api/v1/clients/{client_id}/candidates/{driver_id}/pev/send-all"""
+    """POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/send-all"""
 
     @pytest.mark.asyncio
     async def test_send_all_dispatches_to_pending_requests_with_email(
@@ -760,7 +760,7 @@ class TestPevSendAllEndpoint:
             mock_send.return_value = None
 
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/send-all",
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/send-all",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -814,7 +814,7 @@ class TestPevSendAllEndpoint:
             mock_send.return_value = None
 
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/send-all",
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/send-all",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -855,7 +855,7 @@ class TestPevSendAllEndpoint:
             mock_send.return_value = None
 
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/send-all",
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/send-all",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -894,7 +894,7 @@ class TestPevSendAllEndpoint:
             side_effect=RuntimeError("SMTP timeout"),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/send-all",
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/send-all",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -919,7 +919,7 @@ class TestPevSendAllEndpoint:
         driver, _app = await _make_driver_with_application(db, carrier.id)
 
         resp = await client.post(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/send-all",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/send-all",
         )
 
         assert resp.status_code == 401
@@ -995,7 +995,7 @@ async def _make_esign_artifact(
 
 
 class TestPevDownloadEndpoint:
-    """GET /api/v1/clients/{client_id}/candidates/{driver_id}/pev/{pev_id}/download"""
+    """GET /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/download"""
 
     @pytest.mark.asyncio
     async def test_download_completed_pev_returns_url(
@@ -1045,7 +1045,7 @@ class TestPevDownloadEndpoint:
             return_value=mock_s3,
         ):
             resp = await client.get(
-                f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/download",
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/download",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -1077,7 +1077,7 @@ class TestPevDownloadEndpoint:
         )
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/download",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/download",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1116,7 +1116,7 @@ class TestPevDownloadEndpoint:
         await pev.save(db)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/download",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/download",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1161,7 +1161,7 @@ class TestPevNullableEmploymentHistory:
         await pev.save(db)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1193,7 +1193,7 @@ class TestPevNullableEmploymentHistory:
         await pev.save(db)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1262,7 +1262,7 @@ class TestPevEmployerResponses:
         db.expunge(agreement)
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -1291,7 +1291,7 @@ class TestPevEmployerResponses:
         )
 
         resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
