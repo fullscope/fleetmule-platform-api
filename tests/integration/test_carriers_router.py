@@ -219,7 +219,7 @@ class TestMemberManagement:
         assert response.status_code == 201
         data = response.json()
         assert data["email"] == "invited@example.com"
-        assert "recruiter" in data["carrier_roles"]
+        assert "recruiter" in data["roles"]
 
     @pytest.mark.asyncio
     async def test_assign_role_to_existing_member(
@@ -248,7 +248,7 @@ class TestMemberManagement:
         )
         assert response.status_code == 200
         data = response.json()
-        assert "viewer" in data["carrier_roles"]
+        assert "viewer" in data["roles"]
 
     @pytest.mark.asyncio
     async def test_revoke_role_from_member(

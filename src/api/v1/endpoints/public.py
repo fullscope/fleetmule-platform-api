@@ -1331,40 +1331,10 @@ def _filter_sections_for_signer(
     return filtered
 
 
-_REPEAT_BLOCK_RE = re.compile(
-    r"<!--\s*REPEAT:(\w+)\s*-->(.*?)<!--\s*END:\1\s*-->",
-    re.DOTALL,
+# Re-export from core for backward compatibility
+from fleetmule_core.services.docs.esign import (  # noqa: E402
+    expand_repeat_blocks as _expand_repeat_blocks,
 )
-
-
-def _expand_repeat_blocks(html: str, values: dict) -> str:
-    """Expand <!-- REPEAT:group_id -->...<!-- END:group_id --> blocks.
-
-    For each REPEAT block, reads {group_id}__count from values to determine
-    how many copies to generate. Each copy replaces the literal INDEX with
-    the 0-based index and ROW_NUM with the 1-based row number.
-
-    Templates without REPEAT blocks pass through unchanged.
-    """
-
-    def expand_block(match: re.Match) -> str:
-        group_id = match.group(1)
-        template_row = match.group(2)
-        count_str = values.get(f"{group_id}__count", "0")
-        try:
-            count = int(count_str) if count_str else 0
-        except (ValueError, TypeError):
-            count = 0
-        if count <= 0:
-            return ""
-        rows = []
-        for i in range(count):
-            row = template_row.replace("INDEX", str(i))
-            row = row.replace("ROW_NUM", str(i + 1))
-            rows.append(row)
-        return "".join(rows)
-
-    return _REPEAT_BLOCK_RE.sub(expand_block, html)
 
 
 def _compile_esign_html_public(
