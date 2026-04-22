@@ -302,18 +302,27 @@ async def reset_password(
 
 @router.get("/roles", response_model=list[RoleRead])
 async def list_roles(db: AsyncSessionDep, current_user: AdminUser) -> Any:
-    result = await db.execute(select(Role))
-    roles = result.scalars().all()
+    # Single OUTER JOIN query — avoids N+1 (one query per role) that caused
+    # slow admin dashboard responses under connection pool pressure.
+    stmt = (
+        select(Role, Permission)
+        .outerjoin(RolePermission, RolePermission.role_id == Role.id)
+        .outerjoin(Permission, Permission.id == RolePermission.permission_id)
+        .order_by(Role.id)
+    )
+    result = await db.execute(stmt)
+    rows = result.all()
+
+    # Group permissions by role in Python.
+    roles_map: dict[int, tuple[Role, list[Permission]]] = {}
+    for role, perm in rows:
+        if role.id not in roles_map:
+            roles_map[role.id] = (role, [])
+        if perm is not None:
+            roles_map[role.id][1].append(perm)
 
     ret = []
-    for role in roles:
-        perm_result = await db.execute(
-            select(Permission)
-            .join(RolePermission, RolePermission.permission_id == Permission.id)
-            .where(RolePermission.role_id == role.id)
-        )
-        perms = perm_result.scalars().all()
-
+    for role, perms in roles_map.values():
         r_dict = role.model_dump()
         r_dict["permissions"] = [p.model_dump() for p in perms]
         ret.append(RoleRead(**r_dict))
