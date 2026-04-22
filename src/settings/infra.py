@@ -66,6 +66,13 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
         "http://localhost:5173", validation_alias="APP_FRONTEND_BASE_URL"
     )
 
+    # Comma-separated list of trusted proxy IPs/CIDRs for ProxyHeadersMiddleware.
+    # Default "*" trusts all origins (common behind AWS ALB/ECS where the ALB IP
+    # is dynamic within the VPC CIDR).  In stricter deployments set this to the
+    # actual proxy/load-balancer addresses, e.g. "10.0.0.0/8,172.16.0.0/12".
+    # Env var: APP_PROXY_TRUSTED_HOSTS
+    PROXY_TRUSTED_HOSTS: str = "*"
+
     fmcsa_clearinghouse_service_settings: FmcsaClearinghouseServiceSettings = Field(
         default_factory=FmcsaClearinghouseServiceSettings
     )

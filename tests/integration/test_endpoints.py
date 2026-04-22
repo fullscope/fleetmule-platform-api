@@ -22,12 +22,14 @@ class TestRootEndpoint:
 
     @pytest.mark.asyncio
     async def test_health_check_endpoint(self, client: AsyncClient):
-        """Test health check endpoint"""
+        """Test health check returns status, version, and db connectivity."""
         response = await client.get("/health")
 
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "healthy"
+        assert "version" in data
+        assert data["db"] == "ok"
 
     @pytest.mark.asyncio
     async def test_docs_endpoint_accessible(self, client: AsyncClient):

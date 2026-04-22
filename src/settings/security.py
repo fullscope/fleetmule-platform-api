@@ -16,6 +16,9 @@ class SecuritySettings(BaseSettings):
     SECRET_KEY: SecretStr = ""
 
     ALGORITHM: str = "HS256"
+    # Default 7 days (10 080 min).  Override via APP_ACCESS_TOKEN_EXPIRE_MINUTES.
+    # .env.example recommends 30 min; the long default exists for mobile/driver
+    # app convenience but should be reduced once refresh-token rotation is added.
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7
 
     CORS_ORIGINS: str = ""
