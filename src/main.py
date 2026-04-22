@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fleetmule_core.db.session import AsyncSessionPool
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.services.docs.system_templates import sync_system_templates
+from sqlalchemy import text
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -284,7 +285,14 @@ app.add_middleware(
 
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(RequestIDMiddleware)
-app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
+
+# Parse PROXY_TRUSTED_HOSTS into the format ProxyHeadersMiddleware expects:
+# a single "*" string, or a list of IP/CIDR strings.
+_raw_trusted = settings.PROXY_TRUSTED_HOSTS.strip()
+_trusted_hosts: str | list[str] = (
+    "*" if _raw_trusted == "*" else [h.strip() for h in _raw_trusted.split(",") if h.strip()]
+)
+app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=_trusted_hosts)
 # RBV2.4: Per-request RBAC permission-cache lifecycle middleware.
 # Must be added AFTER the other middleware so it wraps them correctly
 # (Starlette processes middleware in reverse insertion order).
@@ -540,8 +548,20 @@ async def health_check():
     """
     Health check endpoint for container orchestration.
     Used by AWS ECS, Kubernetes, or load balancers to verify service health.
+
+    Returns version and database connectivity status so operators can
+    distinguish a healthy API from one that boots but can't reach Postgres.
     """
-    return {"status": "healthy"}
+    db_ok = True
+    try:
+        async with AsyncSessionPool() as db:
+            conn = await db.connection()
+            await conn.execute(text("SELECT 1"))
+    except Exception:
+        db_ok = False
+
+    status = "healthy" if db_ok else "degraded"
+    return {"status": status, "version": app.version, "db": "ok" if db_ok else "unreachable"}
 
 
 if __name__ == "__main__":
