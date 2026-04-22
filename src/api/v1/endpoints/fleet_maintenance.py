@@ -350,15 +350,22 @@ async def list_work_orders(
     )
 
     async def transform(items: list) -> list:
-        enriched = []
-        for wo in items:
-            v = await Vehicle.find(db, wo.vehicle_id)
-            enriched.append(
-                WorkOrderRead.model_validate(
-                    fleet_service.enrich_work_order(wo, v.unit_number if v else None)
-                )
+        # Batch vehicle lookup — one query instead of one per work order (PGFU-002)
+        vehicle_ids = list({wo.vehicle_id for wo in items if wo.vehicle_id is not None})
+        unit_map: dict[int, str | None] = {}
+        if vehicle_ids:
+            v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
+                Vehicle.id.in_(vehicle_ids)
             )
-        return enriched
+            v_result = await db.execute(v_stmt)
+            unit_map = {row[0]: row[1] for row in v_result.all()}
+
+        return [
+            WorkOrderRead.model_validate(
+                fleet_service.enrich_work_order(wo, unit_map.get(wo.vehicle_id))
+            )
+            for wo in items
+        ]
 
     return await paginate(db, stmt, transformer=transform)
 
