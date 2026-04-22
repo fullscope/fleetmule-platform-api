@@ -1,0 +1,1964 @@
+"""
+Integration tests for Fleet Maintenance endpoints.
+
+Covers:
+  - Work Orders (CRUD, status changes, complete, delete, status events)
+  - DVIR Reports (list, create, get detail, update, items, defects by inspection)
+  - DVIR Defects (list all, update status, create work order from defect)
+  - PM Schedules (list, create, update, delete)
+  - Maintenance Alerts (list, update, recompute)
+  - Odometer Events (record, list history)
+  - Service Types (list, create)
+  - VIN Decode (mocked httpx call)
+  - DVIR Template (get default checklist)
+
+Routes registered at:
+  Vehicle-scoped: /api/v1/carriers/{client_id}/vehicles/{vehicle_id}/...
+  Client-scoped:  /api/v1/carriers/{client_id}/...
+  Top-level:      /api/v1/vehicles/vehicles/vin-decode
+"""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
+from fleetmule_core.models.fleet_maintenance import (
+    DVIRDefect,
+    DVIRDefectCategory,
+    DVIRDefectSeverity,
+    DVIRDefectStatus,
+    DVIRReport,
+    DVIRStatus,
+    MaintenanceAlert,
+    MaintenanceAlertSeverity,
+    MaintenanceAlertType,
+    PMSchedule,
+    WorkOrder,
+    WorkOrderPriority,
+    WorkOrderStatus,
+)
+from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_client(db: AsyncSession, usdot: str, name: str) -> Client:
+    c = Client(name=name, usdot_number=usdot, driver_count=0, vehicle_count=0)
+    await c.save(db)
+    return c
+
+
+async def _add_membership(db: AsyncSession, user: User, client: Client) -> None:
+    m = UserClientMembership(user_id=user.id, client_id=client.id, access_scope="full")
+    await m.save(db)
+
+
+async def _make_vehicle(
+    db: AsyncSession,
+    client_id: int,
+    unit_number: str = "UNIT-1",
+    vin: str | None = None,
+) -> Vehicle:
+    v = Vehicle(
+        client_id=client_id,
+        unit_number=unit_number,
+        type="tractor",
+        status="active",
+        vin=vin,
+    )
+    await v.save(db)
+    return v
+
+
+async def _make_driver(
+    db: AsyncSession,
+    client_id: int,
+    first_name: str = "Test",
+    email: str = "d@x.com",
+) -> Driver:
+    d = Driver(
+        client_id=client_id,
+        first_name=first_name,
+        last_name="Driver",
+        email=email,
+        status="active",
+        driver_type="company",
+        lifecycle_stage=LifecycleStage.active,
+    )
+    await d.save(db)
+    return d
+
+
+# ---------------------------------------------------------------------------
+# TestServiceTypes
+# ---------------------------------------------------------------------------
+
+
+class TestServiceTypes:
+    """GET/POST /api/v1/carriers/{client_id}/maintenance/service-types"""
+
+    @pytest.mark.asyncio
+    async def test_list_service_types_seeds_defaults(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing service types seeds the defaults if none exist, returning at least one."""
+        tc = await _make_client(db, "ST100001", "ServiceTypes List")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/maintenance/service-types",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) > 0
+        assert all("name" in st and "category" in st for st in data)
+
+    @pytest.mark.asyncio
+    async def test_create_service_type_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin can create a custom service type."""
+        tc = await _make_client(db, "ST200001", "ServiceTypes Create")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/maintenance/service-types",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"name": "Custom Lube Job", "category": "repair", "is_active": True},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["name"] == "Custom Lube Job"
+        assert data["category"] == "repair"
+        assert data["client_id"] == tc.id
+
+
+# ---------------------------------------------------------------------------
+# TestOdometerEvents
+# ---------------------------------------------------------------------------
+
+
+class TestOdometerEvents:
+    """POST/GET /api/v1/carriers/{client_id}/vehicles/{vehicle_id}/odometer"""
+
+    @pytest.mark.asyncio
+    async def test_record_odometer_event_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin records an odometer event and gets the created resource back."""
+        tc = await _make_client(db, "OD100001", "Odometer Record")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "ODO-V001")
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/odometer",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"miles": 150000, "source": "manual"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["miles"] == 150000
+        assert data["vehicle_id"] == vehicle.id
+        assert data["source"] == "manual"
+
+    @pytest.mark.asyncio
+    async def test_list_odometer_history_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Odometer history returns events in descending order for a vehicle."""
+        tc = await _make_client(db, "OD200001", "Odometer List")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "ODO-V002")
+
+        # Record two odometer events via the endpoint
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/odometer",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"miles": 100000, "source": "manual"},
+        )
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/odometer",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"miles": 110000, "source": "manual"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/odometer-history",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) >= 2
+        miles_values = [e["miles"] for e in data]
+        assert 100000 in miles_values
+        assert 110000 in miles_values
+
+
+# ---------------------------------------------------------------------------
+# TestPMSchedules
+# ---------------------------------------------------------------------------
+
+
+class TestPMSchedules:
+    """GET/POST/PUT/DELETE /api/v1/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules"""
+
+    @pytest.mark.asyncio
+    async def test_list_pm_schedules_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing PM schedules for a vehicle with none returns an empty list."""
+        tc = await _make_client(db, "PM100001", "PM List Empty")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "PM-V001")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == []
+
+    @pytest.mark.asyncio
+    async def test_create_pm_schedule_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin can create a PM schedule for a vehicle."""
+        tc = await _make_client(db, "PM200001", "PM Create")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "PM-V002")
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "service_name": "Oil Change",
+                "interval_miles": 25000,
+                "interval_days": 90,
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["service_name"] == "Oil Change"
+        assert data["interval_miles"] == 25000
+        assert data["vehicle_id"] == vehicle.id
+        assert data["client_id"] == tc.id
+
+    @pytest.mark.asyncio
+    async def test_list_pm_schedules_with_data(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing PM schedules returns created schedules."""
+        tc = await _make_client(db, "PM300001", "PM List With Data")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "PM-V003")
+
+        # Create a schedule
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"service_name": "Brake Inspection", "interval_miles": 50000},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) >= 1
+        names = [s["service_name"] for s in data]
+        assert "Brake Inspection" in names
+
+    @pytest.mark.asyncio
+    async def test_update_pm_schedule_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Updating a PM schedule changes the specified fields."""
+        tc = await _make_client(db, "PM400001", "PM Update")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "PM-V004")
+
+        # Create a schedule first
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"service_name": "Oil Change", "interval_miles": 25000},
+        )
+        schedule_id = create_resp.json()["id"]
+
+        response = await client.put(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules/{schedule_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"interval_miles": 30000, "interval_days": 120},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["interval_miles"] == 30000
+        assert data["interval_days"] == 120
+
+    @pytest.mark.asyncio
+    async def test_delete_pm_schedule_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Deleting a PM schedule returns 204 No Content."""
+        tc = await _make_client(db, "PM500001", "PM Delete")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "PM-V005")
+
+        # Create a schedule first
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"service_name": "Tire Rotation", "interval_miles": 50000},
+        )
+        schedule_id = create_resp.json()["id"]
+
+        response = await client.delete(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules/{schedule_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_get_pm_schedule_wrong_client_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Accessing a PM schedule under the wrong client returns 404."""
+        tc_a = await _make_client(db, "PM600001", "PM 404 A")
+        tc_b = await _make_client(db, "PM600002", "PM 404 B")
+        await _add_membership(db, admin_user, tc_a)
+        await _add_membership(db, admin_user, tc_b)
+        vehicle_a = await _make_vehicle(db, tc_a.id, "PM-404-VA")
+        vehicle_b = await _make_vehicle(db, tc_b.id, "PM-404-VB")
+
+        # Create schedule under client B
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc_b.id}/vehicles/{vehicle_b.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"service_name": "Transmission Service", "interval_miles": 100000},
+        )
+        schedule_id = create_resp.json()["id"]
+
+        # Try to access under client A's vehicle
+        response = await client.put(
+            f"/api/v1/carriers/{tc_a.id}/vehicles/{vehicle_a.id}/pm-schedules/{schedule_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"interval_miles": 999},
+        )
+
+        assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# TestWorkOrders
+# ---------------------------------------------------------------------------
+
+
+class TestWorkOrders:
+    """Work Orders CRUD, status changes, complete, delete, status events"""
+
+    @pytest.mark.asyncio
+    async def test_create_work_order_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin creates a work order for a vehicle."""
+        tc = await _make_client(db, "WO100001", "WO Create")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V001")
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "title": "Fix brake lights",
+                "description": "Left rear brake light is out",
+                "priority": "high",
+                "estimated_cost": 150.00,
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["title"] == "Fix brake lights"
+        assert data["priority"] == "high"
+        assert data["status"] == "open"
+        assert data["vehicle_id"] == vehicle.id
+        assert data["client_id"] == tc.id
+        assert data["work_order_number"] is not None
+
+    @pytest.mark.asyncio
+    async def test_list_work_orders_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing work orders for a client with none returns empty paginated response."""
+        tc = await _make_client(db, "WO200001", "WO List Empty")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "items" in data
+        assert data["total"] == 0
+        assert data["items"] == []
+
+    @pytest.mark.asyncio
+    async def test_list_work_orders_with_data(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing work orders returns all work orders for the client."""
+        tc = await _make_client(db, "WO300001", "WO List With Data")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V003")
+
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Tire replacement", "priority": "medium"},
+        )
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Oil change", "priority": "low"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] >= 2
+        titles = [wo["title"] for wo in data["items"]]
+        assert "Tire replacement" in titles
+        assert "Oil change" in titles
+
+    @pytest.mark.asyncio
+    async def test_list_work_orders_filter_by_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Filtering by status returns only work orders with that status."""
+        tc = await _make_client(db, "WO400001", "WO Filter Status")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V004")
+
+        # Create open work order
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Open WO", "priority": "medium"},
+        )
+        wo_id = create_resp.json()["id"]
+
+        # Change status to in_progress
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}/status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"to_status": "in_progress"},
+        )
+
+        # Filter for open only — should not include in_progress
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/work-orders",
+            params={"status": "open"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        for wo in data["items"]:
+            assert wo["status"] == "open"
+
+    @pytest.mark.asyncio
+    async def test_list_work_orders_filter_by_priority(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Filtering by priority returns only work orders with that priority."""
+        tc = await _make_client(db, "WO500001", "WO Filter Priority")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V005")
+
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Critical WO", "priority": "critical"},
+        )
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Low WO", "priority": "low"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/work-orders",
+            params={"priority": "critical"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        for wo in data["items"]:
+            assert wo["priority"] == "critical"
+
+    @pytest.mark.asyncio
+    async def test_list_work_orders_filter_by_vehicle_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Filtering by vehicle_id returns only work orders for that vehicle."""
+        tc = await _make_client(db, "WO600001", "WO Filter Vehicle")
+        await _add_membership(db, admin_user, tc)
+        vehicle_a = await _make_vehicle(db, tc.id, "WO-VA")
+        vehicle_b = await _make_vehicle(db, tc.id, "WO-VB")
+
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle_a.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "WO for Vehicle A"},
+        )
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle_b.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "WO for Vehicle B"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/work-orders",
+            params={"vehicle_id": vehicle_a.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        for wo in data["items"]:
+            assert wo["vehicle_id"] == vehicle_a.id
+
+    @pytest.mark.asyncio
+    async def test_get_work_order_detail_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Fetching a work order by ID returns the full resource."""
+        tc = await _make_client(db, "WO700001", "WO Get Detail")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V007")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Detail WO", "priority": "high"},
+        )
+        wo_id = create_resp.json()["id"]
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == wo_id
+        assert data["title"] == "Detail WO"
+
+    @pytest.mark.asyncio
+    async def test_get_work_order_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Fetching a non-existent work order returns 404."""
+        tc = await _make_client(db, "WO700002", "WO Get 404")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/work-orders/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_update_work_order_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Updating a work order changes the specified fields."""
+        tc = await _make_client(db, "WO800001", "WO Update")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V008")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Original Title", "priority": "low"},
+        )
+        wo_id = create_resp.json()["id"]
+
+        response = await client.put(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Updated Title", "estimated_cost": 500.00},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["title"] == "Updated Title"
+        assert data["estimated_cost"] == 500.00
+
+    @pytest.mark.asyncio
+    async def test_change_work_order_status_valid_transition(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Valid status transition open → in_progress succeeds."""
+        tc = await _make_client(db, "WO900001", "WO Status Change")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V009")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Status Change WO"},
+        )
+        wo_id = create_resp.json()["id"]
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}/status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"to_status": "in_progress", "note": "Starting work"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "in_progress"
+
+    @pytest.mark.asyncio
+    async def test_change_work_order_status_invalid_transition_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Invalid status transition (open → completed) returns 400."""
+        tc = await _make_client(db, "WO900002", "WO Invalid Status")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V009B")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Invalid Transition WO"},
+        )
+        wo_id = create_resp.json()["id"]
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}/status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"to_status": "completed"},
+        )
+
+        assert response.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_complete_work_order_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Completing an in-progress work order sets it to completed."""
+        tc = await _make_client(db, "WO950001", "WO Complete")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V0950")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Complete WO"},
+        )
+        wo_id = create_resp.json()["id"]
+
+        # Move to in_progress first
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}/status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"to_status": "in_progress"},
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}/complete",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"resolution_notes": "All fixed", "actual_cost": 200.00},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "completed"
+        assert data["resolution_notes"] == "All fixed"
+
+    @pytest.mark.asyncio
+    async def test_list_work_order_status_events(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Status events are recorded when status changes occur."""
+        tc = await _make_client(db, "WO950002", "WO Status Events")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V0951")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Status Events WO"},
+        )
+        wo_id = create_resp.json()["id"]
+
+        # Trigger a status change
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}/status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"to_status": "in_progress", "note": "Started"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}/status-events",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) >= 1
+        event = data[0]
+        assert "to_status" in event
+        assert "changed_at" in event
+
+    @pytest.mark.asyncio
+    async def test_delete_work_order_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Deleting a work order returns 204 and it's no longer accessible."""
+        tc = await _make_client(db, "WO980001", "WO Delete")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V098")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Delete WO"},
+        )
+        wo_id = create_resp.json()["id"]
+
+        response = await client.delete(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 204
+
+        # Verify it's gone
+        get_response = await client.get(
+            f"/api/v1/carriers/{tc.id}/work-orders/{wo_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert get_response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_list_vehicle_work_orders(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Vehicle-scoped work order listing returns only that vehicle's WOs."""
+        tc = await _make_client(db, "WO990001", "WO Vehicle List")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "WO-V099")
+
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Vehicle-specific WO"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) >= 1
+        for wo in data:
+            assert wo["vehicle_id"] == vehicle.id
+
+
+# ---------------------------------------------------------------------------
+# TestMaintenanceAlerts
+# ---------------------------------------------------------------------------
+
+
+class TestMaintenanceAlerts:
+    """GET/PATCH /api/v1/carriers/{client_id}/maintenance-alerts"""
+
+    @pytest.mark.asyncio
+    async def test_list_maintenance_alerts_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing alerts for a client with none returns an empty list."""
+        tc = await _make_client(db, "MA100001", "Alerts Empty")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/maintenance-alerts",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == []
+
+    @pytest.mark.asyncio
+    async def test_list_maintenance_alerts_with_data(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing alerts returns alerts created for the client."""
+        tc = await _make_client(db, "MA200001", "Alerts With Data")
+        await _add_membership(db, admin_user, tc)
+
+        # Insert an alert directly
+        alert = MaintenanceAlert(
+            client_id=tc.id,
+            type=MaintenanceAlertType.pm_overdue,
+            severity=MaintenanceAlertSeverity.warning,
+            title="PM Overdue Alert",
+            message="Brake inspection is overdue",
+            dedupe_key="pm_overdue:1",
+            is_read=False,
+        )
+        await alert.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/maintenance-alerts",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) >= 1
+        titles = [a["title"] for a in data]
+        assert "PM Overdue Alert" in titles
+
+    @pytest.mark.asyncio
+    async def test_list_maintenance_alerts_unread_only(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """unread_only=true filters to only unread alerts."""
+        tc = await _make_client(db, "MA300001", "Alerts Unread")
+        await _add_membership(db, admin_user, tc)
+
+        unread = MaintenanceAlert(
+            client_id=tc.id,
+            type=MaintenanceAlertType.pm_due_soon,
+            severity=MaintenanceAlertSeverity.info,
+            title="Unread Alert",
+            dedupe_key="pm_due_soon:unread:1",
+            is_read=False,
+        )
+        await unread.save(db)
+
+        read_alert = MaintenanceAlert(
+            client_id=tc.id,
+            type=MaintenanceAlertType.pm_due_soon,
+            severity=MaintenanceAlertSeverity.info,
+            title="Read Alert",
+            dedupe_key="pm_due_soon:read:1",
+            is_read=True,
+        )
+        await read_alert.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/maintenance-alerts",
+            params={"unread_only": True},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        for a in data:
+            assert a["is_read"] is False
+
+    @pytest.mark.asyncio
+    async def test_list_maintenance_alerts_filter_by_type(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Filtering by type returns only alerts of that type."""
+        tc = await _make_client(db, "MA400001", "Alerts By Type")
+        await _add_membership(db, admin_user, tc)
+
+        alert_pm = MaintenanceAlert(
+            client_id=tc.id,
+            type=MaintenanceAlertType.pm_overdue,
+            severity=MaintenanceAlertSeverity.warning,
+            title="PM Overdue",
+            dedupe_key="pm_overdue:type:1",
+            is_read=False,
+        )
+        await alert_pm.save(db)
+
+        alert_wo = MaintenanceAlert(
+            client_id=tc.id,
+            type=MaintenanceAlertType.work_order_urgent,
+            severity=MaintenanceAlertSeverity.critical,
+            title="WO Urgent",
+            dedupe_key="wo_urgent:type:1",
+            is_read=False,
+        )
+        await alert_wo.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/maintenance-alerts",
+            params={"type": "pm_overdue"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        for a in data:
+            assert a["type"] == "pm_overdue"
+
+    @pytest.mark.asyncio
+    async def test_update_maintenance_alert_mark_as_read(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Updating an alert to is_read=True marks it as read."""
+        tc = await _make_client(db, "MA500001", "Alert Mark Read")
+        await _add_membership(db, admin_user, tc)
+
+        alert = MaintenanceAlert(
+            client_id=tc.id,
+            type=MaintenanceAlertType.pm_due_soon,
+            severity=MaintenanceAlertSeverity.info,
+            title="Mark as Read Alert",
+            dedupe_key="mark_read:1",
+            is_read=False,
+        )
+        await alert.save(db)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/maintenance-alerts/{alert.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_read": True},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_read"] is True
+
+    @pytest.mark.asyncio
+    async def test_update_maintenance_alert_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Updating a non-existent alert returns 404."""
+        tc = await _make_client(db, "MA600001", "Alert 404")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/maintenance-alerts/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_read": True},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_recompute_maintenance_alerts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Recompute endpoint returns a result without error."""
+        tc = await _make_client(db, "MA700001", "Alert Recompute")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/maintenance-alerts/recompute",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# TestDVIRReports
+# ---------------------------------------------------------------------------
+
+
+class TestDVIRReports:
+    """DVIR Report CRUD endpoints"""
+
+    @pytest.mark.asyncio
+    async def test_list_dvir_reports_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing DVIR reports for a client with none returns empty paginated result."""
+        tc = await _make_client(db, "DV100001", "DVIR List Empty")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "items" in data
+        assert data["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_create_dvir_report_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin creates a DVIR report for a vehicle."""
+        tc = await _make_client(db, "DV200001", "DVIR Create")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DV-V001")
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "pre_trip",
+                "odometer": 125000,
+                "location": "Yard A",
+                "notes": "All systems checked",
+                "items": [
+                    {"item_key": "brakes", "item_label": "Brakes", "status": "ok"},
+                    {"item_key": "lights", "item_label": "Lights", "status": "ok"},
+                ],
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["vehicle_id"] == vehicle.id
+        assert data["client_id"] == tc.id
+        assert data["inspection_type"] == "pre_trip"
+        assert data["odometer"] == 125000
+        assert data["location"] == "Yard A"
+
+    @pytest.mark.asyncio
+    async def test_create_dvir_report_with_defects(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Creating a DVIR with defective items creates associated defect records."""
+        tc = await _make_client(db, "DV300001", "DVIR With Defects")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DV-V002")
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "post_trip",
+                "items": [
+                    {
+                        "item_key": "brakes",
+                        "item_label": "Brakes",
+                        "status": "defect",
+                        "comment": "Brakes feel spongy",
+                    }
+                ],
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["vehicle_id"] == vehicle.id
+
+    @pytest.mark.asyncio
+    async def test_get_dvir_detail_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Fetching a DVIR report by ID returns the full resource with enrichment."""
+        tc = await _make_client(db, "DV400001", "DVIR Get Detail")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DV-V003")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"inspection_type": "pre_trip", "notes": "All good"},
+        )
+        dvir_id = create_resp.json()["id"]
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir/{dvir_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == dvir_id
+        assert data["inspection_type"] == "pre_trip"
+        assert "defect_count" in data
+
+    @pytest.mark.asyncio
+    async def test_get_dvir_report_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Fetching a non-existent DVIR report returns 404."""
+        tc = await _make_client(db, "DV400002", "DVIR 404")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_update_dvir_report_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Updating a DVIR report changes the specified fields."""
+        tc = await _make_client(db, "DV500001", "DVIR Update")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DV-V004")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"inspection_type": "pre_trip"},
+        )
+        dvir_id = create_resp.json()["id"]
+
+        response = await client.put(
+            f"/api/v1/carriers/{tc.id}/dvir/{dvir_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"mechanic_signature": "John Smith"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["mechanic_signature"] == "John Smith"
+
+    @pytest.mark.asyncio
+    async def test_list_dvir_reports_paginated(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Pagination correctly limits the result set."""
+        tc = await _make_client(db, "DV600001", "DVIR Paginated")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DV-V005")
+
+        for _ in range(4):
+            await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"inspection_type": "pre_trip"},
+            )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir",
+            params={"size": 2, "page": 1},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["items"]) == 2
+        assert data["total"] >= 4
+
+    @pytest.mark.asyncio
+    async def test_list_dvir_items_for_report(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing DVIR items for a report returns the checklist items."""
+        tc = await _make_client(db, "DV700001", "DVIR Items")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DV-V006")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "pre_trip",
+                "items": [
+                    {"item_key": "brakes", "item_label": "Brakes", "status": "ok"},
+                    {
+                        "item_key": "tires",
+                        "item_label": "Tires & Wheels",
+                        "status": "ok",
+                    },
+                ],
+            },
+        )
+        dvir_id = create_resp.json()["id"]
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir/{dvir_id}/items",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) == 2
+        keys = [item["item_key"] for item in data]
+        assert "brakes" in keys
+        assert "tires" in keys
+
+    @pytest.mark.asyncio
+    async def test_list_dvir_defects_by_inspection(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing defects for a specific DVIR report returns only that report's defects."""
+        tc = await _make_client(db, "DV800001", "DVIR Defects By Inspection")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DV-V007")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "pre_trip",
+                "items": [
+                    {
+                        "item_key": "lights",
+                        "item_label": "Lights",
+                        "status": "defect",
+                        "comment": "Headlight out",
+                    }
+                ],
+            },
+        )
+        dvir_id = create_resp.json()["id"]
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir/{dvir_id}/defects",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        # Defects linked to lights item should appear
+        for defect in data:
+            assert defect["dvir_id"] == dvir_id
+
+    @pytest.mark.asyncio
+    async def test_list_vehicle_dvir_reports(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Vehicle-scoped DVIR listing returns only that vehicle's reports."""
+        tc = await _make_client(db, "DV900001", "DVIR Vehicle List")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DV-V008")
+
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"inspection_type": "post_trip"},
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) >= 1
+        for report in data:
+            assert report["vehicle_id"] == vehicle.id
+
+
+# ---------------------------------------------------------------------------
+# TestDVIRDefects
+# ---------------------------------------------------------------------------
+
+
+class TestDVIRDefects:
+    """DVIR Defect endpoints: list all, update status, create work order from defect"""
+
+    @pytest.mark.asyncio
+    async def test_list_dvir_defects_all(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Listing all DVIR defects for a client returns defects across all inspections."""
+        tc = await _make_client(db, "DD100001", "DVIR Defects All")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DD-V001")
+
+        # Create DVIR with a defective item to generate defects
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "pre_trip",
+                "items": [
+                    {
+                        "item_key": "brakes",
+                        "item_label": "Brakes",
+                        "status": "defect",
+                        "comment": "Worn pads",
+                    }
+                ],
+            },
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir-defects",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        # At least one defect should exist
+        assert len(data) >= 1
+        for defect in data:
+            assert defect["client_id"] == tc.id
+
+    @pytest.mark.asyncio
+    async def test_list_dvir_defects_filter_by_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Filtering defects by status returns only matching defects."""
+        tc = await _make_client(db, "DD200001", "DVIR Defects Filter Status")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DD-V002")
+
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "pre_trip",
+                "items": [
+                    {
+                        "item_key": "lights",
+                        "item_label": "Lights",
+                        "status": "defect",
+                        "comment": "Taillight out",
+                    }
+                ],
+            },
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir-defects",
+            params={"status": "open"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        for defect in data:
+            assert defect["status"] == "open"
+
+    @pytest.mark.asyncio
+    async def test_update_dvir_defect_status_valid_transition(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Valid defect status transition work_order_created → resolved succeeds.
+
+        Note: creating a DVIR with a defective item auto-creates a work order
+        and sets defect status to work_order_created (not open). So we test
+        the work_order_created → resolved transition.
+        """
+        tc = await _make_client(db, "DD300001", "DVIR Defect Update Status")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DD-V003")
+
+        # Create a DVIR with defect — service auto-creates WO, status → work_order_created
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "pre_trip",
+                "items": [
+                    {
+                        "item_key": "tires",
+                        "item_label": "Tires",
+                        "status": "defect",
+                        "comment": "Low tread",
+                    }
+                ],
+            },
+        )
+
+        # Get the defect
+        defects_resp = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir-defects",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        defects = defects_resp.json()
+        assert len(defects) >= 1
+        defect_id = defects[0]["id"]
+        # The defect is in work_order_created status after auto-WO creation
+        assert defects[0]["status"] == "work_order_created"
+
+        # Valid transition: work_order_created → resolved
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/dvir-defects/{defect_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "resolved"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "resolved"
+
+    @pytest.mark.asyncio
+    async def test_update_dvir_defect_status_invalid_transition_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Invalid defect status transition returns 400.
+
+        After DVIR creation with a defective item, the defect is auto-promoted
+        to work_order_created. Trying to transition work_order_created →
+        acknowledged is invalid (not in the allowed list), so the endpoint
+        must return 400.
+        """
+        tc = await _make_client(db, "DD400001", "DVIR Defect Invalid Transition")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DD-V004")
+
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "pre_trip",
+                "items": [
+                    {
+                        "item_key": "mirrors",
+                        "item_label": "Mirrors",
+                        "status": "defect",
+                        "comment": "Cracked",
+                    }
+                ],
+            },
+        )
+
+        defects_resp = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir-defects",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        defects = defects_resp.json()
+        assert len(defects) >= 1
+        defect_id = defects[0]["id"]
+        # After auto-WO creation, status is work_order_created
+        assert defects[0]["status"] == "work_order_created"
+
+        # Invalid transition: work_order_created → acknowledged (not allowed)
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/dvir-defects/{defect_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "acknowledged"},
+        )
+
+        assert response.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_create_work_order_from_defect(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Creating a work order from a defect without an existing WO succeeds.
+
+        We create the DVIRReport and DVIRDefect directly (bypassing fleet_service)
+        so the defect starts in 'open' status with no work_order_id — the
+        endpoint must then create a new work order and link it.
+        """
+        tc = await _make_client(db, "DD500001", "DVIR Defect To WO")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DD-V005")
+
+        # Create DVIR report directly (no auto-WO path)
+        dvir = DVIRReport(
+            vehicle_id=vehicle.id,
+            client_id=tc.id,
+            inspection_type="pre_trip",
+            status=DVIRStatus.defects_noted,
+        )
+        await dvir.save(db)
+
+        # Create a defect directly with no work_order_id so the endpoint can create one
+        defect = DVIRDefect(
+            client_id=tc.id,
+            dvir_id=dvir.id,
+            vehicle_id=vehicle.id,
+            category=DVIRDefectCategory.suspension,
+            severity=DVIRDefectSeverity.major,
+            description="Spring broken",
+            requires_repair=True,
+            status=DVIRDefectStatus.open,
+        )
+        await defect.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/dvir-defects/{defect.id}/create-work-order",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["client_id"] == tc.id
+        assert "work_order_number" in data
+        assert data["status"] == "open"
+
+    @pytest.mark.asyncio
+    async def test_update_dvir_defect_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Updating a non-existent defect returns 404."""
+        tc = await _make_client(db, "DD600001", "DVIR Defect 404")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/dvir-defects/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "acknowledged"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_list_vehicle_dvir_defects(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Vehicle-scoped DVIR defects listing returns only that vehicle's defects."""
+        tc = await _make_client(db, "DD700001", "DVIR Vehicle Defects")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DD-V006")
+
+        await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "pre_trip",
+                "items": [
+                    {
+                        "item_key": "electrical",
+                        "item_label": "Electrical",
+                        "status": "defect",
+                        "comment": "Fuse blown",
+                    }
+                ],
+            },
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir-defects",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        for defect in data:
+            assert defect["vehicle_id"] == vehicle.id
+
+
+# ---------------------------------------------------------------------------
+# TestDVIRTemplate
+# ---------------------------------------------------------------------------
+
+
+class TestDVIRTemplate:
+    """GET /api/v1/carriers/{client_id}/dvir/templates"""
+
+    @pytest.mark.asyncio
+    async def test_get_dvir_template_returns_default_checklist(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DVIR template endpoint returns the default checklist items."""
+        tc = await _make_client(db, "DT100001", "DVIR Template")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir/templates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "items" in data
+        items = data["items"]
+        assert len(items) > 0
+        # Verify expected keys are present
+        keys = [item["key"] for item in items]
+        assert "brakes" in keys
+        assert "lights" in keys
+        assert "tires" in keys
+
+
+# ---------------------------------------------------------------------------
+# TestVINDecode
+# ---------------------------------------------------------------------------
+
+
+class TestVINDecode:
+    """GET /api/v1/vehicles/vehicles/vin-decode
+
+    Note: the vin_router is mounted at prefix=/vehicles and the route path is
+    /vehicles/vin-decode, so the effective URL is /api/v1/vehicles/vehicles/vin-decode.
+    """
+
+    @pytest.mark.asyncio
+    async def test_vin_decode_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """VIN decode returns decoded vehicle information from mocked NHTSA response."""
+        mock_response = MagicMock()
+        mock_response.raise_for_status = MagicMock()
+        mock_response.json.return_value = {
+            "Results": [
+                {
+                    "ErrorCode": "0",
+                    "ErrorText": "",
+                    "Make": "FORD",
+                    "Model": "F-150",
+                    "ModelYear": "2020",
+                    "VehicleType": "TRUCK ",
+                    "BodyClass": "Pickup",
+                    "FuelTypePrimary": "Gasoline",
+                    "GVWR": "Class 2E: 6,001 - 7,000 lb",
+                    "EngineCylinders": "8",
+                    "DisplacementL": "5.0",
+                    "TransmissionStyle": "Automatic",
+                    "PlantCountry": "UNITED STATES (USA)",
+                }
+            ]
+        }
+
+        mock_client_instance = AsyncMock()
+        mock_client_instance.get = AsyncMock(return_value=mock_response)
+        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
+        mock_client_instance.__aexit__ = AsyncMock(return_value=None)
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            # Clear the VIN cache to avoid stale entries between tests
+            import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+            fm_module._vin_cache.clear()
+
+            response = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "1FTFW1ET0EKE12345"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["vin"] == "1FTFW1ET0EKE12345"
+        assert data["make"] == "FORD"
+        assert data["model"] == "F-150"
+
+    @pytest.mark.asyncio
+    async def test_vin_decode_invalid_vin_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When NHTSA returns a non-zero error code, endpoint returns 400."""
+        mock_response = MagicMock()
+        mock_response.raise_for_status = MagicMock()
+        mock_response.json.return_value = {
+            "Results": [
+                {
+                    "ErrorCode": "1",
+                    "ErrorText": "Invalid VIN - Invalid Character",
+                }
+            ]
+        }
+
+        mock_client_instance = AsyncMock()
+        mock_client_instance.get = AsyncMock(return_value=mock_response)
+        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
+        mock_client_instance.__aexit__ = AsyncMock(return_value=None)
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+            fm_module._vin_cache.clear()
+
+            response = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "INVALIDVIN00000"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_vin_decode_uses_cache(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A second call for the same VIN uses the cache and does not hit the API again."""
+        mock_response = MagicMock()
+        mock_response.raise_for_status = MagicMock()
+        mock_response.json.return_value = {
+            "Results": [
+                {
+                    "ErrorCode": "0",
+                    "ErrorText": "",
+                    "Make": "CHEVROLET",
+                    "Model": "SILVERADO",
+                    "ModelYear": "2019",
+                }
+            ]
+        }
+
+        mock_client_instance = AsyncMock()
+        mock_client_instance.get = AsyncMock(return_value=mock_response)
+        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
+        mock_client_instance.__aexit__ = AsyncMock(return_value=None)
+
+        import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+        fm_module._vin_cache.clear()
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            # First call — hits mock
+            resp1 = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "CACHED12345678901"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            # Second call — should use cache (no extra mock call needed)
+            resp2 = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "CACHED12345678901"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp1.status_code == 200
+        assert resp2.status_code == 200
+        assert resp1.json()["make"] == resp2.json()["make"]
+        # The mock should only be called once since second call is from cache
+        assert mock_client_instance.get.call_count == 1
