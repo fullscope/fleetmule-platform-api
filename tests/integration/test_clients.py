@@ -476,7 +476,7 @@ class TestClientSettingsEndpoints:
 
         assert response.status_code == 200
         data = response.json()
-        assert data == {"required_documents": None, "telegram_bot": None}
+        assert data == {"required_documents": None, "telegram_bot": None, "hiring_pipeline": None}
 
     @pytest.mark.asyncio
     async def test_update_settings_add_driver_docs(
@@ -568,7 +568,7 @@ class TestClientSettingsEndpoints:
 
         assert clear_response.status_code == 200
         clear_data = clear_response.json()
-        assert clear_data == {"required_documents": None, "telegram_bot": None}
+        assert clear_data == {"required_documents": None, "telegram_bot": None, "hiring_pipeline": None}
 
         # Confirm GET also returns null
         get_response = await client.get(
@@ -576,7 +576,7 @@ class TestClientSettingsEndpoints:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_response.status_code == 200
-        assert get_response.json() == {"required_documents": None, "telegram_bot": None}
+        assert get_response.json() == {"required_documents": None, "telegram_bot": None, "hiring_pipeline": None}
 
     @pytest.mark.asyncio
     async def test_reset_required_documents(
@@ -610,7 +610,7 @@ class TestClientSettingsEndpoints:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_response.status_code == 200
-        assert get_response.json() == {"required_documents": None, "telegram_bot": None}
+        assert get_response.json() == {"required_documents": None, "telegram_bot": None, "hiring_pipeline": None}
 
     @pytest.mark.asyncio
     async def test_reset_required_documents_idempotent(
