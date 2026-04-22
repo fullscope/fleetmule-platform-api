@@ -643,18 +643,33 @@ async def list_dvir_reports(
     )
 
     async def transform(items: list) -> list:
+        # Batch vehicle lookup — one query instead of one per report (PGFU-003)
+        vehicle_ids = list({r.vehicle_id for r in items if r.vehicle_id is not None})
+        unit_map: dict[int, str | None] = {}
+        if vehicle_ids:
+            v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
+                Vehicle.id.in_(vehicle_ids)
+            )
+            v_result = await db.execute(v_stmt)
+            unit_map = {row[0]: row[1] for row in v_result.all()}
+
+        # Batch defect counts — one GROUP BY query instead of one COUNT per report (PGFU-003)
+        report_ids = [r.id for r in items if r.id is not None]
+        defect_map: dict[int, int] = {}
+        if report_ids:
+            cnt_stmt = (
+                select(DVIRDefect.dvir_id, func.count())
+                .where(DVIRDefect.dvir_id.in_(report_ids))
+                .group_by(DVIRDefect.dvir_id)
+            )
+            cnt_result = await db.execute(cnt_stmt)
+            defect_map = {row[0]: row[1] for row in cnt_result.all()}
+
         enriched = []
         for r in items:
             data = DVIRReportRead.model_validate(r)
-            v = await Vehicle.find(db, r.vehicle_id)
-            data.vehicle_unit_number = v.unit_number if v else None
-            cnt_stmt = (
-                select(func.count())
-                .select_from(DVIRDefect)
-                .where(DVIRDefect.dvir_id == r.id)
-            )
-            cnt_result = await db.execute(cnt_stmt)
-            data.defect_count = cnt_result.scalar_one()
+            data.vehicle_unit_number = unit_map.get(r.vehicle_id)
+            data.defect_count = defect_map.get(r.id, 0)
             enriched.append(data)
         return enriched
 
