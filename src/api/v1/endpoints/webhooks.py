@@ -280,9 +280,8 @@ async def resend_webhook(
 ) -> Any:
     """Handle Resend email webhooks."""
     payload = await request.json()
-    # Process event
     event_type = payload.get("type")
-    print(f"Received Resend event: {event_type}")
+    logger.info("resend_webhook_received", event_type=event_type)
 
     return {"status": "received"}
 
@@ -363,7 +362,7 @@ async def agentphone_sms_webhook(
 
     logger.info(
         "agentphone_sms_inbound",
-        event=event,
+        sms_event=event,
         from_number=from_number,
         body_preview=body_preview,
         agent_id=agent_id,
