@@ -43,6 +43,13 @@ async def login(
             detail="Incorrect email or password",
         )
 
+    # Issue #1: prevent deactivated users from obtaining a JWT.
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is inactive",
+        )
+
     assert user.id is not None  # persisted user always has a PK
 
     # DP.7b: junction is the authoritative role source. No sync needed at login.

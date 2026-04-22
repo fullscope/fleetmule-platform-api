@@ -1,3 +1,4 @@
+import tomllib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,12 @@ from src.db import init_db
 from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
+
+# Read the canonical version from pyproject.toml so the API, OpenAPI docs, and
+# the root health endpoint all report the same value automatically.
+_PROJECT_DIR = Path(__file__).resolve().parent.parent
+with (_PROJECT_DIR / "pyproject.toml").open("rb") as _f:
+    _APP_VERSION: str = tomllib.load(_f)["project"]["version"]
 
 # Tracks whether fleetmule_agents was configured successfully at startup.
 # Chat endpoints must consult this flag and return 503 if it is False so that
@@ -244,6 +251,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
+    version=_APP_VERSION,
     docs_url="/docs" if settings.ENABLE_DOCS else None,
     redoc_url="/redoc" if settings.ENABLE_DOCS else None,
     openapi_url="/openapi.json" if settings.ENABLE_DOCS else None,
@@ -266,8 +274,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Accept"],
     expose_headers=["Content-Disposition", "X-Request-ID"],
 )
 
@@ -520,7 +528,7 @@ async def root():
     return {
         "message": "Fleetmule API",
         "docs": "/docs",
-        "version": "2.x.x",
+        "version": app.version,
     }
 
 

@@ -156,23 +156,23 @@ class SecuritySettings(BaseSettings):
     MCP_TAGFILTER_STRICT: bool = False
 
     @model_validator(mode="after")
-    def _validate_bot_api_key(self) -> "SecuritySettings":
-        """Refuse to boot in prod/staging with an empty/short BOT_API_KEY when
-        any MCP/chat surface is active.
+    def _validate_secrets(self) -> "SecuritySettings":
+        """Refuse to boot in prod/staging with weak or missing secrets.
 
-        A short or empty key means HS256 will silently agree on both sides of
-        the verification handshake, making token forgery trivial.
+        Checks (in strict environments only — prod, staging):
 
-        The check fires when ALL of the following are true:
-        - ``APP_ENV`` is ``prod`` or ``staging`` (strict environments), AND
-        - ``CHAT_ENABLED`` is True or ``MCP_BASE_URL`` is set (non-empty), AND
-        - ``len(BOT_API_KEY) < 32``.
+        1. **SECRET_KEY** — must be ≥ 32 characters.  JWTs and session cookies
+           are signed with this value; an empty or short key makes forgery
+           trivial.
+        2. **BOT_API_KEY** — must be ≥ 32 characters when any MCP/chat surface
+           is active (``CHAT_ENABLED=True`` or ``MCP_BASE_URL`` is set).
+        3. **ENCRYPTION_KEY** — must be non-empty.  Used to encrypt PII such as
+           SSNs.
 
         In dev/test the validator is skipped so developers can run the server
-        without needing a production-grade key.  For extra safety in dev see
-        the belt-and-suspenders guard in ``_configure_agents()`` in main.py.
+        without needing production-grade secrets.
 
-        Generate a secure key with::
+        Generate secure keys with::
 
             python -c 'import secrets; print(secrets.token_urlsafe(48))'
         """
@@ -180,6 +180,24 @@ class SecuritySettings(BaseSettings):
         if env not in _STRICT_ENVS:
             return self
 
+        # -- SECRET_KEY (issue #4 / #5) ----------------------------------------
+        secret_len = len(self.SECRET_KEY.get_secret_value())
+        if secret_len < _MIN_BOT_API_KEY_LENGTH:
+            raise ValueError(
+                f"SECRET_KEY must be at least {_MIN_BOT_API_KEY_LENGTH} characters "
+                f"in {env}. Current length: {secret_len}. "
+                f"Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))'"
+            )
+
+        # -- ENCRYPTION_KEY (issue #14) -----------------------------------------
+        if not self.ENCRYPTION_KEY:
+            raise ValueError(
+                "ENCRYPTION_KEY must be non-empty in prod/staging. "
+                "SSN encryption uses this key. "
+                "Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))'"
+            )
+
+        # -- BOT_API_KEY --------------------------------------------------------
         chat_enabled: bool = getattr(self, "CHAT_ENABLED", False)
         needs_key = chat_enabled or bool(self.MCP_BASE_URL)
         if needs_key and len(self.BOT_API_KEY) < _MIN_BOT_API_KEY_LENGTH:
