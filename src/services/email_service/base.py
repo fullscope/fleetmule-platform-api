@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-import time
 from abc import ABC, abstractmethod
 from datetime import date
 
@@ -129,7 +128,6 @@ class BaseEmailService(ABC):
                     attachment_count=len(attachments) if attachments else 0,
                     html_preview=html,
                 )
-                time.sleep(2)
                 return True
 
             response = self._send_raw(
