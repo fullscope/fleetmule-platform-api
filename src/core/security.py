@@ -4,7 +4,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import jwt
-from fastapi.security import OAuth2PasswordBearer
 from fleetmule_core.auth.permissions import ADMIN_ROLES  # noqa: F401  re-export
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
@@ -25,8 +24,6 @@ class TokenData(BaseModel):
 
 
 password_hash = PasswordHash((Argon2Hasher(),))
-
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
 
 def verify_password(plain_password, hashed_password) -> bool:
