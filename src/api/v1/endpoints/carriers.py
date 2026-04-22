@@ -26,7 +26,7 @@ from fleetmule_core.services.client_service import list_clients_for_user
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
-from sqlmodel import select
+from sqlmodel import col, select
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -94,6 +94,55 @@ async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRe
     )
 
 
+async def _build_carrier_read_bulk(
+    db: AsyncSessionDep, carriers: list[Client]
+) -> list[CarrierRead]:
+    """Build CarrierRead items for a list of carriers using 2 GROUP BY queries.
+
+    Instead of firing 2 COUNT queries per carrier (N+1 pattern), this helper
+    fetches all driver and vehicle counts for the whole page in exactly 2
+    aggregate queries, then assembles the results in Python.
+    """
+    if not carriers:
+        return []
+
+    carrier_ids = [c.id for c in carriers]
+
+    driver_counts_stmt = (
+        select(col(Driver.client_id), func.count().label("cnt"))
+        .where(
+            col(Driver.client_id).in_(carrier_ids),
+            Driver.lifecycle_stage == LifecycleStage.active,
+            Driver.archived_at.is_(None),
+        )
+        .group_by(col(Driver.client_id))
+    )
+    vehicle_counts_stmt = (
+        select(col(Vehicle.client_id), func.count().label("cnt"))
+        .where(
+            col(Vehicle.client_id).in_(carrier_ids),
+            Vehicle.status == VehicleStatus.active,
+            Vehicle.archived_at.is_(None),
+        )
+        .group_by(col(Vehicle.client_id))
+    )
+
+    driver_rows = (await db.execute(driver_counts_stmt)).all()
+    vehicle_rows = (await db.execute(vehicle_counts_stmt)).all()
+
+    driver_counts: dict[int, int] = {row[0]: row[1] for row in driver_rows}
+    vehicle_counts: dict[int, int] = {row[0]: row[1] for row in vehicle_rows}
+
+    return [
+        CarrierRead(
+            **c.model_dump(),
+            active_driver_count=driver_counts.get(c.id, 0),
+            active_vehicle_count=vehicle_counts.get(c.id, 0),
+        )
+        for c in carriers
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Carrier CRUD
 # ---------------------------------------------------------------------------
@@ -121,7 +170,7 @@ async def list_carriers(
     )
 
     async def transform(items: list) -> list:
-        return [await _build_carrier_read(db, c) for c in items]
+        return await _build_carrier_read_bulk(db, items)
 
     return await paginate(db, stmt, transformer=transform)
 
