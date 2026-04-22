@@ -120,7 +120,7 @@ class BaseEmailService(ABC):
         )
         try:
             if get_settings().DEBUG_MOCK_EMAIL_SERVICE:
-                logger.warn(
+                logger.warning(
                     "debug_skipped_email_sending_success_by_mock",
                     to=to,
                     subject=subject,
