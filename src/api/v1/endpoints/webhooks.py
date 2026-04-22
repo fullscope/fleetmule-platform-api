@@ -362,7 +362,7 @@ async def agentphone_sms_webhook(
 
     logger.info(
         "agentphone_sms_inbound",
-        event=event,
+        sms_event=event,
         from_number=from_number,
         body_preview=body_preview,
         agent_id=agent_id,
