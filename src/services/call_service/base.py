@@ -46,10 +46,13 @@ class BaseCallService(ABC):
         self,
         to_phone: str,
         from_phone: str,
-        voice_url: str,
-        status_callback_url: str | None = None,
+        application_sid: str,
     ) -> str:
         """Initiate an outbound call and return the provider call SID.
+
+        The call is routed through the platform's TwiML App (identified by
+        ``application_sid``), which owns the webhook URLs — so individual
+        call sites don't need to know the voice/status callback paths.
 
         Raises:
             CallInvalidNumberError: Phone number is None/empty or rejected.
