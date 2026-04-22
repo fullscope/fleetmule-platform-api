@@ -9,11 +9,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fleetmule_core.db.session import AsyncSessionPool
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.services.docs.system_templates import sync_system_templates
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.api.v1.api import api_router
+from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
@@ -262,6 +265,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Register slowapi state and exception handler for auth endpoint rate limiting
+# (audit issue #6 — brute-force protection on login / OAuth routes).
+app.state.limiter = auth_limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     SessionMiddleware,

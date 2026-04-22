@@ -57,6 +57,17 @@ class SecuritySettings(BaseSettings):
     # comment was removed to prevent Python from silently overriding defaults
     # (e.g. MCP_RATE_LIMIT "100/minute" → "120/minute").  See P0-5 fix.
 
+    # ── Auth endpoint rate limits (audit issue #6) ───────────────────────────
+    # Controls how many requests per minute individual IPs can make to the
+    # login and OAuth endpoints.  The ProxyHeadersMiddleware resolves the real
+    # client IP from X-Forwarded-For before these limits are evaluated.
+    #
+    # Override via env vars:
+    #   APP_AUTH_RATE_LIMIT_LOGIN=5/minute   (default — brute-force protection)
+    #   APP_AUTH_RATE_LIMIT_OAUTH=10/minute  (default — normal OAuth flow)
+    AUTH_RATE_LIMIT_LOGIN: str = "5/minute"
+    AUTH_RATE_LIMIT_OAUTH: str = "10/minute"
+
     # When True (default for this release), the legacy ``bot:<id>:<hmac>``
     # token format and the ``X-Telegram-User-Id`` header are still accepted.
     # Set to False in the next release once all callers have migrated to JWTs.
