@@ -14,7 +14,7 @@ router = APIRouter()
 
 
 def _webhook_base() -> str:
-    return (settings.TWILIO_VOICE_WEBHOOK_BASE_URL or "").rstrip("/")
+    return (settings.API_BASE_URL or "").rstrip("/")
 
 
 def _validate_twilio_signature(
@@ -31,12 +31,16 @@ def _validate_twilio_signature(
 
 @router.post("/voice")
 async def receive_voice(request: Request):
-    """Twilio voice URL — called when an inbound call connects.
+    """Unified Twilio voice URL — configured on the platform TwiML App, so
+    both legs of the call flow hit this endpoint:
 
-    Returns TwiML that rings every operator browser currently registered
-    with Twilio under the shared `OPERATOR_IDENTITY`. Twilio fans out the
-    <Dial><Client> to every connected Device; first to accept wins. If no
-    browser answers within the timeout, fall back to voicemail.
+      - Inbound PSTN call to our number: ``From`` is a phone number →
+        ring every operator browser registered under ``OPERATOR_IDENTITY``.
+      - Browser-SDK outbound call: ``From`` is ``client:<identity>`` (the
+        operator's Device) and ``To`` is a phone number → dial that PSTN
+        number using our configured caller ID.
+
+    Returns TwiML. Signature-validated via Twilio auth token.
     """
     form = await request.form()
     payload: dict[str, str] = {k: str(v) for k, v in form.items()}
@@ -47,14 +51,41 @@ async def receive_voice(request: Request):
         logger.warning("twilio_voice_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
-    # Only enqueue the inbox-processing task for the initial ring on an
-    # inbound call. For outbound (API-initiated) calls, Twilio hits /voice
-    # once the callee has already answered — CallStatus is "in-progress".
-    # In that case, piggyback the status-update task so the operator's
-    # modal flips from "ringing" → "in-progress" immediately, without
-    # waiting for the /status callback (which may lag or fail).
     direction = (payload.get("Direction") or "").lower()
     call_status_in = (payload.get("CallStatus") or "").lower()
+    from_field = payload.get("From") or ""
+    to_field = payload.get("To") or ""
+
+    logger.info(
+        "twilio_voice_received",
+        call_sid=payload.get("CallSid"),
+        call_status=call_status_in,
+        direction=direction,
+        from_=from_field,
+        to=to_field,
+    )
+
+    # Browser-SDK outbound: operator Device is placing a call out through
+    # our TwiML App. Dial the PSTN number from ``To`` with our caller ID.
+    if from_field.startswith("client:"):
+        caller_id = settings.TWILIO_PHONE_NUMBER or None
+        vr = VoiceResponse()
+        if not to_field.strip():
+            vr.say("Missing destination number.")
+            vr.hangup()
+        else:
+            dial = vr.dial(caller_id=caller_id, answer_on_bridge=True)
+            dial.number(to_field)
+        return Response(content=str(vr), media_type="application/xml")
+
+    # Otherwise: inbound PSTN (or REST-API outbound where the callee just
+    # answered). Enqueue the right background task to update inbox state,
+    # then ring the operator browsers.
+    #
+    # For REST-API outbound calls, Twilio hits /voice once the callee has
+    # answered (CallStatus=in-progress). Piggyback the status-update task
+    # so the operator modal flips from "ringing" → "in-progress" immediately,
+    # without waiting for the /status callback (which may lag or fail).
     if call_status_in == "ringing":
         celery_app.send_task(
             "src.workers.tasks.uc_calls.process_incoming_call",
@@ -65,14 +96,6 @@ async def receive_voice(request: Request):
             "src.workers.tasks.uc_calls.process_call_status",
             args=[payload],
         )
-    logger.info(
-        "twilio_voice_received",
-        call_sid=payload.get("CallSid"),
-        call_status=call_status_in,
-        direction=direction,
-        from_=payload.get("From"),
-        to=payload.get("To"),
-    )
 
     base = _webhook_base()
     voicemail_action = (
