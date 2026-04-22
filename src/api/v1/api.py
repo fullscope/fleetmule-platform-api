@@ -21,6 +21,7 @@ from src.api.v1.endpoints import (
     public,
     research,
     scheduled_tasks,
+    search,
     tasks,
     telegram_auth,
     twilio_voice,
@@ -185,6 +186,12 @@ api_router.include_router(
     scheduled_tasks.router,
     prefix="/carriers/{client_id}/scheduled-tasks",
     tags=["scheduled-tasks", "agent:tasks"],
+)
+# search: global command-palette search across drivers and vehicles
+api_router.include_router(
+    search.router,
+    prefix="/carriers/{client_id}/search",
+    tags=["search", "mcp_exclude"],
 )
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)

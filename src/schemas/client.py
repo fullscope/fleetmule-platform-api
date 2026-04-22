@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from fleetmule_core.models.carrier import AuthorityStatus
+from fleetmule_core.schemas.pipeline import VALID_STEP_IDS, HiringPipelineStepConfig
 from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
@@ -80,11 +81,42 @@ class TelegramBotSettings(SQLModel):
     read_all_messages: bool = False
 
 
+class HiringPipelineSettings(SQLModel):
+    """Per-carrier hiring pipeline configuration for the settings API.
+
+    Re-exports the core schema fields so the API can read/write
+    the pipeline config within Carrier.settings["hiring_pipeline"].
+    """
+
+    steps: list[HiringPipelineStepConfig] | None = None
+    enforce_order: bool = True
+
+    @field_validator("steps")
+    @classmethod
+    def validate_steps(
+        cls,
+        v: list[HiringPipelineStepConfig] | None,
+    ) -> list[HiringPipelineStepConfig] | None:
+        if v is None:
+            return v
+        ids = [s.id for s in v]
+        for step_id in ids:
+            if step_id not in VALID_STEP_IDS:
+                raise ValueError(f"Unknown pipeline step ID: {step_id}")
+        if len(ids) != len(set(ids)):
+            raise ValueError("Duplicate step IDs in pipeline config")
+        positions = [s.position for s in v]
+        if len(positions) != len(set(positions)):
+            raise ValueError("Duplicate step positions in pipeline config")
+        return v
+
+
 class ClientSettingsRead(SQLModel):
     """Response schema for client settings."""
 
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
+    hiring_pipeline: HiringPipelineSettings | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -93,3 +125,4 @@ class ClientSettingsUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
+    hiring_pipeline: HiringPipelineSettings | None = None
