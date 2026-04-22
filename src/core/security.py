@@ -30,7 +30,31 @@ def verify_password(plain_password, hashed_password) -> bool:
     return password_hash.verify(plain_password, hashed_password)
 
 
-def get_password_hash(password) -> str:
+_MIN_PASSWORD_LENGTH = 8
+
+
+def validate_password_strength(password: str) -> None:
+    """Raise ValueError if the password does not meet complexity requirements.
+
+    Rules:
+    - At least 8 characters long
+    - Contains at least one uppercase letter
+    - Contains at least one lowercase letter
+    - Contains at least one digit
+    """
+    if len(password) < _MIN_PASSWORD_LENGTH:
+        raise ValueError(
+            f"Password must be at least {_MIN_PASSWORD_LENGTH} characters long"
+        )
+    if not any(c.isupper() for c in password):
+        raise ValueError("Password must contain at least one uppercase letter")
+    if not any(c.islower() for c in password):
+        raise ValueError("Password must contain at least one lowercase letter")
+    if not any(c.isdigit() for c in password):
+        raise ValueError("Password must contain at least one digit")
+
+
+def get_password_hash(password: str) -> str:
     return password_hash.hash(password)
 
 
