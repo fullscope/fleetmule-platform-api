@@ -17,44 +17,53 @@ from src.services.call_service.base import (
     CallInvalidNumberError,
     CallNotConfiguredError,
 )
+from src.settings import Settings
 from src.settings.settings import get_settings
 
 logger = structlog.get_logger()
 
 
+def build_twilio_client(settings: Settings) -> TwilioClient | None:
+    """Build a Twilio REST client from settings, or ``None`` if creds missing.
+
+    Prefers API key auth (SID + Secret) when available; falls back to account
+    SID + auth token. Placeholder values (empty / ``PLACEHOLDER`` /
+    ``your_value_here``) are treated as missing.
+    """
+    account_sid = settings.TWILIO_ACCOUNT_SID
+    auth_token = settings.TWILIO_AUTH_TOKEN
+    api_key_sid = settings.TWILIO_API_KEY_SID
+    api_key_secret = settings.TWILIO_API_KEY_SECRET
+
+    has_account_sid = bool(account_sid) and account_sid not in _PLACEHOLDER_VALUES
+    has_api_key = (
+        bool(api_key_sid)
+        and api_key_sid not in _PLACEHOLDER_VALUES
+        and bool(api_key_secret)
+        and api_key_secret not in _PLACEHOLDER_VALUES
+    )
+    has_auth_token = bool(auth_token) and auth_token not in _PLACEHOLDER_VALUES
+
+    if not has_account_sid or not (has_api_key or has_auth_token):
+        return None
+    if has_api_key:
+        return TwilioClient(api_key_sid, api_key_secret, account_sid)
+    return TwilioClient(account_sid, auth_token)
+
+
 class TwilioCallService(BaseCallService):
     def __init__(self) -> None:
         settings = get_settings()
-        self._account_sid: str = settings.TWILIO_ACCOUNT_SID
-        self._auth_token: str = settings.TWILIO_AUTH_TOKEN
+        self._settings: Settings = settings
         self._from_number: str = settings.TWILIO_PHONE_NUMBER
-        self._api_key_sid: str = settings.TWILIO_API_KEY_SID
-        self._api_key_secret: str = settings.TWILIO_API_KEY_SECRET
         self._client: TwilioClient | None = None
-
-    def _has_api_key(self) -> bool:
-        return (
-            bool(self._api_key_sid)
-            and self._api_key_sid not in _PLACEHOLDER_VALUES
-            and bool(self._api_key_secret)
-            and self._api_key_secret not in _PLACEHOLDER_VALUES
-        )
 
     def is_configured(self) -> bool:
         if not (
             bool(self._from_number) and self._from_number not in _PLACEHOLDER_VALUES
         ):
             return False
-        if self._has_api_key():
-            return (
-                bool(self._account_sid) and self._account_sid not in _PLACEHOLDER_VALUES
-            )
-        return (
-            bool(self._account_sid)
-            and self._account_sid not in _PLACEHOLDER_VALUES
-            and bool(self._auth_token)
-            and self._auth_token not in _PLACEHOLDER_VALUES
-        )
+        return build_twilio_client(self._settings) is not None
 
     def _assert_configured(self) -> None:
         if not self.is_configured():
@@ -67,24 +76,32 @@ class TwilioCallService(BaseCallService):
 
     def _get_client(self) -> TwilioClient:
         if self._client is None:
-            if self._has_api_key():
-                self._client = TwilioClient(
-                    self._api_key_sid, self._api_key_secret, self._account_sid
+            client = build_twilio_client(self._settings)
+            if client is None:
+                raise CallNotConfiguredError(
+                    "Twilio voice credentials are not configured."
                 )
-            else:
-                self._client = TwilioClient(self._account_sid, self._auth_token)
+            self._client = client
         return self._client
 
     async def initiate_call(
         self,
         to_phone: str,
         from_phone: str,
-        voice_url: str,
-        status_callback_url: str | None = None,
+        application_sid: str,
     ) -> str:
-        """Place an outbound call via Twilio; returns call SID."""
+        """Place an outbound call via Twilio; returns call SID.
+
+        Routes the call through the platform TwiML App so voice + status
+        callback URLs come from the app's configuration, not per-call args.
+        """
         if not to_phone:
             raise CallInvalidNumberError("No destination phone number provided")
+        if not application_sid:
+            raise CallNotConfiguredError(
+                "Twilio TwiML App SID is missing on the inbox — "
+                "voice is not provisioned for this inbox yet"
+            )
 
         formatted_to = BaseSmsService.format_phone_number(to_phone)
         formatted_from = BaseSmsService.format_phone_number(
@@ -95,21 +112,12 @@ class TwilioCallService(BaseCallService):
 
         try:
             client = await asyncio.to_thread(self._get_client)
-            kwargs: dict = {
-                "to": formatted_to,
-                "from_": formatted_from,
-                "url": voice_url,
-            }
-            if status_callback_url:
-                kwargs["status_callback"] = status_callback_url
-                kwargs["status_callback_method"] = "POST"
-                kwargs["status_callback_event"] = [
-                    "initiated",
-                    "ringing",
-                    "answered",
-                    "completed",
-                ]
-            call = await asyncio.to_thread(client.calls.create, **kwargs)
+            call = await asyncio.to_thread(
+                client.calls.create,
+                to=formatted_to,
+                from_=formatted_from,
+                application_sid=application_sid,
+            )
             logger.info("call_initiated", sid=call.sid)
             return call.sid
         except TwilioRestException as exc:
