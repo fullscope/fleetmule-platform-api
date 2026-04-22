@@ -384,12 +384,12 @@ async def update_role_permissions(
 
     await db.commit()
 
-    perm_result = await db.execute(
+    perm_result = await db.exec(
         select(Permission)
         .join(RolePermission, RolePermission.permission_id == Permission.id)
         .where(RolePermission.role_id == role.id)
     )
-    perms = perm_result.scalars().all()
+    perms = perm_result.all()
 
     r_dict = role.model_dump()
     r_dict["permissions"] = [p.model_dump() for p in perms]
@@ -419,12 +419,12 @@ async def create_role(
 
     await db.commit()
 
-    perm_result = await db.execute(
+    perm_result = await db.exec(
         select(Permission)
         .join(RolePermission, RolePermission.permission_id == Permission.id)
         .where(RolePermission.role_id == role.id)
     )
-    perms = perm_result.scalars().all()
+    perms = perm_result.all()
 
     r_dict = role.model_dump()
     r_dict["permissions"] = [p.model_dump() for p in perms]
@@ -481,10 +481,10 @@ async def list_user_clients(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    result = await db.execute(
+    result = await db.exec(
         select(UserClientMembership).where(UserClientMembership.user_id == user_id)
     )
-    return result.scalars().all()
+    return result.all()
 
 
 @router.post(
@@ -513,13 +513,13 @@ async def assign_user_to_clients(
     created = []
     for cid in data.client_ids:
         # Check for existing membership
-        existing = await db.execute(
+        existing = await db.exec(
             select(UserClientMembership).where(
                 UserClientMembership.user_id == user_id,
                 UserClientMembership.client_id == cid,
             )
         )
-        if existing.scalar_one_or_none():
+        if existing.one_or_none():
             log.info(
                 "membership_already_exists",
                 user_id=user_id,
@@ -540,10 +540,10 @@ async def assign_user_to_clients(
         await db.refresh(m)
 
     # Return all memberships for the user (including pre-existing)
-    result = await db.execute(
+    result = await db.exec(
         select(UserClientMembership).where(UserClientMembership.user_id == user_id)
     )
-    return result.scalars().all()
+    return result.all()
 
 
 @router.delete(
@@ -558,13 +558,13 @@ async def remove_user_from_client(
     client_id: int,
 ) -> None:
     """Remove a user's membership from a client."""
-    result = await db.execute(
+    result = await db.exec(
         select(UserClientMembership).where(
             UserClientMembership.user_id == user_id,
             UserClientMembership.client_id == client_id,
         )
     )
-    membership = result.scalar_one_or_none()
+    membership = result.one_or_none()
     if not membership:
         raise HTTPException(status_code=404, detail="Membership not found")
 

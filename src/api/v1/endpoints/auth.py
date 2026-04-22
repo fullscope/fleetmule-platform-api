@@ -41,8 +41,8 @@ async def login(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
 ):
     statement = select(User).where(User.email == form_data.username)
-    result = await db.execute(statement)
-    user = result.scalar_one_or_none()
+    result = await db.exec(statement)
+    user = result.one_or_none()
 
     if not user or not security.verify_password(
         form_data.password, user.hashed_password
