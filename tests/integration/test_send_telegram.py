@@ -1,5 +1,5 @@
 """
-Integration tests for POST /api/v1/clients/{client_id}/documents/send-telegram
+Integration tests for POST /api/v1/carriers/{client_id}/documents/send-telegram
 """
 
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -97,7 +97,7 @@ async def _make_vehicle(
 
 
 class TestSendTelegramEndpoint:
-    """Test POST /api/v1/clients/{client_id}/documents/send-telegram"""
+    """Test POST /api/v1/carriers/{client_id}/documents/send-telegram"""
 
     @pytest.mark.asyncio
     async def test_send_telegram_no_chat_id_returns_400(
@@ -115,7 +115,7 @@ class TestSendTelegramEndpoint:
         c = await _make_client_with_membership(db, admin_user, usdot="9100001")
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/documents/send-telegram",
+            f"/api/v1/carriers/{c.id}/documents/send-telegram",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -148,7 +148,7 @@ class TestSendTelegramEndpoint:
             return_value=mock_settings,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -193,7 +193,7 @@ class TestSendTelegramEndpoint:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -255,7 +255,7 @@ class TestSendTelegramEndpoint:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -304,7 +304,7 @@ class TestSendTelegramEndpoint:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -358,7 +358,7 @@ class TestSendTelegramEndpoint:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -380,7 +380,7 @@ class TestSendTelegramEndpoint:
         c = await _make_client_with_membership(db, test_user, usdot="9100007")
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/documents/send-telegram",
+            f"/api/v1/carriers/{c.id}/documents/send-telegram",
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
@@ -397,7 +397,7 @@ class TestSendTelegramEndpoint:
         c = await _make_client_with_membership(db, admin_user, usdot="9100008")
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/documents/send-telegram",
+            f"/api/v1/carriers/{c.id}/documents/send-telegram",
         )
 
         assert resp.status_code == 401
@@ -409,7 +409,7 @@ class TestSendTelegramEndpoint:
 
 
 class TestSendDriverDocumentsToTelegram:
-    """Test POST /api/v1/clients/{client_id}/documents/drivers/{driver_id}/send-telegram"""
+    """Test POST /api/v1/carriers/{client_id}/documents/drivers/{driver_id}/send-telegram"""
 
     @pytest.mark.asyncio
     async def test_send_driver_docs_unauthenticated(
@@ -423,7 +423,7 @@ class TestSendDriverDocumentsToTelegram:
         driver = await _make_driver(db, c.id)
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/documents/drivers/{driver.id}/send-telegram",
+            f"/api/v1/carriers/{c.id}/documents/drivers/{driver.id}/send-telegram",
         )
 
         assert resp.status_code == 401
@@ -444,7 +444,7 @@ class TestSendDriverDocumentsToTelegram:
         driver = await _make_driver(db, c.id)
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/documents/drivers/{driver.id}/send-telegram",
+            f"/api/v1/carriers/{c.id}/documents/drivers/{driver.id}/send-telegram",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -474,7 +474,7 @@ class TestSendDriverDocumentsToTelegram:
             return_value=mock_settings,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/drivers/{driver.id}/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/drivers/{driver.id}/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -499,7 +499,7 @@ class TestSendDriverDocumentsToTelegram:
         c = await _make_client_with_membership(db, admin_user, usdot="9200004")
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/documents/drivers/999999/send-telegram",
+            f"/api/v1/carriers/{c.id}/documents/drivers/999999/send-telegram",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -541,7 +541,7 @@ class TestSendDriverDocumentsToTelegram:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/drivers/{driver.id}/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/drivers/{driver.id}/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -605,7 +605,7 @@ class TestSendDriverDocumentsToTelegram:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/drivers/{driver.id}/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/drivers/{driver.id}/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -622,7 +622,7 @@ class TestSendDriverDocumentsToTelegram:
 
 
 class TestSendVehicleDocumentsToTelegram:
-    """Test POST /api/v1/clients/{client_id}/documents/vehicles/{vehicle_id}/send-telegram"""
+    """Test POST /api/v1/carriers/{client_id}/documents/vehicles/{vehicle_id}/send-telegram"""
 
     @pytest.mark.asyncio
     async def test_send_vehicle_docs_unauthenticated(
@@ -636,7 +636,7 @@ class TestSendVehicleDocumentsToTelegram:
         vehicle = await _make_vehicle(db, c.id, unit_number="V-001")
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
+            f"/api/v1/carriers/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
         )
 
         assert resp.status_code == 401
@@ -657,7 +657,7 @@ class TestSendVehicleDocumentsToTelegram:
         vehicle = await _make_vehicle(db, c.id, unit_number="V-002")
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
+            f"/api/v1/carriers/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -687,7 +687,7 @@ class TestSendVehicleDocumentsToTelegram:
             return_value=mock_settings,
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -712,7 +712,7 @@ class TestSendVehicleDocumentsToTelegram:
         c = await _make_client_with_membership(db, admin_user, usdot="9300004")
 
         resp = await client.post(
-            f"/api/v1/clients/{c.id}/documents/vehicles/999999/send-telegram",
+            f"/api/v1/carriers/{c.id}/documents/vehicles/999999/send-telegram",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -754,7 +754,7 @@ class TestSendVehicleDocumentsToTelegram:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -818,7 +818,7 @@ class TestSendVehicleDocumentsToTelegram:
             ),
         ):
             resp = await client.post(
-                f"/api/v1/clients/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
+                f"/api/v1/carriers/{c.id}/documents/vehicles/{vehicle.id}/send-telegram",
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 

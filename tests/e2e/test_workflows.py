@@ -182,7 +182,7 @@ class TestDriverManagementFlow:
         }
 
         driver_response = await client.post(
-            f"/api/v1/clients/{client_id}/drivers/",
+            f"/api/v1/carriers/{client_id}/drivers/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json=driver_data,
         )
@@ -194,7 +194,7 @@ class TestDriverManagementFlow:
 
         # Step 3: List drivers for the client
         list_response = await client.get(
-            f"/api/v1/clients/{client_id}/drivers/",
+            f"/api/v1/carriers/{client_id}/drivers/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -205,7 +205,7 @@ class TestDriverManagementFlow:
 
         # Step 4: Get specific driver
         get_response = await client.get(
-            f"/api/v1/clients/{client_id}/drivers/{driver_id}",
+            f"/api/v1/carriers/{client_id}/drivers/{driver_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
@@ -216,7 +216,7 @@ class TestDriverManagementFlow:
 
         # Step 5: Update driver
         update_response = await client.patch(
-            f"/api/v1/clients/{client_id}/drivers/{driver_id}",
+            f"/api/v1/carriers/{client_id}/drivers/{driver_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "first_name": "Updated",

@@ -1,3 +1,4 @@
+import tomllib
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -8,15 +9,28 @@ from fastapi.middleware.cors import CORSMiddleware
 from fleetmule_core.db.session import AsyncSessionPool
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.services.docs.system_templates import sync_system_templates
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from sqlalchemy import text
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.api.v1.api import api_router
+from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
+
+# Read the canonical version from pyproject.toml so the API, OpenAPI docs, and
+# the root health endpoint all report the same value automatically.
+_PROJECT_DIR = Path(__file__).resolve().parent.parent
+try:
+    with (_PROJECT_DIR / "pyproject.toml").open("rb") as _f:
+        _APP_VERSION: str = tomllib.load(_f)["project"]["version"]
+except (FileNotFoundError, KeyError):
+    _APP_VERSION = "unknown"
 
 # Tracks whether fleetmule_agents was configured successfully at startup.
 # Chat endpoints must consult this flag and return 503 if it is False so that
@@ -172,9 +186,7 @@ async def lifespan(app: FastAPI):
                     exc_info=True,
                 )
             except Exception:
-                logger.warning(
-                    "provider_probe_unexpected_error", exc_info=True
-                )
+                logger.warning("provider_probe_unexpected_error", exc_info=True)
 
         await init_db()
 
@@ -246,12 +258,17 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
+    version=_APP_VERSION,
     docs_url="/docs" if settings.ENABLE_DOCS else None,
     redoc_url="/redoc" if settings.ENABLE_DOCS else None,
     openapi_url="/openapi.json" if settings.ENABLE_DOCS else None,
     lifespan=lifespan,
 )
 
+# Register slowapi state and exception handler for auth endpoint rate limiting
+# (audit issue #6 — brute-force protection on login / OAuth routes).
+app.state.limiter = auth_limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     SessionMiddleware,
@@ -268,14 +285,21 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Accept"],
     expose_headers=["Content-Disposition", "X-Request-ID"],
 )
 
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(RequestIDMiddleware)
-app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
+
+# Parse PROXY_TRUSTED_HOSTS into the format ProxyHeadersMiddleware expects:
+# a single "*" string, or a list of IP/CIDR strings.
+_raw_trusted = settings.PROXY_TRUSTED_HOSTS.strip()
+_trusted_hosts: str | list[str] = (
+    "*" if _raw_trusted == "*" else [h.strip() for h in _raw_trusted.split(",") if h.strip()]
+)
+app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=_trusted_hosts)
 # RBV2.4: Per-request RBAC permission-cache lifecycle middleware.
 # Must be added AFTER the other middleware so it wraps them correctly
 # (Starlette processes middleware in reverse insertion order).
@@ -522,7 +546,7 @@ async def root():
     return {
         "message": "Fleetmule API",
         "docs": "/docs",
-        "version": "2.x.x",
+        "version": app.version,
     }
 
 
@@ -531,8 +555,20 @@ async def health_check():
     """
     Health check endpoint for container orchestration.
     Used by AWS ECS, Kubernetes, or load balancers to verify service health.
+
+    Returns version and database connectivity status so operators can
+    distinguish a healthy API from one that boots but can't reach Postgres.
     """
-    return {"status": "healthy"}
+    db_ok = True
+    try:
+        async with AsyncSessionPool() as db:
+            conn = await db.connection()
+            await conn.execute(text("SELECT 1"))
+    except Exception:
+        db_ok = False
+
+    status = "healthy" if db_ok else "degraded"
+    return {"status": status, "version": app.version, "db": "ok" if db_ok else "unreachable"}
 
 
 if __name__ == "__main__":

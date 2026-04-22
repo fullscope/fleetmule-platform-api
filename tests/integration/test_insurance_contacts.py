@@ -57,12 +57,12 @@ async def _create_contact(
 
 
 # ===========================================================================
-# LIST  GET /api/v1/clients/{client_id}/insurance-contacts/
+# LIST  GET /api/v1/carriers/{client_id}/insurance-contacts/
 # ===========================================================================
 
 
 class TestListInsuranceContacts:
-    """GET /api/v1/clients/{client_id}/insurance-contacts/"""
+    """GET /api/v1/carriers/{client_id}/insurance-contacts/"""
 
     @pytest.mark.asyncio
     async def test_list_contacts_empty_returns_empty_list(
@@ -75,7 +75,7 @@ class TestListInsuranceContacts:
         """Empty client returns an empty list."""
         carrier = await _create_client_with_membership(db, admin_user, "2000001")
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -95,7 +95,7 @@ class TestListInsuranceContacts:
         await _create_contact(db, carrier.id, agent_name="Bob")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -124,7 +124,7 @@ class TestListInsuranceContacts:
         await _create_contact(db, carrier_b.id, agent_name="OtherAgent")
 
         response = await client.get(
-            f"/api/v1/clients/{carrier_a.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier_a.id}/insurance-contacts/",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -141,7 +141,7 @@ class TestListInsuranceContacts:
         """Unauthenticated request is rejected."""
         carrier = await _create_client_with_membership(db, admin_user, "2000005")
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/",
         )
         assert response.status_code == 401
 
@@ -162,19 +162,19 @@ class TestListInsuranceContacts:
         await carrier.save(db)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/",
             headers={"Authorization": f"Bearer {test_token}"},
         )
         assert response.status_code == 403
 
 
 # ===========================================================================
-# CREATE  POST /api/v1/clients/{client_id}/insurance-contacts/
+# CREATE  POST /api/v1/carriers/{client_id}/insurance-contacts/
 # ===========================================================================
 
 
 class TestCreateInsuranceContact:
-    """POST /api/v1/clients/{client_id}/insurance-contacts/"""
+    """POST /api/v1/carriers/{client_id}/insurance-contacts/"""
 
     @pytest.mark.asyncio
     async def test_create_contact_success(
@@ -197,7 +197,7 @@ class TestCreateInsuranceContact:
             "notes": "Primary contact",
         }
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json=payload,
         )
@@ -223,7 +223,7 @@ class TestCreateInsuranceContact:
         """Omitting coverage_type defaults to 'general'."""
         carrier = await _create_client_with_membership(db, admin_user, "3000002")
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "agent_name": "Jane",
@@ -245,7 +245,7 @@ class TestCreateInsuranceContact:
         """Missing required fields yield 422."""
         carrier = await _create_client_with_membership(db, admin_user, "3000003")
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"agent_name": "Only Name"},
         )
@@ -262,7 +262,7 @@ class TestCreateInsuranceContact:
         """Unauthenticated request is rejected."""
         carrier = await _create_client_with_membership(db, admin_user, "3000004")
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/",
             json={
                 "agent_name": "X",
                 "agent_email": "x@x.com",
@@ -273,12 +273,12 @@ class TestCreateInsuranceContact:
 
 
 # ===========================================================================
-# GET SINGLE  GET /api/v1/clients/{client_id}/insurance-contacts/{contact_id}
+# GET SINGLE  GET /api/v1/carriers/{client_id}/insurance-contacts/{contact_id}
 # ===========================================================================
 
 
 class TestGetInsuranceContact:
-    """GET /api/v1/clients/{client_id}/insurance-contacts/{contact_id}"""
+    """GET /api/v1/carriers/{client_id}/insurance-contacts/{contact_id}"""
 
     @pytest.mark.asyncio
     async def test_get_contact_success(
@@ -295,7 +295,7 @@ class TestGetInsuranceContact:
         )
 
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/{contact.id}",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/{contact.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -315,7 +315,7 @@ class TestGetInsuranceContact:
         """Non-existent contact_id returns 404."""
         carrier = await _create_client_with_membership(db, admin_user, "4000002")
         response = await client.get(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/99999",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
@@ -340,19 +340,19 @@ class TestGetInsuranceContact:
         contact_b = await _create_contact(db, carrier_b.id)
 
         response = await client.get(
-            f"/api/v1/clients/{carrier_a.id}/insurance-contacts/{contact_b.id}",
+            f"/api/v1/carriers/{carrier_a.id}/insurance-contacts/{contact_b.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
 
 
 # ===========================================================================
-# UPDATE  PATCH /api/v1/clients/{client_id}/insurance-contacts/{contact_id}
+# UPDATE  PATCH /api/v1/carriers/{client_id}/insurance-contacts/{contact_id}
 # ===========================================================================
 
 
 class TestUpdateInsuranceContact:
-    """PATCH /api/v1/clients/{client_id}/insurance-contacts/{contact_id}"""
+    """PATCH /api/v1/carriers/{client_id}/insurance-contacts/{contact_id}"""
 
     @pytest.mark.asyncio
     async def test_update_contact_success(
@@ -372,7 +372,7 @@ class TestUpdateInsuranceContact:
         )
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/{contact.id}",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/{contact.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"agent_name": "New Name", "coverage_type": "liability"},
         )
@@ -396,7 +396,7 @@ class TestUpdateInsuranceContact:
         contact = await _create_contact(db, carrier.id)
 
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/{contact.id}",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/{contact.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"agent_name": "Updated", "nonexistent_field": "should be ignored"},
         )
@@ -414,7 +414,7 @@ class TestUpdateInsuranceContact:
         """Non-existent contact_id returns 404."""
         carrier = await _create_client_with_membership(db, admin_user, "5000003")
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/99999",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"agent_name": "X"},
         )
@@ -432,19 +432,19 @@ class TestUpdateInsuranceContact:
         carrier = await _create_client_with_membership(db, admin_user, "5000004")
         contact = await _create_contact(db, carrier.id)
         response = await client.patch(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/{contact.id}",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/{contact.id}",
             json={"agent_name": "X"},
         )
         assert response.status_code == 401
 
 
 # ===========================================================================
-# DELETE  DELETE /api/v1/clients/{client_id}/insurance-contacts/{contact_id}
+# DELETE  DELETE /api/v1/carriers/{client_id}/insurance-contacts/{contact_id}
 # ===========================================================================
 
 
 class TestDeleteInsuranceContact:
-    """DELETE /api/v1/clients/{client_id}/insurance-contacts/{contact_id}"""
+    """DELETE /api/v1/carriers/{client_id}/insurance-contacts/{contact_id}"""
 
     @pytest.mark.asyncio
     async def test_delete_contact_success(
@@ -460,14 +460,14 @@ class TestDeleteInsuranceContact:
         contact_id = contact.id
 
         delete_resp = await client.delete(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/{contact_id}",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/{contact_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert delete_resp.status_code == 204
 
         # Confirm it's gone
         get_resp = await client.get(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/{contact_id}",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/{contact_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_resp.status_code == 404
@@ -483,7 +483,7 @@ class TestDeleteInsuranceContact:
         """Deleting a non-existent contact returns 404."""
         carrier = await _create_client_with_membership(db, admin_user, "6000002")
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/99999",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/99999",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
@@ -500,7 +500,7 @@ class TestDeleteInsuranceContact:
         carrier = await _create_client_with_membership(db, admin_user, "6000003")
         contact = await _create_contact(db, carrier.id)
         response = await client.delete(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/{contact.id}",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/{contact.id}",
         )
         assert response.status_code == 401
 
@@ -531,7 +531,7 @@ class TestCoverageTypeEnum:
             db, admin_user, f"700000{coverage_type[:1]}"
         )
         response = await client.post(
-            f"/api/v1/clients/{carrier.id}/insurance-contacts/",
+            f"/api/v1/carriers/{carrier.id}/insurance-contacts/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "agent_name": "Test Agent",

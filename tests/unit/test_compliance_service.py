@@ -29,8 +29,8 @@ def _make_doc(
 
 
 def _make_db() -> AsyncMock:
-    """Return a lightweight mock of AsyncSession (only .add is checked)."""
-    db = MagicMock()
+    """Return a lightweight mock of AsyncSession (.add, .flush, and audit calls)."""
+    db = AsyncMock()
     db.add = MagicMock()
     return db
 
@@ -49,7 +49,7 @@ class TestExpireDocumentIfDue:
         await _expire_document_if_due(db, doc)
 
         assert doc.status == DocumentStatus.expired
-        db.add.assert_called_once_with(doc)
+        db.add.assert_any_call(doc)
 
     async def test_expire_document_if_due_transitions_pending_review_to_expired(self):
         """Document with past expiry_date and status=pending_review must become expired."""
@@ -62,7 +62,7 @@ class TestExpireDocumentIfDue:
         await _expire_document_if_due(db, doc)
 
         assert doc.status == DocumentStatus.expired
-        db.add.assert_called_once_with(doc)
+        db.add.assert_any_call(doc)
 
     async def test_expire_document_if_due_skips_none_expiry(self):
         """Document with expiry_date=None must not be touched."""
