@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import httpx
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
+from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.fleet_maintenance import (
@@ -334,9 +335,10 @@ async def list_work_orders(
     if vehicle_id is not None:
         stmt = stmt.where(WorkOrder.vehicle_id == vehicle_id)
     if search:
+        escaped = escape_ilike(search)
         stmt = stmt.where(
-            WorkOrder.title.ilike(f"%{search}%")
-            | WorkOrder.work_order_number.ilike(f"%{search}%")
+            WorkOrder.title.ilike(f"%{escaped}%")
+            | WorkOrder.work_order_number.ilike(f"%{escaped}%")
         )
     stmt = apply_sorting(
         stmt,
