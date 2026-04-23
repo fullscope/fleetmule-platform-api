@@ -344,8 +344,8 @@ async def list_permissions(
     if not include_inactive:
         stmt = stmt.where(Permission.is_active == True)  # noqa: E712
 
-    result = await db.execute(stmt)
-    perms = result.scalars().all()
+    result = await db.exec(stmt)
+    perms = result.all()
 
     grouped: dict[str, list[PermissionRead]] = {}
     for p in perms:
@@ -375,8 +375,8 @@ async def update_role_permissions(
         )
 
     stmt = select(RolePermission).where(RolePermission.role_id == role_id)
-    result = await db.execute(stmt)
-    existing_rps = result.scalars().all()
+    result = await db.exec(stmt)
+    existing_rps = result.all()
     for rp in existing_rps:
         await db.delete(rp)
 
