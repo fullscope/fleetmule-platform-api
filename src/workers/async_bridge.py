@@ -28,7 +28,7 @@ async def get_async_db():
     opts = {
         k: v
         for k, v in settings.DB_ENGINE_OPTIONS.items()
-        if k not in ("pool_size", "max_overflow", "pool_pre_ping", "pool_recycle")
+        if k not in ("pool_size", "max_overflow", "pool_pre_ping", "pool_recycle", "pool_timeout")
     }
     engine = create_async_engine(
         settings.DATABASE_URL,
@@ -52,7 +52,7 @@ async def get_async_db_with_factory():
     opts = {
         k: v
         for k, v in settings.DB_ENGINE_OPTIONS.items()
-        if k not in ("pool_size", "max_overflow", "pool_pre_ping", "pool_recycle")
+        if k not in ("pool_size", "max_overflow", "pool_pre_ping", "pool_recycle", "pool_timeout")
     }
     engine = create_async_engine(
         settings.DATABASE_URL,
