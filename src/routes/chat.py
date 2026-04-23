@@ -814,8 +814,10 @@ def _build_streaming_response(
                 producer_task.cancel()
             try:
                 await producer_task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
                 pass
+            except Exception as exc:
+                logger.debug("chat_producer_cleanup_error", error=str(exc))
 
     return StreamingResponse(
         _event_generator(),
