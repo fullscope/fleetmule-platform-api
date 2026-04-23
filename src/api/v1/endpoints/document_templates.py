@@ -28,6 +28,7 @@ from src.schemas.document_template import (
     DocumentTemplateUpdate,
     GenerateDocumentRequest,
 )
+from src.utils.filenames import sanitize_filename
 
 logger = structlog.get_logger()
 
@@ -92,7 +93,7 @@ async def upload_template(
     client_id: int | None = Form(default=None),
 ) -> Any:
     """Upload a new .docx template and convert it to HTML."""
-    filename = file.filename or "template.docx"
+    filename = sanitize_filename(file.filename or "", fallback="template.docx")
     if not filename.lower().endswith(".docx"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -104,6 +105,13 @@ async def upload_template(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Uploaded file is empty",
+        )
+
+    MAX_TEMPLATE_SIZE = 10 * 1024 * 1024  # 10MB
+    if len(file_bytes) > MAX_TEMPLATE_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_SIZE // (1024 * 1024)}MB",
         )
 
     s3_service = get_s3_service()
@@ -120,10 +128,10 @@ async def upload_template(
             s3_service=s3_service,
         )
     except Exception as exc:
-        logger.error("template_upload_failed", error=str(exc))
+        logger.error("template_upload_failed", error=str(exc), exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Template upload failed: {exc}",
+            detail="Template upload failed. Please try again or contact support.",
         ) from exc
 
     return template
@@ -231,10 +239,11 @@ async def generate_document(
             template_id=body.template_id,
             client_id=client.id,
             error=str(exc),
+            exc_info=True,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Document generation failed: {exc}",
+            detail="Document generation failed. Please try again or contact support.",
         ) from exc
 
     # Reload with the files relationship to satisfy response_model

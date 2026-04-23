@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import html
+import time
+import urllib.parse
 from abc import ABC, abstractmethod
 from datetime import date
 
@@ -13,6 +15,7 @@ from src.settings import get_settings
 from src.settings.third_party import EmailInboxes
 
 logger = structlog.get_logger()
+settings = get_settings()
 
 
 class BaseEmailService(ABC):
@@ -28,7 +31,7 @@ class BaseEmailService(ABC):
 
     def __init__(self, provider_inboxes: EmailInboxes) -> None:
         self._provider_inboxes = provider_inboxes
-        if get_settings().DEBUG_MOCK_EMAIL_SERVICE:
+        if settings.DEBUG_MOCK_EMAIL_SERVICE:
             logger.warning(
                 "debug_skipped_ensure_inboxes_by_mock",
                 provider=self.__class__.__name__,
@@ -54,7 +57,7 @@ class BaseEmailService(ABC):
         if val:
             return val
         # 2. Global default with same name
-        val = get_settings().email_inboxes.get(name)
+        val = settings.email_inboxes.get(name)
         if val:
             return val
         # 3. Fall back to "default" (guard against infinite recursion)
@@ -119,8 +122,8 @@ class BaseEmailService(ABC):
             html_preview=html[:100] + "..." if len(html) > 100 else html,
         )
         try:
-            if get_settings().DEBUG_MOCK_EMAIL_SERVICE:
-                logger.warning(
+            if settings.DEBUG_MOCK_EMAIL_SERVICE:
+                logger.warn(
                     "debug_skipped_email_sending_success_by_mock",
                     to=to,
                     subject=subject,
@@ -128,6 +131,7 @@ class BaseEmailService(ABC):
                     attachment_count=len(attachments) if attachments else 0,
                     html_preview=html,
                 )
+                time.sleep(2)
                 return True
 
             response = self._send_raw(
@@ -158,14 +162,21 @@ class BaseEmailService(ABC):
         self, to_email: str, first_name: str, temporary_password: str
     ) -> dict | bool:
         """Send a platform invite email with temporary credentials."""
-        login_url = f"{get_settings().FRONTEND_BASE_URL}/login?email={to_email}"
-        html = (
-            f"<p>Hello {first_name},</p>"
+        safe_first = html.escape(first_name)
+        safe_email = html.escape(to_email)
+        safe_pw = html.escape(temporary_password)
+        login_url = (
+            f"{settings.FRONTEND_BASE_URL}/login"
+            f"?email={urllib.parse.quote(to_email, safe='')}"
+        )
+        safe_url = html.escape(login_url)
+        body_html = (
+            f"<p>Hello {safe_first},</p>"
             f"<p>You have been invited to join Fleetmule. "
             f"Your temporary login credentials are below:</p>"
-            f"<p><strong>Email:</strong> {to_email}<br>"
-            f"<strong>Password:</strong> {temporary_password}</p>"
-            f"<p>Click <a href='{login_url}'>here</a> to log in.</p>"
+            f"<p><strong>Email:</strong> {safe_email}<br>"
+            f"<strong>Password:</strong> {safe_pw}</p>"
+            f"<p>Click <a href='{safe_url}'>here</a> to log in.</p>"
             f"<p>You can also sign in with Google OAuth if you prefer.</p>"
             f"<p>For security, please change your password after your first login.</p>"
             f"<p>Best regards,<br>The Fleetmule Team</p>"
@@ -173,48 +184,56 @@ class BaseEmailService(ABC):
         return self._send_email_raw(
             to=to_email,
             subject="You're invited to Fleetmule",
-            html=html,
+            html=body_html,
             from_email=self.get_inbox("default"),
         )
 
     def send_application_link(self, driver: Driver, client_name: str):
-        link = f"{get_settings().FRONTEND_BASE_URL}/apply/{driver.application_token}"
-        html = (
-            f"<p>Hello {driver.first_name},</p>"
-            f"<p>{client_name} invites you to apply. "
-            f"Click <a href='{link}'>here</a>.</p>"
+        safe_first = html.escape(driver.first_name or "")
+        safe_client = html.escape(client_name)
+        link = f"{settings.FRONTEND_BASE_URL}/apply/{driver.application_token}"
+        safe_link = html.escape(link)
+        body_html = (
+            f"<p>Hello {safe_first},</p>"
+            f"<p>{safe_client} invites you to apply. "
+            f"Click <a href='{safe_link}'>here</a>.</p>"
         )
         return self._send_email_raw(
             to=driver.email,
             subject=f"Invitation to apply at {client_name}",
-            html=html,
+            html=body_html,
             from_email=self.get_inbox("default"),
         )
 
     def send_application_reminder(self, driver: Driver, client_name: str):
-        link = f"{get_settings().FRONTEND_BASE_URL}/apply/{driver.application_token}"
-        html = (
-            f"<p>Hello {driver.first_name},</p>"
-            f"<p>This is a reminder to complete your application for {client_name}. "
-            f"Click <a href='{link}'>here</a>.</p>"
+        safe_first = html.escape(driver.first_name or "")
+        safe_client = html.escape(client_name)
+        link = f"{settings.FRONTEND_BASE_URL}/apply/{driver.application_token}"
+        safe_link = html.escape(link)
+        body_html = (
+            f"<p>Hello {safe_first},</p>"
+            f"<p>This is a reminder to complete your application for {safe_client}. "
+            f"Click <a href='{safe_link}'>here</a>.</p>"
         )
         return self._send_email_raw(
             to=driver.email,
             subject=f"Reminder: Complete your application for {client_name}",
-            html=html,
+            html=body_html,
             from_email=self.get_inbox("default"),
         )
 
     def send_consent_request(self, driver: Driver, consent_url: str):
-        html = (
-            f"<p>Hello {driver.first_name},</p>"
+        safe_first = html.escape(driver.first_name or "")
+        safe_url = html.escape(consent_url)
+        body_html = (
+            f"<p>Hello {safe_first},</p>"
             f"<p>Please review and sign the required consent forms "
-            f"<a href='{consent_url}'>here</a>.</p>"
+            f"<a href='{safe_url}'>here</a>.</p>"
         )
         return self._send_email_raw(
             to=driver.email,
             subject="Action Required: Consent Forms",
-            html=html,
+            html=body_html,
             from_email=self.get_inbox("default"),
         )
 
@@ -225,17 +244,20 @@ class BaseEmailService(ABC):
         agreement_title: str,
         signing_url: str,
     ):
-        html = (
-            f"<p>Hello {signer_name},</p>"
+        safe_name = html.escape(signer_name)
+        safe_title = html.escape(agreement_title)
+        safe_url = html.escape(signing_url)
+        body_html = (
+            f"<p>Hello {safe_name},</p>"
             f"<p>Please review and sign the required document: "
-            f"<b>{agreement_title}</b>.</p>"
-            f"<p>Click <a href='{signing_url}'>here</a> to securely view "
+            f"<b>{safe_title}</b>.</p>"
+            f"<p>Click <a href='{safe_url}'>here</a> to securely view "
             f"and sign this document.</p>"
         )
         return self._send_email_raw(
             to=signer_email,
             subject=f"Signature Requested: {agreement_title}",
-            html=html,
+            html=body_html,
             from_email=self.get_inbox("default"),
         )
 
@@ -258,7 +280,7 @@ class BaseEmailService(ABC):
             f"<p>You have <b>{document_count} documents</b> to review and sign "
             f"for <b>{safe_pkg}</b>:</p>"
             f"<ul>{doc_list_html}</ul>"
-            f"<p>Click <a href='{signing_url}'>here</a> to securely view "
+            f"<p>Click <a href='{html.escape(signing_url)}'>here</a> to securely view "
             f"and sign all documents.</p>"
         )
         return self._send_email_raw(
@@ -282,15 +304,18 @@ class BaseEmailService(ABC):
     ):
         """Send a driver termination notice to an insurance contact."""
         formatted_date = termination_date.strftime("%B %d, %Y")
+        safe_company = html.escape(company_name)
+        safe_dot = html.escape(usdot_number)
+        safe_driver = html.escape(driver_full_name)
         subject = f"{company_name} - Driver Termination Notice - {formatted_date}"
 
         cdl_info = ""
         if cdl_number or cdl_state:
             cdl_parts = []
             if cdl_number:
-                cdl_parts.append(f"CDL Number: {cdl_number}")
+                cdl_parts.append(f"CDL Number: {html.escape(cdl_number)}")
             if cdl_state:
-                cdl_parts.append(f"CDL State: {cdl_state}")
+                cdl_parts.append(f"CDL State: {html.escape(cdl_state)}")
             cdl_info = "<br>".join(cdl_parts)
         else:
             cdl_info = "CDL information not on file"
@@ -299,18 +324,19 @@ class BaseEmailService(ABC):
         if reason:
             reason_section = (
                 f"<tr><td style='padding:6px 0;'><strong>Reason:</strong></td>"
-                f"<td style='padding:6px 0;'>{reason}</td></tr>"
+                f"<td style='padding:6px 0;'>{html.escape(reason)}</td></tr>"
             )
 
         contact_section = ""
         if company_contact_email:
+            safe_contact = html.escape(company_contact_email)
             contact_section = (
                 f"<p>For any questions, please contact us at "
-                f"<a href='mailto:{company_contact_email}'>"
-                f"{company_contact_email}</a>.</p>"
+                f"<a href='mailto:{safe_contact}'>"
+                f"{safe_contact}</a>.</p>"
             )
 
-        html = f"""
+        body_html = f"""
 <!DOCTYPE html>
 <html>
 <head><meta charset="UTF-8"></head>
@@ -324,11 +350,11 @@ class BaseEmailService(ABC):
 
     <table style="width:100%;border-collapse:collapse;margin:16px 0;">
       <tr><td style="padding:6px 0;width:200px;"><strong>Company Name:</strong></td>
-          <td style="padding:6px 0;">{company_name}</td></tr>
+          <td style="padding:6px 0;">{safe_company}</td></tr>
       <tr><td style="padding:6px 0;"><strong>USDOT Number:</strong></td>
-          <td style="padding:6px 0;">{usdot_number}</td></tr>
+          <td style="padding:6px 0;">{safe_dot}</td></tr>
       <tr><td style="padding:6px 0;"><strong>Driver Name:</strong></td>
-          <td style="padding:6px 0;">{driver_full_name}</td></tr>
+          <td style="padding:6px 0;">{safe_driver}</td></tr>
       <tr><td style="padding:6px 0;"><strong>CDL Information:</strong></td>
           <td style="padding:6px 0;">{cdl_info}</td></tr>
       <tr><td style="padding:6px 0;"><strong>Effective Date:</strong></td>
@@ -344,7 +370,7 @@ class BaseEmailService(ABC):
 
     <hr style="border:none;border-top:1px solid #e2e8f0;margin:24px 0;">
     <p style="font-size:12px;color:#718096;">
-      This is an automated notice from {company_name} via Fleetmule.
+      This is an automated notice from {safe_company} via Fleetmule.
     </p>
   </div>
 </body>
@@ -353,7 +379,7 @@ class BaseEmailService(ABC):
         return self._send_email_raw(
             to=to_email,
             subject=subject,
-            html=html,
+            html=body_html,
             from_email=self.get_inbox("default"),
         )
 
@@ -365,10 +391,12 @@ class BaseEmailService(ABC):
         to_email: str | None = None,
     ) -> dict | bool:
         """Send confirmation email with signed consent forms PDF attached."""
-        safe_name = f"{driver.first_name}_{driver.last_name}".replace(" ", "_")
-        html = (
-            f"<p>Hello {driver.first_name},</p>"
-            f"<p>Thank you for signing your consent forms for <b>{client_name}</b>. "
+        file_name = f"{driver.first_name}_{driver.last_name}".replace(" ", "_")
+        safe_first = html.escape(driver.first_name or "")
+        safe_client = html.escape(client_name)
+        body_html = (
+            f"<p>Hello {safe_first},</p>"
+            f"<p>Thank you for signing your consent forms for <b>{safe_client}</b>. "
             f"A copy of your signed consent documents is attached to this email "
             f"for your records.</p>"
             f"<p>If you have any questions, please contact your recruiter.</p>"
@@ -377,10 +405,10 @@ class BaseEmailService(ABC):
         return self._send_email_raw(
             to=to_email or driver.email,
             subject=f"Your Signed Consent Forms - {client_name}",
-            html=html,
+            html=body_html,
             from_email=self.get_inbox("default"),
             attachments=[
-                {"filename": f"{safe_name}_consents.pdf", "content": pdf_bytes}
+                {"filename": f"{file_name}_consents.pdf", "content": pdf_bytes}
             ],
         )
 
@@ -439,10 +467,12 @@ class BaseEmailService(ABC):
         to_email: str | None = None,
     ) -> dict | bool:
         """Send confirmation email with submitted application PDF attached."""
-        safe_name = f"{driver.first_name}_{driver.last_name}".replace(" ", "_")
-        html = (
-            f"<p>Hello {driver.first_name},</p>"
-            f"<p>Your driver application for <b>{client_name}</b> has been "
+        file_name = f"{driver.first_name}_{driver.last_name}".replace(" ", "_")
+        safe_first = html.escape(driver.first_name or "")
+        safe_client = html.escape(client_name)
+        body_html = (
+            f"<p>Hello {safe_first},</p>"
+            f"<p>Your driver application for <b>{safe_client}</b> has been "
             f"submitted successfully. A copy of your completed application is "
             f"attached to this email for your records.</p>"
             f"<p>We'll be in touch soon. If you have any questions, please "
@@ -452,10 +482,10 @@ class BaseEmailService(ABC):
         return self._send_email_raw(
             to=to_email or driver.email,
             subject=f"Application Submitted - {client_name}",
-            html=html,
+            html=body_html,
             from_email=self.get_inbox("default"),
             attachments=[
-                {"filename": f"{safe_name}_application.pdf", "content": pdf_bytes}
+                {"filename": f"{file_name}_application.pdf", "content": pdf_bytes}
             ],
         )
 
@@ -469,10 +499,13 @@ class BaseEmailService(ABC):
     ) -> dict | bool:
         """Send a copy of the signed eSign document to the signer."""
         first_name = signer_name.split()[0] if signer_name else "there"
-        safe_name = signer_name.replace(" ", "_")
-        html = (
-            f"<p>Hello {first_name},</p>"
-            f"<p>Your signed document <b>{agreement_title}</b> for <b>{client_name}</b> "
+        file_name = signer_name.replace(" ", "_")
+        safe_first = html.escape(first_name)
+        safe_title = html.escape(agreement_title)
+        safe_client = html.escape(client_name)
+        body_html = (
+            f"<p>Hello {safe_first},</p>"
+            f"<p>Your signed document <b>{safe_title}</b> for <b>{safe_client}</b> "
             f"has been completed. A copy of the signed document is attached to this "
             f"email for your records.</p>"
             f"<p>If you have any questions, please contact the sender.</p>"
@@ -481,11 +514,11 @@ class BaseEmailService(ABC):
         return self._send_email_raw(
             to=to_email,
             subject=f"Signed Document - {agreement_title}",
-            html=html,
+            html=body_html,
             from_email=self.get_inbox("default"),
             attachments=[
                 {
-                    "filename": f"{safe_name}_{agreement_title.replace(' ', '_')}_signed.pdf",
+                    "filename": f"{file_name}_{agreement_title.replace(' ', '_')}_signed.pdf",
                     "content": pdf_bytes,
                 }
             ],

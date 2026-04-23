@@ -20,7 +20,7 @@ class ResendEmailService(BaseEmailService):
         if settings.DEBUG_MOCK_EMAIL_SERVICE:
             logger.warning("debug_skipped_resend_client_init_by_mock")
         else:
-            resend.api_key = settings.resend.api_key
+            resend.api_key = settings.resend.api_key.get_secret_value()
         super().__init__(provider_inboxes=settings.resend.inboxes)
 
     def _send_raw(

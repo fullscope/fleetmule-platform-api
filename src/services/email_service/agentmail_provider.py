@@ -27,7 +27,9 @@ class AgentMailEmailService(BaseEmailService):
             self._client = None
             logger.warning("debug_skipped_agentmail_client_init_by_mock")
         else:
-            self._client = AgentMail(api_key=settings.agentmail.api_key)
+            self._client = AgentMail(
+                api_key=settings.agentmail.api_key.get_secret_value()
+            )
         super().__init__(provider_inboxes=settings.agentmail.inboxes)
 
     def _ensure_inboxes(self) -> None:

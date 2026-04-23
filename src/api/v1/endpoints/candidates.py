@@ -1769,7 +1769,7 @@ async def regenerate_psp_pdf(
         )
         raise HTTPException(
             status_code=500,
-            detail=f"PDF regeneration failed: {exc}",
+            detail="PDF regeneration failed. Please try again or contact support.",
         ) from exc
 
     candidate.psp_report_document_id = doc_id

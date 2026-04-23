@@ -321,6 +321,33 @@ class TestUploadTemplate:
         )
         assert resp.status_code == 403
 
+    @pytest.mark.asyncio
+    async def test_upload_template_rejects_file_over_10mb(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Templates exceeding 10 MB are rejected with 413."""
+        oversized = b"PK\x03\x04" + b"x" * (10 * 1024 * 1024)  # >10 MB, starts with PK header
+
+        resp = await client.post(
+            "/api/v1/document-templates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            files={
+                "file": (
+                    "huge.docx",
+                    oversized,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+            data={"name": "Too Big", "category": "other"},
+        )
+
+        assert resp.status_code == 413
+        assert "size" in resp.json()["detail"].lower()
+
 
 # ---------------------------------------------------------------------------
 # GET /document-templates/{template_id}

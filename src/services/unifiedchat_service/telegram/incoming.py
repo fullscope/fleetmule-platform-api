@@ -311,7 +311,7 @@ class TelegramIncomingMessageService:
     @staticmethod
     async def _resolve_telegram_file_path(file_id: str) -> str | None:
         """Call Telegram getFile to resolve a file_id into a file_path."""
-        bot_token = uc_settings.TELEGRAM_BOT_TOKEN
+        bot_token = uc_settings.TELEGRAM_BOT_TOKEN.get_secret_value()
         if not bot_token:
             return None
         try:
