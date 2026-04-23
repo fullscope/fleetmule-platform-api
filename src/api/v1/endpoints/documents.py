@@ -43,6 +43,7 @@ from src.schemas.document import (
     TelegramShareResponse,
 )
 from src.settings import get_settings
+from src.utils.filenames import sanitize_filename
 
 logger = structlog.get_logger(__name__)
 
@@ -263,7 +264,7 @@ async def upload_document(
     # Read file content
     file_content = await file.read()
     file_size = len(file_content)
-    filename = file.filename or "untitled"
+    filename = sanitize_filename(file.filename or "")
     content_type = file.content_type or "application/octet-stream"
 
     # Build S3 key
@@ -1032,7 +1033,7 @@ async def bulk_document_intake(
             )
         file_data.append(
             (
-                f.filename or "untitled",
+                sanitize_filename(f.filename or ""),
                 content,
                 f.content_type or "application/octet-stream",
             )

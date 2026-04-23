@@ -28,6 +28,7 @@ from src.schemas.document_template import (
     DocumentTemplateUpdate,
     GenerateDocumentRequest,
 )
+from src.utils.filenames import sanitize_filename
 
 logger = structlog.get_logger()
 
@@ -92,7 +93,7 @@ async def upload_template(
     client_id: int | None = Form(default=None),
 ) -> Any:
     """Upload a new .docx template and convert it to HTML."""
-    filename = file.filename or "template.docx"
+    filename = sanitize_filename(file.filename or "", fallback="template.docx")
     if not filename.lower().endswith(".docx"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
