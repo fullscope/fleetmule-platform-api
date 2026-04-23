@@ -11,6 +11,7 @@ from fleetmule_core.models.driver import (
     AssignmentRole,
     AssignmentStatus,
     Driver,
+    DriverStatus,
     LifecycleStage,
     Vehicle,
     VehicleAssignment,
@@ -631,6 +632,8 @@ class TestDriversRestoreEndpoint:
         assert data["id"] == driver.id
         assert data["archived_at"] is None
         assert data["archived_reason"] is None
+        assert data["status"] == "inactive"
+        assert data["lifecycle_stage"] == "inactive"
 
     @pytest.mark.asyncio
     async def test_restore_driver_not_archived_returns_400(
@@ -674,6 +677,35 @@ class TestDriversRestoreEndpoint:
         )
 
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_archive_driver_sets_status_inactive(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Archiving a driver sets status and lifecycle_stage to inactive."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "AS111111", "Archive Status Test"
+        )
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="Archive",
+            last_name="StatusTest",
+            email="archive-status@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}/archive",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 204
+
+        await db.refresh(driver)
+        assert driver.status == DriverStatus.inactive
+        assert driver.lifecycle_stage == LifecycleStage.inactive
 
 
 class TestDriverVehicleAssignments:
