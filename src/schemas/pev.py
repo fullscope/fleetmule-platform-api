@@ -21,9 +21,11 @@ class PevRequestRead(SQLModel):
     driver_id: int
     employer_name: str | None = None
     employer_email: str | None = None
+    employer_phone: str | None = None  # enriched from linked EmploymentHistory
     status: str  # "pending" | "sent" | "completed" | "voided"
     auto_attempts_sent: int
     max_auto_attempts: int
+    retry_interval_days: int | None = None
     next_retry_at: datetime | None = None
     completed_at: datetime | None = None
     esign_agreement_id: int | None = None
@@ -38,7 +40,6 @@ class PevRequestRead(SQLModel):
 class PevRequestDetailRead(PevRequestRead):
     """Extended with employment context."""
 
-    employer_phone: str | None = None
     employer_address: str | None = None
     employer_city: str | None = None
     employer_state: str | None = None
@@ -65,8 +66,9 @@ class PevSendRequest(SQLModel):
 
 
 class PevUpdateRequest(SQLModel):
-    """Update employer email on a PEV request."""
+    """Update employer email and/or retry interval on a PEV request."""
 
     model_config = ConfigDict(extra="ignore")
 
-    employer_email: EmailStr
+    employer_email: EmailStr | None = None
+    retry_interval_days: int | None = None

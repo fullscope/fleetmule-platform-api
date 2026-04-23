@@ -47,7 +47,7 @@ router = APIRouter()
 
 
 async def _enrich_pev_request(db: AsyncSession, pev_req: PevRequest) -> PevRequestRead:
-    """Add esign_agreement_status and esign_signing_url from linked agreement."""
+    """Add esign_agreement_status, esign_signing_url, employer_phone, and retry_interval_days."""
     data = PevRequestRead.model_validate(pev_req, from_attributes=True)
     if pev_req.esign_agreement_id:
         agreement = await EsignAgreement.find(db, pev_req.esign_agreement_id)
@@ -59,6 +59,16 @@ async def _enrich_pev_request(db: AsyncSession, pev_req: PevRequest) -> PevReque
                 data.esign_signing_url = pev_service.get_signing_url(
                     str(agreement.uuid), str(signer.token)
                 )
+    # Load employer_phone from linked EmploymentHistory
+    if pev_req.employment_history_id:
+        result = await db.exec(
+            select(EmploymentHistory).where(
+                EmploymentHistory.id == pev_req.employment_history_id
+            )
+        )
+        employment = result.first()
+        if employment:
+            data.employer_phone = employment.employer_phone
     # Load attempts from relationship
     data.attempts = [
         PevAttemptRead.model_validate(a, from_attributes=True) for a in pev_req.attempts
@@ -366,18 +376,30 @@ async def update_pev_request(
     pev_id: int,
     body: PevUpdateRequest,
 ) -> Any:
-    """Update the employer email on a PEV request.
+    """Update employer email and/or retry interval on a PEV request.
 
     Also syncs the email back to the linked EmploymentHistory record so
     the application data stays consistent.
     """
     pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
 
-    pev_req.employer_email = body.employer_email
-    await pev_req.save(db)
+    updated_fields = body.model_dump(exclude_unset=True)
+    needs_save = False
 
-    # Sync email to EmploymentHistory
-    if pev_req.employment_history_id:
+    if "employer_email" in updated_fields:
+        pev_req.employer_email = updated_fields["employer_email"]
+        needs_save = True
+
+    if "retry_interval_days" in updated_fields:
+        raw = updated_fields["retry_interval_days"]
+        pev_req.retry_interval_days = raw if raw is not None and raw > 0 else None
+        needs_save = True
+
+    if needs_save:
+        await pev_req.save(db)
+
+    # Sync email to EmploymentHistory if it was updated
+    if "employer_email" in updated_fields and pev_req.employment_history_id:
         result = await db.exec(
             select(EmploymentHistory).where(
                 EmploymentHistory.id == pev_req.employment_history_id
@@ -385,14 +407,15 @@ async def update_pev_request(
         )
         employment = result.first()
         if employment:
-            employment.employer_email = body.employer_email
+            employment.employer_email = updated_fields["employer_email"]
             await employment.save(db)
 
     logger.info(
-        "pev_email_updated",
+        "pev_request_updated",
         pev_request_id=pev_req.id,
         driver_id=driver_id,
         updated_by=current_user.id,
+        updated_fields=list(updated_fields.keys()),
     )
 
     return await _enrich_pev_request(db, pev_req)
