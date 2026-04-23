@@ -90,13 +90,13 @@ async def select_conversation_client(
         # ── 3. Access-control check ────────────────────────────────────────
         is_admin = user.role is not None and user.role.value in ADMIN_ROLES
         if not is_admin:
-            result = await db.execute(  # type: ignore[deprecated]
+            result = await db.exec(
                 select(UserClientMembership).where(
                     UserClientMembership.user_id == user_id_int,
                     UserClientMembership.client_id == client_id,
                 )
             )
-            if result.scalars().one_or_none() is None:
+            if result.one_or_none() is None:
                 log.info("select_conversation_client_access_denied")
                 return {
                     "status": "forbidden",

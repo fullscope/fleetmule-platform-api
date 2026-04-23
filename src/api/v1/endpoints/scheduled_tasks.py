@@ -475,5 +475,5 @@ async def list_scheduled_task_runs(
         .order_by(ScheduledTaskRun.created_at.desc())
         .limit(10)
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
