@@ -29,3 +29,9 @@ class BulkReadResponse(SQLModel):
     """Response for bulk mark-as-read operation."""
 
     updated: int
+
+
+class NotificationPreferencesUpdate(SQLModel):
+    """Bulk-update notification preferences."""
+
+    preferences: dict[str, dict[str, bool]]
