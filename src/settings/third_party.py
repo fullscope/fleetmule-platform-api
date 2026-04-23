@@ -273,4 +273,3 @@ class ThirdPartySettings(BaseSettings):
     # UnifiedChat — feature flag (APP_UNIFIEDCHAT_ENABLED) + grouped credentials
     UNIFIEDCHAT_ENABLED: bool = False
     unifiedchat: UnifiedChatConfig = Field(default_factory=UnifiedChatConfig)
-

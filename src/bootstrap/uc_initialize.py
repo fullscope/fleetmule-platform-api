@@ -24,9 +24,6 @@ import asyncio
 import structlog
 from fleetmule_core.db.session import async_session_factory
 
-from src.services.unifiedchat_service.providers.twilio_provider import (
-    build_twilio_client,
-)
 from src.services.unifiedchat_service.calls.initialize import (
     PRIMARY_FRIENDLY_NAME,
     register_call_webhook,
@@ -37,6 +34,9 @@ from src.services.unifiedchat_service.email.initialize import (
 from src.services.unifiedchat_service.inbox_resolver import (
     load_primary_inbox,
     upsert_primary_inbox,
+)
+from src.services.unifiedchat_service.providers.twilio_provider import (
+    build_twilio_client,
 )
 from src.services.unifiedchat_service.sms.initialize import register_sms_webhook
 from src.settings import get_settings

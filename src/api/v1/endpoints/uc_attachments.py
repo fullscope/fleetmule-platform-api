@@ -23,6 +23,7 @@ async def _require_auth(request: Request, token: str | None):
     custom headers.
     """
     from fleetmule_core.db.session import get_db
+
     from src.api.deps import get_current_active_user, get_current_user
 
     app_settings = get_settings()

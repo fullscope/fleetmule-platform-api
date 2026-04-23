@@ -56,8 +56,12 @@ class TelegramIncomingMessageService:
         # For group/supergroup chats, the contact is identified by the
         # sender's user ID, not the group chat_id.  For private chats
         # chat_id == sender_id so behaviour is unchanged.
-        contact_telegram_id = self.chat_id # sender_id_str if self.is_group else self.chat_id
-        contact_source_id = self.chat_id  # sender_id_str if self.is_group else self.chat_id
+        contact_telegram_id = (
+            self.chat_id
+        )  # sender_id_str if self.is_group else self.chat_id
+        contact_source_id = (
+            self.chat_id
+        )  # sender_id_str if self.is_group else self.chat_id
 
         # Step 1: identify contact
         contact, contact_inbox = await self._set_contact(
