@@ -275,9 +275,7 @@ async def list_conversations(
                     UcContact.is_guest.is_(True), UcContact.is_blocked.is_(False)
                 )
 
-    stmt = (
-        stmt.order_by(UcConversation.created_at.desc()).offset(offset).limit(limit)
-    )
+    stmt = stmt.order_by(UcConversation.created_at.desc()).offset(offset).limit(limit)
     result = await db.exec(stmt)
     conversations = list(result.all())
 
