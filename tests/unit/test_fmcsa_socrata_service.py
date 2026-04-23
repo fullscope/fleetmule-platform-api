@@ -758,10 +758,10 @@ class TestSyncCrashes:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaCrash).where(FmcsaCrash.report_number == "CRASH001")
         )
-        crash = res.scalar_one_or_none()
+        crash = res.one_or_none()
         assert crash is not None
         assert crash.crash_date == date(2024, 6, 1)
         assert crash.fatalities == 1
@@ -816,10 +816,10 @@ class TestSyncCrashes:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaCrash).where(FmcsaCrash.report_number == "CRSHUPD001")
         )
-        crash = res.scalar_one_or_none()
+        crash = res.one_or_none()
         assert crash is not None
         assert crash.fatalities == 1
         assert crash.tow_away is True
