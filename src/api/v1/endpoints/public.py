@@ -51,6 +51,7 @@ from sqlmodel import select
 from starlette.responses import StreamingResponse
 
 from src.api.deps import AsyncSessionDep
+from src.api.v1.endpoints.auth import limiter
 from src.schemas.application import ApplicationSignatureCreate
 from src.schemas.driver_application import (
     AccidentCreate,
@@ -64,6 +65,7 @@ from src.schemas.driver_application import (
 )
 from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
 from src.schemas.research import CarrierSuggestion
+from src.settings import get_settings
 from src.utils.address import build_client_full_address
 
 router = APIRouter()
@@ -108,6 +110,10 @@ async def get_application(
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
+    # Check token expiry
+    if driver.application_token_expires_at and driver.application_token_expires_at < datetime.now(UTC):
+        raise HTTPException(status_code=410, detail="Application link has expired")
+
     # Gate: candidate can only access if at least one link was sent
     if (
         driver.application_link_last_sent_at is None
@@ -143,6 +149,10 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
+
+    # Check token expiry
+    if driver.application_token_expires_at and driver.application_token_expires_at < datetime.now(UTC):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     return driver
 
@@ -282,7 +292,9 @@ async def get_consent_values(
 
 
 @router.patch("/apply/{token}/consents")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def patch_consents(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: ConsentSubmission,
@@ -395,7 +407,9 @@ async def patch_consents(
 
 
 @router.patch("/apply/{token}/application")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def patch_application(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: DriverApplicationUpdate,
@@ -1027,6 +1041,7 @@ async def get_driver_application(
 
 
 @router.post("/apply/{token}/sign")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def sign_application(
     request: Request,
     db: AsyncSessionDep,
@@ -2087,6 +2102,7 @@ async def get_esign_package(
 
 
 @router.post("/sign/{agreement_uuid}/{signer_token}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def sign_esign_document(
     request: Request,
     db: AsyncSessionDep,
