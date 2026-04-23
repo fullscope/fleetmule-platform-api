@@ -79,13 +79,13 @@ async def mark_all_as_read(
 ) -> Any:
     """Mark all notifications as read for the current user."""
     now = datetime.now(UTC)
-    result = await db.execute(
+    result = await db.exec(
         select(UserNotification).where(
             UserNotification.user_id == current_user.id,
             UserNotification.is_read == False,  # noqa: E712
         )
     )
-    notifications = result.scalars().all()
+    notifications = result.all()
     for n in notifications:
         n.is_read = True
         n.read_at = now

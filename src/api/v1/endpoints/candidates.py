@@ -660,13 +660,13 @@ async def update_application_entry(
 
     app = await candidate.get_application(db)
 
-    result = await db.execute(
+    result = await db.exec(
         select(model_cls).where(
             model_cls.id == entry_id,
             model_cls.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -737,13 +737,13 @@ async def delete_application_entry(
 
     app = await candidate.get_application(db)
 
-    result = await db.execute(
+    result = await db.exec(
         select(model_cls).where(
             model_cls.id == entry_id,
             model_cls.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -1067,7 +1067,9 @@ async def run_background_check(
     try:
         result = await checkr_service.initiate_background_check(candidate)
     except Exception as exc:
-        logger.error("checkr_background_check_failed", candidate_id=candidate.id, error=str(exc))
+        logger.error(
+            "checkr_background_check_failed", candidate_id=candidate.id, error=str(exc)
+        )
         raise HTTPException(
             status_code=502,
             detail="Background check service is unavailable. Please try again later.",
@@ -1811,7 +1813,9 @@ async def backfill_mvr_pdf(
     try:
         pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
     except Exception as exc:
-        logger.error("mvr_report_fetch_failed", candidate_id=candidate.id, error=str(exc))
+        logger.error(
+            "mvr_report_fetch_failed", candidate_id=candidate.id, error=str(exc)
+        )
         raise HTTPException(
             status_code=502,
             detail="MVR report service is unavailable. Please try again later.",
