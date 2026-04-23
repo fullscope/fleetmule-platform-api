@@ -63,7 +63,7 @@ async def mint_voice_token(
     """
     account_sid = settings.TWILIO_ACCOUNT_SID
     api_key_sid = settings.TWILIO_API_KEY_SID
-    api_key_secret = settings.TWILIO_API_KEY_SECRET
+    api_key_secret = settings.TWILIO_API_KEY_SECRET.get_secret_value()
 
     if not (account_sid and api_key_sid and api_key_secret):
         raise HTTPException(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from src.settings.security import SecuritySettings
 
@@ -73,14 +73,14 @@ class TestEncryptionKeyValidator:
 
     def test_valid_encryption_key_no_raise(self):
         s = SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
-        assert s.ENCRYPTION_KEY == _VALID_ENCRYPTION_KEY
+        assert s.ENCRYPTION_KEY.get_secret_value() == _VALID_ENCRYPTION_KEY
 
     def test_empty_encryption_key_dev_env_no_raise(self, monkeypatch):
         monkeypatch.setenv("APP_ENV", "dev")
         monkeypatch.setenv("SECRET_KEY", "")
         monkeypatch.setenv("APP_ENCRYPTION_KEY", "")
         s = SecuritySettings(BOT_API_KEY="")
-        assert s.ENCRYPTION_KEY == ""
+        assert s.ENCRYPTION_KEY.get_secret_value() == ""
 
 
 # ── BOT_API_KEY validation (via MCP_BASE_URL) ───────────────────────────────
@@ -111,12 +111,12 @@ class TestBotApiKeyValidatorChatEnabled:
             BOT_API_KEY=_VALID_KEY,
             MCP_BASE_URL="https://mcp.example.com",
         )
-        assert s.BOT_API_KEY == _VALID_KEY
+        assert s.BOT_API_KEY.get_secret_value() == _VALID_KEY
 
     def test_empty_bot_api_key_chat_disabled_no_raise(self):
         """Empty BOT_API_KEY + MCP_BASE_URL="" → no error."""
         s = SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="")
-        assert s.BOT_API_KEY == ""
+        assert s.BOT_API_KEY.get_secret_value() == ""
 
 
 class TestBotApiKeyValidatorMcpBaseUrl:
@@ -141,11 +141,11 @@ class TestBotApiKeyValidatorMcpBaseUrl:
             BOT_API_KEY=_VALID_KEY,
             MCP_BASE_URL="https://api.example.com",
         )
-        assert s.BOT_API_KEY == _VALID_KEY
+        assert s.BOT_API_KEY.get_secret_value() == _VALID_KEY
 
     def test_mcp_base_url_empty_short_key_no_raise(self):
         s = SecuritySettings(BOT_API_KEY=_SHORT_KEY, MCP_BASE_URL="")
-        assert s.BOT_API_KEY == _SHORT_KEY
+        assert s.BOT_API_KEY.get_secret_value() == _SHORT_KEY
 
 
 class TestBotApiKeyValidatorErrorMessage:
@@ -177,14 +177,14 @@ class TestBotApiKeyValidatorDevBypass:
         monkeypatch.setenv("SECRET_KEY", "")
         monkeypatch.setenv("APP_ENCRYPTION_KEY", "")
         s = SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="https://api.example.com")
-        assert s.BOT_API_KEY == ""
+        assert s.BOT_API_KEY.get_secret_value() == ""
 
     def test_empty_key_mcp_base_url_set_test_env_no_raise(self, monkeypatch):
         monkeypatch.setenv("APP_ENV", "test")
         monkeypatch.setenv("SECRET_KEY", "")
         monkeypatch.setenv("APP_ENCRYPTION_KEY", "")
         s = SecuritySettings(BOT_API_KEY="", MCP_BASE_URL="https://api.example.com")
-        assert s.BOT_API_KEY == ""
+        assert s.BOT_API_KEY.get_secret_value() == ""
 
     def test_empty_key_mcp_base_url_set_staging_env_raises(self, monkeypatch):
         monkeypatch.setenv("APP_ENV", "staging")
@@ -200,4 +200,4 @@ class TestBotApiKeyValidatorDevBypass:
             BOT_API_KEY=_VALID_KEY,
             MCP_BASE_URL="https://api.example.com",
         )
-        assert s.BOT_API_KEY == _VALID_KEY
+        assert s.BOT_API_KEY.get_secret_value() == _VALID_KEY
