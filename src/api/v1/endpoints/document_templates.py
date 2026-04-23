@@ -107,6 +107,13 @@ async def upload_template(
             detail="Uploaded file is empty",
         )
 
+    MAX_TEMPLATE_SIZE = 10 * 1024 * 1024  # 10MB
+    if len(file_bytes) > MAX_TEMPLATE_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_SIZE // (1024 * 1024)}MB",
+        )
+
     s3_service = get_s3_service()
     try:
         template = await template_service.upload_template(
