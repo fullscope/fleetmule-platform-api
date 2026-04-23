@@ -185,7 +185,7 @@ async def list_candidates(
     sort: SortParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
-    search: str | None = None,
+    search: str | None = Query(None, max_length=200),
     archived_only: bool = False,
 ) -> Any:
     """List candidates for a client with pagination and sorting.
