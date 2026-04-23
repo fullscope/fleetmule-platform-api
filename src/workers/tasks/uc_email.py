@@ -141,11 +141,9 @@ async def _process_inbound_email_async(raw_payload: dict):
             )
             return
 
-        # Auto-populate agentmail_mailbox_id if not yet set
         agentmail_id = payload.get("inbox_id")
-        if agentmail_id and not inbox.agentmail_mailbox_id:
-            inbox.agentmail_mailbox_id = agentmail_id
-            await inbox.save(db)
+        inbox.agentmail_mailbox_id = agentmail_id
+        await inbox.save(db)
 
         redis = Redis.from_url(settings.REDIS_URL)
         dispatcher = UcEventDispatcher(

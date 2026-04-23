@@ -14,8 +14,8 @@ from fleetmule_core.models.uc_message import (
 )
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.services.email_service import get_agentmail_email_service
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.providers import get_agentmail_email_service
 
 logger = structlog.get_logger(__name__)
 

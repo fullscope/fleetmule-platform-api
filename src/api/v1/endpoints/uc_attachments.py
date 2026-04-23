@@ -112,7 +112,7 @@ async def proxy_telegram_file(
     """
     await _require_auth(request, token)
 
-    bot_token = settings.TELEGRAM_BOT_TOKEN
+    bot_token = settings.unifiedchat.telegram.bot_token
     if not bot_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -241,7 +241,9 @@ async def proxy_email_attachment(
 
     if not download_url:
         # Cache miss or expired — call AgentMail API
-        from src.services.email_service import get_agentmail_email_service
+        from src.services.unifiedchat_service.providers import (
+            get_agentmail_email_service,
+        )
 
         try:
             att_response = get_agentmail_email_service().get_unifiedchat_attachment(
@@ -279,7 +281,9 @@ async def proxy_email_attachment(
 
         # If the cached URL is stale, re-resolve and retry once
         if file_resp.status_code != 200 and cached_url:
-            from src.services.email_service import get_agentmail_email_service
+            from src.services.unifiedchat_service.providers import (
+                get_agentmail_email_service,
+            )
 
             try:
                 att_response = get_agentmail_email_service().get_unifiedchat_attachment(

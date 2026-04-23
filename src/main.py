@@ -135,6 +135,46 @@ def _configure_agents() -> None:
         logger.error("agents_configure_failed", exc_info=True)
 
 
+async def _configure_unifiedchat(app: FastAPI) -> None:
+    """Initialise the UnifiedChat subsystem and attach it to ``app.state``.
+
+    Called once at lifespan startup.  No-op when APP_UNIFIEDCHAT_ENABLED is
+    False so the feature is fully inert in deployments that don't use it (no
+    third-party webhook registrations, no Redis connection churn).
+
+    Registers AgentMail / Telegram / Twilio webhooks, upserts the platform's
+    primary inbox, then wires up the event dispatcher against Redis + Celery
+    and stores the handles on ``app.state`` for request-time access.
+    """
+    s = get_settings()
+    if not s.UNIFIEDCHAT_ENABLED:
+        logger.info("unifiedchat_disabled", reason="APP_UNIFIEDCHAT_ENABLED=false")
+        return
+
+    from src.bootstrap.uc_initialize import uc_initialize  # noqa: PLC0415
+
+    await uc_initialize()
+
+    from redis.asyncio import Redis as AsyncRedis  # noqa: PLC0415
+
+    from src.events.dispatcher import UcEventDispatcher  # noqa: PLC0415
+    from src.events.listeners import register_listeners  # noqa: PLC0415
+    from src.workers.celery_app import app as celery_app  # noqa: PLC0415
+
+    _uc_session_factory = AsyncSessionPool
+    _uc_redis = AsyncRedis.from_url(s.REDIS_URL or "redis://localhost:6379")
+    _uc_dispatcher = UcEventDispatcher(
+        redis=_uc_redis,
+        db_session_factory=_uc_session_factory,
+        celery=celery_app,
+    )
+    register_listeners(_uc_dispatcher)
+
+    app.state.unifiedchat_redis = _uc_redis
+    app.state.unifiedchat_db_session = _uc_session_factory
+    app.state.unifiedchat_dispatcher = _uc_dispatcher
+
+
 settings = get_settings()
 
 setup_observability()
@@ -222,33 +262,7 @@ async def lifespan(app: FastAPI):
 
         get_sms_service()
 
-        # Register UnifiedChat third-party webhooks (AgentMail, Telegram,
-        # Twilio SMS + Voice) and upsert the platform's primary inbox.
-        # Idempotent; stores the resolved Twilio TwiML App SID on the
-        # primary inbox since it's created at runtime (no env home).
-        from src.bootstrap.uc_initialize import uc_initialize
-
-        await uc_initialize()
-
-        # UnifiedChat — initialise event dispatcher and attach to app state
-        from redis.asyncio import Redis as AsyncRedis
-
-        from src.events.dispatcher import UcEventDispatcher
-        from src.events.listeners import register_listeners
-        from src.workers.celery_app import app as celery_app
-
-        _uc_session_factory = AsyncSessionPool
-        _uc_redis = AsyncRedis.from_url(settings.REDIS_URL or "redis://localhost:6379")
-        _uc_dispatcher = UcEventDispatcher(
-            redis=_uc_redis,
-            db_session_factory=_uc_session_factory,
-            celery=celery_app,
-        )
-        register_listeners(_uc_dispatcher)
-
-        app.state.unifiedchat_redis = _uc_redis
-        app.state.unifiedchat_db_session = _uc_session_factory
-        app.state.unifiedchat_dispatcher = _uc_dispatcher
+        await _configure_unifiedchat(app)
 
         yield
 
