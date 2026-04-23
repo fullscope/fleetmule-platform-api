@@ -1,0 +1,823 @@
+"""
+Integration tests for UC contacts endpoints.
+
+Endpoints tested:
+  GET    /api/v1/unifiedchat/contacts/
+  POST   /api/v1/unifiedchat/contacts/
+  GET    /api/v1/unifiedchat/contacts/{id}
+  PATCH  /api/v1/unifiedchat/contacts/{id}
+"""
+
+from datetime import timedelta
+from unittest.mock import AsyncMock
+
+import pytest_asyncio
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.user import SystemRoleEnum, User
+from httpx import ASGITransport, AsyncClient
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.api.deps import get_carrier_ids, get_uc_db, get_uc_dispatcher
+from src.core.security import create_access_token, get_password_hash
+from src.db import get_db
+from src.db.models import UcContact
+from src.main import app
+
+BASE = "/api/v1/unifiedchat/contacts"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_carrier(db: AsyncSession, *, usdot: str = "8880001") -> Client:
+    carrier = Client(
+        name="Test Carrier",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await carrier.save(db)
+    return carrier
+
+
+async def _make_user(
+    db: AsyncSession,
+    *,
+    email: str,
+    system_role: SystemRoleEnum = SystemRoleEnum.admin,
+    is_active: bool = True,
+) -> User:
+    user = User(
+        email=email,
+        first_name="Test",
+        last_name="User",
+        hashed_password=get_password_hash("password123"),
+        role=system_role,
+        is_active=is_active,
+    )
+    await user.save(db)
+    return user
+
+
+def _token_for(user: User) -> str:
+    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+
+
+async def _make_contact(
+    db: AsyncSession,
+    *,
+    name: str = "Test Contact",
+    carrier_id: int | None = None,
+    email: str | None = "contact@example.com",
+    phone_number: str | None = "+15551234567",
+    is_guest: bool = False,
+    is_blocked: bool = False,
+) -> UcContact:
+    contact = UcContact(
+        name=name,
+        carrier_id=carrier_id,
+        email=email,
+        phone_number=phone_number,
+        is_guest=is_guest,
+        is_blocked=is_blocked,
+    )
+    await contact.save(db)
+    return contact
+
+
+async def _make_driver(db: AsyncSession, *, client_id: int) -> Driver:
+    driver = Driver(
+        first_name="John",
+        last_name="Driver",
+        client_id=client_id,
+        email="driver@example.com",
+        phone="+15559876543",
+    )
+    await driver.save(db)
+    return driver
+
+
+# ---------------------------------------------------------------------------
+# Fixture: uc_client (admin with dispatcher mock)
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
+    """AsyncClient with UC dependency overrides — logged in as admin."""
+    mock_dispatcher = AsyncMock()
+    mock_dispatcher.dispatch = AsyncMock()
+
+    async def override_get_db():
+        yield db
+
+    async def override_get_uc_db(request=None):
+        yield db
+
+    async def override_get_uc_dispatcher(request=None):
+        return mock_dispatcher
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_uc_db] = override_get_uc_db
+    app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as ac:
+        yield ac, mock_dispatcher, admin_token
+
+    app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# TestListContacts
+# ---------------------------------------------------------------------------
+
+
+class TestListContacts:
+    async def test_list_contacts_returns_empty_when_no_contacts(self, uc_client: tuple):
+        """GET / returns an empty list when no contacts exist."""
+        ac, _, token = uc_client
+        response = await ac.get(
+            BASE + "/", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert response.status_code == 200
+        assert response.json() == []
+
+    async def test_list_contacts_admin_sees_all(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Admin sees all non-blocked contacts regardless of carrier."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880002")
+        await _make_contact(db, name="Contact A", carrier_id=carrier.id)
+        await _make_contact(
+            db, name="Contact B", carrier_id=None, email="b@example.com"
+        )
+
+        response = await ac.get(
+            BASE + "/", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 2
+
+    async def test_list_contacts_excludes_blocked_by_default(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET / excludes blocked contacts unless is_blocked=true is passed."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880003")
+        await _make_contact(
+            db, name="Visible", carrier_id=carrier.id, email="vis@example.com"
+        )
+        await _make_contact(
+            db,
+            name="Blocked",
+            carrier_id=carrier.id,
+            email="blocked@example.com",
+            is_blocked=True,
+        )
+
+        response = await ac.get(
+            BASE + "/", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["name"] == "Visible"
+
+    async def test_list_contacts_filter_is_blocked_true(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /?is_blocked=true returns only blocked contacts."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880004")
+        await _make_contact(
+            db, name="Active", carrier_id=carrier.id, email="active@example.com"
+        )
+        await _make_contact(
+            db,
+            name="Blocked",
+            carrier_id=carrier.id,
+            email="blocked2@example.com",
+            is_blocked=True,
+        )
+
+        response = await ac.get(
+            BASE + "/?is_blocked=true", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["name"] == "Blocked"
+        assert data[0]["is_blocked"] is True
+
+    async def test_list_contacts_filter_contact_type_client(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /?contact_type=client returns only client-type contacts."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880005")
+        driver = await _make_driver(db, client_id=carrier.id)
+
+        # Client contact: has carrier_id, no driver_id, not guest
+        await _make_contact(
+            db,
+            name="Client Contact",
+            carrier_id=carrier.id,
+            email="client@example.com",
+            is_guest=False,
+        )
+        # Driver contact: has driver_id
+        driver_contact = UcContact(
+            name="Driver Contact",
+            carrier_id=carrier.id,
+            driver_id=driver.id,
+            email="drv@example.com",
+            is_guest=False,
+            is_blocked=False,
+        )
+        await driver_contact.save(db)
+        # Guest contact
+        await _make_contact(
+            db,
+            name="Guest Contact",
+            carrier_id=carrier.id,
+            email="guest@example.com",
+            is_guest=True,
+        )
+
+        response = await ac.get(
+            BASE + "/?contact_type=client",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["name"] == "Client Contact"
+
+    async def test_list_contacts_filter_contact_type_driver(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /?contact_type=driver returns only driver-linked contacts."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880006")
+        driver = await _make_driver(db, client_id=carrier.id)
+
+        await _make_contact(
+            db,
+            name="Client Contact",
+            carrier_id=carrier.id,
+            email="cl@example.com",
+        )
+        driver_contact = UcContact(
+            name="Driver Contact",
+            carrier_id=carrier.id,
+            driver_id=driver.id,
+            email="dr@example.com",
+            is_guest=False,
+            is_blocked=False,
+        )
+        await driver_contact.save(db)
+
+        response = await ac.get(
+            BASE + "/?contact_type=driver",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["driver_id"] == driver.id
+
+    async def test_list_contacts_filter_contact_type_guest(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /?contact_type=guest returns only guest contacts."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880007")
+        await _make_contact(
+            db, name="Regular", carrier_id=carrier.id, email="reg@example.com"
+        )
+        await _make_contact(
+            db,
+            name="Guest",
+            carrier_id=carrier.id,
+            email="gst@example.com",
+            is_guest=True,
+        )
+
+        response = await ac.get(
+            BASE + "/?contact_type=guest",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["is_guest"] is True
+
+    async def test_list_contacts_search_by_name(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /?search= filters contacts by name (case-insensitive)."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880008")
+        await _make_contact(
+            db, name="Alice Smith", carrier_id=carrier.id, email="alice@example.com"
+        )
+        await _make_contact(
+            db, name="Bob Jones", carrier_id=carrier.id, email="bob@example.com"
+        )
+
+        response = await ac.get(
+            BASE + "/?search=alice",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["name"] == "Alice Smith"
+
+    async def test_list_contacts_requires_auth(self):
+        """GET / without a token returns 401."""
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            response = await ac.get(BASE + "/")
+        assert response.status_code == 401
+
+    async def test_list_contacts_non_admin_scoped_to_own_carrier(
+        self, db: AsyncSession
+    ):
+        """A non-admin user only sees contacts belonging to their carrier."""
+        from fleetmule_core.models.carrier_role import CarrierRole
+        from fleetmule_core.models.user_carrier_role import UserCarrierRole
+        from sqlmodel import select
+
+        carrier_a = await _make_carrier(db, usdot="8880009")
+        carrier_b = await _make_carrier(db, usdot="8880010")
+        await _make_contact(
+            db, name="Mine", carrier_id=carrier_a.id, email="mine@example.com"
+        )
+        await _make_contact(
+            db, name="Theirs", carrier_id=carrier_b.id, email="theirs@example.com"
+        )
+
+        member = await _make_user(
+            db,
+            email="member_contacts@example.com",
+            system_role=SystemRoleEnum.user,
+        )
+        result = await db.exec(
+            select(CarrierRole).where(CarrierRole.name == "carrier_admin")
+        )
+        role = result.one()
+        db.add(
+            UserCarrierRole(
+                user_id=member.id,
+                carrier_id=carrier_a.id,
+                carrier_role_id=role.id,
+            )
+        )
+        await db.commit()
+        token = _token_for(member)
+
+        async def override_get_db():
+            yield db
+
+        async def override_get_uc_db(request=None):
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[get_uc_db] = override_get_uc_db
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            response = await ac.get(
+                BASE + "/", headers={"Authorization": f"Bearer {token}"}
+            )
+            assert response.status_code == 200
+            data = response.json()
+            assert len(data) == 1
+            assert data[0]["name"] == "Mine"
+
+        app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# TestCreateContact
+# ---------------------------------------------------------------------------
+
+
+class TestCreateContact:
+    async def test_create_contact_with_valid_carrier_id(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """POST / creates a contact successfully when carrier_id exists."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880011")
+        payload = {
+            "contact_type": "client",
+            "carrier_id": carrier.id,
+            "name": "New Contact",
+            "email": "new@example.com",
+            "phone_number": "+15550001111",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        data = response.json()
+        assert data["name"] == "New Contact"
+        assert data["carrier_id"] == carrier.id
+        assert data["is_guest"] is False
+        assert data["id"] is not None
+
+    async def test_create_contact_returns_404_for_invalid_carrier_id(
+        self, uc_client: tuple
+    ):
+        """POST / returns 404 when the referenced carrier_id does not exist."""
+        ac, _, token = uc_client
+        payload = {
+            "contact_type": "client",
+            "carrier_id": 99999,
+            "name": "Ghost Contact",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 404
+        assert "client" in response.json()["detail"].lower()
+
+    async def test_create_contact_with_valid_driver_id(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """POST / creates a driver-type contact when driver_id exists."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880012")
+        driver = await _make_driver(db, client_id=carrier.id)
+        payload = {
+            "contact_type": "driver",
+            "driver_id": driver.id,
+            "name": "Driver Contact",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        data = response.json()
+        assert data["driver_id"] == driver.id
+        assert data["is_guest"] is False
+
+    async def test_create_contact_returns_404_for_invalid_driver_id(
+        self, uc_client: tuple
+    ):
+        """POST / returns 404 when the referenced driver_id does not exist."""
+        ac, _, token = uc_client
+        payload = {
+            "contact_type": "driver",
+            "driver_id": 99999,
+            "name": "Phantom Driver",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 404
+        assert "driver" in response.json()["detail"].lower()
+
+    async def test_create_contact_requires_carrier_id_for_client_type(
+        self, uc_client: tuple
+    ):
+        """POST / returns 422 when contact_type=client but carrier_id is missing."""
+        ac, _, token = uc_client
+        payload = {
+            "contact_type": "client",
+            "name": "No Carrier",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 422
+
+    async def test_create_contact_requires_driver_id_for_driver_type(
+        self, uc_client: tuple
+    ):
+        """POST / returns 422 when contact_type=driver but driver_id is missing."""
+        ac, _, token = uc_client
+        payload = {
+            "contact_type": "driver",
+            "name": "No Driver",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 422
+
+    async def test_create_contact_non_admin_cannot_access_other_carrier(
+        self, db: AsyncSession
+    ):
+        """POST / returns 403 when a non-admin specifies a carrier outside their scope."""
+        from fleetmule_core.models.carrier_role import CarrierRole
+        from fleetmule_core.models.user_carrier_role import UserCarrierRole
+        from sqlmodel import select
+
+        my_carrier = await _make_carrier(db, usdot="8880013")
+        other_carrier = await _make_carrier(db, usdot="8880014")
+
+        member = await _make_user(
+            db, email="member_create@example.com", system_role=SystemRoleEnum.user
+        )
+        result = await db.exec(
+            select(CarrierRole).where(CarrierRole.name == "carrier_admin")
+        )
+        role = result.one()
+        db.add(
+            UserCarrierRole(
+                user_id=member.id,
+                carrier_id=my_carrier.id,
+                carrier_role_id=role.id,
+            )
+        )
+        await db.commit()
+        token = _token_for(member)
+
+        async def override_get_db():
+            yield db
+
+        async def override_get_uc_db(request=None):
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[get_uc_db] = override_get_uc_db
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            response = await ac.post(
+                BASE + "/",
+                json={
+                    "contact_type": "client",
+                    "carrier_id": other_carrier.id,
+                    "name": "Sneaky",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 403
+
+        app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# TestGetContact
+# ---------------------------------------------------------------------------
+
+
+class TestGetContact:
+    async def test_get_contact_success(self, uc_client: tuple, db: AsyncSession):
+        """GET /{id} returns the contact for an admin."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880015")
+        contact = await _make_contact(
+            db, name="My Contact", carrier_id=carrier.id, email="my@example.com"
+        )
+
+        response = await ac.get(
+            BASE + f"/{contact.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == contact.id
+        assert data["name"] == "My Contact"
+        assert data["carrier_id"] == carrier.id
+
+    async def test_get_contact_not_found_returns_404(self, uc_client: tuple):
+        """GET /{id} returns 404 for a nonexistent contact."""
+        ac, _, token = uc_client
+        response = await ac.get(
+            BASE + "/99999",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 404
+
+    async def test_get_contact_cross_tenant_returns_403(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /{id} returns 403 when carrier_scope excludes the contact's carrier."""
+        ac, _, token = uc_client
+        carrier_a = await _make_carrier(db, usdot="8880016")
+        carrier_b = await _make_carrier(db, usdot="8880017")
+        contact_b = await _make_contact(
+            db, name="Other Contact", carrier_id=carrier_b.id, email="other@example.com"
+        )
+
+        async def override_carrier_scope():
+            return [carrier_a.id]
+
+        app.dependency_overrides[get_carrier_ids] = override_carrier_scope
+        try:
+            response = await ac.get(
+                BASE + f"/{contact_b.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 403
+        finally:
+            app.dependency_overrides.pop(get_carrier_ids, None)
+
+    async def test_get_contact_returns_correct_schema_fields(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /{id} response includes all expected ContactRead fields."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880018")
+        contact = await _make_contact(
+            db,
+            name="Schema Contact",
+            carrier_id=carrier.id,
+            email="schema@example.com",
+            phone_number="+15550002222",
+        )
+
+        response = await ac.get(
+            BASE + f"/{contact.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert "id" in data
+        assert "carrier_id" in data
+        assert "driver_id" in data
+        assert "name" in data
+        assert "email" in data
+        assert "phone_number" in data
+        assert "is_blocked" in data
+        assert "is_guest" in data
+        assert "created_at" in data
+
+
+# ---------------------------------------------------------------------------
+# TestUpdateContact
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateContact:
+    async def test_update_contact_patch_name(self, uc_client: tuple, db: AsyncSession):
+        """PATCH /{id} updates the name field."""
+        ac, mock_dispatcher, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880019")
+        contact = await _make_contact(
+            db, name="Old Name", carrier_id=carrier.id, email="patch@example.com"
+        )
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"name": "New Name"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["name"] == "New Name"
+        assert data["id"] == contact.id
+        mock_dispatcher.dispatch.assert_called_once()
+
+    async def test_update_contact_patch_email(self, uc_client: tuple, db: AsyncSession):
+        """PATCH /{id} updates the email field without touching other fields."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880020")
+        contact = await _make_contact(
+            db,
+            name="Unchanged Name",
+            carrier_id=carrier.id,
+            email="old@example.com",
+        )
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"email": "new@example.com"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["email"] == "new@example.com"
+        assert data["name"] == "Unchanged Name"
+
+    async def test_update_contact_not_found_returns_404(self, uc_client: tuple):
+        """PATCH /{id} returns 404 for a nonexistent contact."""
+        ac, _, token = uc_client
+        response = await ac.patch(
+            BASE + "/99999",
+            json={"name": "Ghost"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 404
+
+    async def test_update_contact_cross_tenant_returns_403(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """PATCH /{id} returns 403 when carrier_scope excludes the contact's carrier."""
+        ac, _, token = uc_client
+        carrier_a = await _make_carrier(db, usdot="8880021")
+        carrier_b = await _make_carrier(db, usdot="8880022")
+        contact_b = await _make_contact(
+            db,
+            name="Other Contact",
+            carrier_id=carrier_b.id,
+            email="ct@example.com",
+        )
+
+        async def override_carrier_scope():
+            return [carrier_a.id]
+
+        app.dependency_overrides[get_carrier_ids] = override_carrier_scope
+        try:
+            response = await ac.patch(
+                BASE + f"/{contact_b.id}",
+                json={"name": "Hijacked"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 403
+        finally:
+            app.dependency_overrides.pop(get_carrier_ids, None)
+
+    async def test_update_contact_new_carrier_id_not_found_returns_404(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """PATCH /{id} returns 404 when reassigning to a nonexistent carrier_id."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880023")
+        contact = await _make_contact(
+            db, name="Reassignable", carrier_id=carrier.id, email="reas@example.com"
+        )
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"carrier_id": 99999},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 404
+
+    async def test_update_contact_new_driver_id_not_found_returns_404(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """PATCH /{id} returns 404 when assigning a nonexistent driver_id."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880024")
+        contact = await _make_contact(
+            db, name="No Driver", carrier_id=carrier.id, email="nodrv@example.com"
+        )
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"driver_id": 99999},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 404
+
+    async def test_update_contact_auto_populates_name_from_new_carrier(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """PATCH /{id} auto-populates name from the new carrier when name is unset."""
+        ac, _, token = uc_client
+        original_carrier = await _make_carrier(db, usdot="8880025")
+        new_carrier = Client(
+            name="Big Trucking Co",
+            usdot_number="8880026",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await new_carrier.save(db)
+
+        # Contact without a name
+        contact = UcContact(
+            carrier_id=original_carrier.id,
+            email="noname@example.com",
+            is_guest=False,
+            is_blocked=False,
+        )
+        await contact.save(db)
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"carrier_id": new_carrier.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["carrier_id"] == new_carrier.id
+        assert data["name"] == "Big Trucking Co"

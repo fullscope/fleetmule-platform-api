@@ -1005,10 +1005,10 @@ class TestDeleteRoleEndpoint:
         assert deleted_role is None
 
         # RolePermission rows should also be gone
-        result = await db.execute(
+        result = await db.exec(
             select(RolePermission).where(RolePermission.role_id == role_id)
         )
-        remaining_rps = result.scalars().all()
+        remaining_rps = result.all()
         assert len(remaining_rps) == 0
 
     @pytest.mark.asyncio

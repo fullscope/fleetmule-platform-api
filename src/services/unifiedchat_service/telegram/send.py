@@ -353,7 +353,11 @@ class SendTelegramService:
 
     def _require_bot_token(self) -> str:
         """Return the configured bot token or raise 503."""
+<<<<<<< HEAD
         bot_token = settings.unifiedchat.telegram.bot_token
+=======
+        bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
+>>>>>>> 58573e561344ff48197639fecb812b4a37fd9359
         if not bot_token:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,

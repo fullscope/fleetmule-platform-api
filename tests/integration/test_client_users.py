@@ -4,8 +4,10 @@ GET /api/v1/carriers/{client_id}/users/
 POST /api/v1/carriers/{client_id}/users/invite
 
 Under RBAC v2 the invite endpoint gates on the carrier-tier ``members.invite``
-permission (admins bypass).  Admin/super_admin users are excluded from the list
-endpoint by filtering on ``users.system_role``.
+permission.  All users (including admin/super_admin) must have explicit
+carrier membership and the appropriate carrier-tier role.  Admin/super_admin
+users are excluded from the list endpoint by filtering on
+``users.system_role``.
 """
 
 from datetime import timedelta
@@ -28,9 +30,14 @@ from src.core.security import create_access_token, get_password_hash
 
 
 async def _make_client_with_membership(
-    db: AsyncSession, user: User, usdot: str
+    db: AsyncSession,
+    user: User,
+    usdot: str,
+    carrier_role: str | None = None,
 ) -> Client:
-    """Create a carrier client and give *user* full membership."""
+    """Create a carrier client, give *user* full membership, and optionally
+    assign a carrier-tier role (e.g. ``"carrier_admin"``).
+    """
     carrier = Client(
         name="Test Carrier",
         usdot_number=usdot,
@@ -44,6 +51,8 @@ async def _make_client_with_membership(
         access_scope="full",
     )
     await membership.save(db)
+    if carrier_role:
+        await _assign_carrier_role(db, user, carrier, carrier_role)
     return carrier
 
 
@@ -71,10 +80,8 @@ async def _assign_carrier_role(
     db: AsyncSession, user: User, carrier: Client, role_name: str
 ) -> None:
     """Assign ``role_name`` (carrier-tier) to ``user`` on ``carrier``."""
-    result = await db.execute(
-        select(CarrierRole).where(CarrierRole.name == role_name)
-    )
-    role = result.scalar_one()
+    result = await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
+    role = result.one()
     db.add(
         UserCarrierRole(
             user_id=user.id,
@@ -106,7 +113,9 @@ class TestListClientUsersEndpoint:
         admin_token: str,
     ):
         """List returns regular members but NOT admin/super_admin."""
-        carrier = await _make_client_with_membership(db, admin_user, "8100001")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8100001", carrier_role="carrier_admin"
+        )
 
         # Add a regular member
         recruiter = await _make_user(db, email="rec@carrier.com")
@@ -145,7 +154,9 @@ class TestListClientUsersEndpoint:
         admin_token: str,
     ):
         """Inactive users are not returned."""
-        carrier = await _make_client_with_membership(db, admin_user, "8100002")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8100002", carrier_role="carrier_admin"
+        )
 
         active_user = await _make_user(db, email="active@carrier.com", is_active=True)
         inactive_user = await _make_user(
@@ -177,7 +188,9 @@ class TestListClientUsersEndpoint:
         admin_token: str,
     ):
         """Returns empty list when only admin members exist."""
-        carrier = await _make_client_with_membership(db, admin_user, "8100003")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8100003", carrier_role="carrier_admin"
+        )
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/users/",
@@ -196,7 +209,9 @@ class TestListClientUsersEndpoint:
         admin_token: str,
     ):
         """Unauthenticated request returns 401."""
-        carrier = await _make_client_with_membership(db, admin_user, "8100004")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8100004", carrier_role="carrier_admin"
+        )
 
         response = await client.get(f"/api/v1/carriers/{carrier.id}/users/")
 
@@ -244,7 +259,9 @@ class TestInviteClientUserEndpoint:
         admin_token: str,
     ):
         """Inviting a brand-new email creates the user and a membership, returns 201."""
-        carrier = await _make_client_with_membership(db, admin_user, "8200001")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8200001", carrier_role="carrier_admin"
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/users/invite",
@@ -264,13 +281,13 @@ class TestInviteClientUserEndpoint:
         assert data["id"] is not None
 
         # Verify the membership was created in DB
-        membership_result = await db.execute(
+        membership_result = await db.exec(
             select(UserClientMembership).where(
                 UserClientMembership.client_id == carrier.id,
                 UserClientMembership.user_id == data["id"],
             )
         )
-        assert membership_result.scalar_one_or_none() is not None
+        assert membership_result.one_or_none() is not None
 
     @pytest.mark.asyncio
     async def test_invite_existing_user_creates_membership_only(
@@ -281,7 +298,9 @@ class TestInviteClientUserEndpoint:
         admin_token: str,
     ):
         """Inviting an existing user (no membership yet) creates membership only, returns 201."""
-        carrier = await _make_client_with_membership(db, admin_user, "8200002")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8200002", carrier_role="carrier_admin"
+        )
 
         existing = await _make_user(db, email="existing@carrier.com")
 
@@ -309,7 +328,9 @@ class TestInviteClientUserEndpoint:
         admin_token: str,
     ):
         """Inviting a user who is already a member returns 409 Conflict."""
-        carrier = await _make_client_with_membership(db, admin_user, "8200003")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8200003", carrier_role="carrier_admin"
+        )
 
         existing = await _make_user(db, email="member@carrier.com")
         await UserClientMembership(
@@ -360,7 +381,9 @@ class TestInviteClientUserEndpoint:
         admin_token: str,
     ):
         """Sending a carrier_role that is not seeded returns 400."""
-        carrier = await _make_client_with_membership(db, admin_user, "8200005")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8200005", carrier_role="carrier_admin"
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/users/invite",
@@ -407,7 +430,9 @@ class TestInviteClientUserEndpoint:
         admin_token: str,
     ):
         """Unauthenticated invite returns 401."""
-        carrier = await _make_client_with_membership(db, admin_user, "8200007")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8200007", carrier_role="carrier_admin"
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/users/invite",
@@ -429,7 +454,9 @@ class TestInviteClientUserEndpoint:
         admin_token: str,
     ):
         """Missing email or first_name returns 422."""
-        carrier = await _make_client_with_membership(db, admin_user, "8200008")
+        carrier = await _make_client_with_membership(
+            db, admin_user, "8200008", carrier_role="carrier_admin"
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/users/invite",

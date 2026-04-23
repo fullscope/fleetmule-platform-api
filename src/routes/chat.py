@@ -39,7 +39,6 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
-from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_chat_preference import UserChatPreference
 from fleetmule_core.services.chat.chat_service import ChatService
 from fleetmule_core.services.chat.models_registry import get_model_info
@@ -261,8 +260,8 @@ async def list_conversations(
         .limit(limit)
         .offset(offset)
     )
-    result = await db.execute(stmt)
-    convs = result.scalars().all()
+    result = await db.exec(stmt)
+    convs = result.all()
     return [
         ConversationRead(
             id=c.id,
@@ -318,8 +317,8 @@ async def list_messages(
         .limit(limit)
         .offset(offset)
     )
-    result = await db.execute(stmt)
-    msgs = result.scalars().all()
+    result = await db.exec(stmt)
+    msgs = result.all()
     return [
         MessageRead(
             id=m.id,
@@ -431,8 +430,8 @@ async def list_models(current_user: CurrentUser) -> Any:
 # client_id IS NULL on all global conversations.
 #
 # All authenticated users may create and manage their own global conversations.
-# Admin/super_admin users additionally may create conversations on behalf of
-# another user by passing ``user_id`` in the create request body.
+# Specifying a ``user_id`` that differs from the requesting user returns 403 —
+# creating conversations on behalf of another user is not permitted.
 
 
 @global_conversation_router.post(
@@ -445,17 +444,14 @@ async def create_global_conversation(
 ) -> Any:
     """Create a new global (client-agnostic) conversation.
 
-    Available to any authenticated user. ``user_id`` in the request body
-    allows an admin to create on behalf of another user; non-admin callers
-    may only create conversations for themselves and receive 403 if they
-    attempt to specify a different ``user_id``.
+    Available to any authenticated user. Users may only create conversations
+    for themselves — specifying a different ``user_id`` returns 403.
     """
     assert current_user.id is not None
-    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
-    if body.user_id is not None and body.user_id != current_user.id and not is_admin:
+    if body.user_id is not None and body.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only admins may create conversations on behalf of other users",
+            detail="Cannot create conversations on behalf of other users",
         )
     target_user_id = body.user_id if body.user_id is not None else current_user.id
     conv = ChatConversation(
@@ -501,8 +497,8 @@ async def list_global_conversations(
     if not include_archived:
         stmt = stmt.where(ChatConversation.archived_at.is_(None))
     stmt = stmt.order_by(ChatConversation.created_at.desc()).limit(limit).offset(offset)
-    result = await db.execute(stmt)
-    convs = result.scalars().all()
+    result = await db.exec(stmt)
+    convs = result.all()
     return [
         GlobalConversationRead(
             id=c.id,
@@ -559,8 +555,8 @@ async def list_global_messages(
         .limit(limit)
         .offset(offset)
     )
-    result = await db.execute(stmt)
-    msgs = result.scalars().all()
+    result = await db.exec(stmt)
+    msgs = result.all()
     return [
         MessageRead(
             id=m.id,
@@ -814,8 +810,10 @@ def _build_streaming_response(
                 producer_task.cancel()
             try:
                 await producer_task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
                 pass
+            except Exception as exc:
+                logger.debug("chat_producer_cleanup_error", error=str(exc))
 
     return StreamingResponse(
         _event_generator(),

@@ -232,10 +232,10 @@ class TestDriverTerminateVehicleAssignments:
         assert response.status_code == 200
 
         # Verify assignment was ended
-        result = await db.execute(
+        result = await db.exec(
             select(VehicleAssignment).where(VehicleAssignment.id == assignment.id)
         )
-        updated_assignment = result.scalar_one()
+        updated_assignment = result.one()
         assert updated_assignment.status == AssignmentStatus.ended
         assert updated_assignment.ended_by_user_id == admin_user.id
         assert updated_assignment.end_date is not None
@@ -273,10 +273,10 @@ class TestDriverTerminateVehicleAssignments:
         assert response.status_code == 200
 
         # Ended assignment should be untouched
-        result = await db.execute(
+        result = await db.exec(
             select(VehicleAssignment).where(VehicleAssignment.id == ended_assignment.id)
         )
-        still_ended = result.scalar_one()
+        still_ended = result.one()
         assert still_ended.status == AssignmentStatus.ended
         assert still_ended.ended_by_user_id == original_ended_by
 
@@ -334,14 +334,14 @@ class TestDriverTerminateActivityLog:
 
         assert response.status_code == 200
 
-        result = await db.execute(
+        result = await db.exec(
             select(Activity).where(
                 Activity.client_id == carrier.id,
                 Activity.type == "driver_terminated",
                 Activity.entity_id == driver.id,
             )
         )
-        activity = result.scalar_one_or_none()
+        activity = result.one_or_none()
         assert activity is not None
         assert "Bob Builder" in activity.text
         assert activity.entity_type == "driver"

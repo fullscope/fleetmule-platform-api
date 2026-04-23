@@ -2,11 +2,11 @@
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
-from twilio.request_validator import RequestValidator
 from twilio.twiml.voice_response import VoiceResponse
 
 from src.api.v1.endpoints.uc_twilio_voice import OPERATOR_IDENTITY
 from src.settings import settings
+from src.utils.twilio_sig import validate_twilio_signature
 from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
@@ -15,18 +15,6 @@ router = APIRouter()
 
 def _webhook_base() -> str:
     return (settings.API_BASE_URL or "").rstrip("/")
-
-
-def _validate_twilio_signature(
-    url: str, form: dict[str, str], signature: str | None
-) -> bool:
-    token = settings.unifiedchat.twilio.auth_token
-    if not token:
-        return True
-    if not signature:
-        return False
-    validator = RequestValidator(token)
-    return validator.validate(url, form, signature)
 
 
 @router.post("/voice")
@@ -47,7 +35,7 @@ async def receive_voice(request: Request):
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not _validate_twilio_signature(url, payload, signature):
+    if not validate_twilio_signature(url, payload, signature):
         logger.warning("twilio_voice_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
@@ -124,7 +112,7 @@ async def voice_voicemail(request: Request):
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not _validate_twilio_signature(url, payload, signature):
+    if not validate_twilio_signature(url, payload, signature):
         logger.warning("twilio_voicemail_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
@@ -168,7 +156,7 @@ async def voice_recorded(request: Request):
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not _validate_twilio_signature(url, payload, signature):
+    if not validate_twilio_signature(url, payload, signature):
         logger.warning("twilio_voice_recorded_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
@@ -196,7 +184,7 @@ async def call_status(request: Request):
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not _validate_twilio_signature(url, payload, signature):
+    if not validate_twilio_signature(url, payload, signature):
         logger.warning("twilio_call_status_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 

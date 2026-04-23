@@ -124,23 +124,21 @@ async def invite_client_user(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Invite a user (carrier-tier role, default ``recruiter``) to this client."""
-    # Permission check: admins bypass; otherwise caller needs members.invite on
-    # this carrier.
-    if current_user.role not in _ADMIN_SYSTEM_ROLES:
-        allowed = await has_carrier_permission(
-            db, current_user, client.id, "members.invite"
+    # Permission check: all callers need members.invite on this carrier.
+    allowed = await has_carrier_permission(
+        db, current_user, client.id, "members.invite"
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to invite users",
         )
-        if not allowed:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You do not have permission to invite users",
-            )
 
     # Resolve the requested carrier role.
-    role_row = await db.execute(
+    role_row = await db.exec(
         select(CarrierRole).where(CarrierRole.name == data.carrier_role)
     )
-    carrier_role = role_row.scalar_one_or_none()
+    carrier_role = role_row.one_or_none()
     if carrier_role is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -148,17 +146,17 @@ async def invite_client_user(
         )
 
     # Check if the user already exists.
-    result = await db.execute(select(User).where(User.email == data.email))
-    existing_user = result.scalar_one_or_none()
+    result = await db.exec(select(User).where(User.email == data.email))
+    existing_user = result.one_or_none()
 
     if existing_user:
-        membership_result = await db.execute(
+        membership_result = await db.exec(
             select(UserClientMembership).where(
                 UserClientMembership.user_id == existing_user.id,
                 UserClientMembership.client_id == client.id,
             )
         )
-        if membership_result.scalar_one_or_none():
+        if membership_result.one_or_none():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="User is already a member of this client",
@@ -171,14 +169,14 @@ async def invite_client_user(
         )
         db.add(membership)
         # Assign the carrier role (no-op if identical row already exists).
-        existing_ucr = await db.execute(
+        existing_ucr = await db.exec(
             select(UserCarrierRole).where(
                 UserCarrierRole.user_id == existing_user.id,
                 UserCarrierRole.carrier_id == client.id,
                 UserCarrierRole.carrier_role_id == carrier_role.id,
             )
         )
-        if existing_ucr.scalar_one_or_none() is None:
+        if existing_ucr.one_or_none() is None:
             db.add(
                 UserCarrierRole(
                     user_id=existing_user.id,

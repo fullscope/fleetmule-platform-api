@@ -19,6 +19,7 @@ from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.task import Task
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services import client_service, user_service
+from sqlalchemy import distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES, _verify_mcp_jwt
@@ -193,7 +194,7 @@ async def get_current_user(
             pass
 
     if effective_user_id and x_bot_api_key:
-        if x_bot_api_key != settings.BOT_API_KEY:
+        if x_bot_api_key != settings.BOT_API_KEY.get_secret_value():
             logger.warning("bot_auth_invalid_key")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -275,8 +276,10 @@ async def get_current_user(
                         auth_method="mcp_oauth",
                     )
                     return user
-    except (ImportError, RuntimeError):
-        pass
+    except ImportError:
+        pass  # MCP auth module not installed — expected in non-MCP deployments
+    except RuntimeError as exc:
+        logger.debug("mcp_oauth_verification_failed", error=str(exc))
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -404,7 +407,7 @@ def require_signed_bot_token(surface: str) -> Callable:
                 headers={"WWW-Authenticate": "Bearer"},
             )
         # Resolve settings at request time so test fixtures can override BOT_API_KEY.
-        bot_api_key = get_settings().BOT_API_KEY
+        bot_api_key = get_settings().BOT_API_KEY.get_secret_value()
         payload = _verify_mcp_jwt(token, bot_api_key)
         if payload is None:
             raise HTTPException(
@@ -711,25 +714,25 @@ async def get_uc_db(request: Request) -> AsyncSession:
 async def get_carrier_ids(
     current_user: CurrentUser,
     db: AsyncSessionDep,
-) -> list[int] | None:
+) -> list[int]:
     """Resolve which carrier_ids the current user can access.
 
-    Returns None for admins (meaning "all carriers, no filter").
-    Returns a list of carrier_ids for non-admin users.
+    All users (including admin/super_admin) must have explicit
+    user_carrier_roles membership to access carrier data.  The admin bypass
+    has been removed — carrier access is membership-only for everyone.
+
+    Returns a list of carrier_ids the current user is a member of.
+    An empty list means the user has no carrier memberships.
     """
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
     from sqlmodel import select
 
-    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        return None  # No filter — admin sees everything
-
-    from fleetmule_core.models.user_carrier_role import UserCarrierRole
-
     result = await db.execute(
-        select(UserCarrierRole.carrier_id).where(
+        select(distinct(UserCarrierRole.carrier_id)).where(
             UserCarrierRole.user_id == current_user.id
         )
     )
     return list(result.scalars().all())
 
 
-CarrierScope = Annotated[list[int] | None, Depends(get_carrier_ids)]
+CarrierScope = Annotated[list[int], Depends(get_carrier_ids)]

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import VehicleStatus, VehicleType
@@ -48,7 +48,7 @@ async def list_vehicles(
     sort: SortParams = Depends(),
     type: VehicleType | None = None,
     status: VehicleStatus | None = None,
-    search: str | None = None,
+    search: str | None = Query(None, max_length=200),
     archived_only: bool = False,
 ):
     from fleetmule_core.models.driver import Vehicle

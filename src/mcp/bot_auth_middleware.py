@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -604,6 +605,27 @@ class BotApiKeyAuthMiddleware:
                         )
                         return
 
+                # Surface claim allowlist (P0-R4) — validate BEFORE minting the
+                # JWT so that attacker-controlled header values cannot be embedded
+                # in tokens that downstream code trusts.  BotTokenVerifier also
+                # validates the surface on verify, but rejecting at mint time
+                # provides defence in depth and prevents the invalid value from
+                # ever entering the signed token.
+                if surface not in ALLOWED_SURFACES:
+                    logger.warning(
+                        "mcp.surface_claim.invalid_header",
+                        surface=surface,
+                        user_id=user_id,
+                    )
+                    await _send_error(
+                        send,
+                        400,
+                        "bad_request",
+                        f"X-Fleetmule-Surface value '{surface}' is not allowed. "
+                        f"Allowed surfaces: {', '.join(sorted(ALLOWED_SURFACES))}",
+                    )
+                    return
+
                 if legacy_user_id_header:
                     logger.warning(
                         "deprecated_bot_token_used",
@@ -655,7 +677,7 @@ class BotApiKeyAuthMiddleware:
 
 
 async def _send_error(send: Send, status: int, error: str, description: str) -> None:
-    body = f'{{"error":"{error}","error_description":"{description}"}}'.encode()
+    body = json.dumps({"error": error, "error_description": description}).encode()
     headers: list[tuple[bytes, bytes]] = [
         (b"content-type", b"application/json"),
         (b"content-length", str(len(body)).encode()),

@@ -12,6 +12,7 @@ from fleetmule_core.models.uc_message import (
     MessageType,
     UcMessage,
 )
+
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 
 

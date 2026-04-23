@@ -93,7 +93,7 @@ async def _sync_pev_with_employment(
     and logged so they never break the list endpoint.
     """
     try:
-        result = await db.execute(
+        result = await db.exec(
             select(DriverApplication)
             .join(Driver, Driver.id == DriverApplication.driver_id)
             .where(
@@ -102,17 +102,17 @@ async def _sync_pev_with_employment(
             )
             .options(selectinload(DriverApplication.employment_history))
         )
-        application = result.scalars().first()
+        application = result.first()
         if not application:
             return
 
-        existing_result = await db.execute(
+        existing_result = await db.exec(
             select(PevRequest).where(
                 PevRequest.driver_id == driver_id,
                 PevRequest.client_id == client_id,
             )
         )
-        existing_pev_requests = existing_result.scalars().all()
+        existing_pev_requests = existing_result.all()
         pev_by_entry_id = {
             r.employment_history_id: r
             for r in existing_pev_requests
@@ -234,13 +234,13 @@ async def list_pev_requests(
     # Lazy-sync: ensure every employment entry has a PEV request
     await _sync_pev_with_employment(db, driver_id, client.id)
 
-    result = await db.execute(
+    result = await db.exec(
         select(PevRequest).where(
             PevRequest.driver_id == driver_id,
             PevRequest.client_id == client.id,
         )
     )
-    pev_requests = result.scalars().all()
+    pev_requests = result.all()
 
     enriched = []
     for pev_req in pev_requests:
@@ -270,12 +270,12 @@ async def get_pev_request(
     # Load linked EmploymentHistory for employment context
     employment = None
     if pev_req.employment_history_id:
-        result = await db.execute(
+        result = await db.exec(
             select(EmploymentHistory).where(
                 EmploymentHistory.id == pev_req.employment_history_id
             )
         )
-        employment = result.scalars().first()
+        employment = result.first()
     if employment:
         detail_data["employer_phone"] = employment.employer_phone
         detail_data["employer_address"] = employment.employer_address
@@ -321,12 +321,12 @@ async def send_pev_request(
         pev_req.employer_email = body.employer_email
         await pev_req.save(db)
         if pev_req.employment_history_id:
-            result = await db.execute(
+            result = await db.exec(
                 select(EmploymentHistory).where(
                     EmploymentHistory.id == pev_req.employment_history_id
                 )
             )
-            employment = result.scalars().first()
+            employment = result.first()
             if employment:
                 employment.employer_email = body.employer_email
                 await employment.save(db)
@@ -378,12 +378,12 @@ async def update_pev_request(
 
     # Sync email to EmploymentHistory
     if pev_req.employment_history_id:
-        result = await db.execute(
+        result = await db.exec(
             select(EmploymentHistory).where(
                 EmploymentHistory.id == pev_req.employment_history_id
             )
         )
-        employment = result.scalars().first()
+        employment = result.first()
         if employment:
             employment.employer_email = body.employer_email
             await employment.save(db)
@@ -421,7 +421,7 @@ async def send_all_pev_requests(
     if not driver or driver.client_id != client.id:
         raise HTTPException(status_code=404, detail="Driver not found")
 
-    result = await db.execute(
+    result = await db.exec(
         select(PevRequest).where(
             PevRequest.driver_id == driver_id,
             PevRequest.client_id == client.id,
@@ -429,7 +429,7 @@ async def send_all_pev_requests(
             PevRequest.employer_email.is_not(None),
         )
     )
-    pev_requests = result.scalars().all()
+    pev_requests = result.all()
 
     sent = 0
     skipped = 0
@@ -540,13 +540,13 @@ async def download_pev_pdf(
 
     from fleetmule_core.models.esign import EsignArtifact
 
-    result = await db.execute(
+    result = await db.exec(
         select(EsignArtifact).where(
             EsignArtifact.agreement_id == agreement.id,
             EsignArtifact.type == EsignArtifactType.final_pdf,
         )
     )
-    artifact = result.scalar_one_or_none()
+    artifact = result.one_or_none()
 
     if not artifact:
         raise HTTPException(

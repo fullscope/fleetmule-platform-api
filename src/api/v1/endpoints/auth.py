@@ -1,5 +1,6 @@
 from typing import Annotated
 
+import structlog
 from authlib.integrations.starlette_client import OAuth
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
@@ -12,6 +13,8 @@ from src.api.deps import AsyncSessionDep
 from src.core import security
 from src.db.crud.user import sync_user_with_db
 from src.settings import get_settings
+
+logger = structlog.get_logger(__name__)
 
 settings = get_settings()
 router = APIRouter()
@@ -27,7 +30,7 @@ oauth = OAuth()
 oauth.register(
     name="google",
     client_id=settings.GOOGLE_CLIENT_ID,
-    client_secret=settings.GOOGLE_CLIENT_SECRET,
+    client_secret=settings.GOOGLE_CLIENT_SECRET.get_secret_value(),
     server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
     client_kwargs={"scope": "openid email profile"},
 )
@@ -41,12 +44,15 @@ async def login(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
 ):
     statement = select(User).where(User.email == form_data.username)
-    result = await db.execute(statement)
-    user = result.scalar_one_or_none()
+    result = await db.exec(statement)
+    user = result.one_or_none()
 
     if not user or not security.verify_password(
         form_data.password, user.hashed_password
     ):
+        logger.warning(
+            "login_failed", email=form_data.username, reason="invalid_credentials"
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
@@ -54,6 +60,9 @@ async def login(
 
     # Issue #1: prevent deactivated users from obtaining a JWT.
     if not user.is_active:
+        logger.warning(
+            "login_failed", email=form_data.username, reason="inactive_account"
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is inactive",

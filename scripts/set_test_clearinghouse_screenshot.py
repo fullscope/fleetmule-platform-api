@@ -54,9 +54,9 @@ async def _run(driver_id: int, query_type: str, image_path: str | None) -> None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-    from fleetmule_core.models.driver import Driver
     from fleetmule_core.db.session import AsyncSessionPool
     from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.models.driver import Driver
 
     if image_path:
         png_bytes = Path(image_path).read_bytes()
@@ -76,7 +76,9 @@ async def _run(driver_id: int, query_type: str, image_path: str | None) -> None:
             print(f"ERROR: Driver {driver_id} not found.")
             return
 
-        print(f"Driver: {driver.first_name} {driver.last_name} (client {driver.client_id})")
+        print(
+            f"Driver: {driver.first_name} {driver.last_name} (client {driver.client_id})"
+        )
 
         base_path = f"clients/{driver.client_id}/drivers/{driver.id}/clearinghouse"
 
@@ -101,7 +103,9 @@ async def _run(driver_id: int, query_type: str, image_path: str | None) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Set a test Clearinghouse screenshot on a driver.")
+    parser = argparse.ArgumentParser(
+        description="Set a test Clearinghouse screenshot on a driver."
+    )
     parser.add_argument("--driver-id", type=int, required=True, help="Driver ID")
     parser.add_argument("--type", choices=["full", "limited", "both"], default="full")
     parser.add_argument("--image", default=None, help="Path to a local PNG (optional)")
