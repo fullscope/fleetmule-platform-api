@@ -348,12 +348,12 @@ class TestFindOrphanPevRowsFiltering:
         # Healthy row in carrier B
         from sqlmodel import select as sa_select
 
-        app_result = await db.execute(
+        app_result = await db.exec(
             sa_select(DriverApplication).where(
                 DriverApplication.driver_id == driver_b.id
             )
         )
-        app_b = app_result.scalars().first()
+        app_b = app_result.first()
         entry_b = await _make_employment_history(db, app_b.id)
         await _make_pev(
             db, driver_b.id, carrier_b.id, entry_b.id, status=PevRequestStatus.pending
