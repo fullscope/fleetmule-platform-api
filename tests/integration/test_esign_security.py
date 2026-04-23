@@ -16,6 +16,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignPackage,
@@ -24,9 +26,55 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from httpx import AsyncClient
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.core.security import create_access_token
+
+
+async def _give_carrier_access(
+    db: AsyncSession, user: User, carrier: Client, role_name: str = "carrier_admin"
+) -> None:
+    """Give *user* legacy membership + a carrier-tier role on *carrier*.
+
+    Required since the admin bypass has been removed — all users must have
+    explicit carrier membership to access carrier-scoped endpoints.
+    """
+    membership_result = await db.exec(
+        select(UserClientMembership).where(
+            UserClientMembership.user_id == user.id,
+            UserClientMembership.client_id == carrier.id,
+        )
+    )
+    if membership_result.one_or_none() is None:
+        db.add(
+            UserClientMembership(
+                user_id=user.id,
+                client_id=carrier.id,
+                access_scope="full",
+            )
+        )
+
+    role_result = await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
+    role = role_result.one()
+    ucr_result = await db.exec(
+        select(UserCarrierRole).where(
+            UserCarrierRole.user_id == user.id,
+            UserCarrierRole.carrier_id == carrier.id,
+            UserCarrierRole.carrier_role_id == role.id,
+        )
+    )
+    if ucr_result.one_or_none() is None:
+        db.add(
+            UserCarrierRole(
+                user_id=user.id,
+                carrier_id=carrier.id,
+                carrier_role_id=role.id,
+            )
+        )
+    await db.commit()
 
 _MINIMAL_PDF = (
     b"%PDF-1.4\n"
@@ -65,7 +113,7 @@ class TestCrossTenantTemplateAccess:
 
     @pytest.mark.asyncio
     async def test_create_agreement_with_other_clients_template_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
     ):
         """Creating an agreement using a template owned by a different client must return 404.
 
@@ -100,6 +148,9 @@ class TestCrossTenantTemplateAccess:
         )
         await client_b.save(db)
 
+        # Admin must have explicit membership in client_b to reach the esign endpoint.
+        await _give_carrier_access(db, admin_user, client_b)
+
         agreement_data = {
             "template_id": template_a.id,
             "entity_type": "driver",
@@ -124,7 +175,7 @@ class TestIsGlobalPrivilegeEscalation:
 
     @pytest.mark.asyncio
     async def test_create_template_with_is_global_true_is_ignored(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
     ):
         """Submitting is_global=True to the client-scoped create_template endpoint
         must be silently ignored; the resulting template must have is_global=False.
@@ -136,6 +187,9 @@ class TestIsGlobalPrivilegeEscalation:
             vehicle_count=5,
         )
         await test_client.save(db)
+
+        # Admin must have explicit membership to access carrier-scoped endpoints.
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates",
@@ -326,7 +380,7 @@ class TestAgreementListTokenLeak:
 
     @pytest.mark.asyncio
     async def test_list_agreements_signers_do_not_expose_token(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
     ):
         """GET /agreements must NOT include the secret signing token in any signer object."""
         test_client = Client(
@@ -336,6 +390,7 @@ class TestAgreementListTokenLeak:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -387,7 +442,7 @@ class TestPackageListTokenLeak:
 
     @pytest.mark.asyncio
     async def test_list_packages_does_not_expose_signer_token(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
     ):
         """GET /packages must NOT include signer_token in any package object."""
         test_client = Client(
@@ -397,6 +452,7 @@ class TestPackageListTokenLeak:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -447,7 +503,7 @@ class TestPackageListTokenLeak:
 
     @pytest.mark.asyncio
     async def test_get_package_does_not_expose_signer_token(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
     ):
         """GET /packages/{package_id} must NOT include signer_token in the response."""
         test_client = Client(
@@ -457,6 +513,7 @@ class TestPackageListTokenLeak:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,

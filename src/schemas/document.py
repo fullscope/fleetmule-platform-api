@@ -34,8 +34,11 @@ class PresignedUrlRequest(SQLModel):
     @field_validator("document_type")
     @classmethod
     def clean_document_type(cls, v: str) -> str:
-        """Prevent path traversal via document_type in S3 keys."""
-        return sanitize_filename(v, fallback="general")
+        """Strip whitespace; S3 key sanitization happens at key-build time."""
+        v = v.strip()
+        if not v:
+            return "general"
+        return v
 
 
 class PresignedUrlResponse(SQLModel):

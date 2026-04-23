@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.utils.filenames import sanitize_filename
+from src.utils.filenames import sanitize_filename, sanitize_s3_segment
 
 
 class TestSanitizeFilename:
@@ -50,3 +50,44 @@ class TestSanitizeFilename:
 
     def test_filename_with_spaces(self):
         assert sanitize_filename("my file name.pdf") == "my_file_name.pdf"
+
+
+class TestSanitizeS3Segment:
+    def test_preserves_spaces(self):
+        assert sanitize_s3_segment("FMCSA operating authority") == "FMCSA operating authority"
+
+    def test_preserves_parentheses(self):
+        result = sanitize_s3_segment("FMCSA operating authority (MC and USDOT)")
+        assert result == "FMCSA operating authority (MC and USDOT)"
+
+    def test_strips_path_components(self):
+        assert sanitize_s3_segment("../../etc/passwd") == "passwd"
+
+    def test_strips_backslash_paths(self):
+        assert sanitize_s3_segment("C:\\Users\\hacker\\doc") == "doc"
+
+    def test_removes_control_characters(self):
+        result = sanitize_s3_segment("doc\x00type")
+        assert "\x00" not in result
+
+    def test_removes_problematic_chars(self):
+        result = sanitize_s3_segment('doc<>:"|?*type')
+        assert "<" not in result
+        assert ">" not in result
+
+    def test_fallback_on_empty(self):
+        assert sanitize_s3_segment("") == "general"
+
+    def test_custom_fallback(self):
+        assert sanitize_s3_segment("", fallback="Other") == "Other"
+
+    def test_fallback_on_all_dots(self):
+        assert sanitize_s3_segment("...") == "general"
+
+    def test_simple_value_unchanged(self):
+        assert sanitize_s3_segment("Medical Card") == "Medical Card"
+
+    def test_does_not_collapse_spaces_to_underscores(self):
+        result = sanitize_s3_segment("Drug and Alcohol Testing")
+        assert "_" not in result
+        assert " " in result
