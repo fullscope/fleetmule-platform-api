@@ -268,7 +268,7 @@ async def upload_document(
     MAX_FILE_SIZE = 25 * 1024 * 1024  # 25MB
     if file_size > MAX_FILE_SIZE:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"File size exceeds maximum allowed size of {MAX_FILE_SIZE // (1024 * 1024)}MB",
         )
 

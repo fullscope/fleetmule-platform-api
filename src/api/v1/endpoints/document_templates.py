@@ -110,7 +110,7 @@ async def upload_template(
     MAX_TEMPLATE_SIZE = 10 * 1024 * 1024  # 10MB
     if len(file_bytes) > MAX_TEMPLATE_SIZE:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_SIZE // (1024 * 1024)}MB",
         )
 
