@@ -9,9 +9,10 @@ Protocol contract
     Atomically try to claim a jti for the first time.
     Returns ``True`` when newly claimed (token is fresh).
     Returns ``False`` when the jti was already seen (replay attempt).
-    **Raises** on connection / backend errors — callers MUST propagate the
-    exception and reject the token (fail-closed).  Never swallow errors and
-    allow the token through.
+    **Raises** on connection / backend errors so that callers can decide the
+    appropriate fail mode.  Callers MUST NOT silently swallow the exception
+    and treat the token as valid unless they are operating in explicit
+    log-only (fail-open) mode gated by ``MCP_STRICT_JTI=False``.
 
 Fail-closed policy (matches live behavior as of P0-R3 fix)
 -----------------------------------------------------------
@@ -24,8 +25,11 @@ On replay (claim returns False): ``BotTokenVerifier.verify_token`` raises
 ``JtiReplayError`` unconditionally → HTTP 403, regardless of MCP_STRICT_JTI.
 
 Both paths are enforced at the ASGI boundary by ``BotApiKeyAuthMiddleware``.
-Failing open on either condition would reintroduce the replay vulnerability
-this cache is designed to prevent.
+Replay detection (``JtiReplayError``) is always a hard rejection — failing
+open on a confirmed replay would reintroduce the vulnerability this cache is
+designed to prevent.  Cache unavailability (``JtiCacheUnavailableError``) can
+be softened to log-only via ``MCP_STRICT_JTI=False`` for gradual rollout, but
+the default is fail-closed (strict mode).
 """
 
 from __future__ import annotations
