@@ -40,7 +40,6 @@ from src.api.deps import (
     AsyncSessionDep,
     CarrierDep,
     CurrentUser,
-    get_admin_user,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
@@ -163,9 +162,8 @@ async def list_carriers(
     sort: SortParams = Depends(),
     search: str | None = Query(None, max_length=200),
 ) -> Any:
-    """List carriers. Admins see all; others see only carriers they belong to."""
-    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
-    stmt = list_clients_for_user(current_user, is_admin=is_admin, search=search)
+    """List carriers. All users see only carriers they are a member of."""
+    stmt = list_clients_for_user(current_user, search=search)
 
     stmt = apply_sorting(
         stmt,
@@ -338,14 +336,14 @@ async def update_carrier(
 @router.delete(
     "/{carrier_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(get_admin_user)],
+    dependencies=[Depends(require_system_permission("system.carriers.delete"))],
 )
 async def delete_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     carrier_id: int,
 ) -> None:
-    """Delete a carrier (admin only)."""
+    """Delete a carrier."""
     carrier = await Client.find(db, carrier_id)
     if carrier is None:
         raise HTTPException(
