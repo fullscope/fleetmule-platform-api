@@ -201,6 +201,29 @@ async def tazworks_webhook(
 
     Configure postback URL in TazWorks portal:  <base_url>/api/v1/webhooks/tazworks
     """
+    # ------------------------------------------------------------------
+    # Shared-secret validation (defense-in-depth; IP allow-listing is
+    # configured in the TazWorks portal).
+    # ------------------------------------------------------------------
+    webhook_secret = get_settings().tazworks.webhook_secret.get_secret_value()
+    if webhook_secret:
+        # Accept secret from ?secret= query param (simplest for TazWorks
+        # postback URL config) or Authorization: Bearer <token> header.
+        provided = request.query_params.get("secret", "")
+        if not provided:
+            auth_header = request.headers.get("authorization", "")
+            if auth_header.lower().startswith("bearer "):
+                provided = auth_header[7:]
+        if not hmac.compare_digest(provided, webhook_secret):
+            logger.warning("tazworks_webhook_invalid_secret")
+            raise HTTPException(status_code=401, detail="Invalid webhook secret")
+        logger.info("tazworks_webhook_secret_verified")
+    else:
+        logger.warning(
+            "tazworks_webhook_no_secret_configured",
+            hint="Set APP_TAZWORKS__WEBHOOK_SECRET to enable postback verification",
+        )
+
     payload = await request.json()
     logger.info("tazworks_webhook_received", payload=payload)
 
