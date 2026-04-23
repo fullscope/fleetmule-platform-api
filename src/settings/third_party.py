@@ -39,6 +39,10 @@ class EmailInboxes(BaseModel):
 
 class ResendConfig(BaseModel):
     api_key: SecretStr = SecretStr("")
+    # Svix webhook signing secret from the Resend dashboard.
+    # Format: whsec_<base64>. When empty, signature verification is skipped.
+    # Env: APP_RESEND__WEBHOOK_SECRET
+    webhook_secret: SecretStr = SecretStr("")
     inboxes: EmailInboxes = Field(default_factory=EmailInboxes)
 
 
