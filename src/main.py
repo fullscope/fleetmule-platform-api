@@ -21,6 +21,7 @@ from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
+from src.middleware.security_headers import SecurityHeadersMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
 
@@ -312,6 +313,8 @@ app.add_middleware(
 
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(RequestIDMiddleware)
+
+app.add_middleware(SecurityHeadersMiddleware)
 
 # Parse PROXY_TRUSTED_HOSTS into the format ProxyHeadersMiddleware expects:
 # a single "*" string, or a list of IP/CIDR strings.
