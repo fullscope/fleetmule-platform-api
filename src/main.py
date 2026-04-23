@@ -72,7 +72,7 @@ def _configure_agents() -> None:
     # this at startup, but if settings were loaded via an unusual path (e.g.
     # in tests that bypass validation) we must not configure agents with a
     # broken signing key.
-    if len(s.BOT_API_KEY) < 32:
+    if len(s.BOT_API_KEY.get_secret_value()) < 32:
         logger.error(
             "agents_configure_failed",
             reason=(
@@ -97,7 +97,8 @@ def _configure_agents() -> None:
             ("deepseek_api_key", "DEEPSEEK_API_KEY"),
         ):
             if json_key not in config_dict:
-                val = getattr(s, attr, None)
+                secret_val = getattr(s, attr, None)
+                val = secret_val.get_secret_value() if secret_val is not None else None
                 if val:
                     config_dict[json_key] = val
 
@@ -305,7 +306,9 @@ app.add_middleware(RequestIDMiddleware)
 # a single "*" string, or a list of IP/CIDR strings.
 _raw_trusted = settings.PROXY_TRUSTED_HOSTS.strip()
 _trusted_hosts: str | list[str] = (
-    "*" if _raw_trusted == "*" else [h.strip() for h in _raw_trusted.split(",") if h.strip()]
+    "*"
+    if _raw_trusted == "*"
+    else [h.strip() for h in _raw_trusted.split(",") if h.strip()]
 )
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=_trusted_hosts)
 # RBV2.4: Per-request RBAC permission-cache lifecycle middleware.
@@ -383,7 +386,7 @@ if settings.MCP_BASE_URL:
 
     _google_provider = GoogleProvider(
         client_id=settings.GOOGLE_CLIENT_ID,
-        client_secret=settings.GOOGLE_CLIENT_SECRET,
+        client_secret=settings.GOOGLE_CLIENT_SECRET.get_secret_value(),
         base_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
         issuer_url=settings.MCP_BASE_URL,
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
@@ -394,7 +397,7 @@ if settings.MCP_BASE_URL:
         server=_google_provider,
         verifiers=[
             BotTokenVerifier(
-                bot_api_key=settings.BOT_API_KEY,
+                bot_api_key=settings.BOT_API_KEY.get_secret_value(),
                 legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
             )
         ],
@@ -472,7 +475,7 @@ _mcp_http_app_with_session_binding = MCPSessionClientBindingMiddleware(
 # session_binding on the inward pass.
 _mcp_http_app_with_bot_auth = BotApiKeyAuthMiddleware(
     _mcp_http_app_with_session_binding,
-    bot_api_key=settings.BOT_API_KEY,
+    bot_api_key=settings.BOT_API_KEY.get_secret_value(),
     legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
     token_ttl_seconds=settings.MCP_TOKEN_TTL_SECONDS,
 )
@@ -576,7 +579,11 @@ async def health_check():
         db_ok = False
 
     status = "healthy" if db_ok else "degraded"
-    return {"status": status, "version": app.version, "db": "ok" if db_ok else "unreachable"}
+    return {
+        "status": status,
+        "version": app.version,
+        "db": "ok" if db_ok else "unreachable",
+    }
 
 
 if __name__ == "__main__":

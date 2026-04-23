@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings
 
 
@@ -38,13 +38,13 @@ class EmailInboxes(BaseModel):
 
 
 class ResendConfig(BaseModel):
-    api_key: str = ""
+    api_key: SecretStr = SecretStr("")
     inboxes: EmailInboxes = Field(default_factory=EmailInboxes)
 
 
 class AgentMailConfig(BaseModel):
-    api_key: str = ""
-    webhook_secret: str = ""
+    api_key: SecretStr = SecretStr("")
+    webhook_secret: SecretStr = SecretStr("")
     inboxes: EmailInboxes = Field(default_factory=EmailInboxes)
 
 
@@ -64,7 +64,7 @@ class TazWorksConfig(BaseModel):
     Register your server's egress IP in the portal (IP allowlist required).
     """
 
-    api_token: str = ""
+    api_token: SecretStr = SecretStr("")
     api_base_url: str = "https://api-sandbox.instascreen.net"
     client_guid: str = ""  # CRA client identifier — required in URL paths
     client_product_guid: str = ""  # MVR product GUID — sent in order body
@@ -92,8 +92,8 @@ class FmcsaClearinghouseConfig(BaseModel):
     """
 
     email: str = ""
-    password: str = ""
-    totp_secret: str = ""
+    password: SecretStr = SecretStr("")
+    totp_secret: SecretStr = SecretStr("")
 
 
 # ------------------------------------------------------------------
@@ -107,7 +107,7 @@ class FmcsaPspConfig(BaseModel):
         APP_FMCSA_PSP__API_BASE_URL — base URL (production default)
     """
 
-    api_key: str = ""
+    api_key: SecretStr = SecretStr("")
     api_base_url: str = "https://www.psp.fmcsa.dot.gov/PspRestService"
 
 
@@ -133,10 +133,10 @@ class AgentPhoneSmsConfig(BaseModel):
     Only required when APP_SMS_DEFAULT_PROVIDER=agentphone.
     """
 
-    api_key: str = ""
+    api_key: SecretStr = SecretStr("")
     agent_id: str = ""
     phone_number: str = ""
-    webhook_secret: str = ""
+    webhook_secret: SecretStr = SecretStr("")
     webhook_url: str = ""
 
 
@@ -146,7 +146,9 @@ class AgentPhoneSmsConfig(BaseModel):
 class ThirdPartySettings(BaseSettings):
     # AWS
     AWS_ACCESS_KEY_ID: str = Field("", validation_alias="AWS_ACCESS_KEY_ID")
-    AWS_SECRET_ACCESS_KEY: str = Field("", validation_alias="AWS_SECRET_ACCESS_KEY")
+    AWS_SECRET_ACCESS_KEY: SecretStr = Field(
+        SecretStr(""), validation_alias="AWS_SECRET_ACCESS_KEY"
+    )
     AWS_REGION: str = Field("us-west-2", validation_alias="AWS_REGION")
     AWS_S3_BUCKET_NAME: str = Field(
         "fleetmule-documents-dev", validation_alias="AWS_S3_BUCKET_NAME"
@@ -154,7 +156,7 @@ class ThirdPartySettings(BaseSettings):
 
     # Google OAuth2 Credentials
     GOOGLE_CLIENT_ID: str = ""
-    GOOGLE_CLIENT_SECRET: str = ""
+    GOOGLE_CLIENT_SECRET: SecretStr = SecretStr("")
 
     # Email — global default inboxes (provider-agnostic fallbacks)
     email_default_provider: Literal["resend", "agentmail"] = "agentmail"
@@ -171,7 +173,7 @@ class ThirdPartySettings(BaseSettings):
     agentmail: AgentMailConfig = Field(default_factory=AgentMailConfig)
 
     # Compliance — FMCSA
-    FMCSA_WEBKEY: str = ""
+    FMCSA_WEBKEY: SecretStr = SecretStr("")
     # Clearinghouse — browser automation credentials
     fmcsa_clearinghouse: FmcsaClearinghouseConfig = Field(
         default_factory=FmcsaClearinghouseConfig
@@ -179,7 +181,7 @@ class ThirdPartySettings(BaseSettings):
     SOCRATA_APP_TOKEN: str = ""  # Optional - higher rate limits with token
 
     # Background checks — Checkr (used for background screening)
-    CHECKR_API_KEY: str = Field("", validation_alias="CHECKR_API_KEY")
+    CHECKR_API_KEY: SecretStr = Field(SecretStr(""), validation_alias="CHECKR_API_KEY")
 
     # MVR screening — provider selection + per-provider config
     mvr_default_provider: Literal["tazworks"] = "tazworks"
@@ -191,18 +193,22 @@ class ThirdPartySettings(BaseSettings):
 
     # SMS — Twilio
     TWILIO_ACCOUNT_SID: str = ""
-    TWILIO_AUTH_TOKEN: str = ""
+    TWILIO_AUTH_TOKEN: SecretStr = SecretStr("")
     TWILIO_PHONE_NUMBER: str = ""
     # API Key auth (recommended) — leave empty to fall back to Account SID + Auth Token
     TWILIO_API_KEY_SID: str = ""
-    TWILIO_API_KEY_SECRET: str = ""
+    TWILIO_API_KEY_SECRET: SecretStr = SecretStr("")
 
     # SMS — provider selection + per-provider config
     sms_default_provider: Literal["twilio", "agentphone"] = "twilio"
     agentphone_sms: AgentPhoneSmsConfig = Field(default_factory=AgentPhoneSmsConfig)
 
     # Telegram
-    TELEGRAM_BOT_TOKEN: str = Field("", validation_alias="TELEGRAM_BOT_TOKEN")
+    TELEGRAM_BOT_TOKEN: SecretStr = Field(
+        SecretStr(""), validation_alias="TELEGRAM_BOT_TOKEN"
+    )
     TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")
     # Webhook secret for validating X-Telegram-Bot-Api-Secret-Token header
-    TELEGRAM_WEBHOOK_SECRET: str = Field("", validation_alias="TELEGRAM_WEBHOOK_SECRET")
+    TELEGRAM_WEBHOOK_SECRET: SecretStr = Field(
+        SecretStr(""), validation_alias="TELEGRAM_WEBHOOK_SECRET"
+    )

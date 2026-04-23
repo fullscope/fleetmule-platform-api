@@ -807,7 +807,7 @@ def _validate_telegram_config(
             detail="No Telegram chat ID configured on your profile. "
             "Set telegram_chat_id in your account settings first.",
         )
-    bot_token = settings.TELEGRAM_BOT_TOKEN
+    bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
     if not bot_token:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
