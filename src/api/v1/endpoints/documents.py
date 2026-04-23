@@ -43,7 +43,7 @@ from src.schemas.document import (
     TelegramShareResponse,
 )
 from src.settings import get_settings
-from src.utils.filenames import sanitize_filename
+from src.utils.filenames import sanitize_filename, sanitize_s3_segment
 
 logger = structlog.get_logger(__name__)
 
@@ -53,7 +53,6 @@ router = APIRouter()
 @router.get(
     "/required-types",
     response_model=dict[str, list[str]],
-    dependencies=[Depends(require_carrier_permission("documents.view"))],
 )
 async def get_required_document_types(
     client: ClientDep,
@@ -62,6 +61,11 @@ async def get_required_document_types(
 
     Returns client-specific overrides if configured, otherwise
     falls back to the global defaults.
+
+    No carrier-tier permission gate — any authenticated user with carrier
+    access (via ``ClientDep``) can read required types. This is intentional:
+    required-types is a navigation aid needed by all roles (recruiters,
+    fleet managers, etc.) to display missing-document indicators.
     """
     from fleetmule_core.constants.required_documents import (
         DEFAULT_REQUIRED_DOCUMENTS,
@@ -163,7 +167,7 @@ async def generate_presigned_url(
     client: ClientDep,
 ) -> Any:
     """Generate a presigned S3 URL for upload."""
-    s3_key = f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}/{request.document_type}/{request.filename}"
+    s3_key = f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}/{sanitize_s3_segment(request.document_type)}/{request.filename}"
 
     s3_service = get_s3_service()
     response = s3_service.generate_presigned_url(
@@ -273,11 +277,13 @@ async def upload_document(
         )
 
     filename = sanitize_filename(file.filename or "")
-    safe_doc_type = sanitize_filename(document_type, fallback="Other")
+    safe_doc_type_segment = sanitize_s3_segment(document_type, fallback="Other")
     content_type = file.content_type or "application/octet-stream"
 
     # Build S3 key
-    s3_key = f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type}/{filename}"
+    s3_key = (
+        f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type_segment}/{filename}"
+    )
 
     # Upload to S3
     s3_service = get_s3_service()
@@ -292,12 +298,13 @@ async def upload_document(
             detail="Failed to upload file to storage",
         )
 
-    # Create document record
+    # Create document record — store the original document_type (with spaces
+    # preserved) so the frontend can match it against required-document lists.
     document = EntityDocument(
         client_id=client.id,
         entity_type=et,
         entity_id=entity_id,
-        document_type=safe_doc_type,
+        document_type=document_type.strip() or "Other",
         notes=f"Uploaded: {filename}",
     )
     await document.save(db)

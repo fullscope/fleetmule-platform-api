@@ -1,14 +1,21 @@
-"""Integration tests for the global carrier search endpoint.
+"""Integration tests for the carrier search endpoints.
 
-Covers GET /api/v1/carriers/{client_id}/search
+Covers:
+  GET /api/v1/carriers/{client_id}/search  — per-carrier search
+  GET /api/v1/search                       — global cross-carrier search
 """
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import Driver, Vehicle
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -818,3 +825,298 @@ class TestSearchTenantIsolation:
         data = response.json()
         assert data["results"] == []
         assert data["count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Global search helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_user_with_role(
+    db: AsyncSession,
+    *,
+    email: str,
+    system_role: SystemRoleEnum = SystemRoleEnum.user,
+) -> tuple[User, str]:
+    """Create a user and return (user, token)."""
+    from datetime import timedelta
+
+    user = User(
+        email=email,
+        first_name="Global",
+        last_name="Searcher",
+        hashed_password=get_password_hash("pass123"),
+        role=system_role,
+        is_active=True,
+    )
+    await user.save(db)
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    return user, token
+
+
+async def _assign_carrier_role(
+    db: AsyncSession,
+    user: User,
+    carrier: Client,
+    role_name: str = "viewer",
+) -> None:
+    """Give ``user`` a carrier-tier role on ``carrier``."""
+    result = await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
+    role = result.one()
+    db.add(
+        UserCarrierRole(
+            user_id=user.id,
+            carrier_id=carrier.id,
+            carrier_role_id=role.id,
+        )
+    )
+    await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Class: global search — auth / basic validation
+# ---------------------------------------------------------------------------
+
+
+class TestGlobalSearchAuth:
+    """Auth boundary tests for the global search endpoint."""
+
+    @pytest.mark.asyncio
+    async def test_global_search_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+    ):
+        """Request without a Bearer token returns 401."""
+        response = await client.get("/api/v1/search/", params={"q": "john"})
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_global_search_query_too_short_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A query string shorter than 2 characters returns 422."""
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "a"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_global_search_missing_query_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Omitting the required ``q`` parameter returns 422."""
+        response = await client.get(
+            "/api/v1/search/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_global_search_admin_no_memberships_returns_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """An admin user with no carrier memberships gets an empty result.
+
+        ``CarrierScope`` does not bypass the membership check for admin
+        roles, so even super_admin/admin see nothing unless they have
+        explicit ``user_carrier_roles`` rows.
+        """
+        admin, token = await _make_user_with_role(
+            db, email="admin_no_carrier@example.com", system_role=SystemRoleEnum.admin
+        )
+        # No _assign_carrier_role — admin has zero memberships.
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "anything"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["results"] == []
+        assert data["count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Class: global search — cross-carrier results
+# ---------------------------------------------------------------------------
+
+
+class TestGlobalSearchCrossCarrier:
+    """Global search returns results from all carriers the user belongs to."""
+
+    @pytest.mark.asyncio
+    async def test_global_search_returns_results_across_carriers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Results span multiple carriers when the user is a member of all of them."""
+        user, token = await _make_user_with_role(db, email="global1@example.com")
+        carrier_a = await _make_carrier(db, usdot="9970001", name="Alpha Trucking")
+        carrier_b = await _make_carrier(db, usdot="9970002", name="Beta Logistics")
+        await _assign_carrier_role(db, user, carrier_a)
+        await _assign_carrier_role(db, user, carrier_b)
+
+        await _make_driver(db, carrier_a, first_name="CrossSearch", last_name="Alpha")
+        await _make_driver(db, carrier_b, first_name="CrossSearch", last_name="Beta")
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "CrossSearch"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["count"] >= 2
+        carrier_ids_returned = {r["carrier_id"] for r in data["results"]}
+        assert carrier_a.id in carrier_ids_returned
+        assert carrier_b.id in carrier_ids_returned
+        carrier_names_returned = {r["carrier_name"] for r in data["results"]}
+        assert "Alpha Trucking" in carrier_names_returned
+        assert "Beta Logistics" in carrier_names_returned
+
+    @pytest.mark.asyncio
+    async def test_global_search_excludes_inaccessible_carriers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Drivers belonging to a carrier the user has no role for are excluded."""
+        user, token = await _make_user_with_role(db, email="global2@example.com")
+        accessible = await _make_carrier(db, usdot="9970003", name="Accessible Co")
+        inaccessible = await _make_carrier(db, usdot="9970004", name="Inaccessible Co")
+        await _assign_carrier_role(db, user, accessible)
+        # No role assigned for inaccessible.
+
+        await _make_driver(db, accessible, first_name="Visible", last_name="Driver")
+        await _make_driver(db, inaccessible, first_name="Hidden", last_name="Driver")
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "Driver"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        titles = [r["title"] for r in data["results"]]
+        assert any("Visible" in t for t in titles)
+        assert not any("Hidden" in t for t in titles)
+
+    @pytest.mark.asyncio
+    async def test_global_search_results_include_carrier_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Every result item has carrier_id and carrier_name populated."""
+        user, token = await _make_user_with_role(db, email="global3@example.com")
+        carrier = await _make_carrier(db, usdot="9970005", name="FieldCheck Carrier")
+        await _assign_carrier_role(db, user, carrier)
+        await _make_driver(db, carrier, first_name="FieldCheck", last_name="Person")
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "FieldCheck"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["count"] >= 1
+        for result in data["results"]:
+            assert result["carrier_id"] == carrier.id
+            assert result["carrier_name"] == "FieldCheck Carrier"
+
+    @pytest.mark.asyncio
+    async def test_global_search_type_filter(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """type=driver returns only drivers across all accessible carriers."""
+        user, token = await _make_user_with_role(db, email="global4@example.com")
+        carrier = await _make_carrier(db, usdot="9970006", name="Type Filter Co")
+        await _assign_carrier_role(db, user, carrier)
+        await _make_driver(db, carrier, first_name="TypeFilter", last_name="Driver")
+        await _make_vehicle(db, carrier, unit_number="TypeFilter-V1")
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "TypeFilter", "type": "driver"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        entity_types = {r["entity_type"] for r in data["results"]}
+        assert entity_types <= {"driver"}
+
+    @pytest.mark.asyncio
+    async def test_global_search_limit(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """The limit parameter caps the number of results per entity type."""
+        user, token = await _make_user_with_role(db, email="global5@example.com")
+        carrier = await _make_carrier(db, usdot="9970007", name="Limit Test Co")
+        await _assign_carrier_role(db, user, carrier)
+
+        # Create 5 drivers all matching the same query.
+        for i in range(5):
+            await _make_driver(
+                db,
+                carrier,
+                first_name="LimitTest",
+                last_name=f"Person{i}",
+                email=f"limit{i}@example.com",
+            )
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "LimitTest", "type": "driver", "limit": "3"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        driver_results = [r for r in data["results"] if r["entity_type"] == "driver"]
+        assert len(driver_results) <= 3
+
+    @pytest.mark.asyncio
+    async def test_global_search_no_carriers_returns_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A user with zero carrier memberships receives an empty response."""
+        user, token = await _make_user_with_role(db, email="global6@example.com")
+        # No carrier role assigned — CarrierScope returns [].
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "anything"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["results"] == []
+        assert data["count"] == 0
+        assert data["query"] == "anything"
