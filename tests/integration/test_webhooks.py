@@ -1125,3 +1125,68 @@ class TestResendWebhookSignature:
             )
 
         assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_whsec_only_secret_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A secret of just 'whsec_' (no key material) is rejected.
+
+        Regression test: whsec_ with empty payload decodes to b'' which
+        produces a forgeable HMAC key.  The minimum key length guard must
+        catch this.
+        """
+        bad_secret = "whsec_"
+        mock_settings = self._make_mock_settings(bad_secret)
+
+        # Forge a signature using empty key (what an attacker would compute)
+        body = json.dumps(self._PAYLOAD).encode()
+        ts = int(time.time())
+        svix_id = "msg_forge"
+        signed_content = f"{svix_id}.{ts}.".encode() + body
+        forged_sig = base64.b64encode(
+            hmac.new(b"", signed_content, hashlib.sha256).digest()
+        ).decode()
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={
+                    "svix-id": svix_id,
+                    "svix-timestamp": str(ts),
+                    "svix-signature": f"v1,{forged_sig}",
+                    "content-type": "application/json",
+                },
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_future_timestamp_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a timestamp >5 min in the future is rejected."""
+        body = json.dumps(self._PAYLOAD).encode()
+        future_ts = int(time.time()) + 600  # 10 minutes from now
+        headers = self._sign(body, ts=future_ts)
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 401
