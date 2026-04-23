@@ -31,6 +31,12 @@ class PresignedUrlRequest(SQLModel):
     def clean_filename(cls, v: str) -> str:
         return sanitize_filename(v)
 
+    @field_validator("document_type")
+    @classmethod
+    def clean_document_type(cls, v: str) -> str:
+        """Prevent path traversal via document_type in S3 keys."""
+        return sanitize_filename(v, fallback="general")
+
 
 class PresignedUrlResponse(SQLModel):
     upload_url: AnyUrl

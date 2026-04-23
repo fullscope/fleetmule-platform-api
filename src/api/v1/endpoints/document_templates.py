@@ -121,10 +121,10 @@ async def upload_template(
             s3_service=s3_service,
         )
     except Exception as exc:
-        logger.error("template_upload_failed", error=str(exc))
+        logger.error("template_upload_failed", error=str(exc), exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Template upload failed: {exc}",
+            detail="Template upload failed. Please try again or contact support.",
         ) from exc
 
     return template
@@ -232,10 +232,11 @@ async def generate_document(
             template_id=body.template_id,
             client_id=client.id,
             error=str(exc),
+            exc_info=True,
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Document generation failed: {exc}",
+            detail="Document generation failed. Please try again or contact support.",
         ) from exc
 
     # Reload with the files relationship to satisfy response_model

@@ -14,6 +14,10 @@ def sanitize_filename(filename: str, *, fallback: str = "untitled") -> str:
     - Falls back to *fallback* if the result is empty after sanitization
     - Preserves the file extension
     """
+    # Normalize backslashes to forward slashes so os.path.basename strips
+    # Windows-style path components on all platforms (including Linux).
+    filename = filename.replace("\\", "/")
+
     # Strip any path components — only keep the basename
     filename = os.path.basename(filename)
 
@@ -21,7 +25,7 @@ def sanitize_filename(filename: str, *, fallback: str = "untitled") -> str:
     filename = unicodedata.normalize("NFKD", filename)
 
     # Remove control characters (C0, C1, DEL) and common problematic chars
-    filename = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", filename)
+    filename = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f\x80-\x9f]', "_", filename)
 
     # Collapse consecutive underscores/dots/spaces
     filename = re.sub(r"[_\s]+", "_", filename)
