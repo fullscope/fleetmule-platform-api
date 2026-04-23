@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -676,7 +677,7 @@ class BotApiKeyAuthMiddleware:
 
 
 async def _send_error(send: Send, status: int, error: str, description: str) -> None:
-    body = f'{{"error":"{error}","error_description":"{description}"}}'.encode()
+    body = json.dumps({"error": error, "error_description": description}).encode()
     headers: list[tuple[bytes, bytes]] = [
         (b"content-type", b"application/json"),
         (b"content-length", str(len(body)).encode()),
