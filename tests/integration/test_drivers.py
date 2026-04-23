@@ -493,6 +493,10 @@ class TestDriversArchiveFilterEndpoint:
         if archived:
             driver.archived_at = datetime.now(UTC)
             driver.archived_reason = "test archive"
+            driver.status = "inactive"  # realistic: archive sets status to inactive
+            driver.lifecycle_stage = (
+                LifecycleStage.inactive
+            )  # realistic: archive sets lifecycle_stage to inactive
         await driver.save(db)
         return driver
 
@@ -609,9 +613,9 @@ class TestDriversRestoreEndpoint:
             first_name="Restore",
             last_name="Me",
             email="restore@example.com",
-            status="active",
+            status="inactive",  # realistic: archive sets status to inactive
             driver_type="company",
-            lifecycle_stage=LifecycleStage.active,
+            lifecycle_stage=LifecycleStage.inactive,  # realistic: archive sets lifecycle_stage to inactive
             archived_at=datetime.now(UTC),
             archived_reason="old reason",
         )

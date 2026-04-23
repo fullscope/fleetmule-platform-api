@@ -410,6 +410,7 @@ class TestVehiclesArchiveEndpoint:
         data = response.json()
         assert data["archived_at"] is not None
         assert data["archived_reason"] == "decommissioned"
+        assert data["status"] == "inactive"
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +433,7 @@ class TestVehiclesRestoreEndpoint:
             client_id=tc.id,
             unit_number="RESTORE-001",
             type="tractor",
-            status="active",
+            status="inactive",  # realistic: archive sets status to inactive
             archived_at=datetime.now(UTC),
             archived_reason="was broken",
         )
