@@ -11,6 +11,7 @@ import uuid
 
 import jwt
 import pytest
+from pydantic import SecretStr
 
 from src.mcp.bot_auth_middleware import (
     _MCP_JWT_AUDIENCE,
@@ -926,9 +927,9 @@ class TestGetCurrentUserPath2NoIsdigitFallback:
         mock_db.execute = AsyncMock(return_value=mock_result)
 
         mock_settings = MagicMock()
-        mock_settings.BOT_API_KEY = TEST_BOT_API_KEY
+        mock_settings.BOT_API_KEY = SecretStr(TEST_BOT_API_KEY)
         mock_settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED = True
-        mock_settings.SECRET_KEY = "secret"
+        mock_settings.SECRET_KEY = SecretStr("secret")
         mock_settings.ALGORITHM = "HS256"
 
         # Suppress FastMCP ContextVar lookup (not relevant here)
