@@ -651,6 +651,135 @@ class TestTazworksWebhook:
 
 
 # ---------------------------------------------------------------------------
+# TestTazWorksWebhookSecret — shared-secret validation
+# ---------------------------------------------------------------------------
+
+
+class TestTazWorksWebhookSecret:
+    """Shared-secret validation for TazWorks postback."""
+
+    TAZWORKS_URL = "/api/v1/webhooks/tazworks"
+    _SECRET = "test_tazworks_webhook_secret"
+    VALID_PAYLOAD = {
+        "orderGuid": "test-guid-001",
+        "orderStatus": "pending",
+    }
+
+    def _make_mock_settings(self, secret: str) -> MagicMock:
+        mock_settings = MagicMock()
+        mock_settings.tazworks.webhook_secret.get_secret_value.return_value = secret
+        return mock_settings
+
+    @pytest.mark.asyncio
+    async def test_accepts_valid_secret_in_query_param(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """A request with the correct secret in ?secret= query param returns 200."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                f"{self.TAZWORKS_URL}?secret={self._SECRET}",
+                json=self.VALID_PAYLOAD,
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_rejects_wrong_secret(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a wrong ?secret= value is rejected with 401."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                f"{self.TAZWORKS_URL}?secret=wrong_secret",
+                json=self.VALID_PAYLOAD,
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_rejects_missing_secret_when_configured(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with no secret at all is rejected with 401 when a secret is set."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                self.TAZWORKS_URL,
+                json=self.VALID_PAYLOAD,
+                # No ?secret= param and no Authorization header
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_accepts_bearer_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """A request with the correct secret as Authorization: Bearer returns 200."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                self.TAZWORKS_URL,
+                json=self.VALID_PAYLOAD,
+                headers={"Authorization": f"Bearer {self._SECRET}"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_skips_validation_when_no_secret_configured(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When webhook_secret is empty, validation is skipped and 200 returned."""
+        mock_settings = self._make_mock_settings("")
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                self.TAZWORKS_URL,
+                json=self.VALID_PAYLOAD,
+                # No secret provided — should still pass because secret is empty
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+
+# ---------------------------------------------------------------------------
 # TestResendWebhook
 # ---------------------------------------------------------------------------
 

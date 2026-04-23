@@ -59,6 +59,7 @@ class TazWorksConfig(BaseModel):
         APP_TAZWORKS__API_BASE_URL        — base URL (sandbox default)
         APP_TAZWORKS__CLIENT_GUID         — CRA client GUID (required in URL paths)
         APP_TAZWORKS__CLIENT_PRODUCT_GUID — MVR product GUID from portal
+        APP_TAZWORKS__WEBHOOK_SECRET      — shared secret for postback URL verification
 
     All three GUIDs are obtained from https://developer.tazworks.com/
     Register your server's egress IP in the portal (IP allowlist required).
@@ -68,6 +69,7 @@ class TazWorksConfig(BaseModel):
     api_base_url: str = "https://api-sandbox.instascreen.net"
     client_guid: str = ""  # CRA client identifier — required in URL paths
     client_product_guid: str = ""  # MVR product GUID — sent in order body
+    webhook_secret: SecretStr = SecretStr("")  # Shared secret for postback verification
     optional_searches: list[str] = Field(
         default_factory=lambda: ["INSTANT_DRIVING"],
         description=(
