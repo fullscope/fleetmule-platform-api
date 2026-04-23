@@ -823,9 +823,12 @@ async def export_candidate_application_pdf(
         app_data=res, driver_name=driver_name
     )
 
-    filename = f"Application_{candidate.first_name}_{candidate.last_name}__at_{candidate.client.name}.pdf".replace(
+    from src.utils.filename import sanitize_filename
+
+    raw_filename = f"Application_{candidate.first_name}_{candidate.last_name}__at_{candidate.client.name}.pdf".replace(
         " ", "_"
     )
+    filename = sanitize_filename(raw_filename)
 
     return Response(
         content=pdf_bytes,
@@ -992,8 +995,10 @@ async def export_candidate_consent_pdf(
         )
         label = "all_consents"
 
+    from src.utils.filename import sanitize_filename
+
     safe_name = driver_name.replace(" ", "_")
-    filename = f"{safe_name}_{label}.pdf"
+    filename = sanitize_filename(f"{safe_name}_{label}.pdf")
 
     return StreamingResponse(
         BytesIO(pdf_bytes),
