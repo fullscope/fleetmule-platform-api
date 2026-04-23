@@ -10,7 +10,15 @@ still use ``client_id=`` naming (DB column rename deferred to RBV2.8).
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Path,
+    Query,
+    status,
+)
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
@@ -153,7 +161,7 @@ async def list_carriers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     sort: SortParams = Depends(),
-    search: str | None = None,
+    search: str | None = Query(None, max_length=200),
 ) -> Any:
     """List carriers. Admins see all; others see only carriers they belong to."""
     is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)

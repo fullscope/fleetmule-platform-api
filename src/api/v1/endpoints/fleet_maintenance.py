@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import httpx
 import structlog
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import Vehicle
@@ -325,7 +325,7 @@ async def list_work_orders(
     status: WorkOrderStatus | None = None,
     priority: WorkOrderPriority | None = None,
     vehicle_id: int | None = None,
-    search: str | None = None,
+    search: str | None = Query(None, max_length=200),
 ):
     stmt = select(WorkOrder).where(WorkOrder.client_id == client.id)
     if status is not None:
