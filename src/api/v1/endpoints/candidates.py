@@ -42,6 +42,7 @@ from fleetmule_core.models.driver_application import (
 )
 from fleetmule_core.services import hiring_service
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 from starlette.responses import JSONResponse, StreamingResponse
 
@@ -113,6 +114,13 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     if "not configured" in msg:
         raise HTTPException(status_code=503, detail=msg) from exc
     raise HTTPException(status_code=400, detail=msg) from exc
+
+
+async def _persist_progress(candidate, app, db: AsyncSession) -> None:
+    """Recalculate application progress and persist it on the candidate."""
+    progress, _, _ = app.get_progress()
+    candidate.application_progress = progress
+    await candidate.save(db)
 
 
 class ConsentType(StrEnum):
@@ -563,10 +571,7 @@ async def update_candidate_application(
     app.manager_modified_by_id = current_user.id
     await app.save(db)
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    candidate.application_progress = progress
-    await candidate.save(db)
+    await _persist_progress(candidate, app, db)
 
     # Log activity
     if changes:
@@ -615,9 +620,7 @@ async def add_application_entry(
     app.manager_modified_by_id = current_user.id
     await app.save(db)
 
-    progress, _, _ = app.get_progress()
-    candidate.application_progress = progress
-    await candidate.save(db)
+    await _persist_progress(candidate, app, db)
 
     activity = CandidateActivity(
         driver_id=candidate.id,
@@ -693,9 +696,7 @@ async def update_application_entry(
     app.manager_modified_by_id = current_user.id
     await app.save(db)
 
-    progress, _, _ = app.get_progress()
-    candidate.application_progress = progress
-    await candidate.save(db)
+    await _persist_progress(candidate, app, db)
 
     activity = CandidateActivity(
         driver_id=candidate.id,
@@ -780,9 +781,7 @@ async def delete_application_entry(
     app.manager_modified_by_id = current_user.id
     await app.save(db)
 
-    progress, _, _ = app.get_progress()
-    candidate.application_progress = progress
-    await candidate.save(db)
+    await _persist_progress(candidate, app, db)
 
     activity = CandidateActivity(
         driver_id=candidate.id,
