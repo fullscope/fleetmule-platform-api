@@ -242,6 +242,7 @@ async def delete_user(
     user.is_active = False
     db.add(user)
     await db.commit()
+    log.info("user_deactivated", target_user_id=user.id, user_id=current_user.id)
     return {"message": "User deactivated"}
 
 

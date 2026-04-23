@@ -494,10 +494,16 @@ async def delete_document_label(
             detail=f"Label index {label_index} out of range (0–{len(current_labels) - 1})",
         )
 
-    current_labels.pop(label_index)
+    label = current_labels.pop(label_index)
     document.labels = current_labels
     flag_modified(document, "labels")
     await document.save(db)
+    logger.info(
+        "document_label_deleted",
+        label=label,
+        document_id=document.id,
+        user_id=current_user.id,
+    )
 
     result = await db.exec(
         select(EntityDocument)
@@ -675,10 +681,17 @@ async def rename_document_file(
 async def delete_document(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     document: DocumentDep,
 ) -> None:
     """Hard delete the document record and its associated EntityDocumentFile rows."""
     await document.delete(db)
+    logger.info(
+        "document_deleted",
+        document_id=document.id,
+        user_id=current_user.id,
+        client_id=client.id,
+    )
 
 
 @router.patch(

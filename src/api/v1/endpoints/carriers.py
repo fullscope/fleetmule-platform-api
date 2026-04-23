@@ -344,6 +344,7 @@ async def delete_carrier(
             status_code=status.HTTP_404_NOT_FOUND, detail="Carrier not found"
         )
     await carrier.delete(db)
+    log.info("carrier_deleted", carrier_id=carrier.id, user_id=current_user.id)
 
 
 # ---------------------------------------------------------------------------
