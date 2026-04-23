@@ -19,10 +19,10 @@ from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-URL = "/api/v1/twilio/voice-token"
+URL = "/api/v1/unifiedchat/voice/token"
 
-_PATCH_SETTINGS = "src.api.v1.endpoints.twilio_voice.settings"
-_PATCH_RESOLVER = "src.api.v1.endpoints.twilio_voice.resolve_inbox_for_user"
+_PATCH_SETTINGS = "src.api.v1.endpoints.uc_twilio_voice.settings"
+_PATCH_RESOLVER = "src.api.v1.endpoints.uc_twilio_voice.resolve_inbox_for_user"
 
 
 def _mock_settings(
@@ -30,11 +30,11 @@ def _mock_settings(
     api_key_sid: str = "SKtest",
     api_key_secret: str = "secret",
 ) -> MagicMock:
-    """Return a settings mock with Twilio fields pre-populated."""
+    """Return a settings mock with unifiedchat.twilio fields pre-populated."""
     mock = MagicMock()
-    mock.TWILIO_ACCOUNT_SID = account_sid
-    mock.TWILIO_API_KEY_SID = api_key_sid
-    mock.TWILIO_API_KEY_SECRET = api_key_secret
+    mock.unifiedchat.twilio.account_sid = account_sid
+    mock.unifiedchat.twilio.api_key_sid = api_key_sid
+    mock.unifiedchat.twilio.api_key_secret = api_key_secret
     return mock
 
 

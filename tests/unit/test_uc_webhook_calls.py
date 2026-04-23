@@ -18,8 +18,8 @@ def _make_mock_settings(
 ) -> MagicMock:
     """Create a mock settings object."""
     mock = MagicMock()
-    mock.TWILIO_AUTH_TOKEN = twilio_auth_token
-    mock.TWILIO_PHONE_NUMBER = twilio_phone_number
+    mock.unifiedchat.twilio.auth_token = twilio_auth_token
+    mock.unifiedchat.twilio.phone_number = twilio_phone_number
     mock.API_BASE_URL = api_base_url
     return mock
 
@@ -69,7 +69,7 @@ class TestTwilioSignatureValidation:
     def test_accepts_when_no_auth_token_configured(
         self, client: TestClient, path: str, form: dict
     ):
-        """Dev-mode: empty TWILIO_AUTH_TOKEN disables signature verification."""
+        """Dev-mode: empty unifiedchat.twilio.auth_token disables signature verification."""
         celery_mock = MagicMock()
         with (
             patch(
@@ -363,7 +363,7 @@ class TestOutboundBrowserCall:
         assert "+15559876543" in body
 
     def test_outbound_uses_configured_caller_id(self, client: TestClient):
-        """Dial callerId attribute must reflect TWILIO_PHONE_NUMBER setting."""
+        """Dial callerId attribute must reflect unifiedchat.twilio.phone_number setting."""
         celery_mock = MagicMock()
         form = {
             "CallSid": "CAbrw",
