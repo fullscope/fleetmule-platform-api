@@ -42,7 +42,11 @@ async def checkr_webhook(
             hint="Set APP_CHECKR_WEBHOOK_SECRET to enable webhook signature verification",
         )
 
-    payload = json.loads(raw_body)
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        logger.warning("checkr_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
 
     event_type = payload.get("type")
     obj = payload.get("data", {}).get("object", {})
@@ -184,7 +188,11 @@ async def tazworks_webhook(
             hint="Set APP_TAZWORKS__WEBHOOK_TOKEN to enable webhook authentication",
         )
 
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except Exception:
+        logger.warning("tazworks_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
     logger.info("tazworks_webhook_received", payload=payload)
 
     # Support both flat postback format {"orderGuid", "orderStatus", "reportUrl"}
@@ -314,7 +322,11 @@ async def resend_webhook(
     db: AsyncSessionDep,
 ) -> Any:
     """Handle Resend email webhooks."""
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except Exception:
+        logger.warning("resend_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
     event_type = payload.get("type")
     logger.info("resend_webhook_received", event_type=event_type)
 
@@ -387,7 +399,11 @@ async def agentphone_sms_webhook(
             hint="Set APP_AGENTPHONE_SMS__WEBHOOK_SECRET or APP_AGENTPHONE_SMS__WEBHOOK_URL to auto-register",
         )
 
-    payload = json.loads(raw_body)
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        logger.warning("agentphone_sms_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
 
     event = payload.get("event", "")
     from_number = payload.get("from", "")

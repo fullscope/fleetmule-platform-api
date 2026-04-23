@@ -50,7 +50,11 @@ async def receive_email(
             logger.warning("agentmail_webhook_invalid_signature")
             raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
-    payload: dict = json.loads(raw_body)
+    try:
+        payload: dict = json.loads(raw_body)
+    except json.JSONDecodeError:
+        logger.warning("agentmail_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
 
     celery_app.send_task(
         "src.workers.tasks.uc_email.process_inbound_email",
