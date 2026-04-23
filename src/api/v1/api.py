@@ -16,6 +16,7 @@ from src.api.v1.endpoints import (
     esign,
     fleet_maintenance,
     insurance_contacts,
+    notification_preferences,
     notifications,
     pev,
     public,
@@ -233,6 +234,18 @@ api_router.include_router(
     notifications.router,
     prefix="/notifications",
     tags=["notifications", "agent:tasks"],
+)
+
+# Notification preferences (user-scoped, personal settings)
+api_router.include_router(
+    notification_preferences.catalog_router,
+    prefix="/notification-events",
+    tags=["notifications", "mcp_exclude"],
+)
+api_router.include_router(
+    notification_preferences.preferences_router,
+    prefix="/users/me/notification-preferences",
+    tags=["notifications", "mcp_exclude"],
 )
 
 # Public & Webhooks
