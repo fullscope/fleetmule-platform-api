@@ -11,7 +11,12 @@ import pytest_asyncio
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
-from fleetmule_core.models.uc_message import ChannelType, ContentType, MessageType, UcMessage
+from fleetmule_core.models.uc_message import (
+    ChannelType,
+    ContentType,
+    MessageType,
+    UcMessage,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
@@ -22,7 +27,6 @@ from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.db.models import UcContact
 from src.main import app
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -216,7 +220,7 @@ class TestListMessages:
             carrier_id=carrier.id,
             content="First message",
         )
-        msg2 = await _make_message(
+        await _make_message(
             db,
             conversation_id=conversation.id,
             inbox_id=inbox.id,
@@ -313,9 +317,7 @@ class TestListMessages:
         skipped_ids = set(all_ids_newest_first[:2])
         assert returned_ids.isdisjoint(skipped_ids)
 
-    async def test_list_messages_conversation_not_found_404(
-        self, uc_client: tuple
-    ):
+    async def test_list_messages_conversation_not_found_404(self, uc_client: tuple):
         """GET / with a nonexistent conversation_id returns 404."""
         ac, token = uc_client
         response = await ac.get(

@@ -90,7 +90,7 @@ async def search_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    q: Annotated[str, Query(min_length=2)],
+    q: Annotated[str, Query(min_length=2, max_length=200)],
     entity_type: Annotated[
         Literal["driver", "vehicle"] | None, Query(alias="type")
     ] = None,
