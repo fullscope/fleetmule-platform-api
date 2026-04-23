@@ -2056,9 +2056,14 @@ async def create_package(
     email_service = get_email_service()
 
     # 1. Validate ALL templates upfront (fail fast before creating any records)
+    #    Batch-load all templates in a single query instead of N+1 individual finds.
+    template_result = await db.exec(
+        select(EsignTemplate).where(EsignTemplate.id.in_(resolved_template_ids))
+    )
+    template_map = {t.id: t for t in template_result.all()}
     validated_templates: list[EsignTemplate] = []
     for template_id in resolved_template_ids:
-        template_for_autofill = await EsignTemplate.find(db, template_id)
+        template_for_autofill = template_map.get(template_id)
         if template_for_autofill is None or (
             template_for_autofill.client_id != client.id
             and not template_for_autofill.is_global
