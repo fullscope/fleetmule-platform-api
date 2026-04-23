@@ -15,7 +15,7 @@ from pydantic import BaseModel, model_validator
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CarrierScope, CurrentUser, get_uc_db, get_uc_dispatcher
+from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, get_uc_dispatcher
 from src.events.types import UcEventType
 from src.schemas.uc_contact import ContactRead
 from src.schemas.uc_conversation import (
@@ -217,7 +217,7 @@ async def _find_or_create_contact(
 @router.get("/", response_model=list[ConversationRead])
 async def list_conversations(
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     carrier_id: int | None = None,
     status_filter: str | None = Query(None, max_length=20),
     assignee_id: int | None = None,
@@ -351,7 +351,7 @@ async def list_conversations(
 async def start_conversation(
     body: ConversationStartRequest,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -479,7 +479,7 @@ async def start_conversation(
 async def get_conversation(
     conversation_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Get a single conversation by ID."""
@@ -520,7 +520,7 @@ async def update_conversation(
     conversation_id: int,
     body: ConversationUpdate,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -595,7 +595,7 @@ async def update_conversation(
 async def mark_conversation_read(
     conversation_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> None:
     """Mark a conversation as read for the current user (sets last_seen_at to now)."""
@@ -642,7 +642,7 @@ async def mark_conversation_read(
 async def restore_conversation(
     conversation_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -714,7 +714,7 @@ async def restore_conversation(
 async def delete_conversation(
     conversation_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> None:

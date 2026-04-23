@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CarrierScope, CurrentUser, get_uc_db, get_uc_dispatcher
+from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, get_uc_dispatcher
 from src.events.types import UcEventType
 from src.schemas.uc_contact import (
     ContactCreate,
@@ -33,7 +33,7 @@ router = APIRouter()
 @router.get("/", response_model=list[ContactRead])
 async def list_contacts(
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     search: str | None = Query(None, max_length=200),
     contact_type: str | None = Query(
         None,
@@ -58,7 +58,8 @@ async def list_contacts(
     else:
         stmt = select(UcContact).where(UcContact.is_blocked == False)  # noqa: E712
 
-    stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
+    if carrier_scope is not None:
+        stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
 
     if carrier_id is not None:
         if carrier_scope is not None and carrier_id not in carrier_scope:
@@ -109,7 +110,7 @@ async def list_contacts(
 async def create_contact(
     body: ContactCreate,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Create a new contact.
@@ -117,7 +118,11 @@ async def create_contact(
     Requires a contact_type ('client' or 'driver') and the corresponding
     carrier_id or driver_id.  Manually created contacts are never guests.
     """
-    if body.carrier_id and body.carrier_id not in carrier_scope:
+    if (
+        body.carrier_id
+        and carrier_scope is not None
+        and body.carrier_id not in carrier_scope
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
@@ -157,7 +162,7 @@ async def create_contact(
 async def get_contact(
     contact_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Get a single contact by ID."""
@@ -179,7 +184,7 @@ async def update_contact(
     contact_id: int,
     body: ContactUpdate,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -258,7 +263,7 @@ async def merge_contacts(
     contact_id: int,
     body: ContactMerge,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -495,7 +500,7 @@ async def merge_contacts(
 async def block_contact(
     contact_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -526,7 +531,7 @@ async def block_contact(
 async def unblock_contact(
     contact_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -557,7 +562,7 @@ async def unblock_contact(
 async def list_contact_messages(
     contact_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -623,7 +628,7 @@ async def initiate_contact_call(
     contact_id: int,
     body: CallCreate,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:

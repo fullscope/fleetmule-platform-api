@@ -7,7 +7,7 @@ from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CarrierScope, CurrentUser, get_uc_db
+from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db
 from src.schemas.uc_inbox import InboxRead
 from src.services.unifiedchat_service.calls.initialize import provision_voice_for_inbox
 from src.settings import get_settings
@@ -50,18 +50,21 @@ class InboxUpdate(SQLModel):
 @router.get("/", response_model=list[InboxRead])
 async def list_inboxes(
     current_user: CurrentUser,
-    carrier_ids: CarrierScope,
+    carrier_ids: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """List inboxes the caller can see.
 
     Users see only the custom inboxes belonging to carriers they hold any
     role in — the platform's primary inbox is only visible to carriers the
-    user explicitly belongs to.
+    user explicitly belongs to. super_admin/admin see every inbox.
     """
-    if not carrier_ids:
-        return []
-    result = await db.exec(select(UcInbox).where(UcInbox.carrier_id.in_(carrier_ids)))
+    stmt = select(UcInbox)
+    if carrier_ids is not None:
+        if not carrier_ids:
+            return []
+        stmt = stmt.where(UcInbox.carrier_id.in_(carrier_ids))
+    result = await db.exec(stmt)
     inboxes = result.all()
     logger.info("inboxes_listed", user_id=current_user.id, count=len(inboxes))
     return inboxes
@@ -108,7 +111,7 @@ async def create_inbox(
 async def get_inbox(
     inbox_id: int,
     current_user: CurrentUser,
-    carrier_ids: CarrierScope,
+    carrier_ids: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Get a single inbox by ID, scoped by the caller's carrier access."""
@@ -117,7 +120,7 @@ async def get_inbox(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
-    if inbox.carrier_id not in carrier_ids:
+    if carrier_ids is not None and inbox.carrier_id not in carrier_ids:
         # 404 rather than 403 — don't leak existence across tenants.
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
