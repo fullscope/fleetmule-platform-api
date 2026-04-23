@@ -13,9 +13,11 @@ S3) are mocked to keep tests isolated and fast.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -946,3 +948,180 @@ class TestAgentphoneSmsWebhook:
             )
 
         assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# TestResendWebhookSignature — Svix-based signature validation
+# ---------------------------------------------------------------------------
+
+
+class TestResendWebhookSignature:
+    """Svix signature validation for Resend webhooks."""
+
+    # Base64-encoded 32-byte key (with whsec_ prefix as Resend provides)
+    _RAW_KEY = b"test-signing-key-32bytes-long!!"
+    _SECRET = "whsec_" + base64.b64encode(_RAW_KEY).decode()
+    _PAYLOAD = {"type": "email.sent", "data": {"email_id": "re_123"}}
+
+    def _make_mock_settings(self, secret: str) -> MagicMock:
+        mock_settings = MagicMock()
+        mock_settings.resend.webhook_secret.get_secret_value.return_value = secret
+        return mock_settings
+
+    def _sign(
+        self, body: bytes, *, svix_id: str = "msg_test123", ts: int | None = None
+    ) -> dict[str, str]:
+        """Generate valid Svix signature headers for a request body."""
+        if ts is None:
+            ts = int(time.time())
+        signed_content = f"{svix_id}.{ts}.".encode() + body
+        sig = base64.b64encode(
+            hmac.new(self._RAW_KEY, signed_content, hashlib.sha256).digest()
+        ).decode()
+        return {
+            "svix-id": svix_id,
+            "svix-timestamp": str(ts),
+            "svix-signature": f"v1,{sig}",
+        }
+
+    @pytest.mark.asyncio
+    async def test_valid_svix_signature_accepted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A valid Svix signature returns 200."""
+        body = json.dumps(self._PAYLOAD).encode()
+        headers = self._sign(body)
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_wrong_signature_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a wrong Svix signature returns 401."""
+        body = json.dumps(self._PAYLOAD).encode()
+        headers = self._sign(body)
+        # Corrupt the signature
+        headers["svix-signature"] = "v1,AAAA_bad_signature_AAAA"
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_missing_svix_headers_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request missing all Svix headers returns 401."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                json=self._PAYLOAD,
+                # No svix-* headers
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_stale_timestamp_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a timestamp >5 min old is rejected."""
+        body = json.dumps(self._PAYLOAD).encode()
+        stale_ts = int(time.time()) - 600  # 10 minutes ago
+        headers = self._sign(body, ts=stale_ts)
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_no_secret_configured_skips_validation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When no webhook secret is set, requests are accepted without validation."""
+        mock_settings = self._make_mock_settings("")
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                json=self._PAYLOAD,
+                # No svix headers — but that's fine because no secret is configured
+            )
+
+        assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_multiple_v1_signatures_one_valid(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When the signature header contains multiple entries, accept if any match."""
+        body = json.dumps(self._PAYLOAD).encode()
+        headers = self._sign(body)
+        # Prepend a bad signature — the good one should still match
+        headers["svix-signature"] = (
+            "v1,AAAA_wrong_AAAA " + headers["svix-signature"]
+        )
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 200

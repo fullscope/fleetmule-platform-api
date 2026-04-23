@@ -1,6 +1,8 @@
+import base64
 import hashlib
 import hmac
 import json
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -33,6 +35,60 @@ def _verify_checkr_signature(body: bytes, header: str, secret: str) -> bool:
     expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     received = header[len("sha256=") :]
     return hmac.compare_digest(expected, received)
+
+
+# Resend uses Svix for webhook signing.  The signature is sent in the
+# ``svix-signature`` header as comma-separated ``v1,<base64_hmac>``
+# entries.  See https://docs.svix.com/receiving/verifying-payloads/how
+_SVIX_TOLERANCE_SECONDS = 300  # 5-minute timestamp tolerance
+
+
+def _verify_svix_signature(
+    body: bytes,
+    *,
+    svix_id: str,
+    svix_timestamp: str,
+    svix_signature: str,
+    secret: str,
+) -> bool:
+    """Verify a Svix-style webhook signature (used by Resend).
+
+    *secret* is the raw signing key from the provider dashboard, typically
+    prefixed with ``whsec_``.  The prefix is stripped before decoding the
+    base64 key material.
+
+    Returns ``True`` when at least one ``v1`` signature entry matches the
+    expected HMAC-SHA256 over ``{svix_id}.{svix_timestamp}.{body}``.
+    Also rejects stale timestamps (> 5 min) to prevent replay attacks.
+    """
+    # Validate timestamp freshness
+    try:
+        ts = int(svix_timestamp)
+    except (ValueError, TypeError):
+        return False
+    if abs(time.time() - ts) > _SVIX_TOLERANCE_SECONDS:
+        return False
+
+    # Decode the signing key (strip optional whsec_ prefix)
+    raw_secret = secret.removeprefix("whsec_")
+    try:
+        key = base64.b64decode(raw_secret)
+    except Exception:
+        return False
+
+    # Compute expected signature
+    signed_content = f"{svix_id}.{svix_timestamp}.".encode() + body
+    expected = base64.b64encode(
+        hmac.new(key, signed_content, hashlib.sha256).digest()
+    ).decode()
+
+    # Check each v1 entry in the comma-separated signature header
+    for entry in svix_signature.split(" "):
+        parts = entry.split(",", 1)
+        if len(parts) == 2 and parts[0] == "v1":
+            if hmac.compare_digest(expected, parts[1]):
+                return True
+    return False
 
 
 @router.post("/checkr")
@@ -353,8 +409,53 @@ async def resend_webhook(
     request: Request,
     db: AsyncSessionDep,
 ) -> Any:
-    """Handle Resend email webhooks."""
-    payload = await request.json()
+    """Handle Resend email webhooks.
+
+    Resend signs webhooks using the Svix protocol.  The signing secret is
+    configured via ``APP_RESEND__WEBHOOK_SECRET`` (format: ``whsec_<b64>``).
+    When the secret is not set, signature verification is skipped with a
+    warning (dev/local-only behaviour).
+    """
+    raw_body = await request.body()
+
+    # ------------------------------------------------------------------
+    # Svix signature validation (Resend uses Svix for webhook delivery)
+    # ------------------------------------------------------------------
+    webhook_secret = get_settings().resend.webhook_secret.get_secret_value()
+    if webhook_secret:
+        svix_id = request.headers.get("svix-id", "")
+        svix_timestamp = request.headers.get("svix-timestamp", "")
+        svix_signature = request.headers.get("svix-signature", "")
+
+        if not (svix_id and svix_timestamp and svix_signature):
+            logger.warning(
+                "resend_webhook_missing_svix_headers",
+                hint="Expected svix-id, svix-timestamp, svix-signature",
+            )
+            raise HTTPException(
+                status_code=401, detail="Missing webhook signature headers"
+            )
+
+        if not _verify_svix_signature(
+            raw_body,
+            svix_id=svix_id,
+            svix_timestamp=svix_timestamp,
+            svix_signature=svix_signature,
+            secret=webhook_secret,
+        ):
+            logger.warning("resend_webhook_invalid_signature")
+            raise HTTPException(
+                status_code=401, detail="Invalid webhook signature"
+            )
+
+        logger.info("resend_webhook_signature_verified")
+    else:
+        logger.warning(
+            "resend_webhook_no_secret_configured",
+            hint="Set APP_RESEND__WEBHOOK_SECRET to enable signature validation",
+        )
+
+    payload = json.loads(raw_body)
     event_type = payload.get("type")
     logger.info("resend_webhook_received", event_type=event_type)
 
