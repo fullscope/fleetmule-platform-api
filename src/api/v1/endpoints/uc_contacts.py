@@ -35,12 +35,16 @@ async def list_contacts(
     carrier_scope: CarrierScope,
     search: str | None = Query(None, max_length=200),
     contact_type: str | None = Query(
-        None, description="Filter by type: 'client', 'driver', or 'guest'"
+        None,
+        max_length=20,
+        description="Filter by type: 'client', 'driver', or 'guest'",
     ),
     is_blocked: bool | None = Query(
         None,
         description="Filter by blocked status. Defaults to showing only non-blocked.",
     ),
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """List contacts scoped by the user's role, optionally filtered by type."""
@@ -76,7 +80,7 @@ async def list_contacts(
     elif contact_type == "guest":
         stmt = stmt.where(UcContact.is_guest == True)  # noqa: E712
 
-    stmt = stmt.order_by(UcContact.created_at.desc())
+    stmt = stmt.order_by(UcContact.created_at.desc()).offset(offset).limit(limit)
     result = await db.exec(stmt)
     contacts = result.all()
     logger.info(

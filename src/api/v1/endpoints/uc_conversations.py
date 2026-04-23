@@ -4,7 +4,7 @@ from typing import Any
 
 import sqlalchemy as sa
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
@@ -218,10 +218,12 @@ async def list_conversations(
     current_user: CurrentUser,
     carrier_scope: CarrierScope,
     inbox_id: int | None = None,
-    status_filter: str | None = None,
+    status_filter: str | None = Query(None, max_length=20),
     assignee_id: int | None = None,
-    contact_type: str | None = None,
+    contact_type: str | None = Query(None, max_length=20),
     blocked_only: bool = False,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """List conversations scoped by the user's role.
@@ -273,7 +275,9 @@ async def list_conversations(
                     UcContact.is_guest.is_(True), UcContact.is_blocked.is_(False)
                 )
 
-    stmt = stmt.order_by(UcConversation.created_at.desc())
+    stmt = (
+        stmt.order_by(UcConversation.created_at.desc()).offset(offset).limit(limit)
+    )
     result = await db.exec(stmt)
     conversations = list(result.all())
 
