@@ -79,6 +79,7 @@ from src.schemas.esign import (
     EsignTemplateUpdate,
 )
 from src.settings import settings
+from src.utils.filenames import sanitize_filename
 
 logger = structlog.get_logger()
 
@@ -130,7 +131,8 @@ async def upload_global_template_pdf(
             detail=f"File size exceeds maximum allowed size of {MAX_TEMPLATE_FILE_SIZE // (1024 * 1024)}MB",
         )
 
-    s3_key = f"esign/templates/global/{uuid4()}/{file.filename}"
+    safe_name = sanitize_filename(file.filename or "template.pdf")
+    s3_key = f"esign/templates/global/{uuid4()}/{safe_name}"
 
     success = s3_service.upload_file(
         file_content=file_bytes,
@@ -143,7 +145,7 @@ async def upload_global_template_pdf(
             detail="Failed to upload file",
         )
 
-    return {"s3_key": s3_key, "filename": file.filename, "size_bytes": len(file_bytes)}
+    return {"s3_key": s3_key, "filename": safe_name, "size_bytes": len(file_bytes)}
 
 
 @global_router.get(

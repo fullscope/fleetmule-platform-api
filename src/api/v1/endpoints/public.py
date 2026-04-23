@@ -67,6 +67,7 @@ from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
 from src.schemas.research import CarrierSuggestion
 from src.settings import get_settings
 from src.utils.address import build_client_full_address
+from src.utils.filenames import sanitize_filename
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -111,7 +112,10 @@ async def get_application(
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if driver.application_token_expires_at and driver.application_token_expires_at < datetime.now(UTC):
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     # Gate: candidate can only access if at least one link was sent
@@ -151,7 +155,10 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if driver.application_token_expires_at and driver.application_token_expires_at < datetime.now(UTC):
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     return driver
@@ -2805,7 +2812,7 @@ async def chat_with_agent(
     display_message = message
     if files:
         for f in files:
-            filename = f.filename or "document"
+            filename = sanitize_filename(f.filename or "", fallback="document")
             file_bytes = await f.read()
             res = await process_document(file_bytes)
 
