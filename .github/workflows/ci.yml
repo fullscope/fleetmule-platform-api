@@ -14,14 +14,14 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
         with:
           enable-cache: true
 
@@ -36,11 +36,8 @@ jobs:
           uv run ruff check src/
           uv run ruff format --check src/
       
-      # TODO: remove deselect
       - name: Test
-        run: >
-          uv run pytest tests/ -v
-          --deselect tests/integration/test_public_signing.py::TestPublicSigningDocument::test_get_esign_document_success
+        run: uv run pytest tests/ -v
         env:
           APP_ENV: test
           APP_SECRET_KEY: test-secret-key-minimum-32-bytes-long

@@ -111,8 +111,8 @@ class TestAsyncDatabaseQueryOperations:
 
         # Query the user
         stmt = select(User).where(User.email == "querytest@example.com")
-        result = await db.execute(stmt)
-        found_user = result.scalar_one_or_none()
+        result = await db.exec(stmt)
+        found_user = result.one_or_none()
 
         assert found_user is not None
         assert found_user.id == user.id
@@ -137,8 +137,8 @@ class TestAsyncDatabaseQueryOperations:
 
         # Query all
         stmt = select(User)
-        result = await db.execute(stmt)
-        users = result.scalars().all()
+        result = await db.exec(stmt)
+        users = result.all()
 
         assert len(users) >= 3
 
@@ -170,8 +170,8 @@ class TestAsyncDatabaseQueryOperations:
 
         # Query by role
         stmt = select(User).where(User.role == UserRole.admin)
-        result = await db.execute(stmt)
-        admin_users = result.scalars().all()
+        result = await db.exec(stmt)
+        admin_users = result.all()
 
         assert any(u.email == "role_admin@example.com" for u in admin_users)
         assert not any(u.email == "role_manager@example.com" for u in admin_users)
@@ -306,8 +306,8 @@ class TestAsyncDatabaseTransactionBehavior:
         from sqlmodel import select
 
         stmt = select(User).where(User.email == "sessiontest@example.com")
-        result = await db.execute(stmt)
-        found = result.scalar_one_or_none()
+        result = await db.exec(stmt)
+        found = result.one_or_none()
 
         # User should exist in the session
         assert found is not None

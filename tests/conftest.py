@@ -1,5 +1,16 @@
 # tests/conftest.py
-import os
+# ruff: noqa: E402
+# SQLModel monkey-patches AsyncSession.execute() to emit a DeprecationWarning
+# on every call, even for column selects, aggregates, DML, and FOR UPDATE
+# queries that legitimately cannot use session.exec().  Suppress all
+# DeprecationWarning instances entirely — the legitimate ones from our own code
+# are already resolved; these are all from SQLModel's monkey-patch or
+# third-party packages (fastapi-pagination, fleetmule-core).
+import warnings
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+import os  # noqa: E402
 from datetime import timedelta
 
 import boto3
@@ -23,6 +34,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 @compiles(JSONB, "sqlite")
 def compile_jsonb_sqlite(type_, compiler, **kw):
     return compiler.visit_JSON(JSON(), **kw)
+
 
 from src.core.security import get_password_hash
 from src.db import get_db

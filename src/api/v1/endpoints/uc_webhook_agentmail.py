@@ -5,7 +5,7 @@ import json
 import structlog
 from fastapi import APIRouter, Header, HTTPException, Request
 
-from src.settings import settings
+from src.settings.settings import get_settings
 from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
@@ -14,7 +14,7 @@ router = APIRouter()
 
 def _get_webhook_secret() -> str:
     """Resolve the webhook HMAC secret from config (empty = skip verification)."""
-    return settings.agentmail.webhook_secret
+    return get_settings().agentmail.webhook_secret
 
 
 def _verify_signature(raw_body: bytes, signature: str) -> bool:
@@ -50,7 +50,11 @@ async def receive_email(
             logger.warning("agentmail_webhook_invalid_signature")
             raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
-    payload: dict = json.loads(raw_body)
+    try:
+        payload: dict = json.loads(raw_body)
+    except json.JSONDecodeError:
+        logger.warning("agentmail_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
 
     celery_app.send_task(
         "src.workers.tasks.uc_email.process_inbound_email",

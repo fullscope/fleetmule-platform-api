@@ -240,9 +240,9 @@ async def generate_document(
     # Reload with the files relationship to satisfy response_model
     from fleetmule_core.models.document import EntityDocument
 
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()

@@ -275,8 +275,10 @@ async def get_current_user(
                         auth_method="mcp_oauth",
                     )
                     return user
-    except (ImportError, RuntimeError):
-        pass
+    except ImportError:
+        pass  # MCP auth module not installed — expected in non-MCP deployments
+    except RuntimeError as exc:
+        logger.debug("mcp_oauth_verification_failed", error=str(exc))
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,

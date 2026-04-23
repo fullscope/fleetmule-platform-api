@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -8,6 +10,7 @@ from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
+from src.settings.settings import get_settings
 
 logger = structlog.get_logger()
 
@@ -21,7 +24,29 @@ async def checkr_webhook(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Handle Checkr webhooks."""
-    payload = await request.json()
+    raw_body = await request.body()
+
+    # Verify Checkr HMAC-SHA256 signature when secret is configured
+    checkr_secret = get_settings().CHECKR_WEBHOOK_SECRET
+    if checkr_secret:
+        signature = request.headers.get("X-Checkr-Signature", "")
+        expected = hmac.new(
+            checkr_secret.encode(), raw_body, hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            logger.warning("checkr_webhook_invalid_signature")
+            raise HTTPException(status_code=403, detail="Invalid webhook signature")
+    else:
+        logger.warning(
+            "checkr_webhook_no_secret",
+            hint="Set APP_CHECKR_WEBHOOK_SECRET to enable webhook signature verification",
+        )
+
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        logger.warning("checkr_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
 
     event_type = payload.get("type")
     obj = payload.get("data", {}).get("object", {})
@@ -32,10 +57,10 @@ async def checkr_webhook(
         if not report_id:
             return {"status": "received"}
 
-        result = await db.execute(
+        result = await db.exec(
             select(Driver).where(Driver.checkr_report_id == report_id)
         )
-        driver = result.scalar_one_or_none()
+        driver = result.one_or_none()
         if not driver:
             return {"status": "received"}  # idempotent
 
@@ -80,10 +105,10 @@ async def checkr_webhook(
         if not parent_report_id:
             return {"status": "received"}
 
-        result = await db.execute(
+        result = await db.exec(
             select(Driver).where(Driver.checkr_report_id == parent_report_id)
         )
-        driver = result.scalar_one_or_none()
+        driver = result.one_or_none()
         if not driver:
             return {"status": "received"}
 
@@ -149,7 +174,25 @@ async def tazworks_webhook(
 
     Configure postback URL in TazWorks portal:  <base_url>/api/v1/webhooks/tazworks
     """
-    payload = await request.json()
+    # Verify TazWorks webhook bearer token when configured
+    tazworks_settings = get_settings().tazworks
+    if tazworks_settings.webhook_token:
+        auth_header = request.headers.get("Authorization", "")
+        expected = f"Bearer {tazworks_settings.webhook_token}"
+        if not hmac.compare_digest(auth_header, expected):
+            logger.warning("tazworks_webhook_invalid_token")
+            raise HTTPException(status_code=403, detail="Invalid webhook token")
+    else:
+        logger.warning(
+            "tazworks_webhook_no_token",
+            hint="Set APP_TAZWORKS__WEBHOOK_TOKEN to enable webhook authentication",
+        )
+
+    try:
+        payload = await request.json()
+    except Exception:
+        logger.warning("tazworks_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
     logger.info("tazworks_webhook_received", payload=payload)
 
     # Support both flat postback format {"orderGuid", "orderStatus", "reportUrl"}
@@ -191,8 +234,8 @@ async def tazworks_webhook(
     normalized_status = STATUS_MAP.get(raw_status, "pending")
     is_complete = raw_status == "complete"
 
-    result = await db.execute(select(Driver).where(Driver.mvr_order_id == order_guid))
-    driver = result.scalar_one_or_none()
+    result = await db.exec(select(Driver).where(Driver.mvr_order_id == order_guid))
+    driver = result.one_or_none()
     if not driver:
         return {"status": "received"}  # idempotent — unknown order GUID
 
@@ -279,7 +322,11 @@ async def resend_webhook(
     db: AsyncSessionDep,
 ) -> Any:
     """Handle Resend email webhooks."""
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except Exception:
+        logger.warning("resend_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
     event_type = payload.get("type")
     logger.info("resend_webhook_received", event_type=event_type)
 
@@ -352,7 +399,11 @@ async def agentphone_sms_webhook(
             hint="Set APP_AGENTPHONE_SMS__WEBHOOK_SECRET or APP_AGENTPHONE_SMS__WEBHOOK_URL to auto-register",
         )
 
-    payload = json.loads(raw_body)
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        logger.warning("agentphone_sms_webhook_invalid_json")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
 
     event = payload.get("event", "")
     from_number = payload.get("from", "")

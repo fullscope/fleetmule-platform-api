@@ -56,9 +56,7 @@ class TestListNotificationsEndpoint:
     """Tests for GET /api/v1/notifications/"""
 
     @pytest.mark.asyncio
-    async def test_list_empty(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_list_empty(self, client: AsyncClient, test_token: str):
         """No notifications → items list is empty."""
         response = await client.get(
             "/api/v1/notifications/",
@@ -178,9 +176,7 @@ class TestUnreadCountEndpoint:
     """Tests for GET /api/v1/notifications/unread-count"""
 
     @pytest.mark.asyncio
-    async def test_unread_count_zero(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_unread_count_zero(self, client: AsyncClient, test_token: str):
         """No notifications → count is 0."""
         response = await client.get(
             "/api/v1/notifications/unread-count",
@@ -223,7 +219,9 @@ class TestUnreadCountEndpoint:
         test_token: str,
     ):
         """Unread notifications of other users are excluded from the count."""
-        await _create_notification(db, admin_user.id, is_read=False, title="Admin unread")
+        await _create_notification(
+            db, admin_user.id, is_read=False, title="Admin unread"
+        )
         await _create_notification(db, test_user.id, is_read=False, title="My unread")
 
         response = await client.get(
@@ -360,7 +358,9 @@ class TestMarkAllAsReadEndpoint:
     ):
         """3 unread notifications → updated=3 and all are marked read."""
         for i in range(3):
-            await _create_notification(db, test_user.id, is_read=False, title=f"Unread {i}")
+            await _create_notification(
+                db, test_user.id, is_read=False, title=f"Unread {i}"
+            )
 
         response = await client.post(
             "/api/v1/notifications/read-all",
@@ -417,7 +417,9 @@ class TestMarkAllAsReadEndpoint:
         # Create unread notifications for both users
         await _create_notification(db, test_user.id, is_read=False, title="My unread 1")
         await _create_notification(db, test_user.id, is_read=False, title="My unread 2")
-        await _create_notification(db, admin_user.id, is_read=False, title="Admin unread")
+        await _create_notification(
+            db, admin_user.id, is_read=False, title="Admin unread"
+        )
 
         response = await client.post(
             "/api/v1/notifications/read-all",
@@ -510,9 +512,7 @@ class TestDeleteNotificationEndpoint:
         assert response.status_code == 404
 
     @pytest.mark.asyncio
-    async def test_delete_nonexistent(
-        self, client: AsyncClient, test_token: str
-    ):
+    async def test_delete_nonexistent(self, client: AsyncClient, test_token: str):
         """Non-existent notification ID → 404."""
         response = await client.delete(
             "/api/v1/notifications/999999",

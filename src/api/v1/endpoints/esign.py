@@ -13,6 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models import Driver
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -255,10 +256,10 @@ async def list_global_templates(
     ]
     if importable is True:
         filters.append(EsignTemplate.is_importable == True)  # noqa: E712
-    result = await db.execute(
+    result = await db.exec(
         select(EsignTemplate).where(*filters).order_by(EsignTemplate.name)
     )
-    templates = result.scalars().all()
+    templates = result.all()
     return [
         EsignTemplateListRead(
             **{k: v for k, v in t.model_dump().items() if k != "content_html"},
@@ -841,13 +842,13 @@ async def send_preview(
     # 2. Build auto-fill context from entity (driver) + client
     driver: Driver | None = None
     if entity_type == EsignAgreementEntityType.driver and entity_id > 0:
-        result = await db.execute(
+        result = await db.exec(
             select(Driver).where(
                 Driver.id == entity_id,
                 Driver.client_id == client.id,
             )
         )
-        driver = result.scalar_one_or_none()
+        driver = result.one_or_none()
 
     auto_fill_context: dict = {}
     from fleetmule_core.services.docs.templates import template_service
@@ -1008,7 +1009,7 @@ async def _load_template_package_for_read(
     pre-mutation `items` collection and the response would silently lose
     freshly-added items.
     """
-    result = await db.execute(
+    result = await db.exec(
         select(EsignTemplatePackage)
         .where(
             EsignTemplatePackage.id == package_id,
@@ -1021,7 +1022,7 @@ async def _load_template_package_for_read(
         )
         .execution_options(populate_existing=True)
     )
-    return result.scalar_one_or_none()
+    return result.one_or_none()
 
 
 def _build_template_package_list_read(
@@ -1129,7 +1130,7 @@ async def list_template_packages(
     current_user: CurrentUser,
     client: ClientDep,
     sort: SortParams = Depends(),
-    search: str | None = Query(None),
+    search: str | None = Query(None, max_length=256),
 ) -> Any:
     """List template packages for the client."""
     stmt = (
@@ -1141,7 +1142,7 @@ async def list_template_packages(
         .options(selectinload(EsignTemplatePackage.items))
     )
     if search:
-        pattern = f"%{search}%"
+        pattern = f"%{escape_ilike(search)}%"
         stmt = stmt.where(EsignTemplatePackage.name.ilike(pattern))
 
     stmt = apply_sorting(
@@ -1280,7 +1281,7 @@ async def list_agreements(
     sort: SortParams = Depends(),
     archived: bool = False,
     standalone: bool = False,
-    search: str | None = Query(None),
+    search: str | None = Query(None, max_length=256),
 ) -> Any:
     """List eSign agreements for the client."""
     stmt = (
@@ -1298,7 +1299,7 @@ async def list_agreements(
     if standalone:
         stmt = stmt.where(EsignAgreement.package_id.is_(None))
     if search:
-        pattern = f"%{search}%"
+        pattern = f"%{escape_ilike(search)}%"
         matching_ids = (
             select(EsignAgreement.id)
             .outerjoin(
@@ -1390,13 +1391,13 @@ async def create_agreement(
         agreement_in.entity_type == EsignAgreementEntityType.driver
         and agreement_in.entity_id > 0
     ):
-        result = await db.execute(
+        result = await db.exec(
             select(Driver).where(
                 Driver.id == agreement_in.entity_id,
                 Driver.client_id == client.id,
             )
         )
-        driver = result.scalar_one_or_none()
+        driver = result.one_or_none()
         if driver is None:
             logger.warning(
                 "esign_create_agreement_driver_not_found",
@@ -1552,8 +1553,8 @@ async def get_agreement(
             selectinload(EsignAgreement.template),
         )
     )
-    result = await db.execute(stmt)
-    agreement = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    agreement = result.one_or_none()
     if agreement is None or agreement.client_id != client.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
@@ -1586,8 +1587,8 @@ async def void_agreement(
             selectinload(EsignAgreement.template),
         )
     )
-    result = await db.execute(stmt)
-    agreement = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    agreement = result.one_or_none()
     if agreement is None or agreement.client_id != client.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
@@ -1639,13 +1640,13 @@ async def download_agreement(
 
     from fleetmule_core.models.esign import EsignArtifact
 
-    result = await db.execute(
+    result = await db.exec(
         select(EsignArtifact).where(
             EsignArtifact.agreement_id == agreement.id,
             EsignArtifact.type == EsignArtifactType.final_pdf,
         )
     )
-    artifact = result.scalar_one_or_none()
+    artifact = result.one_or_none()
 
     if not artifact:
         raise HTTPException(
@@ -1718,13 +1719,13 @@ async def link_agreement_to_entity(
     # Find the final PDF artifact
     from fleetmule_core.models.esign import EsignArtifact
 
-    result = await db.execute(
+    result = await db.exec(
         select(EsignArtifact).where(
             EsignArtifact.agreement_id == agreement.id,
             EsignArtifact.type == EsignArtifactType.final_pdf,
         )
     )
-    artifact = result.scalar_one_or_none()
+    artifact = result.one_or_none()
     if not artifact:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1924,8 +1925,8 @@ async def update_agreement(
             selectinload(EsignAgreement.template),
         )
     )
-    result = await db.execute(stmt)
-    agreement = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    agreement = result.one_or_none()
     if agreement is None or agreement.client_id != client.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
@@ -2000,7 +2001,7 @@ async def create_package(
     # unchanged for any downstream introspection / logging.
     resolved_template_ids: list[int] = list(package_in.template_ids or [])
     if package_in.template_package_id:
-        result = await db.execute(
+        result = await db.exec(
             select(EsignTemplatePackage)
             .where(
                 EsignTemplatePackage.id == package_in.template_package_id,
@@ -2009,7 +2010,7 @@ async def create_package(
             )
             .options(selectinload(EsignTemplatePackage.items))
         )
-        tpl_pkg = result.scalar_one_or_none()
+        tpl_pkg = result.one_or_none()
         if tpl_pkg is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -2055,9 +2056,14 @@ async def create_package(
     email_service = get_email_service()
 
     # 1. Validate ALL templates upfront (fail fast before creating any records)
+    #    Batch-load all templates in a single query instead of N+1 individual finds.
+    template_result = await db.exec(
+        select(EsignTemplate).where(EsignTemplate.id.in_(resolved_template_ids))
+    )
+    template_map = {t.id: t for t in template_result.all()}
     validated_templates: list[EsignTemplate] = []
     for template_id in resolved_template_ids:
-        template_for_autofill = await EsignTemplate.find(db, template_id)
+        template_for_autofill = template_map.get(template_id)
         if template_for_autofill is None or (
             template_for_autofill.client_id != client.id
             and not template_for_autofill.is_global
@@ -2074,13 +2080,13 @@ async def create_package(
         package_in.entity_type == EsignAgreementEntityType.driver
         and package_in.entity_id > 0
     ):
-        result = await db.execute(
+        result = await db.exec(
             select(Driver).where(
                 Driver.id == package_in.entity_id,
                 Driver.client_id == client.id,
             )
         )
-        driver = result.scalar_one_or_none()
+        driver = result.one_or_none()
         if driver is None:
             logger.warning(
                 "esign_create_package_driver_not_found",
@@ -2209,10 +2215,10 @@ async def create_package(
             **idem_kwargs(f"esign:pkg:{package.id}:req"),
         )
         # Log email_sent event for each agreement in the package
-        pkg_agreements_result = await db.execute(
+        pkg_agreements_result = await db.exec(
             select(EsignAgreement).where(EsignAgreement.package_id == package.id)
         )
-        for pkg_agr in pkg_agreements_result.scalars().all():
+        for pkg_agr in pkg_agreements_result.all():
             email_event = EsignEvent(
                 agreement_id=pkg_agr.id,
                 type=EsignEventType.email_sent,
@@ -2237,7 +2243,7 @@ async def list_packages(
     client: ClientDep,
     sort: SortParams = Depends(),
     archived: bool = False,
-    search: str | None = Query(None),
+    search: str | None = Query(None, max_length=256),
 ) -> Any:
     """List eSign packages for the client."""
     stmt = (
@@ -2252,7 +2258,7 @@ async def list_packages(
     else:
         stmt = stmt.where(EsignPackage.archived_at.is_(None))
     if search:
-        pattern = f"%{search}%"
+        pattern = f"%{escape_ilike(search)}%"
         stmt = stmt.where(
             or_(
                 EsignPackage.name.ilike(pattern),
@@ -2290,14 +2296,14 @@ async def get_package(
     client: ClientDep,
 ) -> Any:
     """Get a single eSign package with its agreements."""
-    result = await db.execute(
+    result = await db.exec(
         select(EsignPackage)
         .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
         .options(
             selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
         )
     )
-    package = result.scalar_one_or_none()
+    package = result.one_or_none()
     if package is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
@@ -2324,13 +2330,13 @@ async def get_package_signing_link(
     on demand for sharing/copying without us having to leak the token
     everywhere a package is rendered.
     """
-    result = await db.execute(
+    result = await db.exec(
         select(EsignPackage).where(
             EsignPackage.id == package_id,
             EsignPackage.client_id == client.id,
         )
     )
-    package = result.scalar_one_or_none()
+    package = result.one_or_none()
     if package is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
@@ -2365,14 +2371,14 @@ async def void_package(
     client: ClientDep,
 ) -> Any:
     """Void a package and all its non-completed child agreements."""
-    result = await db.execute(
+    result = await db.exec(
         select(EsignPackage)
         .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
         .options(
             selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
         )
     )
-    package = result.scalar_one_or_none()
+    package = result.one_or_none()
     if package is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
@@ -2406,12 +2412,12 @@ async def delete_package(
     client: ClientDep,
 ) -> Any:
     """Delete a package permanently."""
-    result = await db.execute(
+    result = await db.exec(
         select(EsignPackage).where(
             EsignPackage.id == package_id, EsignPackage.client_id == client.id
         )
     )
-    package = result.scalar_one_or_none()
+    package = result.one_or_none()
     if package is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
@@ -2432,12 +2438,12 @@ async def archive_package(
     client: ClientDep,
 ) -> Any:
     """Archive a package and all its child agreements."""
-    result = await db.execute(
+    result = await db.exec(
         select(EsignPackage).where(
             EsignPackage.id == package_id, EsignPackage.client_id == client.id
         )
     )
-    package = result.scalar_one_or_none()
+    package = result.one_or_none()
     if package is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
@@ -2451,10 +2457,10 @@ async def archive_package(
     package.archived_at = now
     await package.save(db)
     # Cascade archived_at to child agreements via direct query
-    child_result = await db.execute(
+    child_result = await db.exec(
         select(EsignAgreement).where(EsignAgreement.package_id == package_id)
     )
-    for agreement in child_result.scalars().all():
+    for agreement in child_result.all():
         agreement.archived_at = now
         await agreement.save(db)
     return {"detail": "Package archived"}
@@ -2471,12 +2477,12 @@ async def restore_package(
     client: ClientDep,
 ) -> Any:
     """Restore an archived package and all its child agreements."""
-    result = await db.execute(
+    result = await db.exec(
         select(EsignPackage).where(
             EsignPackage.id == package_id, EsignPackage.client_id == client.id
         )
     )
-    package = result.scalar_one_or_none()
+    package = result.one_or_none()
     if package is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
@@ -2489,10 +2495,10 @@ async def restore_package(
     package.archived_at = None
     await package.save(db)
     # Cascade archived_at clear to child agreements via direct query
-    child_result = await db.execute(
+    child_result = await db.exec(
         select(EsignAgreement).where(EsignAgreement.package_id == package_id)
     )
-    for agreement in child_result.scalars().all():
+    for agreement in child_result.all():
         agreement.archived_at = None
         await agreement.save(db)
     return {"detail": "Package restored"}

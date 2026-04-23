@@ -2,6 +2,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.uc_contact import UcContact
@@ -32,14 +33,18 @@ router = APIRouter()
 async def list_contacts(
     current_user: CurrentUser,
     carrier_scope: CarrierScope,
-    search: str | None = None,
+    search: str | None = Query(None, max_length=200),
     contact_type: str | None = Query(
-        None, description="Filter by type: 'client', 'driver', or 'guest'"
+        None,
+        max_length=20,
+        description="Filter by type: 'client', 'driver', or 'guest'",
     ),
     is_blocked: bool | None = Query(
         None,
         description="Filter by blocked status. Defaults to showing only non-blocked.",
     ),
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """List contacts scoped by the user's role, optionally filtered by type."""
@@ -52,11 +57,13 @@ async def list_contacts(
         stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
 
     if search:
+        escaped = escape_ilike(search)
+        pattern = f"%{escaped}%"
         stmt = stmt.where(
-            UcContact.name.icontains(search)
-            | UcContact.email.icontains(search)
-            | UcContact.phone_number.icontains(search)
-            | UcContact.telegram_id.icontains(search)
+            UcContact.name.ilike(pattern)
+            | UcContact.email.ilike(pattern)
+            | UcContact.phone_number.ilike(pattern)
+            | UcContact.telegram_id.ilike(pattern)
         )
 
     if contact_type == "client":
@@ -73,7 +80,7 @@ async def list_contacts(
     elif contact_type == "guest":
         stmt = stmt.where(UcContact.is_guest == True)  # noqa: E712
 
-    stmt = stmt.order_by(UcContact.created_at.desc())
+    stmt = stmt.order_by(UcContact.created_at.desc()).offset(offset).limit(limit)
     result = await db.exec(stmt)
     contacts = result.all()
     logger.info(

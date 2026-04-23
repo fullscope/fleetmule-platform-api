@@ -22,9 +22,10 @@ STALE_THRESHOLD_DAYS = 7
     queue="clearinghouse",
     autoretry_for=(Exception,),
     retry_backoff=True,
-    retry_backoff_max=300,
+    retry_backoff_max=600,
     retry_jitter=True,
-    max_retries=3,
+    max_retries=2,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def poll_clearinghouse_consents():
     """Poll drivers awaiting Clearinghouse consent and update results when resolved.

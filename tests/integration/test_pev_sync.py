@@ -146,12 +146,12 @@ async def _flush_and_expunge_app(db: AsyncSession, app: DriverApplication) -> No
     """
     await db.flush()
     # Expunge employment_history entries that might be in the identity map
-    result = await db.execute(
+    result = await db.exec(
         select(EmploymentHistory).where(
             EmploymentHistory.driver_application_id == app.id
         )
     )
-    for entry in result.scalars().all():
+    for entry in result.all():
         db.expunge(entry)
     db.expunge(app)
 
@@ -353,13 +353,13 @@ class TestPevSyncLegacyBackfill:
 
         # A new PevRequest should have been created for this entry
         await db.flush()
-        result = await db.execute(
+        result = await db.exec(
             select(PevRequest).where(
                 PevRequest.employment_history_id == entry.id,
                 PevRequest.driver_id == driver.id,
             )
         )
-        created_pev = result.scalars().first()
+        created_pev = result.first()
         assert created_pev is not None
         # Status stays pending (no email to auto-send to)
         assert created_pev.status == PevRequestStatus.pending
@@ -435,8 +435,8 @@ class TestPevLazySyncRepair:
 
         # Verify the DB row was also updated
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev.id))
-        refreshed_pev = result.scalars().first()
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev.id))
+        refreshed_pev = result.first()
         assert refreshed_pev is not None
         assert refreshed_pev.employer_name == "Current Name Co"
         assert refreshed_pev.employer_email == "current@example.com"
@@ -485,8 +485,8 @@ class TestPevLazySyncRepair:
 
         # The PevRequest must remain unchanged
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev.id))
-        refreshed_pev = result.scalars().first()
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev.id))
+        refreshed_pev = result.first()
         assert refreshed_pev is not None
         assert refreshed_pev.employer_name == "Old Name Co"
         assert refreshed_pev.employer_email == "old@example.com"
@@ -532,8 +532,8 @@ class TestPevLazySyncRepair:
         assert resp.status_code == 200
 
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev.id))
-        refreshed_pev = result.scalars().first()
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev.id))
+        refreshed_pev = result.first()
         assert refreshed_pev is not None
         assert refreshed_pev.employer_name == "Original Voided Co"
         assert refreshed_pev.employer_email == "original-voided@example.com"
@@ -560,10 +560,10 @@ class TestPevLazySyncRepair:
         )
 
         # Confirm no PevRequest exists yet
-        result = await db.execute(
+        result = await db.exec(
             select(PevRequest).where(PevRequest.employment_history_id == entry.id)
         )
-        assert result.scalars().first() is None
+        assert result.first() is None
 
         # Expunge so the HTTP handler's selectinload fetches the entry from DB
         await _flush_and_expunge_app(db, app)
@@ -627,8 +627,8 @@ class TestPevDeleteOnEntryRemoval:
 
         # The pending PevRequest must be gone
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
-        assert result.scalars().first() is None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.first() is None
 
     @pytest.mark.asyncio
     async def test_delete_employment_entry_leaves_sent_pev_intact(
@@ -670,8 +670,8 @@ class TestPevDeleteOnEntryRemoval:
         # is enforced at the DB level; SQLite in tests does not run FK cascades by
         # default, so we only assert the row survives and the status is unchanged.)
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
-        refreshed = result.scalars().first()
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
+        refreshed = result.first()
         assert refreshed is not None
         assert refreshed.status == PevRequestStatus.sent
 
@@ -714,8 +714,8 @@ class TestPevDeleteOnEntryRemoval:
         # (The ondelete="SET NULL" FK cascade is enforced at the DB level;
         # SQLite in tests does not run FK cascades by default.)
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
-        refreshed = result.scalars().first()
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
+        refreshed = result.first()
         assert refreshed is not None
         assert refreshed.status == PevRequestStatus.completed
 
@@ -748,10 +748,10 @@ class TestPevDeleteOnEntryRemoval:
 
         # The employment entry itself must be gone
         await db.flush()
-        result = await db.execute(
+        result = await db.exec(
             select(EmploymentHistory).where(EmploymentHistory.id == entry_id)
         )
-        assert result.scalars().first() is None
+        assert result.first() is None
 
 
 # ---------------------------------------------------------------------------
@@ -800,8 +800,8 @@ class TestPevOrphanPrune:
 
         # The orphaned pending PevRequest must have been pruned
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == orphan_id))
-        assert result.scalars().first() is None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == orphan_id))
+        assert result.first() is None
 
     @pytest.mark.asyncio
     async def test_lazy_sync_does_not_prune_orphaned_sent_pev(
@@ -839,8 +839,8 @@ class TestPevOrphanPrune:
 
         # The sent orphan must still exist
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == orphan_id))
-        refreshed = result.scalars().first()
+        result = await db.exec(select(PevRequest).where(PevRequest.id == orphan_id))
+        refreshed = result.first()
         assert refreshed is not None
         assert refreshed.status == PevRequestStatus.sent
 
@@ -883,8 +883,8 @@ class TestPevDeleteEndpoint:
         assert resp.content == b""
 
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
-        assert result.scalars().first() is None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.first() is None
 
     @pytest.mark.asyncio
     async def test_delete_sent_pev_returns_204(
@@ -911,8 +911,8 @@ class TestPevDeleteEndpoint:
         assert resp.status_code == 204
 
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
-        assert result.scalars().first() is None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.first() is None
 
     @pytest.mark.asyncio
     async def test_delete_completed_pev_returns_204(
@@ -939,8 +939,8 @@ class TestPevDeleteEndpoint:
         assert resp.status_code == 204
 
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
-        assert result.scalars().first() is None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.first() is None
 
     @pytest.mark.asyncio
     async def test_delete_voided_pev_returns_204(
@@ -967,8 +967,8 @@ class TestPevDeleteEndpoint:
         assert resp.status_code == 204
 
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
-        assert result.scalars().first() is None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.first() is None
 
     @pytest.mark.asyncio
     async def test_delete_pev_nonexistent_id_returns_404(
@@ -1014,8 +1014,8 @@ class TestPevDeleteEndpoint:
 
         # The PEV row must still exist
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev.id))
-        assert result.scalars().first() is not None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev.id))
+        assert result.first() is not None
 
     @pytest.mark.asyncio
     async def test_delete_pev_cascades_attempts(
@@ -1056,13 +1056,13 @@ class TestPevDeleteEndpoint:
 
         await db.flush()
         # PEV request gone
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev_id))
-        assert result.scalars().first() is None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
+        assert result.first() is None
         # Attempt gone (ORM cascade delete-orphan)
-        attempt_result = await db.execute(
+        attempt_result = await db.exec(
             select(PevAttempt).where(PevAttempt.id == attempt_id)
         )
-        assert attempt_result.scalars().first() is None
+        assert attempt_result.first() is None
 
     @pytest.mark.asyncio
     async def test_delete_pev_without_hiring_manage_permission_returns_403(
@@ -1098,5 +1098,5 @@ class TestPevDeleteEndpoint:
 
         # Row must still exist
         await db.flush()
-        result = await db.execute(select(PevRequest).where(PevRequest.id == pev.id))
-        assert result.scalars().first() is not None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == pev.id))
+        assert result.first() is not None

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_contact_inbox import UcContactInbox
+
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (
     ContactInboxBuilder,
 )

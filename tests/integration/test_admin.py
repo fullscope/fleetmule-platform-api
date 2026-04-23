@@ -13,13 +13,17 @@ that are not already covered there.
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.rbac import Permission, Role, RolePermission, UserRoleAssignment
+from fleetmule_core.models.rbac import (
+    Permission,
+    Role,
+    RolePermission,
+    UserRoleAssignment,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import get_password_hash
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -165,7 +169,14 @@ class TestAdminListUsers:
         items = response.json()["items"]
         assert len(items) >= 1
         item = items[0]
-        for field in ("id", "email", "first_name", "role", "is_active", "has_google_login"):
+        for field in (
+            "id",
+            "email",
+            "first_name",
+            "role",
+            "is_active",
+            "has_google_login",
+        ):
             assert field in item, f"Field '{field}' missing from response"
 
 
@@ -385,7 +396,9 @@ class TestAdminUpdateUser:
         admin_token: str,
     ):
         """Admin cannot modify another admin-level user."""
-        other_admin = await _make_user(db, "other_admin_mod@example.com", SystemRoleEnum.admin)
+        other_admin = await _make_user(
+            db, "other_admin_mod@example.com", SystemRoleEnum.admin
+        )
 
         response = await client.patch(
             f"/api/v1/admin/users/{other_admin.id}",
@@ -403,7 +416,9 @@ class TestAdminUpdateUser:
         super_admin_token: str,
     ):
         """Even super_admin cannot deactivate another super_admin."""
-        other_super = await _make_user(db, "deact_super@example.com", SystemRoleEnum.super_admin)
+        other_super = await _make_user(
+            db, "deact_super@example.com", SystemRoleEnum.super_admin
+        )
 
         response = await client.patch(
             f"/api/v1/admin/users/{other_super.id}",
@@ -608,7 +623,9 @@ class TestAdminResetPassword:
         admin_token: str,
     ):
         """Admin cannot reset another admin's password."""
-        other_admin = await _make_user(db, "other_admin_pwd@example.com", SystemRoleEnum.admin)
+        other_admin = await _make_user(
+            db, "other_admin_pwd@example.com", SystemRoleEnum.admin
+        )
 
         response = await client.post(
             f"/api/v1/admin/users/{other_admin.id}/reset-password",

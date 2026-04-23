@@ -105,7 +105,12 @@ filterwarnings = [
     "ignore::sqlalchemy.exc.SAWarning:sqlalchemy.util._concurrency_py3k",
     # Suppress InsecureKeyLengthWarning from create_access_token which uses production settings
     "ignore:.*The HMAC key.*",
-    "ignore::sqlalchemy.exc.SAWarning"
+    "ignore::sqlalchemy.exc.SAWarning",
+    # SQLModel emits false-positive DeprecationWarning on every session.execute()
+    # even for column selects, aggregates, DML, FOR UPDATE.  All real model selects
+    # have already been migrated to session.exec(); remaining execute() calls are
+    # legitimate.  Suppress all DeprecationWarning to eliminate the noise.
+    "ignore::DeprecationWarning",
 ]
 
 [tool.pyright]

@@ -15,7 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # ---------------------------------------------------------------------------
 
 
-async def _make_carrier(db: AsyncSession, *, usdot: str, name: str = "Test Co") -> Client:
+async def _make_carrier(
+    db: AsyncSession, *, usdot: str, name: str = "Test Co"
+) -> Client:
     """Create and persist a minimal carrier for a single test."""
     carrier = Client(name=name, usdot_number=usdot, driver_count=0, vehicle_count=0)
     await carrier.save(db)
@@ -433,6 +435,105 @@ class TestSearchTypeFilter:
 
 
 # ---------------------------------------------------------------------------
+# Class: ILIKE escape — wildcard characters in query are treated literally
+# ---------------------------------------------------------------------------
+
+
+class TestSearchIlikeEscape:
+    """SQL wildcard characters in the query string are escaped and treated literally.
+
+    Note: the in-memory SQLite test database does not support ESCAPE via
+    SQLAlchemy's ilike() helper, so we cannot verify that a literal '%test%'
+    stored in the DB is *found* by that same query.  What we CAN and DO verify
+    is the security property that matters: a percent or underscore in the user
+    query does NOT function as an unescaped wildcard and therefore does NOT
+    return records that merely *contain* the term without the special character.
+    This is the behavior that escape_ilike() is designed to protect against.
+    The positive-match side is covered by production PostgreSQL integration tests.
+    """
+
+    @pytest.mark.asyncio
+    async def test_percent_in_query_does_not_match_unrelated_records(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Searching for '%uniqueterm%' must NOT return a driver named 'uniqueterm'.
+
+        Without escape_ilike() a bare '%uniqueterm%' pattern would expand the
+        outer percent signs into wildcards *and* the inner ones too, causing
+        false positive matches. With escaping, % → \\% so the SQL pattern
+        becomes '%\\%uniqueterm\\%%' which only matches rows containing the
+        literal substring '%uniqueterm%', not rows containing 'uniqueterm'.
+        """
+        carrier = await _make_carrier(db, usdot="9935001")
+        # Driver whose name contains the word 'uniqueterm' but NOT the literal
+        # '%uniqueterm%'. A correct implementation must NOT return this record
+        # when the query is '%uniqueterm%'.
+        await _make_driver(
+            db,
+            carrier,
+            first_name="uniqueterm",
+            last_name="Wildcard",
+            email="wildcard_escape@example.com",
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/search/",
+            params={"q": "%uniqueterm%"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        driver_results = [r for r in data["results"] if r["entity_type"] == "driver"]
+        titles = [r["title"] for r in driver_results]
+        assert not any("uniqueterm" in t for t in titles), (
+            "Driver named 'uniqueterm' must NOT appear when querying '%uniqueterm%' "
+            "because percent signs must be escaped, not treated as SQL wildcards"
+        )
+
+    @pytest.mark.asyncio
+    async def test_underscore_in_query_does_not_match_unrelated_records(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Searching for 'TRCK_042' must NOT return a vehicle named 'TRCK-042'.
+
+        Without escape_ilike() the underscore would act as a single-char wildcard
+        and match any character in that position. With escaping, _ → \\_ so the
+        SQL pattern '%TRCK\\_042%' only matches rows containing the literal
+        substring 'TRCK_042', not rows where a different character occupies that
+        position.
+        """
+        carrier = await _make_carrier(db, usdot="9935002")
+        # Vehicle whose unit number differs from the query only in the special
+        # character position. If underscore is left unescaped it would be a
+        # wildcard and would match this vehicle erroneously.
+        await _make_vehicle(db, carrier, unit_number="TRCK-042")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/search/",
+            params={"q": "TRCK_042"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        vehicle_results = [r for r in data["results"] if r["entity_type"] == "vehicle"]
+        titles = [r["title"] for r in vehicle_results]
+        assert not any("TRCK-042" in t for t in titles), (
+            "'TRCK-042' must not match when querying 'TRCK_042' because the "
+            "underscore must be escaped, not treated as a single-char wildcard"
+        )
+
+
+# ---------------------------------------------------------------------------
 # Class: archived entities
 # ---------------------------------------------------------------------------
 
@@ -480,9 +581,7 @@ class TestSearchArchivedEntities:
     ):
         """Archived vehicles appear in search results."""
         carrier = await _make_carrier(db, usdot="9940002")
-        await _make_vehicle(
-            db, carrier, unit_number="ARCHIVED-V1", archived=True
-        )
+        await _make_vehicle(db, carrier, unit_number="ARCHIVED-V1", archived=True)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/search/",
@@ -706,9 +805,7 @@ class TestSearchTenantIsolation:
         carrier_b = await _make_carrier(db, usdot="9960002", name="Carrier B")
 
         # Create driver in carrier B only.
-        await _make_driver(
-            db, carrier_b, first_name="IsolatedDriver", last_name="B"
-        )
+        await _make_driver(db, carrier_b, first_name="IsolatedDriver", last_name="B")
 
         # Search in carrier A — should return nothing.
         response = await client.get(

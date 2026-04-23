@@ -115,10 +115,10 @@ class TestAdvanceCandidateStage:
         assert data["lifecycle_stage"] == "active"
 
         # Verify document entity_type was migrated in the DB
-        result = await db.execute(
+        result = await db.exec(
             select(EntityDocument).where(EntityDocument.id == doc.id)
         )
-        updated_doc = result.scalar_one()
+        updated_doc = result.one()
         assert updated_doc.entity_type == EntityType.driver
 
     @pytest.mark.asyncio
@@ -184,10 +184,10 @@ class TestAdvanceCandidateStage:
         assert resp.status_code == 200
 
         # Document entity_type must remain 'candidate'
-        result = await db.execute(
+        result = await db.exec(
             select(EntityDocument).where(EntityDocument.id == doc.id)
         )
-        unchanged_doc = result.scalar_one()
+        unchanged_doc = result.one()
         assert unchanged_doc.entity_type == EntityType.candidate
 
     @pytest.mark.asyncio
@@ -223,16 +223,16 @@ class TestAdvanceCandidateStage:
         assert resp.status_code == 200
 
         # doc_a should be migrated to driver
-        result_a = await db.execute(
+        result_a = await db.exec(
             select(EntityDocument).where(EntityDocument.id == doc_a.id)
         )
-        assert result_a.scalar_one().entity_type == EntityType.driver
+        assert result_a.one().entity_type == EntityType.driver
 
         # doc_b must remain as candidate
-        result_b = await db.execute(
+        result_b = await db.exec(
             select(EntityDocument).where(EntityDocument.id == doc_b.id)
         )
-        assert result_b.scalar_one().entity_type == EntityType.candidate
+        assert result_b.one().entity_type == EntityType.candidate
 
 
 # ---------------------------------------------------------------------------
@@ -389,13 +389,13 @@ class TestApplicationEditEndpoint:
 
         assert resp.status_code == 200
 
-        result = await db.execute(
+        result = await db.exec(
             select(CandidateActivity).where(
                 CandidateActivity.driver_id == driver.id,
                 CandidateActivity.type == "application_edited",
             )
         )
-        activities = result.scalars().all()
+        activities = result.all()
         assert len(activities) >= 1
         act = activities[0]
         assert "changes" in act.metadata_

@@ -41,8 +41,8 @@ class TestDatabaseSession:
         await user.save(db)
 
         # Read back
-        result = await db.execute(select(User).where(User.email == "read@example.com"))
-        fetched_user = result.scalars().first()
+        result = await db.exec(select(User).where(User.email == "read@example.com"))
+        fetched_user = result.first()
 
         assert fetched_user is not None
         assert fetched_user.email == "read@example.com"
@@ -82,8 +82,8 @@ class TestDatabaseSession:
         await db.commit()
 
         # Verify deleted
-        result = await db.execute(select(User).where(User.id == user_id))
-        deleted_user = result.scalars().first()
+        result = await db.exec(select(User).where(User.id == user_id))
+        deleted_user = result.first()
 
         assert deleted_user is None
 
@@ -116,8 +116,8 @@ class TestDatabaseSession:
 
         # Verify new user exists
         statement = select(User).where(User.email == "after_rollback@example.com")
-        result = await db.execute(statement)
-        verified_user = result.scalar_one_or_none()
+        result = await db.exec(statement)
+        verified_user = result.one_or_none()
 
         assert verified_user is not None
 
@@ -138,10 +138,10 @@ class TestDatabaseSession:
             await user.save(db)
 
         # Query all
-        result = await db.execute(
+        result = await db.exec(
             select(User).where(User.email.like("concurrent%@example.com"))
         )
-        fetched = result.scalars().all()
+        fetched = result.all()
 
         assert len(fetched) == 3
 
@@ -163,15 +163,15 @@ class TestDatabaseSession:
             await user.save(db)
 
         # Query active users
-        result = await db.execute(select(User).where(User.is_active))
-        active_users = result.scalars().all()
+        result = await db.exec(select(User).where(User.is_active))
+        active_users = result.all()
 
         assert len(active_users) >= 2
 
     @pytest.mark.asyncio
     async def test_query_count(self, db: AsyncSession):
         """Test counting records"""
-        initial_count = (await db.execute(select(User))).scalars().all().__len__()
+        initial_count = (await db.exec(select(User))).all().__len__()
 
         user = User(
             email="count@example.com",
@@ -180,6 +180,6 @@ class TestDatabaseSession:
         )
         await user.save(db)
 
-        new_count = (await db.execute(select(User))).scalars().all().__len__()
+        new_count = (await db.exec(select(User))).all().__len__()
 
         assert new_count == initial_count + 1
