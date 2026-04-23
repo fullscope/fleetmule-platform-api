@@ -55,6 +55,7 @@ async def _make_vehicle(
     if archived:
         v.archived_at = datetime.now(UTC)
         v.archived_reason = "test archive"
+        v.status = "inactive"
     await v.save(db)
     return v
 
@@ -448,6 +449,7 @@ class TestVehiclesRestoreEndpoint:
         data = response.json()
         assert data["archived_at"] is None
         assert data["archived_reason"] is None
+        assert data["status"] == "inactive"
 
     @pytest.mark.asyncio
     async def test_restore_vehicle_not_found_returns_404(
