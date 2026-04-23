@@ -61,9 +61,7 @@ async def list_inboxes(
     """
     if not carrier_ids:
         return []
-    result = await db.exec(
-        select(UcInbox).where(UcInbox.carrier_id.in_(carrier_ids))
-    )
+    result = await db.exec(select(UcInbox).where(UcInbox.carrier_id.in_(carrier_ids)))
     inboxes = result.all()
     logger.info("inboxes_listed", user_id=current_user.id, count=len(inboxes))
     return inboxes
