@@ -85,10 +85,10 @@ class TestTelegramLinkBigint:
         assert response.status_code == 200, response.text
 
         # Reload the DriverApplication and verify the stored value.
-        result = await db.execute(
+        result = await db.exec(
             select(DriverApplication).where(DriverApplication.driver_id == driver.id)
         )
-        app = result.scalars().one_or_none()
+        app = result.one_or_none()
         assert app is not None, "DriverApplication row not found"
         assert app.telegram_chat_id == BIGINT_CHAT_ID
 

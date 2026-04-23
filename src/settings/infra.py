@@ -36,7 +36,15 @@ class RDBSettings(BaseSettings):
 
         # 3. Postgres
         elif "postgresql" in self.DATABASE_URL:
-            options.update({"pool_size": 20, "max_overflow": 10, "pool_pre_ping": True})
+            options.update(
+                {
+                    "pool_size": 10,  # reduced from 20; total capacity stays 20 via overflow
+                    "max_overflow": 10,
+                    "pool_pre_ping": True,
+                    "pool_timeout": 5,  # fail fast instead of blocking 30s (SQLAlchemy default)
+                    "pool_recycle": 3600,  # recycle stale connections after 1 hour
+                }
+            )
 
         self.DB_ENGINE_OPTIONS = options
 
@@ -88,7 +96,7 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
         """
         if not v.strip():
             raise ValueError(
-                'PROXY_TRUSTED_HOSTS must not be blank. '
+                "PROXY_TRUSTED_HOSTS must not be blank. "
                 'Use "*" to trust all proxies, or provide specific IPs/CIDRs.'
             )
         return v

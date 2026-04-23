@@ -82,8 +82,8 @@ async def create_user(
     user_in: UserAdminCreate,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    existing = await db.execute(select(User).where(User.email == user_in.email))
-    if existing.scalar_one_or_none():
+    existing = await db.exec(select(User).where(User.email == user_in.email))
+    if existing.one_or_none():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A user with this email already exists",
@@ -242,6 +242,7 @@ async def delete_user(
     user.is_active = False
     db.add(user)
     await db.commit()
+    log.info("user_deactivated", target_user_id=user.id, user_id=current_user.id)
     return {"message": "User deactivated"}
 
 
@@ -302,18 +303,27 @@ async def reset_password(
 
 @router.get("/roles", response_model=list[RoleRead])
 async def list_roles(db: AsyncSessionDep, current_user: AdminUser) -> Any:
-    result = await db.execute(select(Role))
-    roles = result.scalars().all()
+    # Single OUTER JOIN query — avoids N+1 (one query per role) that caused
+    # slow admin dashboard responses under connection pool pressure.
+    stmt = (
+        select(Role, Permission)
+        .outerjoin(RolePermission, RolePermission.role_id == Role.id)
+        .outerjoin(Permission, Permission.id == RolePermission.permission_id)
+        .order_by(Role.id)
+    )
+    result = await db.execute(stmt)
+    rows = result.all()
+
+    # Group permissions by role in Python.
+    roles_map: dict[int, tuple[Role, list[Permission]]] = {}
+    for role, perm in rows:
+        if role.id not in roles_map:
+            roles_map[role.id] = (role, [])
+        if perm is not None:
+            roles_map[role.id][1].append(perm)
 
     ret = []
-    for role in roles:
-        perm_result = await db.execute(
-            select(Permission)
-            .join(RolePermission, RolePermission.permission_id == Permission.id)
-            .where(RolePermission.role_id == role.id)
-        )
-        perms = perm_result.scalars().all()
-
+    for role, perms in roles_map.values():
         r_dict = role.model_dump()
         r_dict["permissions"] = [p.model_dump() for p in perms]
         ret.append(RoleRead(**r_dict))
@@ -334,8 +344,8 @@ async def list_permissions(
     if not include_inactive:
         stmt = stmt.where(Permission.is_active == True)  # noqa: E712
 
-    result = await db.execute(stmt)
-    perms = result.scalars().all()
+    result = await db.exec(stmt)
+    perms = result.all()
 
     grouped: dict[str, list[PermissionRead]] = {}
     for p in perms:
@@ -365,8 +375,8 @@ async def update_role_permissions(
         )
 
     stmt = select(RolePermission).where(RolePermission.role_id == role_id)
-    result = await db.execute(stmt)
-    existing_rps = result.scalars().all()
+    result = await db.exec(stmt)
+    existing_rps = result.all()
     for rp in existing_rps:
         await db.delete(rp)
 
@@ -375,12 +385,12 @@ async def update_role_permissions(
 
     await db.commit()
 
-    perm_result = await db.execute(
+    perm_result = await db.exec(
         select(Permission)
         .join(RolePermission, RolePermission.permission_id == Permission.id)
         .where(RolePermission.role_id == role.id)
     )
-    perms = perm_result.scalars().all()
+    perms = perm_result.all()
 
     r_dict = role.model_dump()
     r_dict["permissions"] = [p.model_dump() for p in perms]
@@ -391,8 +401,8 @@ async def update_role_permissions(
 async def create_role(
     *, db: AsyncSessionDep, current_user: AdminUser, data: RoleCreate
 ) -> Any:
-    existing = await db.execute(select(Role).where(Role.key == data.key))
-    if existing.scalar_one_or_none():
+    existing = await db.exec(select(Role).where(Role.key == data.key))
+    if existing.one_or_none():
         raise HTTPException(status_code=409, detail="Role key already exists")
 
     role = Role(
@@ -410,12 +420,12 @@ async def create_role(
 
     await db.commit()
 
-    perm_result = await db.execute(
+    perm_result = await db.exec(
         select(Permission)
         .join(RolePermission, RolePermission.permission_id == Permission.id)
         .where(RolePermission.role_id == role.id)
     )
-    perms = perm_result.scalars().all()
+    perms = perm_result.all()
 
     r_dict = role.model_dump()
     r_dict["permissions"] = [p.model_dump() for p in perms]
@@ -472,10 +482,10 @@ async def list_user_clients(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    result = await db.execute(
+    result = await db.exec(
         select(UserClientMembership).where(UserClientMembership.user_id == user_id)
     )
-    return result.scalars().all()
+    return result.all()
 
 
 @router.post(
@@ -504,13 +514,13 @@ async def assign_user_to_clients(
     created = []
     for cid in data.client_ids:
         # Check for existing membership
-        existing = await db.execute(
+        existing = await db.exec(
             select(UserClientMembership).where(
                 UserClientMembership.user_id == user_id,
                 UserClientMembership.client_id == cid,
             )
         )
-        if existing.scalar_one_or_none():
+        if existing.one_or_none():
             log.info(
                 "membership_already_exists",
                 user_id=user_id,
@@ -531,10 +541,10 @@ async def assign_user_to_clients(
         await db.refresh(m)
 
     # Return all memberships for the user (including pre-existing)
-    result = await db.execute(
+    result = await db.exec(
         select(UserClientMembership).where(UserClientMembership.user_id == user_id)
     )
-    return result.scalars().all()
+    return result.all()
 
 
 @router.delete(
@@ -549,13 +559,13 @@ async def remove_user_from_client(
     client_id: int,
 ) -> None:
     """Remove a user's membership from a client."""
-    result = await db.execute(
+    result = await db.exec(
         select(UserClientMembership).where(
             UserClientMembership.user_id == user_id,
             UserClientMembership.client_id == client_id,
         )
     )
-    membership = result.scalar_one_or_none()
+    membership = result.one_or_none()
     if not membership:
         raise HTTPException(status_code=404, detail="Membership not found")
 

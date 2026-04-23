@@ -213,12 +213,12 @@ async def create_document(
     # ocr_service.process_document.delay(document.id)
 
     # Reload with files relationship to avoid MissingGreenlet on serialization
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.post(
@@ -329,12 +329,12 @@ async def upload_document(
             )
 
     # Reload with files relationship
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.post(
@@ -359,12 +359,12 @@ async def extract_document_data_endpoint(
         )
 
     # Ensure there is at least one file to extract from
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document_id)
         .options(selectinload(EntityDocument.files))
     )
-    document_with_files = result.scalar_one()
+    document_with_files = result.one()
     if not document_with_files.files:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -380,12 +380,12 @@ async def extract_document_data_endpoint(
         ) from exc
 
     # Reload with files relationship
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document_id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.post(
@@ -426,12 +426,12 @@ async def add_document_label(
     flag_modified(document, "labels")
     await document.save(db)
 
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.patch(
@@ -467,12 +467,12 @@ async def update_document_label(
     flag_modified(document, "labels")  # force SQLAlchemy to emit UPDATE for JSON column
     await document.save(db)
 
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.delete(
@@ -494,17 +494,23 @@ async def delete_document_label(
             detail=f"Label index {label_index} out of range (0–{len(current_labels) - 1})",
         )
 
-    current_labels.pop(label_index)
+    label = current_labels.pop(label_index)
     document.labels = current_labels
     flag_modified(document, "labels")
     await document.save(db)
+    logger.info(
+        "document_label_deleted",
+        label=label,
+        document_id=document.id,
+        user_id=current_user.id,
+    )
 
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.get(
@@ -517,12 +523,12 @@ async def get_document(
     document: DocumentDep,
 ) -> Any:
     """Get document details."""
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.patch(
@@ -543,12 +549,12 @@ async def update_document(
     await document.save(db)
 
     # Reload with files relationship
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.post(
@@ -675,10 +681,17 @@ async def rename_document_file(
 async def delete_document(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     document: DocumentDep,
 ) -> None:
     """Hard delete the document record and its associated EntityDocumentFile rows."""
     await document.delete(db)
+    logger.info(
+        "document_deleted",
+        document_id=document.id,
+        user_id=current_user.id,
+        client_id=client.id,
+    )
 
 
 @router.patch(
@@ -709,13 +722,13 @@ async def link_document(
 
     # Verify target entity exists and belongs to the same client
     if body.entity_type == EntityType.inspection:
-        result = await db.execute(
+        result = await db.exec(
             select(FmcsaInspection).where(
                 FmcsaInspection.id == body.entity_id,
                 FmcsaInspection.client_id == client.id,
             )
         )
-        if not result.scalar_one_or_none():
+        if not result.one_or_none():
             raise HTTPException(status_code=404, detail="Inspection not found")
         # Skip the generic entity validation below
         entity = None
@@ -784,12 +797,12 @@ async def link_document(
     await document.save(db)
 
     # Reload with files relationship
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 def _validate_telegram_config(
@@ -849,16 +862,27 @@ async def send_documents_to_telegram(
             EntityDocument.entity_type == EntityType.carrier,
         )
     )
-    result = await db.execute(stmt)
-    doc_files = list(result.scalars().all())
+    result = await db.exec(stmt)
+    doc_files = list(result.all())
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
-    share_result = await tg_service.send_all_client_documents(
-        chat_id=chat_id,
-        documents=doc_files,
-        s3_service=s3_service,
-    )
+    try:
+        share_result = await tg_service.send_all_client_documents(
+            chat_id=chat_id,
+            documents=doc_files,
+            s3_service=s3_service,
+        )
+    except Exception as exc:
+        logger.error(
+            "telegram_share_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Telegram document sharing service is unavailable",
+        ) from None
 
     return TelegramShareResponse(
         sent_count=share_result.sent_count,
@@ -909,16 +933,28 @@ async def send_driver_documents_to_telegram(
             EntityDocument.entity_id == driver.id,
         )
     )
-    result = await db.execute(stmt)
-    doc_files = list(result.scalars().all())
+    result = await db.exec(stmt)
+    doc_files = list(result.all())
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
-    share_result = await tg_service.send_all_client_documents(
-        chat_id=chat_id,
-        documents=doc_files,
-        s3_service=s3_service,
-    )
+    try:
+        share_result = await tg_service.send_all_client_documents(
+            chat_id=chat_id,
+            documents=doc_files,
+            s3_service=s3_service,
+        )
+    except Exception as exc:
+        logger.error(
+            "telegram_share_failed",
+            client_id=client.id,
+            driver_id=driver.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Telegram document sharing service is unavailable",
+        ) from None
 
     return TelegramShareResponse(
         sent_count=share_result.sent_count,
@@ -967,16 +1003,28 @@ async def send_vehicle_documents_to_telegram(
             EntityDocument.entity_id == vehicle.id,
         )
     )
-    result = await db.execute(stmt)
-    doc_files = list(result.scalars().all())
+    result = await db.exec(stmt)
+    doc_files = list(result.all())
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
-    share_result = await tg_service.send_all_client_documents(
-        chat_id=chat_id,
-        documents=doc_files,
-        s3_service=s3_service,
-    )
+    try:
+        share_result = await tg_service.send_all_client_documents(
+            chat_id=chat_id,
+            documents=doc_files,
+            s3_service=s3_service,
+        )
+    except Exception as exc:
+        logger.error(
+            "telegram_share_failed",
+            client_id=client.id,
+            vehicle_id=vehicle.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Telegram document sharing service is unavailable",
+        ) from None
 
     return TelegramShareResponse(
         sent_count=share_result.sent_count,
@@ -1040,11 +1088,22 @@ async def bulk_document_intake(
 
     from fleetmule_core.services.bulk_intake import process_bulk_intake
 
-    result = await process_bulk_intake(
-        client_id=client.id,
-        files=file_data,
-        user_id=current_user.id,
-        db=db,
-    )
+    try:
+        result = await process_bulk_intake(
+            client_id=client.id,
+            files=file_data,
+            user_id=current_user.id,
+            db=db,
+        )
+    except Exception as exc:
+        logger.error(
+            "bulk_intake_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Document processing service encountered an error",
+        ) from None
     await db.commit()
     return result

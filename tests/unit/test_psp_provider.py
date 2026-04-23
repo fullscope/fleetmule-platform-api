@@ -66,9 +66,7 @@ class TestFmcsaPspPayload:
             mock_resp.json.return_value = _make_success_response()
             return mock_resp
 
-        with patch(
-            "fleetmule_core.settings.get_settings"
-        ) as ms:
+        with patch("fleetmule_core.settings.get_settings") as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
             svc = FmcsaPSPService()
@@ -108,9 +106,7 @@ class TestFmcsaPspPayload:
             mock_resp.json.return_value = _make_success_response()
             return mock_resp
 
-        with patch(
-            "fleetmule_core.settings.get_settings"
-        ) as ms:
+        with patch("fleetmule_core.settings.get_settings") as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
             svc = FmcsaPSPService()
@@ -145,9 +141,7 @@ class TestFmcsaPspPayload:
             mock_resp.json.return_value = _make_success_response()
             return mock_resp
 
-        with patch(
-            "fleetmule_core.settings.get_settings"
-        ) as ms:
+        with patch("fleetmule_core.settings.get_settings") as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
             svc = FmcsaPSPService()

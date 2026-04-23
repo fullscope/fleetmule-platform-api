@@ -337,9 +337,7 @@ class TestPublicSigningDocument:
         assert "mismatch" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
-    async def test_sign_document_out_of_order(
-        self, client: AsyncClient, db, mock_s3
-    ):
+    async def test_sign_document_out_of_order(self, client: AsyncClient, db, mock_s3):
         """Test signing out of order"""
         test_client = Client(
             name="Order Co",
@@ -1982,10 +1980,10 @@ class TestSigningAtomicity:
         assert response.status_code == 500
 
         # S3 upload fails BEFORE the artifact is flushed, so no artifact should exist
-        result = await db.execute(
+        result = await db.exec(
             select(EsignArtifact).where(EsignArtifact.agreement_id == agreement.id)
         )
-        artifacts = result.scalars().all()
+        artifacts = result.all()
         assert len(artifacts) == 0, (
             "No EsignArtifact records should exist when S3 upload fails "
             "(artifact is flushed only after successful upload)"
@@ -2075,10 +2073,10 @@ class TestSigningAtomicity:
         commit_spy.assert_called_once()
 
         # The artifact should also be present (flushed before commit)
-        result = await db.execute(
+        result = await db.exec(
             select(EsignArtifact).where(EsignArtifact.agreement_id == agreement.id)
         )
-        artifacts = result.scalars().all()
+        artifacts = result.all()
         assert len(artifacts) > 0, (
             "EsignArtifact records should exist after successful signing"
         )
@@ -2677,10 +2675,8 @@ class TestSendCopyEmailOnSigning:
 
         assert response.status_code == 200
 
-        result = await db.execute(
-            select(EsignSigner).where(EsignSigner.id == signer.id)
-        )
-        updated_signer = result.scalars().one()
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer.id))
+        updated_signer = result.one()
         assert updated_signer.send_copy_email == "bob-stored@example.com"
 
 
@@ -2773,7 +2769,9 @@ class TestDateSignedAutofillScope:
         }
 
         with (
-            patch("fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
             patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
             patch(
                 "fleetmule_core.integrations.email.get_email_service",
@@ -2788,10 +2786,8 @@ class TestDateSignedAutofillScope:
         assert response.status_code == 200
 
         # Fetch the signed signer to check stored filled_fields
-        result = await db.execute(
-            select(EsignSigner).where(EsignSigner.id == signer.id)
-        )
-        updated_signer = result.scalars().one()
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer.id))
+        updated_signer = result.one()
         stored: dict = updated_signer.filled_fields or {}
         # date_signed was not provided — server must NOT have injected it
         assert "date_signed" not in stored
@@ -2816,7 +2812,9 @@ class TestDateSignedAutofillScope:
         }
 
         with (
-            patch("fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
             patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
             patch(
                 "fleetmule_core.integrations.email.get_email_service",
@@ -2830,10 +2828,8 @@ class TestDateSignedAutofillScope:
 
         assert response.status_code == 200
 
-        result = await db.execute(
-            select(EsignSigner).where(EsignSigner.id == signer.id)
-        )
-        updated_signer = result.scalars().one()
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer.id))
+        updated_signer = result.one()
         stored: dict = updated_signer.filled_fields or {}
         # For PEV templates date_signed must be auto-injected when absent
         assert "date_signed" in stored

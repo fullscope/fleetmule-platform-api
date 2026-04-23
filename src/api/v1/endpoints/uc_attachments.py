@@ -7,7 +7,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import get_uc_db
-from src.settings import settings
+from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 
@@ -83,8 +83,27 @@ async def _resolve_file_path(
 ) -> str:
     """Call Telegram getFile API to resolve file_id → file_path."""
     get_file_url = f"{_TELEGRAM_API_BASE}/bot{bot_token}/getFile"
-    resp = await http.get(get_file_url, params={"file_id": file_id})
-    if resp.status_code != 200 or not resp.json().get("ok"):
+    try:
+        resp = await http.get(get_file_url, params={"file_id": file_id})
+    except httpx.RequestError as exc:
+        logger.warning(
+            "telegram_get_file_request_failed", file_id=file_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Telegram API is unavailable",
+        ) from None
+
+    try:
+        data = resp.json()
+    except ValueError:
+        logger.warning("telegram_get_file_invalid_json", file_id=file_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Invalid response from Telegram API",
+        ) from None
+
+    if resp.status_code != 200 or not data.get("ok"):
         logger.warning(
             "telegram_get_file_failed",
             file_id=file_id,
@@ -94,14 +113,22 @@ async def _resolve_file_path(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found on Telegram",
         )
-    return resp.json()["result"]["file_path"]
+
+    try:
+        return data["result"]["file_path"]
+    except (KeyError, TypeError):
+        logger.warning("telegram_get_file_missing_path", file_id=file_id, data=data)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unexpected response format from Telegram API",
+        ) from None
 
 
 @router.get("/telegram/{file_id:path}")
 async def proxy_telegram_file(
     file_id: str,
     request: Request,
-    token: str | None = Query(default=None),
+    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
 ):
     """Proxy a Telegram file by its file_id.
@@ -112,7 +139,7 @@ async def proxy_telegram_file(
     """
     await _require_auth(request, token)
 
-    bot_token = settings.TELEGRAM_BOT_TOKEN
+    bot_token = get_settings().TELEGRAM_BOT_TOKEN
     if not bot_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -130,14 +157,38 @@ async def proxy_telegram_file(
 
         # Download the file from Telegram using the cached file_path
         download_url = f"{_TELEGRAM_API_BASE}/file/bot{bot_token}/{file_path}"
-        file_resp = await http.get(download_url)
+        try:
+            file_resp = await http.get(download_url)
+        except httpx.RequestError as exc:
+            logger.warning(
+                "telegram_file_download_failed",
+                file_id=file_id,
+                download_url=download_url,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Telegram file server is unavailable",
+            ) from None
 
         # If the cached file_path is stale, re-resolve and retry once
         if file_resp.status_code != 200:
             file_path = await _resolve_file_path(http, bot_token, file_id)
             await _persist_file_path(db, file_id, file_path)
             download_url = f"{_TELEGRAM_API_BASE}/file/bot{bot_token}/{file_path}"
-            file_resp = await http.get(download_url)
+            try:
+                file_resp = await http.get(download_url)
+            except httpx.RequestError as exc:
+                logger.warning(
+                    "telegram_file_download_retry_failed",
+                    file_id=file_id,
+                    download_url=download_url,
+                    error=str(exc),
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Telegram file server is unavailable",
+                ) from None
 
         if file_resp.status_code != 200:
             raise HTTPException(
@@ -154,9 +205,12 @@ async def proxy_telegram_file(
 
         # Serve inline so PDFs / images render in the browser instead of
         # triggering a download.
+        from src.utils.filename import sanitize_filename
+
         disposition = "inline"
         if stored_name:
-            disposition = f'inline; filename="{stored_name}"'
+            safe_name = sanitize_filename(stored_name)
+            disposition = f'inline; filename="{safe_name}"'
 
         return Response(
             content=file_resp.content,
@@ -172,7 +226,7 @@ async def proxy_telegram_file(
 async def proxy_email_attachment(
     attachment_id: str,
     request: Request,
-    token: str | None = Query(default=None),
+    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
 ):
     """Proxy an email attachment by its AgentMail attachment_id.
@@ -236,8 +290,12 @@ async def proxy_email_attachment(
                 expires_at = expires_at.replace(tzinfo=UTC)
             if expires_at > now + timedelta(minutes=5):
                 download_url = cached_url
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            logger.debug(
+                "cached_attachment_expiry_parse_failed",
+                cached_expires=cached_expires,
+                error=str(exc),
+            )
 
     if not download_url:
         # Cache miss or expired — call AgentMail API
@@ -275,7 +333,18 @@ async def proxy_email_attachment(
 
     # Download the file from the (possibly cached) presigned URL
     async with httpx.AsyncClient(timeout=30.0) as http:
-        file_resp = await http.get(download_url)
+        try:
+            file_resp = await http.get(download_url)
+        except httpx.RequestError as exc:
+            logger.warning(
+                "attachment_download_request_failed",
+                attachment_id=attachment_id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to download attachment",
+            ) from None
 
         # If the cached URL is stale, re-resolve and retry once
         if file_resp.status_code != 200 and cached_url:
@@ -300,9 +369,12 @@ async def proxy_email_attachment(
                     msg.content_attributes = updated_attrs
                     await msg.save(db)
 
-                file_resp = await http.get(download_url)
+                try:
+                    file_resp = await http.get(download_url)
+                except httpx.RequestError:
+                    logger.warning("attachment_download_retry_failed", exc_info=True)
             except Exception:
-                pass
+                logger.warning("attachment_download_failed", exc_info=True)
 
         if file_resp.status_code != 200:
             raise HTTPException(
@@ -313,7 +385,9 @@ async def proxy_email_attachment(
         content_type = att_meta.get("content_type") or file_resp.headers.get(
             "content-type", "application/octet-stream"
         )
-        filename = att_meta.get("filename", "attachment")
+        from src.utils.filename import sanitize_filename
+
+        filename = sanitize_filename(att_meta.get("filename", "attachment"))
         disposition = f'inline; filename="{filename}"'
 
         return Response(

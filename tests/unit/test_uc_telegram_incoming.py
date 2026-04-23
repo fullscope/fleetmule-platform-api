@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
+
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.contact_inbox_builder import (

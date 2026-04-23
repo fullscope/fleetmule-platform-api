@@ -1035,8 +1035,8 @@ class TestEnsureComplianceScanTask:
             ScheduledTask.client_id == carrier.id,
             ScheduledTask.is_system.is_(True),
         )
-        result = await db.execute(stmt)
-        task = result.scalars().one_or_none()
+        result = await db.exec(stmt)
+        task = result.one_or_none()
 
         assert task is not None
         assert task.task_type == ScheduledTaskType.compliance_scan

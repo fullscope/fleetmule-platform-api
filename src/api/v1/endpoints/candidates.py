@@ -1,7 +1,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, Never
 
 import structlog
 from fastapi import (
@@ -42,6 +42,7 @@ from fleetmule_core.models.driver_application import (
 )
 from fleetmule_core.services import hiring_service
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 from starlette.responses import JSONResponse, StreamingResponse
 
@@ -94,11 +95,32 @@ from src.schemas.driver_application import (
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 
-settings = get_settings()
-
 router = APIRouter()
 internal_router = APIRouter()
 logger = structlog.get_logger(__name__)
+
+
+def _raise_domain_error(exc: DomainValidationError) -> Never:
+    """Convert a DomainValidationError into the appropriate HTTPException.
+
+    Mapping:
+    - "Please wait" → 429 (rate limit)
+    - "not configured" → 503 (service unavailable)
+    - everything else → 400 (bad request)
+    """
+    msg = str(exc)
+    if "Please wait" in msg:
+        raise HTTPException(status_code=429, detail={"error_message": msg}) from exc
+    if "not configured" in msg:
+        raise HTTPException(status_code=503, detail=msg) from exc
+    raise HTTPException(status_code=400, detail=msg) from exc
+
+
+async def _persist_progress(candidate, app, db: AsyncSession) -> None:
+    """Recalculate application progress and persist it on the candidate."""
+    progress, _, _ = app.get_progress()
+    candidate.application_progress = progress
+    await candidate.save(db)
 
 
 class ConsentType(StrEnum):
@@ -171,7 +193,7 @@ async def list_candidates(
     sort: SortParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
-    search: str | None = None,
+    search: str | None = Query(None, max_length=200),
     archived_only: bool = False,
 ) -> Any:
     """List candidates for a client with pagination and sorting.
@@ -300,9 +322,7 @@ async def restore_candidate(
             db, actor=current_user, client_id=client.id, candidate=candidate
         )
     except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
+        _raise_domain_error(exc)
     except DomainPermissionDenied:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
@@ -358,20 +378,17 @@ async def send_application(
             client_id=client.id,
             candidate=candidate,
             client_name=client.name,
-            frontend_base_url=settings.FRONTEND_BASE_URL,
+            frontend_base_url=get_settings().FRONTEND_BASE_URL,
             send_email=send_email,
             send_sms=send_sms,
         )
     except DomainValidationError as exc:
-        msg = str(exc)
-        if "Please wait" in msg:
-            raise HTTPException(status_code=429, detail={"error_message": msg}) from exc
-        raise HTTPException(status_code=400, detail=msg) from exc
+        _raise_domain_error(exc)
 
     # Dispatch SMS via BackgroundTasks (FastAPI-layer concern)
     if send_sms and "sms_pending" in result.get("channels", []):
         application_link = (
-            f"{settings.FRONTEND_BASE_URL}/apply/{candidate.application_token}"
+            f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
         )
         sms_service = get_sms_service()
         if sms_service.is_configured():
@@ -414,15 +431,12 @@ async def send_consents(
             client_id=client.id,
             candidate=candidate,
             client_name=client.name,
-            frontend_base_url=settings.FRONTEND_BASE_URL,
+            frontend_base_url=get_settings().FRONTEND_BASE_URL,
             send_email=send_email,
             send_sms=send_sms,
         )
     except DomainValidationError as exc:
-        msg = str(exc)
-        if "Please wait" in msg:
-            raise HTTPException(status_code=429, detail={"error_message": msg}) from exc
-        raise HTTPException(status_code=400, detail=msg) from exc
+        _raise_domain_error(exc)
 
     # Dispatch SMS via BackgroundTasks (FastAPI-layer concern)
     if send_sms and "sms_pending" in result.get("channels", []):
@@ -557,10 +571,7 @@ async def update_candidate_application(
     app.manager_modified_by_id = current_user.id
     await app.save(db)
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    candidate.application_progress = progress
-    await candidate.save(db)
+    await _persist_progress(candidate, app, db)
 
     # Log activity
     if changes:
@@ -609,9 +620,7 @@ async def add_application_entry(
     app.manager_modified_by_id = current_user.id
     await app.save(db)
 
-    progress, _, _ = app.get_progress()
-    candidate.application_progress = progress
-    await candidate.save(db)
+    await _persist_progress(candidate, app, db)
 
     activity = CandidateActivity(
         driver_id=candidate.id,
@@ -662,13 +671,13 @@ async def update_application_entry(
 
     app = await candidate.get_application(db)
 
-    result = await db.execute(
+    result = await db.exec(
         select(model_cls).where(
             model_cls.id == entry_id,
             model_cls.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -687,9 +696,7 @@ async def update_application_entry(
     app.manager_modified_by_id = current_user.id
     await app.save(db)
 
-    progress, _, _ = app.get_progress()
-    candidate.application_progress = progress
-    await candidate.save(db)
+    await _persist_progress(candidate, app, db)
 
     activity = CandidateActivity(
         driver_id=candidate.id,
@@ -739,13 +746,13 @@ async def delete_application_entry(
 
     app = await candidate.get_application(db)
 
-    result = await db.execute(
+    result = await db.exec(
         select(model_cls).where(
             model_cls.id == entry_id,
             model_cls.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -774,9 +781,7 @@ async def delete_application_entry(
     app.manager_modified_by_id = current_user.id
     await app.save(db)
 
-    progress, _, _ = app.get_progress()
-    candidate.application_progress = progress
-    await candidate.save(db)
+    await _persist_progress(candidate, app, db)
 
     activity = CandidateActivity(
         driver_id=candidate.id,
@@ -825,9 +830,12 @@ async def export_candidate_application_pdf(
         app_data=res, driver_name=driver_name
     )
 
-    filename = f"Application_{candidate.first_name}_{candidate.last_name}__at_{candidate.client.name}.pdf".replace(
+    from src.utils.filename import sanitize_filename
+
+    raw_filename = f"Application_{candidate.first_name}_{candidate.last_name}__at_{candidate.client.name}.pdf".replace(
         " ", "_"
     )
+    filename = sanitize_filename(raw_filename)
 
     return Response(
         content=pdf_bytes,
@@ -994,8 +1002,10 @@ async def export_candidate_consent_pdf(
         )
         label = "all_consents"
 
+    from src.utils.filename import sanitize_filename
+
     safe_name = driver_name.replace(" ", "_")
-    filename = f"{safe_name}_{label}.pdf"
+    filename = sanitize_filename(f"{safe_name}_{label}.pdf")
 
     return StreamingResponse(
         BytesIO(pdf_bytes),
@@ -1027,9 +1037,7 @@ async def run_mvr(
             db, actor=current_user, client_id=client.id, candidate=candidate
         )
     except DomainValidationError as exc:
-        msg = str(exc)
-        code = 503 if "not configured" in msg else 400
-        raise HTTPException(status_code=code, detail=msg) from exc
+        _raise_domain_error(exc)
 
 
 @router.post(
@@ -1061,7 +1069,16 @@ async def run_background_check(
         )
 
     checkr_service = get_checkr_service()
-    result = await checkr_service.initiate_background_check(candidate)
+    try:
+        result = await checkr_service.initiate_background_check(candidate)
+    except Exception as exc:
+        logger.error(
+            "checkr_background_check_failed", candidate_id=candidate.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Background check service is unavailable. Please try again later.",
+        ) from None
 
     candidate.checkr_candidate_id = result["candidate_id"]
     candidate.checkr_report_id = result["report_id"]
@@ -1614,7 +1631,7 @@ async def run_psp(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
-    psp_provider = settings.psp_default_provider
+    psp_provider = get_settings().psp_default_provider
     now = datetime.now(UTC)
 
     candidate.psp_provider = psp_provider
@@ -1798,7 +1815,16 @@ async def backfill_mvr_pdf(
         return candidate
 
     mvr_service = get_mvr_service()
-    pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+    try:
+        pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+    except Exception as exc:
+        logger.error(
+            "mvr_report_fetch_failed", candidate_id=candidate.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="MVR report service is unavailable. Please try again later.",
+        ) from None
 
     if pdf_bytes is None:
         raise HTTPException(

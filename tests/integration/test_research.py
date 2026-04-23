@@ -143,7 +143,10 @@ class TestResearchCarrierLookup:
         )
 
         assert response.status_code == 400
-        assert "dot" in response.json()["detail"].lower() or "mc" in response.json()["detail"].lower()
+        assert (
+            "dot" in response.json()["detail"].lower()
+            or "mc" in response.json()["detail"].lower()
+        )
 
     @pytest.mark.asyncio
     async def test_lookup_unauthenticated_returns_401(self, client: AsyncClient):
@@ -184,7 +187,10 @@ class TestResearchCarriersByName:
     ):
         """Admin can search carriers by name and gets a list of dossiers."""
         mock_fmcsa.get_carriers_by_name = AsyncMock(
-            return_value=[_CARRIER_DOSSIER, {**_CARRIER_DOSSIER, "legal_name": "Best Freight Inc"}]
+            return_value=[
+                _CARRIER_DOSSIER,
+                {**_CARRIER_DOSSIER, "legal_name": "Best Freight Inc"},
+            ]
         )
 
         response = await client.get(

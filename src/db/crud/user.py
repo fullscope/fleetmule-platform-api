@@ -19,8 +19,8 @@ async def sync_user_with_db(db: AsyncSession, user_info: dict) -> User | None:
     google_id = user_info.get("sub")
 
     statement = select(User).where(User.email == email)
-    result = await db.execute(statement)
-    user = result.scalar_one_or_none()
+    result = await db.exec(statement)
+    user = result.one_or_none()
 
     if user is None:
         logger.warning(

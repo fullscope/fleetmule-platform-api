@@ -250,10 +250,10 @@ class TestLinkDocument:
         # Verify DB state was actually updated
         from sqlmodel import select
 
-        result = await db.execute(
+        result = await db.exec(
             select(EntityDocument).where(EntityDocument.id == doc.id)
         )
-        updated_doc = result.scalar_one()
+        updated_doc = result.one()
         assert updated_doc.entity_id == driver.id
         assert updated_doc.entity_type == EntityType.driver
         assert updated_doc.status == DocumentStatus.pending_review

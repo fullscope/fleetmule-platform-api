@@ -10,7 +10,15 @@ still use ``client_id=`` naming (DB column rename deferred to RBV2.8).
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Path,
+    Query,
+    status,
+)
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
@@ -26,7 +34,7 @@ from fleetmule_core.services.client_service import list_clients_for_user
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
-from sqlmodel import select
+from sqlmodel import col, select
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -94,6 +102,55 @@ async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRe
     )
 
 
+async def _build_carrier_read_bulk(
+    db: AsyncSessionDep, carriers: list[Client]
+) -> list[CarrierRead]:
+    """Build CarrierRead items for a list of carriers using 2 GROUP BY queries.
+
+    Instead of firing 2 COUNT queries per carrier (N+1 pattern), this helper
+    fetches all driver and vehicle counts for the whole page in exactly 2
+    aggregate queries, then assembles the results in Python.
+    """
+    if not carriers:
+        return []
+
+    carrier_ids = [c.id for c in carriers]
+
+    driver_counts_stmt = (
+        select(col(Driver.client_id), func.count().label("cnt"))
+        .where(
+            col(Driver.client_id).in_(carrier_ids),
+            Driver.lifecycle_stage == LifecycleStage.active,
+            Driver.archived_at.is_(None),
+        )
+        .group_by(col(Driver.client_id))
+    )
+    vehicle_counts_stmt = (
+        select(col(Vehicle.client_id), func.count().label("cnt"))
+        .where(
+            col(Vehicle.client_id).in_(carrier_ids),
+            Vehicle.status == VehicleStatus.active,
+            Vehicle.archived_at.is_(None),
+        )
+        .group_by(col(Vehicle.client_id))
+    )
+
+    driver_rows = (await db.execute(driver_counts_stmt)).all()
+    vehicle_rows = (await db.execute(vehicle_counts_stmt)).all()
+
+    driver_counts: dict[int, int] = {row[0]: row[1] for row in driver_rows}
+    vehicle_counts: dict[int, int] = {row[0]: row[1] for row in vehicle_rows}
+
+    return [
+        CarrierRead(
+            **c.model_dump(),
+            active_driver_count=driver_counts.get(c.id, 0),
+            active_vehicle_count=vehicle_counts.get(c.id, 0),
+        )
+        for c in carriers
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Carrier CRUD
 # ---------------------------------------------------------------------------
@@ -104,7 +161,7 @@ async def list_carriers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     sort: SortParams = Depends(),
-    search: str | None = None,
+    search: str | None = Query(None, max_length=200),
 ) -> Any:
     """List carriers. Admins see all; others see only carriers they belong to."""
     is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
@@ -121,7 +178,7 @@ async def list_carriers(
     )
 
     async def transform(items: list) -> list:
-        return [await _build_carrier_read(db, c) for c in items]
+        return await _build_carrier_read_bulk(db, items)
 
     return await paginate(db, stmt, transformer=transform)
 
@@ -295,6 +352,7 @@ async def delete_carrier(
             status_code=status.HTTP_404_NOT_FOUND, detail="Carrier not found"
         )
     await carrier.delete(db)
+    log.info("carrier_deleted", carrier_id=carrier.id, user_id=current_user.id)
 
 
 # ---------------------------------------------------------------------------
@@ -495,19 +553,19 @@ async def invite_member(
     If not, creates a new user, sends an invite email, and assigns the role.
     """
     # Resolve or create the user.
-    result = await db.execute(select(User).where(User.email == data.email))
-    existing_user = result.scalar_one_or_none()
+    result = await db.exec(select(User).where(User.email == data.email))
+    existing_user = result.one_or_none()
 
     if existing_user:
         target_user = existing_user
         # Create legacy membership if not present.
-        membership_result = await db.execute(
+        membership_result = await db.exec(
             select(UserClientMembership).where(
                 UserClientMembership.user_id == existing_user.id,
                 UserClientMembership.client_id == carrier.id,
             )
         )
-        if not membership_result.scalar_one_or_none():
+        if not membership_result.one_or_none():
             membership = UserClientMembership(
                 user_id=existing_user.id,
                 client_id=carrier.id,

@@ -288,7 +288,9 @@ class TestCarrierPermissionsInMeEndpoint:
         user = await _make_carrier_user(db, email="fm_perms@example.com")
         carrier = await _make_carrier(db, name="FM Carrier")
         await _give_membership(db, user, carrier)
-        await assign_carrier_role(db, user, carrier.id, "fleet_manager", super_admin_user)
+        await assign_carrier_role(
+            db, user, carrier.id, "fleet_manager", super_admin_user
+        )
 
         response = await client.get(
             "/api/v1/users/me",
@@ -317,7 +319,9 @@ class TestCarrierPermissionsInMeEndpoint:
         user = await _make_carrier_user(db, email="owner_perms@example.com")
         carrier = await _make_carrier(db, name="Owner Carrier")
         await _give_membership(db, user, carrier)
-        await assign_carrier_role(db, user, carrier.id, "carrier_owner", super_admin_user)
+        await assign_carrier_role(
+            db, user, carrier.id, "carrier_owner", super_admin_user
+        )
 
         response = await client.get(
             "/api/v1/users/me",
@@ -363,20 +367,25 @@ class TestCarrierPermissionsInMeEndpoint:
         assert actual_perms == expected_perms
         # All viewer permissions must be read/view keys
         for perm in actual_perms:
-            assert perm.endswith(".read") or perm.endswith(".view") or perm in (
-                "hiring.view",
-                "research.view",
-                "automations.view",
-                "tasks.view",
-                "templates.view",
-                "settings.view",
-                "compliance.view",
-                "fleet.view",
-                "assets.view",
-                "credentials.view",
-                "users.view",
-                "clients.view",
-                "documents.view",
+            assert (
+                perm.endswith(".read")
+                or perm.endswith(".view")
+                or perm
+                in (
+                    "hiring.view",
+                    "research.view",
+                    "automations.view",
+                    "tasks.view",
+                    "templates.view",
+                    "settings.view",
+                    "compliance.view",
+                    "fleet.view",
+                    "assets.view",
+                    "credentials.view",
+                    "users.view",
+                    "clients.view",
+                    "documents.view",
+                )
             ), f"Unexpected non-read permission for viewer: {perm}"
 
     @pytest.mark.asyncio

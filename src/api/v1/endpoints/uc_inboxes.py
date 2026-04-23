@@ -194,12 +194,10 @@ async def update_inbox(
     logger.info("inbox_updated", inbox_id=inbox.id)
 
     voice_identity_changed = (
-        inbox.phone_number != previous_phone
-        or inbox.carrier_id != previous_carrier_id
+        inbox.phone_number != previous_phone or inbox.carrier_id != previous_carrier_id
     )
-    needs_provisioning = (
-        voice_identity_changed
-        or (inbox.phone_number and not inbox.twiml_app_sid)
+    needs_provisioning = voice_identity_changed or (
+        inbox.phone_number and not inbox.twiml_app_sid
     )
     if needs_provisioning:
         await _provision_if_applicable(db, inbox)

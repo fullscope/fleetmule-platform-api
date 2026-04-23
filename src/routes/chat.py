@@ -261,8 +261,8 @@ async def list_conversations(
         .limit(limit)
         .offset(offset)
     )
-    result = await db.execute(stmt)
-    convs = result.scalars().all()
+    result = await db.exec(stmt)
+    convs = result.all()
     return [
         ConversationRead(
             id=c.id,
@@ -318,8 +318,8 @@ async def list_messages(
         .limit(limit)
         .offset(offset)
     )
-    result = await db.execute(stmt)
-    msgs = result.scalars().all()
+    result = await db.exec(stmt)
+    msgs = result.all()
     return [
         MessageRead(
             id=m.id,
@@ -501,8 +501,8 @@ async def list_global_conversations(
     if not include_archived:
         stmt = stmt.where(ChatConversation.archived_at.is_(None))
     stmt = stmt.order_by(ChatConversation.created_at.desc()).limit(limit).offset(offset)
-    result = await db.execute(stmt)
-    convs = result.scalars().all()
+    result = await db.exec(stmt)
+    convs = result.all()
     return [
         GlobalConversationRead(
             id=c.id,
@@ -559,8 +559,8 @@ async def list_global_messages(
         .limit(limit)
         .offset(offset)
     )
-    result = await db.execute(stmt)
-    msgs = result.scalars().all()
+    result = await db.exec(stmt)
+    msgs = result.all()
     return [
         MessageRead(
             id=m.id,
@@ -814,8 +814,10 @@ def _build_streaming_response(
                 producer_task.cancel()
             try:
                 await producer_task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
                 pass
+            except Exception as exc:
+                logger.debug("chat_producer_cleanup_error", error=str(exc))
 
     return StreamingResponse(
         _event_generator(),

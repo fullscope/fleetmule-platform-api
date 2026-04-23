@@ -34,8 +34,6 @@ if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 
 import structlog  # noqa: E402
-from sqlmodel import delete, func, select  # noqa: E402
-
 from fleetmule_core.models.client import Activity, AlertSeverity, Client  # noqa: E402
 from fleetmule_core.models.driver import (  # noqa: E402
     AssignmentRole,
@@ -50,6 +48,7 @@ from fleetmule_core.models.driver import (  # noqa: E402
     VehicleStatus,
     VehicleType,
 )
+from sqlmodel import delete, func, select  # noqa: E402
 
 # Import name/vehicle pools from data_seeder — DO NOT redefine.
 from src.bootstrap.data_seeder import (  # noqa: E402

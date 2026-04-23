@@ -11,6 +11,19 @@ from fastapi.testclient import TestClient
 from src.api.v1.endpoints import uc_webhook_sms
 
 
+def _make_mock_settings(twilio_auth_token: str = "") -> MagicMock:
+    """Create a mock settings object with the given TWILIO_AUTH_TOKEN."""
+    mock = MagicMock()
+    mock.TWILIO_AUTH_TOKEN = twilio_auth_token
+    return mock
+
+
+# The endpoint delegates to src.utils.twilio_sig.validate_twilio_signature which
+# calls get_settings() internally.  We patch the get_settings in the *utility*
+# module so the shared function sees our mock.
+_SETTINGS_PATCH_TARGET = "src.utils.twilio_sig.get_settings"
+
+
 @pytest.fixture
 def client() -> TestClient:
     app = FastAPI()
@@ -23,7 +36,10 @@ class TestTwilioSignatureValidation:
         """Dev-mode: empty TWILIO_AUTH_TOKEN disables signature verification."""
         celery_mock = MagicMock()
         with (
-            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", ""),
+            patch(
+                _SETTINGS_PATCH_TARGET,
+                return_value=_make_mock_settings(""),
+            ),
             patch.object(uc_webhook_sms, "celery_app", celery_mock),
         ):
             resp = client.post(
@@ -50,7 +66,10 @@ class TestTwilioSignatureValidation:
     def test_rejects_when_signature_missing_and_token_set(self, client: TestClient):
         celery_mock = MagicMock()
         with (
-            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", "secret"),
+            patch(
+                _SETTINGS_PATCH_TARGET,
+                return_value=_make_mock_settings("secret"),
+            ),
             patch.object(uc_webhook_sms, "celery_app", celery_mock),
         ):
             resp = client.post(
@@ -63,7 +82,10 @@ class TestTwilioSignatureValidation:
     def test_rejects_invalid_signature(self, client: TestClient):
         celery_mock = MagicMock()
         with (
-            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", "secret"),
+            patch(
+                _SETTINGS_PATCH_TARGET,
+                return_value=_make_mock_settings("secret"),
+            ),
             patch.object(uc_webhook_sms, "celery_app", celery_mock),
         ):
             resp = client.post(
@@ -90,7 +112,10 @@ class TestTwilioSignatureValidation:
 
         celery_mock = MagicMock()
         with (
-            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", token),
+            patch(
+                _SETTINGS_PATCH_TARGET,
+                return_value=_make_mock_settings(token),
+            ),
             patch.object(uc_webhook_sms, "celery_app", celery_mock),
         ):
             resp = client.post(
