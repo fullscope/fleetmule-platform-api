@@ -235,6 +235,34 @@ class TestSecuritySettingsDeduplication:
             "A duplicate field declaration may have overridden the default."
         )
 
+    def test_all_duplicated_mcp_fields_have_correct_defaults(self):
+        """All five historically-duplicated MCP fields must have their correct defaults.
+
+        P0-5 found that a stub block above the authoritative block silently
+        overrode all five field defaults.  The authoritative defaults are:
+          MCP_STRICT_JTI       = True        (fail-closed JTI replay enforcement)
+          MCP_VALIDATE_ORIGIN  = "log_only"  (safe observation rollout default)
+          MCP_ORIGIN_ALLOWLIST = []           (empty — log all; block none)
+          MCP_RATE_LIMIT_MODE  = "log_only"  (safe observation rollout default)
+          MCP_RATE_LIMIT       = "100/minute" (conservative initial limit)
+        """
+        s = SecuritySettings()
+        assert s.MCP_STRICT_JTI is True, (
+            f"Expected MCP_STRICT_JTI=True, got {s.MCP_STRICT_JTI!r}"
+        )
+        assert s.MCP_VALIDATE_ORIGIN == "log_only", (
+            f"Expected MCP_VALIDATE_ORIGIN='log_only', got {s.MCP_VALIDATE_ORIGIN!r}"
+        )
+        assert s.MCP_ORIGIN_ALLOWLIST == [], (
+            f"Expected MCP_ORIGIN_ALLOWLIST=[], got {s.MCP_ORIGIN_ALLOWLIST!r}"
+        )
+        assert s.MCP_RATE_LIMIT_MODE == "log_only", (
+            f"Expected MCP_RATE_LIMIT_MODE='log_only', got {s.MCP_RATE_LIMIT_MODE!r}"
+        )
+        assert s.MCP_RATE_LIMIT == "100/minute", (
+            f"Expected MCP_RATE_LIMIT='100/minute', got {s.MCP_RATE_LIMIT!r}"
+        )
+
     def test_mcp_rate_limit_env_override(self, monkeypatch):
         """APP_MCP_RATE_LIMIT env var correctly overrides the default.
 
