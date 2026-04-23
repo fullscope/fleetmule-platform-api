@@ -3061,8 +3061,10 @@ async def export_public_consent_pdf(
         )
         label = "all_consents"
 
+    from src.utils.filename import sanitize_filename
+
     safe_name = driver_name.replace(" ", "_")
-    filename = f"{safe_name}_{label}.pdf"
+    filename = sanitize_filename(f"{safe_name}_{label}.pdf")
 
     return StreamingResponse(
         BytesIO(pdf_bytes),
@@ -3114,8 +3116,10 @@ async def export_public_application_pdf(
         app_data=res, driver_name=driver_name
     )
 
+    from src.utils.filename import sanitize_filename
+
     safe_name = driver_name.replace(" ", "_")
-    filename = f"{safe_name}_application.pdf"
+    filename = sanitize_filename(f"{safe_name}_application.pdf")
 
     return StreamingResponse(
         BytesIO(pdf_bytes),
