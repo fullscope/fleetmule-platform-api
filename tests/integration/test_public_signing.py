@@ -1982,10 +1982,10 @@ class TestSigningAtomicity:
         assert response.status_code == 500
 
         # S3 upload fails BEFORE the artifact is flushed, so no artifact should exist
-        result = await db.execute(
+        result = await db.exec(
             select(EsignArtifact).where(EsignArtifact.agreement_id == agreement.id)
         )
-        artifacts = result.scalars().all()
+        artifacts = result.all()
         assert len(artifacts) == 0, (
             "No EsignArtifact records should exist when S3 upload fails "
             "(artifact is flushed only after successful upload)"
@@ -2075,10 +2075,10 @@ class TestSigningAtomicity:
         commit_spy.assert_called_once()
 
         # The artifact should also be present (flushed before commit)
-        result = await db.execute(
+        result = await db.exec(
             select(EsignArtifact).where(EsignArtifact.agreement_id == agreement.id)
         )
-        artifacts = result.scalars().all()
+        artifacts = result.all()
         assert len(artifacts) > 0, (
             "EsignArtifact records should exist after successful signing"
         )
@@ -2677,10 +2677,10 @@ class TestSendCopyEmailOnSigning:
 
         assert response.status_code == 200
 
-        result = await db.execute(
+        result = await db.exec(
             select(EsignSigner).where(EsignSigner.id == signer.id)
         )
-        updated_signer = result.scalars().one()
+        updated_signer = result.one()
         assert updated_signer.send_copy_email == "bob-stored@example.com"
 
 
@@ -2788,10 +2788,10 @@ class TestDateSignedAutofillScope:
         assert response.status_code == 200
 
         # Fetch the signed signer to check stored filled_fields
-        result = await db.execute(
+        result = await db.exec(
             select(EsignSigner).where(EsignSigner.id == signer.id)
         )
-        updated_signer = result.scalars().one()
+        updated_signer = result.one()
         stored: dict = updated_signer.filled_fields or {}
         # date_signed was not provided — server must NOT have injected it
         assert "date_signed" not in stored
@@ -2830,10 +2830,10 @@ class TestDateSignedAutofillScope:
 
         assert response.status_code == 200
 
-        result = await db.execute(
+        result = await db.exec(
             select(EsignSigner).where(EsignSigner.id == signer.id)
         )
-        updated_signer = result.scalars().one()
+        updated_signer = result.one()
         stored: dict = updated_signer.filled_fields or {}
         # For PEV templates date_signed must be auto-injected when absent
         assert "date_signed" in stored

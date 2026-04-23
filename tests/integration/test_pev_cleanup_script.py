@@ -16,7 +16,6 @@ from fleetmule_core.models.driver_application import (
 from fleetmule_core.models.pev import PevRequest, PevRequestStatus
 from fleetmule_core.models.user import User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
 
 from scripts.cleanup_orphan_pev import OrphanPevResult, find_orphan_pev_rows
 from src.core.security import get_password_hash
@@ -198,10 +197,10 @@ class TestFindOrphanPevRowsEmptyEmployerName:
         # Get the driver's application id for employment history
         from sqlmodel import select as sa_select
 
-        app_result = await db.execute(
+        app_result = await db.exec(
             sa_select(DriverApplication).where(DriverApplication.driver_id == driver.id)
         )
-        app = app_result.scalars().first()
+        app = app_result.first()
         entry = await _make_employment_history(db, app.id)
 
         no_name_pev = await _make_pev(
@@ -228,10 +227,10 @@ class TestFindOrphanPevRowsEmptyEmployerName:
 
         from sqlmodel import select as sa_select
 
-        app_result = await db.execute(
+        app_result = await db.exec(
             sa_select(DriverApplication).where(DriverApplication.driver_id == driver.id)
         )
-        app = app_result.scalars().first()
+        app = app_result.first()
         entry = await _make_employment_history(db, app.id)
 
         empty_name_pev = await _make_pev(
@@ -267,10 +266,10 @@ class TestFindOrphanPevRowsStaleFk:
 
         from sqlmodel import select as sa_select
 
-        app_result = await db.execute(
+        app_result = await db.exec(
             sa_select(DriverApplication).where(DriverApplication.driver_id == driver.id)
         )
-        app = app_result.scalars().first()
+        app = app_result.first()
         entry = await _make_employment_history(db, app.id)
         entry_id = entry.id
 
@@ -305,10 +304,10 @@ class TestFindOrphanPevRowsStaleFk:
 
         from sqlmodel import select as sa_select
 
-        app_result = await db.execute(
+        app_result = await db.exec(
             sa_select(DriverApplication).where(DriverApplication.driver_id == driver.id)
         )
-        app = app_result.scalars().first()
+        app = app_result.first()
         entry = await _make_employment_history(db, app.id)
 
         healthy_pev = await _make_pev(
