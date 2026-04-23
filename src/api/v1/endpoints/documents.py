@@ -854,11 +854,22 @@ async def send_documents_to_telegram(
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
-    share_result = await tg_service.send_all_client_documents(
-        chat_id=chat_id,
-        documents=doc_files,
-        s3_service=s3_service,
-    )
+    try:
+        share_result = await tg_service.send_all_client_documents(
+            chat_id=chat_id,
+            documents=doc_files,
+            s3_service=s3_service,
+        )
+    except Exception as exc:
+        logger.error(
+            "telegram_share_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Telegram document sharing service is unavailable",
+        ) from None
 
     return TelegramShareResponse(
         sent_count=share_result.sent_count,
@@ -914,11 +925,23 @@ async def send_driver_documents_to_telegram(
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
-    share_result = await tg_service.send_all_client_documents(
-        chat_id=chat_id,
-        documents=doc_files,
-        s3_service=s3_service,
-    )
+    try:
+        share_result = await tg_service.send_all_client_documents(
+            chat_id=chat_id,
+            documents=doc_files,
+            s3_service=s3_service,
+        )
+    except Exception as exc:
+        logger.error(
+            "telegram_share_failed",
+            client_id=client.id,
+            driver_id=driver.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Telegram document sharing service is unavailable",
+        ) from None
 
     return TelegramShareResponse(
         sent_count=share_result.sent_count,
@@ -972,11 +995,23 @@ async def send_vehicle_documents_to_telegram(
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
-    share_result = await tg_service.send_all_client_documents(
-        chat_id=chat_id,
-        documents=doc_files,
-        s3_service=s3_service,
-    )
+    try:
+        share_result = await tg_service.send_all_client_documents(
+            chat_id=chat_id,
+            documents=doc_files,
+            s3_service=s3_service,
+        )
+    except Exception as exc:
+        logger.error(
+            "telegram_share_failed",
+            client_id=client.id,
+            vehicle_id=vehicle.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Telegram document sharing service is unavailable",
+        ) from None
 
     return TelegramShareResponse(
         sent_count=share_result.sent_count,
@@ -1040,11 +1075,22 @@ async def bulk_document_intake(
 
     from fleetmule_core.services.bulk_intake import process_bulk_intake
 
-    result = await process_bulk_intake(
-        client_id=client.id,
-        files=file_data,
-        user_id=current_user.id,
-        db=db,
-    )
+    try:
+        result = await process_bulk_intake(
+            client_id=client.id,
+            files=file_data,
+            user_id=current_user.id,
+            db=db,
+        )
+    except Exception as exc:
+        logger.error(
+            "bulk_intake_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Document processing service encountered an error",
+        ) from None
     await db.commit()
     return result
