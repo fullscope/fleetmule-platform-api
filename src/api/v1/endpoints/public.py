@@ -17,11 +17,19 @@ from fastapi import (
     Request,
     Response,
     UploadFile,
+    status,
 )
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Activity, AlertSeverity
+from fleetmule_core.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
 from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
@@ -3100,3 +3108,117 @@ async def export_public_application_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.get("/apply/{token}/documents")
+async def list_application_documents(
+    token: str,
+    db: AsyncSessionDep,
+) -> list[dict]:
+    driver = await _get_driver_by_token(db, token)
+    result = await db.execute(
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == driver.client_id,
+            EntityDocument.entity_type == EntityType.candidate,
+            EntityDocument.entity_id == driver.id,
+        )
+        .order_by(EntityDocument.created_at.desc())
+    )
+    docs = result.scalars().all()
+    return [
+        {
+            "id": d.id,
+            "document_type": d.document_type,
+            "notes": d.notes,
+            "status": d.status,
+            "created_at": d.created_at.isoformat() + "Z",
+        }
+        for d in docs
+    ]
+
+
+@router.post("/apply/{token}/documents", status_code=201)
+async def upload_application_document(
+    token: str,
+    db: AsyncSessionDep,
+    file: UploadFile = File(...),
+    document_type: str = Form("other"),
+) -> dict:
+    driver = await _get_driver_by_token(db, token)
+
+    MAX_BYTES = 25 * 1024 * 1024  # 25 MB
+    file_content = await file.read()
+    if len(file_content) > MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="File too large (max 25 MB)",
+        )
+
+    safe_filename = sanitize_filename(file.filename or "upload")
+    safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
+    s3_key = (
+        f"clients/{driver.client_id}/candidate/{driver.id}"
+        f"/{safe_doc_type}/{safe_filename}"
+    )
+    content_type = file.content_type or "application/octet-stream"
+
+    s3 = get_s3_service()
+    if not s3.upload_file(
+        file_content=file_content,
+        object_name=s3_key,
+        content_type=content_type,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="File upload failed",
+        )
+
+    doc = EntityDocument(
+        client_id=driver.client_id,
+        entity_type=EntityType.candidate,
+        entity_id=driver.id,
+        document_type=document_type,
+        status=DocumentStatus.pending_review,
+    )
+    await doc.save(db)
+
+    doc_file = EntityDocumentFile(
+        document_id=doc.id,
+        s3_key=s3_key,
+        filename=safe_filename,
+        mime_type=content_type,
+        size_bytes=len(file_content),
+        is_primary=True,
+        uploaded_by_id=None,  # unauthenticated applicant
+    )
+    await doc_file.save(db)
+
+    return {
+        "id": doc.id,
+        "document_type": doc.document_type,
+        "filename": safe_filename,
+        "size_bytes": len(file_content),
+    }
+
+
+@router.delete("/apply/{token}/documents/{document_id}")
+async def delete_application_document(
+    token: str,
+    document_id: int,
+    db: AsyncSessionDep,
+) -> dict:
+    driver = await _get_driver_by_token(db, token)
+    doc = await db.get(EntityDocument, document_id)
+    if (
+        not doc
+        or doc.entity_type != EntityType.candidate
+        or doc.entity_id != driver.id
+        or doc.client_id != driver.client_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found",
+        )
+    await doc.delete(db)
+    return {"status": "ok"}
