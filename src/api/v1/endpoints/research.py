@@ -1,7 +1,7 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
+from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 
 from src.api.deps import CurrentUser
 from src.deps.rbac import require_system_permission
@@ -23,9 +23,9 @@ async def get_carrier(
     Returns carrier dossier with aggregated stats.
     """
     if dot:
-        return await fmcsa_service_instance.get_carrier_by_dot(dot)
+        return await get_fmcsa_service().get_carrier_by_dot(dot)
     elif mc:
-        return await fmcsa_service_instance.get_carrier_by_mc(mc)
+        return await get_fmcsa_service().get_carrier_by_mc(mc)
     else:
         raise HTTPException(
             status_code=400, detail="Must provide either dot or mc query parameter"
@@ -41,7 +41,7 @@ async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
     """
     Search for carriers by name.
     """
-    return await fmcsa_service_instance.get_carriers_by_name(name)
+    return await get_fmcsa_service().get_carriers_by_name(name)
 
 
 @router.get(
@@ -77,4 +77,4 @@ async def get_carrier_basics(current_user: CurrentUser, dot: str) -> Any:
     """
     Get SMS BASIC scores for a carrier.
     """
-    return await fmcsa_service_instance.get_carrier_basics(dot)
+    return await get_fmcsa_service().get_carrier_basics(dot)
