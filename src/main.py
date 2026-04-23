@@ -6,6 +6,7 @@ from typing import Any
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fleetmule_core.db.session import AsyncSessionPool
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.services.docs.system_templates import sync_system_templates
@@ -153,6 +154,12 @@ _mcp_server: Any = None
 # (at server startup), the variable is already set to the FastMCP ASGI app.
 _mcp_http_app: Any = None
 
+# Readiness gate: set to True only after the full lifespan startup sequence
+# completes.  The /health endpoint returns 503 until this flips, preventing
+# load balancers from routing traffic before DB seeding, RBAC setup, and
+# UnifiedChat initialization are done.
+_ready: bool = False
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -250,6 +257,10 @@ async def lifespan(app: FastAPI):
         app.state.unifiedchat_redis = _uc_redis
         app.state.unifiedchat_db_session = _uc_session_factory
         app.state.unifiedchat_dispatcher = _uc_dispatcher
+
+        global _ready  # noqa: PLW0603
+        _ready = True
+        logger.info("application_ready")
 
         yield
 
@@ -567,9 +578,21 @@ async def health_check():
     Health check endpoint for container orchestration.
     Used by AWS ECS, Kubernetes, or load balancers to verify service health.
 
-    Returns version and database connectivity status so operators can
+    Returns 503 while the lifespan startup sequence is still running
+    (DB seeding, RBAC setup, UnifiedChat init).  After startup completes,
+    returns version and database connectivity status so operators can
     distinguish a healthy API from one that boots but can't reach Postgres.
     """
+    if not _ready:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "starting",
+                "version": app.version,
+                "detail": "Lifespan startup in progress",
+            },
+        )
+
     db_ok = True
     try:
         async with AsyncSessionPool() as db:
