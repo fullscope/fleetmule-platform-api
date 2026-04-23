@@ -325,7 +325,7 @@ async def agentphone_sms_webhook(
     if not webhook_secret:
         from src.settings.settings import get_settings
 
-        webhook_secret = get_settings().agentphone_sms.webhook_secret
+        webhook_secret = get_settings().agentphone_sms.webhook_secret.get_secret_value()
 
     raw_body = await request.body()
 
