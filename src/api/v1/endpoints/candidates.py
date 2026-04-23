@@ -1,7 +1,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, Never
 
 import structlog
 from fastapi import (
@@ -97,6 +97,22 @@ from src.utils.address import build_client_full_address
 router = APIRouter()
 internal_router = APIRouter()
 logger = structlog.get_logger(__name__)
+
+
+def _raise_domain_error(exc: DomainValidationError) -> Never:
+    """Convert a DomainValidationError into the appropriate HTTPException.
+
+    Mapping:
+    - "Please wait" → 429 (rate limit)
+    - "not configured" → 503 (service unavailable)
+    - everything else → 400 (bad request)
+    """
+    msg = str(exc)
+    if "Please wait" in msg:
+        raise HTTPException(status_code=429, detail={"error_message": msg}) from exc
+    if "not configured" in msg:
+        raise HTTPException(status_code=503, detail=msg) from exc
+    raise HTTPException(status_code=400, detail=msg) from exc
 
 
 class ConsentType(StrEnum):
@@ -298,9 +314,7 @@ async def restore_candidate(
             db, actor=current_user, client_id=client.id, candidate=candidate
         )
     except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
+        _raise_domain_error(exc)
     except DomainPermissionDenied:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
@@ -361,10 +375,7 @@ async def send_application(
             send_sms=send_sms,
         )
     except DomainValidationError as exc:
-        msg = str(exc)
-        if "Please wait" in msg:
-            raise HTTPException(status_code=429, detail={"error_message": msg}) from exc
-        raise HTTPException(status_code=400, detail=msg) from exc
+        _raise_domain_error(exc)
 
     # Dispatch SMS via BackgroundTasks (FastAPI-layer concern)
     if send_sms and "sms_pending" in result.get("channels", []):
@@ -417,10 +428,7 @@ async def send_consents(
             send_sms=send_sms,
         )
     except DomainValidationError as exc:
-        msg = str(exc)
-        if "Please wait" in msg:
-            raise HTTPException(status_code=429, detail={"error_message": msg}) from exc
-        raise HTTPException(status_code=400, detail=msg) from exc
+        _raise_domain_error(exc)
 
     # Dispatch SMS via BackgroundTasks (FastAPI-layer concern)
     if send_sms and "sms_pending" in result.get("channels", []):
@@ -1030,9 +1038,7 @@ async def run_mvr(
             db, actor=current_user, client_id=client.id, candidate=candidate
         )
     except DomainValidationError as exc:
-        msg = str(exc)
-        code = 503 if "not configured" in msg else 400
-        raise HTTPException(status_code=code, detail=msg) from exc
+        _raise_domain_error(exc)
 
 
 @router.post(
