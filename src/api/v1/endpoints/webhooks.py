@@ -25,11 +25,13 @@ _CHECKR_SIG_HEADER = "X-Checkr-Signature"
 def _verify_checkr_signature(body: bytes, header: str, secret: str) -> bool:
     """Return True if the HMAC-SHA256 signature in *header* matches *body*.
 
-    Checkr sends the header as ``sha256=<hex>``; we strip the prefix before
-    comparing so both ``sha256=abc`` and bare ``abc`` are accepted.
+    Checkr sends the header as ``sha256=<hex_digest>``.  The prefix is
+    mandatory — bare hex digests are rejected to prevent accidental bypass.
     """
+    if not header.startswith("sha256="):
+        return False
     expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    received = header.removeprefix("sha256=")
+    received = header[len("sha256=") :]
     return hmac.compare_digest(expected, received)
 
 
