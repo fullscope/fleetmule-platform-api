@@ -20,7 +20,7 @@ def _webhook_base() -> str:
 def _validate_twilio_signature(
     url: str, form: dict[str, str], signature: str | None
 ) -> bool:
-    token = settings.TWILIO_AUTH_TOKEN
+    token = settings.TWILIO_AUTH_TOKEN.get_secret_value()
     if not token:
         return True
     if not signature:

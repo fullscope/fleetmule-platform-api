@@ -31,9 +31,9 @@ def build_twilio_client(settings: Settings) -> TwilioClient | None:
     ``your_value_here``) are treated as missing.
     """
     account_sid = settings.TWILIO_ACCOUNT_SID
-    auth_token = settings.TWILIO_AUTH_TOKEN
+    auth_token = settings.TWILIO_AUTH_TOKEN.get_secret_value()
     api_key_sid = settings.TWILIO_API_KEY_SID
-    api_key_secret = settings.TWILIO_API_KEY_SECRET
+    api_key_secret = settings.TWILIO_API_KEY_SECRET.get_secret_value()
 
     has_account_sid = bool(account_sid) and account_sid not in _PLACEHOLDER_VALUES
     has_api_key = (

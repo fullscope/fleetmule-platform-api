@@ -1,4 +1,8 @@
+import base64
+import hashlib
+import hmac
 import json
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -8,20 +12,130 @@ from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
+from src.api.v1.endpoints.auth import limiter
+from src.settings import get_settings
 
 logger = structlog.get_logger()
 
 router = APIRouter()
 
+# Checkr signs each webhook request with HMAC-SHA256.
+# The signature is sent in the ``X-Checkr-Signature`` header as
+# ``sha256=<hex_digest>``.  See https://docs.checkr.com/reference/webhooks.
+_CHECKR_SIG_HEADER = "X-Checkr-Signature"
+
+
+def _verify_checkr_signature(body: bytes, header: str, secret: str) -> bool:
+    """Return True if the HMAC-SHA256 signature in *header* matches *body*.
+
+    Checkr sends the header as ``sha256=<hex_digest>``.  The prefix is
+    mandatory — bare hex digests are rejected to prevent accidental bypass.
+    """
+    if not header.startswith("sha256="):
+        return False
+    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    received = header[len("sha256=") :]
+    return hmac.compare_digest(expected, received)
+
+
+# Resend uses Svix for webhook signing.  The signature is sent in the
+# ``svix-signature`` header as comma-separated ``v1,<base64_hmac>``
+# entries.  See https://docs.svix.com/receiving/verifying-payloads/how
+_SVIX_TOLERANCE_SECONDS = 300  # 5-minute timestamp tolerance
+
+
+def _verify_svix_signature(
+    body: bytes,
+    *,
+    svix_id: str,
+    svix_timestamp: str,
+    svix_signature: str,
+    secret: str,
+) -> bool:
+    """Verify a Svix-style webhook signature (used by Resend).
+
+    *secret* is the raw signing key from the provider dashboard, typically
+    prefixed with ``whsec_``.  The prefix is stripped before decoding the
+    base64 key material.
+
+    Returns ``True`` when at least one ``v1`` signature entry matches the
+    expected HMAC-SHA256 over ``{svix_id}.{svix_timestamp}.{body}``.
+    Also rejects stale timestamps (> 5 min) to prevent replay attacks.
+    """
+    # Validate timestamp freshness
+    try:
+        ts = int(svix_timestamp)
+    except (ValueError, TypeError):
+        return False
+    if abs(time.time() - ts) > _SVIX_TOLERANCE_SECONDS:
+        return False
+
+    # Decode the signing key (strip optional whsec_ prefix)
+    raw_secret = secret.removeprefix("whsec_")
+    try:
+        key = base64.b64decode(raw_secret)
+    except Exception:
+        return False
+    if len(key) < 16:
+        # Reject misconfigured secrets with insufficient key material
+        # (e.g. operator pasted just "whsec_" without the base64 payload)
+        return False
+
+    # Compute expected signature
+    signed_content = f"{svix_id}.{svix_timestamp}.".encode() + body
+    expected = base64.b64encode(
+        hmac.new(key, signed_content, hashlib.sha256).digest()
+    ).decode()
+
+    # Check each v1 entry in the comma-separated signature header
+    for entry in svix_signature.split(" "):
+        parts = entry.split(",", 1)
+        if len(parts) == 2 and parts[0] == "v1":
+            if hmac.compare_digest(expected, parts[1]):
+                return True
+    return False
+
 
 @router.post("/checkr")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def checkr_webhook(
     request: Request,
     db: AsyncSessionDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    """Handle Checkr webhooks."""
-    payload = await request.json()
+    """Handle Checkr webhooks.
+
+    Signature validation uses HMAC-SHA256 with the shared secret configured
+    via ``APP_CHECKR_WEBHOOK_SECRET``.  When the secret is not configured the
+    request is accepted but a warning is logged (dev/local-only behaviour).
+    """
+    raw_body = await request.body()
+
+    # ------------------------------------------------------------------
+    # Signature validation
+    # ------------------------------------------------------------------
+    webhook_secret = get_settings().CHECKR_WEBHOOK_SECRET.get_secret_value()
+    if webhook_secret:
+        sig_header = request.headers.get(_CHECKR_SIG_HEADER, "")
+        if not sig_header:
+            logger.warning(
+                "checkr_webhook_missing_signature",
+                hint=f"Expected header: {_CHECKR_SIG_HEADER}",
+            )
+            raise HTTPException(status_code=401, detail="Missing webhook signature")
+
+        if not _verify_checkr_signature(raw_body, sig_header, webhook_secret):
+            logger.warning("checkr_webhook_invalid_signature")
+            raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+        logger.info("checkr_webhook_signature_verified")
+    else:
+        logger.warning(
+            "checkr_webhook_no_secret_configured",
+            hint="Set APP_CHECKR_WEBHOOK_SECRET to enable signature validation",
+        )
+
+    payload = json.loads(raw_body)
 
     event_type = payload.get("type")
     obj = payload.get("data", {}).get("object", {})
@@ -124,6 +238,7 @@ async def checkr_webhook(
 
 
 @router.post("/tazworks")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def tazworks_webhook(
     request: Request,
     db: AsyncSessionDep,
@@ -149,6 +264,29 @@ async def tazworks_webhook(
 
     Configure postback URL in TazWorks portal:  <base_url>/api/v1/webhooks/tazworks
     """
+    # ------------------------------------------------------------------
+    # Shared-secret validation (defense-in-depth; IP allow-listing is
+    # configured in the TazWorks portal).
+    # ------------------------------------------------------------------
+    webhook_secret = get_settings().tazworks.webhook_secret.get_secret_value()
+    if webhook_secret:
+        # Accept secret from ?secret= query param (simplest for TazWorks
+        # postback URL config) or Authorization: Bearer <token> header.
+        provided = request.query_params.get("secret", "")
+        if not provided:
+            auth_header = request.headers.get("authorization", "")
+            if auth_header.lower().startswith("bearer "):
+                provided = auth_header[7:]
+        if not hmac.compare_digest(provided.encode(), webhook_secret.encode()):
+            logger.warning("tazworks_webhook_invalid_secret")
+            raise HTTPException(status_code=401, detail="Invalid webhook secret")
+        logger.info("tazworks_webhook_secret_verified")
+    else:
+        logger.warning(
+            "tazworks_webhook_no_secret_configured",
+            hint="Set APP_TAZWORKS__WEBHOOK_SECRET to enable postback verification",
+        )
+
     payload = await request.json()
     logger.info("tazworks_webhook_received", payload=payload)
 
@@ -274,12 +412,58 @@ async def tazworks_webhook(
 
 
 @router.post("/resend")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def resend_webhook(
     request: Request,
     db: AsyncSessionDep,
 ) -> Any:
-    """Handle Resend email webhooks."""
-    payload = await request.json()
+    """Handle Resend email webhooks.
+
+    Resend signs webhooks using the Svix protocol.  The signing secret is
+    configured via ``APP_RESEND__WEBHOOK_SECRET`` (format: ``whsec_<b64>``).
+    When the secret is not set, signature verification is skipped with a
+    warning (dev/local-only behaviour).
+    """
+    raw_body = await request.body()
+
+    # ------------------------------------------------------------------
+    # Svix signature validation (Resend uses Svix for webhook delivery)
+    # ------------------------------------------------------------------
+    webhook_secret = get_settings().resend.webhook_secret.get_secret_value()
+    if webhook_secret:
+        svix_id = request.headers.get("svix-id", "")
+        svix_timestamp = request.headers.get("svix-timestamp", "")
+        svix_signature = request.headers.get("svix-signature", "")
+
+        if not (svix_id and svix_timestamp and svix_signature):
+            logger.warning(
+                "resend_webhook_missing_svix_headers",
+                hint="Expected svix-id, svix-timestamp, svix-signature",
+            )
+            raise HTTPException(
+                status_code=401, detail="Missing webhook signature headers"
+            )
+
+        if not _verify_svix_signature(
+            raw_body,
+            svix_id=svix_id,
+            svix_timestamp=svix_timestamp,
+            svix_signature=svix_signature,
+            secret=webhook_secret,
+        ):
+            logger.warning("resend_webhook_invalid_signature")
+            raise HTTPException(
+                status_code=401, detail="Invalid webhook signature"
+            )
+
+        logger.info("resend_webhook_signature_verified")
+    else:
+        logger.warning(
+            "resend_webhook_no_secret_configured",
+            hint="Set APP_RESEND__WEBHOOK_SECRET to enable signature validation",
+        )
+
+    payload = json.loads(raw_body)
     event_type = payload.get("type")
     logger.info("resend_webhook_received", event_type=event_type)
 
@@ -287,6 +471,7 @@ async def resend_webhook(
 
 
 @router.post("/agentphone/sms")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT_SMS)
 async def agentphone_sms_webhook(
     request: Request,
 ) -> Any:
@@ -325,7 +510,7 @@ async def agentphone_sms_webhook(
     if not webhook_secret:
         from src.settings.settings import get_settings
 
-        webhook_secret = get_settings().agentphone_sms.webhook_secret
+        webhook_secret = get_settings().agentphone_sms.webhook_secret.get_secret_value()
 
     raw_body = await request.body()
 

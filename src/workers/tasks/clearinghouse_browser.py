@@ -19,8 +19,10 @@ logger = structlog.get_logger(__name__)
 @app.task(
     name="src.workers.tasks.clearinghouse_browser.run_clearinghouse_check",
     bind=True,
-    max_retries=1,
-    default_retry_delay=300,
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
     soft_time_limit=540,
     time_limit=600,
     queue="clearinghouse",

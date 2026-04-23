@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings
 
 
@@ -47,10 +47,10 @@ class ChatSettings(BaseSettings):
     # ── LLM provider API keys ────────────────────────────────────────────
     # Kept as individual fields so secrets managers can inject them as
     # separate env vars.  Also accepted inside AGENTS_CONFIG JSON.
-    GOOGLE_API_KEY: str | None = None
-    ANTHROPIC_API_KEY: str | None = None
-    OPENAI_API_KEY: str | None = None
-    DEEPSEEK_API_KEY: str | None = None
+    GOOGLE_API_KEY: SecretStr | None = None
+    ANTHROPIC_API_KEY: SecretStr | None = None
+    OPENAI_API_KEY: SecretStr | None = None
+    DEEPSEEK_API_KEY: SecretStr | None = None
 
     # ── Consolidated agent/model configuration ───────────────────────────
     # Single JSON env var for all agent/model settings.  Fields map 1:1

@@ -6,6 +6,7 @@ from typing import Any
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fleetmule_core.db.session import AsyncSessionPool
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from fleetmule_core.services.docs.system_templates import sync_system_templates
@@ -20,6 +21,7 @@ from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
+from src.middleware.security_headers import SecurityHeadersMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
 
@@ -72,7 +74,7 @@ def _configure_agents() -> None:
     # this at startup, but if settings were loaded via an unusual path (e.g.
     # in tests that bypass validation) we must not configure agents with a
     # broken signing key.
-    if len(s.BOT_API_KEY) < 32:
+    if len(s.BOT_API_KEY.get_secret_value()) < 32:
         logger.error(
             "agents_configure_failed",
             reason=(
@@ -97,7 +99,8 @@ def _configure_agents() -> None:
             ("deepseek_api_key", "DEEPSEEK_API_KEY"),
         ):
             if json_key not in config_dict:
-                val = getattr(s, attr, None)
+                secret_val = getattr(s, attr, None)
+                val = secret_val.get_secret_value() if secret_val is not None else None
                 if val:
                     config_dict[json_key] = val
 
@@ -151,6 +154,12 @@ _mcp_server: Any = None
 # The lifespan function references this global — by the time it is *called*
 # (at server startup), the variable is already set to the FastMCP ASGI app.
 _mcp_http_app: Any = None
+
+# Readiness gate: set to True only after the full lifespan startup sequence
+# completes.  The /health endpoint returns 503 until this flips, preventing
+# load balancers from routing traffic before DB seeding, RBAC setup, and
+# UnifiedChat initialization are done.
+_ready: bool = False
 
 
 @asynccontextmanager
@@ -250,6 +259,10 @@ async def lifespan(app: FastAPI):
         app.state.unifiedchat_db_session = _uc_session_factory
         app.state.unifiedchat_dispatcher = _uc_dispatcher
 
+        global _ready  # noqa: PLW0603
+        _ready = True
+        logger.info("application_ready")
+
         yield
 
         logger.info("application_shutdown")
@@ -301,11 +314,15 @@ app.add_middleware(
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(RequestIDMiddleware)
 
+app.add_middleware(SecurityHeadersMiddleware)
+
 # Parse PROXY_TRUSTED_HOSTS into the format ProxyHeadersMiddleware expects:
 # a single "*" string, or a list of IP/CIDR strings.
 _raw_trusted = settings.PROXY_TRUSTED_HOSTS.strip()
 _trusted_hosts: str | list[str] = (
-    "*" if _raw_trusted == "*" else [h.strip() for h in _raw_trusted.split(",") if h.strip()]
+    "*"
+    if _raw_trusted == "*"
+    else [h.strip() for h in _raw_trusted.split(",") if h.strip()]
 )
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=_trusted_hosts)
 # RBV2.4: Per-request RBAC permission-cache lifecycle middleware.
@@ -383,7 +400,7 @@ if settings.MCP_BASE_URL:
 
     _google_provider = GoogleProvider(
         client_id=settings.GOOGLE_CLIENT_ID,
-        client_secret=settings.GOOGLE_CLIENT_SECRET,
+        client_secret=settings.GOOGLE_CLIENT_SECRET.get_secret_value(),
         base_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
         issuer_url=settings.MCP_BASE_URL,
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
@@ -394,7 +411,7 @@ if settings.MCP_BASE_URL:
         server=_google_provider,
         verifiers=[
             BotTokenVerifier(
-                bot_api_key=settings.BOT_API_KEY,
+                bot_api_key=settings.BOT_API_KEY.get_secret_value(),
                 legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
             )
         ],
@@ -472,7 +489,7 @@ _mcp_http_app_with_session_binding = MCPSessionClientBindingMiddleware(
 # session_binding on the inward pass.
 _mcp_http_app_with_bot_auth = BotApiKeyAuthMiddleware(
     _mcp_http_app_with_session_binding,
-    bot_api_key=settings.BOT_API_KEY,
+    bot_api_key=settings.BOT_API_KEY.get_secret_value(),
     legacy_accepted=settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED,
     token_ttl_seconds=settings.MCP_TOKEN_TTL_SECONDS,
 )
@@ -564,9 +581,21 @@ async def health_check():
     Health check endpoint for container orchestration.
     Used by AWS ECS, Kubernetes, or load balancers to verify service health.
 
-    Returns version and database connectivity status so operators can
+    Returns 503 while the lifespan startup sequence is still running
+    (DB seeding, RBAC setup, UnifiedChat init).  After startup completes,
+    returns version and database connectivity status so operators can
     distinguish a healthy API from one that boots but can't reach Postgres.
     """
+    if not _ready:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "starting",
+                "version": app.version,
+                "detail": "Lifespan startup in progress",
+            },
+        )
+
     db_ok = True
     try:
         async with AsyncSessionPool() as db:
@@ -576,7 +605,11 @@ async def health_check():
         db_ok = False
 
     status = "healthy" if db_ok else "degraded"
-    return {"status": status, "version": app.version, "db": "ok" if db_ok else "unreachable"}
+    return {
+        "status": status,
+        "version": app.version,
+        "db": "ok" if db_ok else "unreachable",
+    }
 
 
 if __name__ == "__main__":

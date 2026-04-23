@@ -23,9 +23,11 @@ class SecuritySettings(BaseSettings):
 
     CORS_ORIGINS: str = ""
 
-    ENCRYPTION_KEY: str = Field("", validation_alias="APP_ENCRYPTION_KEY")
+    ENCRYPTION_KEY: SecretStr = Field(
+        SecretStr(""), validation_alias="APP_ENCRYPTION_KEY"
+    )
 
-    BOT_API_KEY: str = ""
+    BOT_API_KEY: SecretStr = SecretStr("")
 
     MCP_PATH: str = "/mcp"
     # Deprecated alias served during the one-release migration window.
@@ -67,6 +69,26 @@ class SecuritySettings(BaseSettings):
     #   APP_AUTH_RATE_LIMIT_OAUTH=10/minute  (default — normal OAuth flow)
     AUTH_RATE_LIMIT_LOGIN: str = "5/minute"
     AUTH_RATE_LIMIT_OAUTH: str = "10/minute"
+
+    # ── Webhook endpoint rate limits ─────────────────────────────────────────
+    # Per-IP limits for unauthenticated public webhook endpoints.  These
+    # endpoints are called by external services (Checkr, TazWorks, Resend,
+    # AgentPhone) so limits are set generously to avoid dropping legitimate
+    # deliveries while still providing DoS protection.
+    #
+    # Override via env vars:
+    #   APP_WEBHOOK_RATE_LIMIT=30/minute        (Checkr, TazWorks, Resend)
+    #   APP_WEBHOOK_RATE_LIMIT_SMS=60/minute    (AgentPhone SMS — higher volume)
+    WEBHOOK_RATE_LIMIT: str = "30/minute"
+    WEBHOOK_RATE_LIMIT_SMS: str = "60/minute"
+
+    # ── Public application submission rate limits ─────────────────────────────
+    # Per-IP limit for driver application form submissions (sign endpoints).
+    # Prevents automated abuse of the public application flow.
+    #
+    # Override via env var:
+    #   APP_PUBLIC_RATE_LIMIT_SUBMIT=10/minute
+    PUBLIC_RATE_LIMIT_SUBMIT: str = "10/minute"
 
     # When True (default for this release), the legacy ``bot:<id>:<hmac>``
     # token format and the ``X-Telegram-User-Id`` header are still accepted.
@@ -204,7 +226,7 @@ class SecuritySettings(BaseSettings):
             )
 
         # -- ENCRYPTION_KEY (issue #14) -----------------------------------------
-        if not self.ENCRYPTION_KEY:
+        if not self.ENCRYPTION_KEY.get_secret_value():
             raise ValueError(
                 "ENCRYPTION_KEY must be non-empty in prod/staging. "
                 "SSN encryption uses this key. "
@@ -214,8 +236,9 @@ class SecuritySettings(BaseSettings):
         # -- BOT_API_KEY --------------------------------------------------------
         chat_enabled: bool = getattr(self, "CHAT_ENABLED", False)
         needs_key = chat_enabled or bool(self.MCP_BASE_URL)
-        if needs_key and len(self.BOT_API_KEY) < _MIN_BOT_API_KEY_LENGTH:
-            current_length = len(self.BOT_API_KEY)
+        bot_key_val = self.BOT_API_KEY.get_secret_value()
+        if needs_key and len(bot_key_val) < _MIN_BOT_API_KEY_LENGTH:
+            current_length = len(bot_key_val)
             raise ValueError(
                 f"BOT_API_KEY must be at least {_MIN_BOT_API_KEY_LENGTH} characters "
                 f"when CHAT_ENABLED=True or MCP_BASE_URL is set. "

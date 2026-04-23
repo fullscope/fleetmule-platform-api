@@ -14,7 +14,7 @@ router = APIRouter()
 
 def _get_webhook_secret() -> str:
     """Resolve the webhook HMAC secret from config (empty = skip verification)."""
-    return settings.agentmail.webhook_secret
+    return settings.agentmail.webhook_secret.get_secret_value()
 
 
 def _verify_signature(raw_body: bytes, signature: str) -> bool:
