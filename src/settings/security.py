@@ -70,6 +70,26 @@ class SecuritySettings(BaseSettings):
     AUTH_RATE_LIMIT_LOGIN: str = "5/minute"
     AUTH_RATE_LIMIT_OAUTH: str = "10/minute"
 
+    # ── Webhook endpoint rate limits ─────────────────────────────────────────
+    # Per-IP limits for unauthenticated public webhook endpoints.  These
+    # endpoints are called by external services (Checkr, TazWorks, Resend,
+    # AgentPhone) so limits are set generously to avoid dropping legitimate
+    # deliveries while still providing DoS protection.
+    #
+    # Override via env vars:
+    #   APP_WEBHOOK_RATE_LIMIT=30/minute        (Checkr, TazWorks, Resend)
+    #   APP_WEBHOOK_RATE_LIMIT_SMS=60/minute    (AgentPhone SMS — higher volume)
+    WEBHOOK_RATE_LIMIT: str = "30/minute"
+    WEBHOOK_RATE_LIMIT_SMS: str = "60/minute"
+
+    # ── Public application submission rate limits ─────────────────────────────
+    # Per-IP limit for driver application form submissions (sign endpoints).
+    # Prevents automated abuse of the public application flow.
+    #
+    # Override via env var:
+    #   APP_PUBLIC_RATE_LIMIT_SUBMIT=10/minute
+    PUBLIC_RATE_LIMIT_SUBMIT: str = "10/minute"
+
     # When True (default for this release), the legacy ``bot:<id>:<hmac>``
     # token format and the ``X-Telegram-User-Id`` header are still accepted.
     # Set to False in the next release once all callers have migrated to JWTs.
