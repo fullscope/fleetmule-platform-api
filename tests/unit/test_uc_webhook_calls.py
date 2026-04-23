@@ -150,9 +150,7 @@ class TestTwilioSignatureValidation:
             ),
         ],
     )
-    def test_rejects_invalid_signature(
-        self, client: TestClient, path: str, form: dict
-    ):
+    def test_rejects_invalid_signature(self, client: TestClient, path: str, form: dict):
         """A garbage X-Twilio-Signature must yield 403."""
         celery_mock = MagicMock()
         with (
@@ -216,9 +214,7 @@ class TestTwilioSignatureValidation:
 class TestInboundVoiceCall:
     """Inbound PSTN call: From is a plain phone number."""
 
-    def _post(
-        self, client: TestClient, form: dict, celery_mock: MagicMock
-    ):
+    def _post(self, client: TestClient, form: dict, celery_mock: MagicMock):
         settings_mock = _make_mock_settings(
             api_base_url="https://api.example.com",
             twilio_phone_number="+15550000000",
@@ -230,9 +226,7 @@ class TestInboundVoiceCall:
         ):
             return client.post("/webhooks/calls/voice", data=form)
 
-    def test_inbound_ringing_enqueues_process_incoming_call(
-        self, client: TestClient
-    ):
+    def test_inbound_ringing_enqueues_process_incoming_call(self, client: TestClient):
         """CallStatus=ringing → process_incoming_call task is sent."""
         celery_mock = MagicMock()
         form = {
@@ -318,7 +312,10 @@ class TestInboundVoiceCall:
         resp = self._post(client, form, celery_mock)
 
         body = resp.text
-        assert "https://api.example.com/api/v1/unifiedchat/webhooks/calls/voice/voicemail" in body
+        assert (
+            "https://api.example.com/api/v1/unifiedchat/webhooks/calls/voice/voicemail"
+            in body
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -406,9 +403,7 @@ class TestOutboundBrowserCall:
         # Must not contain a real <Number> dial attempt
         assert "<Number>" not in body
 
-    def test_outbound_whitespace_only_to_returns_say_error(
-        self, client: TestClient
-    ):
+    def test_outbound_whitespace_only_to_returns_say_error(self, client: TestClient):
         """Whitespace-only To must be treated the same as empty."""
         celery_mock = MagicMock()
         form = {
@@ -433,9 +428,7 @@ class TestVoicemailFallback:
     """Dial action callback — fires when <Dial> finishes."""
 
     def _post(self, client: TestClient, form: dict, celery_mock: MagicMock):
-        settings_mock = _make_mock_settings(
-            api_base_url="https://api.example.com"
-        )
+        settings_mock = _make_mock_settings(api_base_url="https://api.example.com")
         with (
             patch(_SETTINGS_PATCH_TARGET, return_value=settings_mock),
             patch.object(uc_webhook_calls, "celery_app", celery_mock),

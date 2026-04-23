@@ -550,7 +550,11 @@ class TestMarkConversationRead:
         assert updated is not None
         # SQLite returns timezone-naive datetimes; strip tz from the reference time
         # for comparison.  The important assertion is that the timestamp advanced.
-        updated_naive = updated.last_seen_at.replace(tzinfo=None) if updated.last_seen_at.tzinfo else updated.last_seen_at
+        updated_naive = (
+            updated.last_seen_at.replace(tzinfo=None)
+            if updated.last_seen_at.tzinfo
+            else updated.last_seen_at
+        )
         assert updated_naive > old_time
 
 

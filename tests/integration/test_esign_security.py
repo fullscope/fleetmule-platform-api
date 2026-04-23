@@ -28,7 +28,6 @@ from httpx import AsyncClient
 
 from src.core.security import create_access_token
 
-
 _MINIMAL_PDF = (
     b"%PDF-1.4\n"
     b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
@@ -525,9 +524,7 @@ class TestStaleRoleAssignmentDoesNotEscalate:
     """
 
     @pytest.mark.asyncio
-    async def test_demoted_user_loses_admin_bypass(
-        self, db, client: AsyncClient
-    ):
+    async def test_demoted_user_loses_admin_bypass(self, db, client: AsyncClient):
         # 1. Create user as super_admin.
         user = User(
             email="ruzimboy-regression@example.com",

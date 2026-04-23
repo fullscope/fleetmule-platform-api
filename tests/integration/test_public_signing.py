@@ -337,9 +337,7 @@ class TestPublicSigningDocument:
         assert "mismatch" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
-    async def test_sign_document_out_of_order(
-        self, client: AsyncClient, db, mock_s3
-    ):
+    async def test_sign_document_out_of_order(self, client: AsyncClient, db, mock_s3):
         """Test signing out of order"""
         test_client = Client(
             name="Order Co",
@@ -2677,9 +2675,7 @@ class TestSendCopyEmailOnSigning:
 
         assert response.status_code == 200
 
-        result = await db.exec(
-            select(EsignSigner).where(EsignSigner.id == signer.id)
-        )
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer.id))
         updated_signer = result.one()
         assert updated_signer.send_copy_email == "bob-stored@example.com"
 
@@ -2773,7 +2769,9 @@ class TestDateSignedAutofillScope:
         }
 
         with (
-            patch("fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
             patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
             patch(
                 "fleetmule_core.integrations.email.get_email_service",
@@ -2788,9 +2786,7 @@ class TestDateSignedAutofillScope:
         assert response.status_code == 200
 
         # Fetch the signed signer to check stored filled_fields
-        result = await db.exec(
-            select(EsignSigner).where(EsignSigner.id == signer.id)
-        )
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer.id))
         updated_signer = result.one()
         stored: dict = updated_signer.filled_fields or {}
         # date_signed was not provided — server must NOT have injected it
@@ -2816,7 +2812,9 @@ class TestDateSignedAutofillScope:
         }
 
         with (
-            patch("fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
             patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
             patch(
                 "fleetmule_core.integrations.email.get_email_service",
@@ -2830,9 +2828,7 @@ class TestDateSignedAutofillScope:
 
         assert response.status_code == 200
 
-        result = await db.exec(
-            select(EsignSigner).where(EsignSigner.id == signer.id)
-        )
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer.id))
         updated_signer = result.one()
         stored: dict = updated_signer.filled_fields or {}
         # For PEV templates date_signed must be auto-injected when absent
