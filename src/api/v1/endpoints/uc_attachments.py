@@ -86,7 +86,9 @@ async def _resolve_file_path(
     try:
         resp = await http.get(get_file_url, params={"file_id": file_id})
     except httpx.RequestError as exc:
-        logger.warning("telegram_get_file_request_failed", file_id=file_id, error=str(exc))
+        logger.warning(
+            "telegram_get_file_request_failed", file_id=file_id, error=str(exc)
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Telegram API is unavailable",
@@ -261,8 +263,12 @@ async def proxy_email_attachment(
                 expires_at = expires_at.replace(tzinfo=UTC)
             if expires_at > now + timedelta(minutes=5):
                 download_url = cached_url
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            logger.debug(
+                "cached_attachment_expiry_parse_failed",
+                cached_expires=cached_expires,
+                error=str(exc),
+            )
 
     if not download_url:
         # Cache miss or expired — call AgentMail API

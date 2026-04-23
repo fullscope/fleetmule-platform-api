@@ -138,8 +138,10 @@ async def inbox_ws(websocket: WebSocket):
             while True:
                 await asyncio.sleep(25)
                 await websocket.send_json({"event": "ping"})
-        except (WebSocketDisconnect, Exception):
+        except WebSocketDisconnect:
             pass
+        except Exception as exc:
+            logger.debug("ws_pinger_error", error=str(exc))
 
     reader_task = asyncio.create_task(_reader())
     pinger_task = asyncio.create_task(_pinger())
