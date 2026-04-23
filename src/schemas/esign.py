@@ -523,3 +523,12 @@ class EsignLinkToEntityResponse(SQLModel):
     entity_type: str
     entity_id: int
     message: str
+
+
+class EsignBulkLinkToEntityResponse(SQLModel):
+    """Response after bulk-linking package agreements to an entity."""
+
+    linked_count: int
+    skipped_count: int
+    total: int
+    message: str
