@@ -128,7 +128,7 @@ async def _resolve_file_path(
 async def proxy_telegram_file(
     file_id: str,
     request: Request,
-    token: str | None = Query(default=None),
+    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
 ):
     """Proxy a Telegram file by its file_id.
@@ -226,7 +226,7 @@ async def proxy_telegram_file(
 async def proxy_email_attachment(
     attachment_id: str,
     request: Request,
-    token: str | None = Query(default=None),
+    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
 ):
     """Proxy an email attachment by its AgentMail attachment_id.
