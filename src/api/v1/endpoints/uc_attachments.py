@@ -7,7 +7,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import get_uc_db
-from src.settings import settings
+from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 
@@ -139,7 +139,7 @@ async def proxy_telegram_file(
     """
     await _require_auth(request, token)
 
-    bot_token = settings.TELEGRAM_BOT_TOKEN
+    bot_token = get_settings().TELEGRAM_BOT_TOKEN
     if not bot_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
