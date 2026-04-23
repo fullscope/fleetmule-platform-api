@@ -1064,7 +1064,14 @@ async def run_background_check(
         )
 
     checkr_service = get_checkr_service()
-    result = await checkr_service.initiate_background_check(candidate)
+    try:
+        result = await checkr_service.initiate_background_check(candidate)
+    except Exception as exc:
+        logger.error("checkr_background_check_failed", candidate_id=candidate.id, error=str(exc))
+        raise HTTPException(
+            status_code=502,
+            detail="Background check service is unavailable. Please try again later.",
+        ) from None
 
     candidate.checkr_candidate_id = result["candidate_id"]
     candidate.checkr_report_id = result["report_id"]
@@ -1801,7 +1808,14 @@ async def backfill_mvr_pdf(
         return candidate
 
     mvr_service = get_mvr_service()
-    pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+    try:
+        pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+    except Exception as exc:
+        logger.error("mvr_report_fetch_failed", candidate_id=candidate.id, error=str(exc))
+        raise HTTPException(
+            status_code=502,
+            detail="MVR report service is unavailable. Please try again later.",
+        ) from None
 
     if pdf_bytes is None:
         raise HTTPException(
