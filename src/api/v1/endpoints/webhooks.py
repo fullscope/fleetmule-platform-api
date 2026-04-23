@@ -76,6 +76,10 @@ def _verify_svix_signature(
         key = base64.b64decode(raw_secret)
     except Exception:
         return False
+    if len(key) < 16:
+        # Reject misconfigured secrets with insufficient key material
+        # (e.g. operator pasted just "whsec_" without the base64 payload)
+        return False
 
     # Compute expected signature
     signed_content = f"{svix_id}.{svix_timestamp}.".encode() + body
@@ -273,7 +277,7 @@ async def tazworks_webhook(
             auth_header = request.headers.get("authorization", "")
             if auth_header.lower().startswith("bearer "):
                 provided = auth_header[7:]
-        if not hmac.compare_digest(provided, webhook_secret):
+        if not hmac.compare_digest(provided.encode(), webhook_secret.encode()):
             logger.warning("tazworks_webhook_invalid_secret")
             raise HTTPException(status_code=401, detail="Invalid webhook secret")
         logger.info("tazworks_webhook_secret_verified")
