@@ -82,8 +82,15 @@ class SecuritySettings(BaseSettings):
     WEBHOOK_RATE_LIMIT: str = "30/minute"
     WEBHOOK_RATE_LIMIT_SMS: str = "60/minute"
 
-    # ── Public application submission rate limits ─────────────────────────────
-    # Per-IP limit for driver application form submissions (sign endpoints).
+    # ── Public application rate limits ──────────────────────────────────────
+    # Per-IP limit for driver application form auto-save (PATCH fields).
+    # Needs to be generous since the form auto-saves on each field blur.
+    #
+    # Override via env var:
+    #   APP_PUBLIC_RATE_LIMIT_AUTOSAVE=60/minute
+    PUBLIC_RATE_LIMIT_AUTOSAVE: str = "60/minute"
+
+    # Per-IP limit for driver application final submissions (sign, consents).
     # Prevents automated abuse of the public application flow.
     #
     # Override via env var:
