@@ -131,9 +131,7 @@ class TestOAuthRateLimit:
         yield
         limiter.reset()
 
-    async def test_google_login_eleventh_attempt_returns_429(
-        self, client: AsyncClient
-    ):
+    async def test_google_login_eleventh_attempt_returns_429(self, client: AsyncClient):
         """The 11th request to /google/login within a minute returns 429."""
         # The endpoint tries to redirect to Google OAuth; in tests there is no
         # real Google server, so the first 10 will fail with non-429 status
@@ -148,21 +146,15 @@ class TestOAuthRateLimit:
             )
 
         # 11th attempt must be blocked.
-        response = await client.get(
-            "/api/v1/auth/google/login", follow_redirects=False
-        )
+        response = await client.get("/api/v1/auth/google/login", follow_redirects=False)
         assert response.status_code == 429
 
-    async def test_google_login_rate_limit_response_format(
-        self, client: AsyncClient
-    ):
+    async def test_google_login_rate_limit_response_format(self, client: AsyncClient):
         """429 from /google/login must be JSON with an ``error`` key."""
         for _ in range(10):
             await client.get("/api/v1/auth/google/login", follow_redirects=False)
 
-        response = await client.get(
-            "/api/v1/auth/google/login", follow_redirects=False
-        )
+        response = await client.get("/api/v1/auth/google/login", follow_redirects=False)
         assert response.status_code == 429
         data = response.json()
         # slowapi's default handler returns {"error": "Rate limit exceeded: N per ..."}

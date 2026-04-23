@@ -163,7 +163,9 @@ async def _make_document(
 
 
 class TestUpsertAlert:
-    async def test_dismissed_not_reactivated_on_recurrence(self, sqlmodel_db: AsyncSession):
+    async def test_dismissed_not_reactivated_on_recurrence(
+        self, sqlmodel_db: AsyncSession
+    ):
         """A previously dismissed alert stays dismissed when the condition recurs.
 
         The upsert function returns the existing dismissed row unchanged —
@@ -1041,7 +1043,9 @@ class TestComplianceAlertDeduplication:
 class TestInactiveDriverSkipped:
     """Alerts must NOT be generated for inactive or terminated drivers."""
 
-    async def test_inactive_driver_produces_no_cdl_alert(self, sqlmodel_db: AsyncSession):
+    async def test_inactive_driver_produces_no_cdl_alert(
+        self, sqlmodel_db: AsyncSession
+    ):
         db = sqlmodel_db
         carrier = await _make_carrier(db, "3300002")
         _driver = await _make_driver(
@@ -1066,7 +1070,9 @@ class TestInactiveDriverSkipped:
         )
         assert cdl_alerts == []
 
-    async def test_terminated_driver_produces_no_cdl_alert(self, sqlmodel_db: AsyncSession):
+    async def test_terminated_driver_produces_no_cdl_alert(
+        self, sqlmodel_db: AsyncSession
+    ):
         db = sqlmodel_db
         carrier = await _make_carrier(db, "3300003")
         _driver = await _make_driver(

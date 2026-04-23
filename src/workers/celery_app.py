@@ -38,7 +38,7 @@ app.conf.beat_schedule = {
     },
     "poll-clearinghouse-consents": {
         "task": "src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
-        "schedule": 1800.0,  # every 30 minutes
+        "schedule": 900.0,  # every 15 minutes
     },
 }
 

@@ -68,7 +68,17 @@ async def _process_telegram_event_async(payload: dict):
 
     async with get_async_db_with_factory() as (db, session_factory):
         # Look up inbox by matching telegram_id
-        inbox = (await db.exec(select(UcInbox))).first()
+        inbox_result = await db.exec(
+            select(UcInbox).where(UcInbox.telegram_id == chat_id)
+        )
+        inbox = inbox_result.first()
+
+        if not inbox:
+            # Fallback: first inbox with any telegram_id set
+            inbox_result = await db.exec(
+                select(UcInbox).where(UcInbox.telegram_id.is_not(None))
+            )
+            inbox = inbox_result.first()
 
         if not inbox:
             logger.info(
@@ -83,22 +93,24 @@ async def _process_telegram_event_async(payload: dict):
         )
         register_listeners(dispatcher)
 
-        if "edited_message" in payload and payload["edited_message"]:
-            service = TelegramUpdateMessageService(db=db)
-            await service.process(payload["edited_message"])
-        elif "message" in payload and payload["message"]:
-            service = TelegramIncomingMessageService(
-                db=db,
-                chat_id=chat_id,
-                chat_type=chat_type,
-                chat_title=chat_title,
-                inbox=inbox,
-                dispatcher=dispatcher,
-            )
-            await service.process(payload["message"])
+        try:
+            if "edited_message" in payload and payload["edited_message"]:
+                service = TelegramUpdateMessageService(db=db)
+                await service.process(payload["edited_message"])
+            elif "message" in payload and payload["message"]:
+                service = TelegramIncomingMessageService(
+                    db=db,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    chat_title=chat_title,
+                    inbox=inbox,
+                    dispatcher=dispatcher,
+                )
+                await service.process(payload["message"])
 
-        logger.info("telegram_task_completed", chat_id=chat_id)
-        await redis.aclose()
+            logger.info("telegram_task_completed", chat_id=chat_id)
+        finally:
+            await redis.aclose()
 
 
 async def _migrate_group_chat(

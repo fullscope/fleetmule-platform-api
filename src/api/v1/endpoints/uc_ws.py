@@ -4,7 +4,7 @@ import json
 import jwt
 import structlog
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from redis.asyncio import Redis
 from sqlmodel import select
@@ -21,12 +21,13 @@ _CHANNELS = [e.value for e in UcEventType]
 
 async def _resolve_ws_user(
     websocket: WebSocket, token: str
-) -> tuple[User | None, list[int] | None]:
+) -> tuple[User | None, list[int]]:
     """
     Validate JWT and resolve the user + their accessible carrier_ids.
 
-    Returns (user, carrier_ids) where carrier_ids is None for admins (no filter).
-    Returns (None, None) on auth failure.
+    Returns (user, carrier_ids) where carrier_ids is the list of carriers
+    the user is a member of (explicit membership required for all users).
+    Returns (None, []) on auth failure.
     """
     settings = get_settings()
     secret = settings.SECRET_KEY
@@ -37,17 +38,15 @@ async def _resolve_ws_user(
         payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
         user_id = int(payload["sub"])
     except Exception:
-        return None, None
+        logger.debug("ws_auth_failed", exc_info=True)
+        return None, []
 
     # Get a DB session from the app's unifiedchat session factory
     session_factory = websocket.app.state.unifiedchat_db_session
     async with session_factory() as db:
         user = await User.find(db, id=user_id)
         if not user or not user.is_active:
-            return None, None
-
-        if user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            return user, None  # Admin sees all — no carrier filter
+            return None, []
 
         result = await db.exec(
             select(UserCarrierRole.carrier_id).where(UserCarrierRole.user_id == user.id)
@@ -86,7 +85,6 @@ async def inbox_ws(websocket: WebSocket):
     logger.info(
         "ws_connected",
         user_id=user.id,
-        is_admin=user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin),
         carrier_scope=carrier_ids,
     )
 
@@ -106,17 +104,12 @@ async def inbox_ws(websocket: WebSocket):
                 except (json.JSONDecodeError, TypeError):
                     continue
 
-                # Admin (carrier_ids=None) sees all events.
-                # Non-admin: only events for their carriers. Guest contacts
-                # have carrier_id=None — forward those too, since they
-                # originate from shared inboxes the user already has access
-                # to (e.g. an inbound call from an unknown number).
+                # Only forward events for carriers the user is a member of.
+                # Guest contacts have carrier_id=None — forward those too,
+                # since they originate from shared inboxes the user already
+                # has access to (e.g. an inbound call from an unknown number).
                 event_carrier = data.get("carrier_id")
-                if (
-                    carrier_ids is not None
-                    and event_carrier is not None
-                    and event_carrier not in carrier_ids
-                ):
+                if event_carrier is not None and event_carrier not in carrier_ids:
                     continue
 
                 event = {
@@ -137,8 +130,10 @@ async def inbox_ws(websocket: WebSocket):
             while True:
                 await asyncio.sleep(25)
                 await websocket.send_json({"event": "ping"})
-        except (WebSocketDisconnect, Exception):
+        except WebSocketDisconnect:
             pass
+        except Exception as exc:
+            logger.debug("ws_pinger_error", error=str(exc))
 
     reader_task = asyncio.create_task(_reader())
     pinger_task = asyncio.create_task(_pinger())

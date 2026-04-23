@@ -36,24 +36,24 @@ async def check_dm_allowed(
     from fleetmule_core.models.user import SystemRoleEnum, User
 
     # 1. Admin / super_admin bypass — RBAC v2: read denormalized users.system_role.
-    admin_result = await db.execute(
+    admin_result = await db.exec(
         select(User).where(
             User.telegram_chat_id == telegram_user_id,
             User.role.in_([SystemRoleEnum.super_admin, SystemRoleEnum.admin]),
             User.is_active == True,  # noqa: E712
         )
     )
-    if admin_result.scalars().first():
+    if admin_result.first():
         return {"allowed": True, "client_id": None}
 
     # 2. Explicit whitelist
-    dm_result = await db.execute(
+    dm_result = await db.exec(
         select(BotAllowedDM).where(
             BotAllowedDM.telegram_user_id == telegram_user_id,
             BotAllowedDM.is_active == True,  # noqa: E712
         )
     )
-    dm = dm_result.scalars().first()
+    dm = dm_result.first()
     if dm:
         return {"allowed": True, "client_id": dm.client_id}
 
@@ -73,8 +73,8 @@ async def check_group_allowed(
         BotAllowedGroup.telegram_group_id == telegram_group_id,
         BotAllowedGroup.is_active == True,  # noqa: E712
     )
-    result = await db.execute(stmt)
-    group = result.scalars().first()
+    result = await db.exec(stmt)
+    group = result.first()
 
     if group:
         from fleetmule_core.models.carrier import Carrier as Client
@@ -110,10 +110,10 @@ async def check_user_linked(
     """
     from fleetmule_core.models.user import User
 
-    result = await db.execute(
+    result = await db.exec(
         select(User).where(User.telegram_chat_id == telegram_user_id)
     )
-    user = result.scalars().first()
+    user = result.first()
     if user is None:
         return {"linked": False, "is_active": False, "user_id": None}
     return {

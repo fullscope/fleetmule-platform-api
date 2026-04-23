@@ -40,6 +40,7 @@ from src.api.v1.endpoints import (
     webhooks,
 )
 from src.api.v1.endpoints.esign import global_router as esign_global_router
+from src.api.v1.endpoints.search import global_router as search_global_router
 from src.deps.feature_flags import require_unifiedchat_enabled
 
 api_router = APIRouter()
@@ -188,10 +189,16 @@ api_router.include_router(
     prefix="/carriers/{client_id}/scheduled-tasks",
     tags=["scheduled-tasks", "agent:tasks"],
 )
-# search: global command-palette search across drivers and vehicles
+# search: per-carrier command-palette search across drivers and vehicles
 api_router.include_router(
     search.router,
     prefix="/carriers/{client_id}/search",
+    tags=["search", "mcp_exclude"],
+)
+# search: global cross-carrier search for command palette
+api_router.include_router(
+    search_global_router,
+    prefix="/search",
     tags=["search", "mcp_exclude"],
 )
 

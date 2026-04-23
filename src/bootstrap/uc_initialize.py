@@ -39,9 +39,6 @@ from src.services.unifiedchat_service.inbox_resolver import (
     upsert_primary_inbox,
 )
 from src.services.unifiedchat_service.sms.initialize import register_sms_webhook
-from src.services.unifiedchat_service.telegram.initialize import (
-    register_telegram_webhook,
-)
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -89,7 +86,9 @@ async def uc_initialize() -> None:
 
     results = await asyncio.gather(
         register_agentmail_webhook(settings, base_url),
-        register_telegram_webhook(settings, base_url),
+        # Telegram webhook registration disabled — aiogram long-polling bot
+        # uses the same token and Telegram only allows one delivery mode per token.
+        # register_telegram_webhook(settings, base_url),
         *twilio_tasks,
         return_exceptions=True,
     )

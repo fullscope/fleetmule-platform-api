@@ -31,8 +31,8 @@ async def list_bot_groups(
         .where(BotAllowedGroup.client_id == client.id)
         .order_by(BotAllowedGroup.created_at.desc())
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @router.post(
@@ -53,8 +53,8 @@ async def add_bot_group(
         BotAllowedGroup.client_id == client.id,
         BotAllowedGroup.telegram_group_id == group_in.telegram_group_id,
     )
-    result = await db.execute(stmt)
-    existing = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    existing = result.one_or_none()
     if existing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

@@ -21,13 +21,10 @@ import structlog
 from fleetmule_agents.core.deps import PlatformDeps
 from fleetmule_core.db.session import AsyncSessionPool
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.chat import ChatConversation
 from fleetmule_core.models.user import User
+from fleetmule_core.services import client_service
 from pydantic_ai import RunContext
-from sqlmodel import select
-
-from src.core.security import ADMIN_ROLES
 
 logger = structlog.get_logger(__name__)
 
@@ -88,21 +85,14 @@ async def select_conversation_client(
             return {"status": "not_found", "client_id": client_id}
 
         # ── 3. Access-control check ────────────────────────────────────────
-        is_admin = user.role is not None and user.role.value in ADMIN_ROLES
-        if not is_admin:
-            result = await db.execute(  # type: ignore[deprecated]
-                select(UserClientMembership).where(
-                    UserClientMembership.user_id == user_id_int,
-                    UserClientMembership.client_id == client_id,
-                )
-            )
-            if result.scalars().one_or_none() is None:
-                log.info("select_conversation_client_access_denied")
-                return {
-                    "status": "forbidden",
-                    "client_id": client_id,
-                    "message": "You do not have access to this client.",
-                }
+        # All users must have explicit carrier membership (user_carrier_roles).
+        if not await client_service.is_member(db, user, client_id):
+            log.info("select_conversation_client_access_denied")
+            return {
+                "status": "forbidden",
+                "client_id": client_id,
+                "message": "You do not have access to this client.",
+            }
 
         # ── 4. Persist the binding ─────────────────────────────────────────
         if conversation_id_str:

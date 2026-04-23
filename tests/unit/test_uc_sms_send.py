@@ -6,8 +6,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
-from twilio.base.exceptions import TwilioRestException
-
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import (
@@ -17,6 +15,8 @@ from fleetmule_core.models.uc_message import (
     MessageType,
     UcMessage,
 )
+from twilio.base.exceptions import TwilioRestException
+
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.sms import send as send_module
 from src.services.unifiedchat_service.sms.send import SendSmsService
@@ -74,9 +74,7 @@ class TestSendSmsPreflightChecks:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(
-                send_module, "get_twilio_sms_service", return_value=provider
-            ),
+            patch.object(send_module, "get_twilio_sms_service", return_value=provider),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
@@ -96,9 +94,7 @@ class TestSendSmsPreflightChecks:
 
     async def test_raises_400_when_contact_missing(self):
         svc = _service()
-        with patch.object(
-            UcContact, "find", new_callable=AsyncMock, return_value=None
-        ):
+        with patch.object(UcContact, "find", new_callable=AsyncMock, return_value=None):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
         assert exc.value.status_code == 400
@@ -124,9 +120,7 @@ class TestSendSmsHappyPath:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(
-                send_module, "get_twilio_sms_service", return_value=provider
-            ),
+            patch.object(send_module, "get_twilio_sms_service", return_value=provider),
             patch.object(MessageBuilder, "create", create_mock),
         ):
             await svc.send_text(
@@ -162,9 +156,7 @@ class TestSendSmsHappyPath:
         contact.phone_number = "+15551234567"
 
         twilio_client = MagicMock()
-        twilio_client.messages.create = MagicMock(
-            return_value=MagicMock(sid="SMabc")
-        )
+        twilio_client.messages.create = MagicMock(return_value=MagicMock(sid="SMabc"))
         provider = _twilio_provider(from_number="+15559999999")
         provider._get_client = MagicMock(return_value=twilio_client)
 
@@ -172,9 +164,7 @@ class TestSendSmsHappyPath:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(
-                send_module, "get_twilio_sms_service", return_value=provider
-            ),
+            patch.object(send_module, "get_twilio_sms_service", return_value=provider),
             patch.object(
                 MessageBuilder,
                 "create",
@@ -184,9 +174,7 @@ class TestSendSmsHappyPath:
         ):
             await svc.send_text(content="hi", sender_id=1)
 
-        assert (
-            twilio_client.messages.create.call_args.kwargs["from_"] == "+15559999999"
-        )
+        assert twilio_client.messages.create.call_args.kwargs["from_"] == "+15559999999"
 
 
 class TestSendSmsTwilioErrors:
@@ -209,9 +197,7 @@ class TestSendSmsTwilioErrors:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(
-                send_module, "get_twilio_sms_service", return_value=provider
-            ),
+            patch.object(send_module, "get_twilio_sms_service", return_value=provider),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
@@ -233,9 +219,7 @@ class TestSendSmsTwilioErrors:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(
-                send_module, "get_twilio_sms_service", return_value=provider
-            ),
+            patch.object(send_module, "get_twilio_sms_service", return_value=provider),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
@@ -257,9 +241,7 @@ class TestSendSmsTwilioErrors:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(
-                send_module, "get_twilio_sms_service", return_value=provider
-            ),
+            patch.object(send_module, "get_twilio_sms_service", return_value=provider),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)

@@ -441,8 +441,10 @@ class TestRBACCacheMiddleware:
         admin_token: str,
     ):
         """Two sequential requests each see their own permission state (cache isolation)."""
-        # Create a carrier visible to admin.
+        # Create a carrier and give admin explicit membership + carrier_owner role.
         carrier = await _make_carrier(db, name="Cache Test Carrier")
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+        await _give_membership(db, admin_user, carrier)
         await db.commit()
 
         r1 = await client.get(
@@ -531,10 +533,10 @@ class TestCreateCarrierAtomicity:
         # re-reads from the underlying connection state.
         db.expire_all()
 
-        result = await db.execute(
+        result = await db.exec(
             select(Client).where(Client.usdot_number == unique_usdot)
         )
-        orphan = result.scalar_one_or_none()
+        orphan = result.one_or_none()
         assert orphan is None, (
             f"Carrier with usdot_number={unique_usdot!r} survived rollback — "
             "transaction atomicity was NOT enforced correctly."
@@ -569,10 +571,10 @@ class TestCreateCarrierAtomicity:
 
         # Verify the carrier is persisted in the shared test transaction.
         db.expire_all()
-        result = await db.execute(
+        result = await db.exec(
             select(Client).where(Client.usdot_number == unique_usdot)
         )
-        saved = result.scalar_one_or_none()
+        saved = result.one_or_none()
         assert saved is not None, "Carrier was not persisted after successful create."
         assert saved.name == "Durable Carrier"
 
@@ -684,8 +686,10 @@ class TestUpdateCarrierPermission:
         super_admin_user: User,
         super_admin_token: str,
     ):
-        """super_admin bypasses all carrier-permission checks → PATCH succeeds."""
+        """super_admin with carrier_owner role on the carrier → PATCH succeeds."""
         carrier = await _make_carrier(db, name="SA Patch Carrier")
+        await auto_assign_carrier_owner(db, user=super_admin_user, carrier=carrier)
+        await _give_membership(db, super_admin_user, carrier)
         await db.commit()
 
         response = await client.patch(
@@ -703,8 +707,10 @@ class TestUpdateCarrierPermission:
         admin_user: User,
         admin_token: str,
     ):
-        """admin bypasses all carrier-permission checks → PATCH succeeds."""
+        """admin with carrier_owner role on the carrier → PATCH succeeds."""
         carrier = await _make_carrier(db, name="Admin Patch Carrier")
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+        await _give_membership(db, admin_user, carrier)
         await db.commit()
 
         response = await client.patch(

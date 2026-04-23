@@ -7,8 +7,9 @@ Verifies that after a successful PSP order:
   - driver.psp_report_document_id is set to the new EntityDocument.id
 
 All external calls (FMCSA API, S3) are mocked.
-RBAC v2: admin_user bypasses carrier-permission checks automatically
-(system role "admin" is in the _BYPASS_ROLES set).
+RBAC v2: admin_user has an explicit user_carrier_roles row created by
+_make_carrier_with_membership() — the admin bypass has been removed and
+ClientDep enforces membership-only access for all users.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import EntityDocument, EntityDocumentFile
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.services.psp_service.base import PspOrderResult
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -78,11 +80,11 @@ _FAKE_ORDER = PspOrderResult(
 async def _make_carrier_with_membership(
     db: AsyncSession, user: User, *, usdot: str
 ) -> Client:
-    """Create a Carrier and add a legacy UserClientMembership for the given user.
+    """Create a Carrier and establish membership for the given user.
 
-    The UserClientMembership row is still needed by ClientDep for tenant lookups.
-    Carrier-permission checks are bypassed for admin/super_admin via the RBAC v2
-    _BYPASS_ROLES set — no carrier-role assignment is required for those users.
+    Creates both a legacy UserClientMembership row (for backward compat) and
+    a user_carrier_roles row via auto_assign_carrier_owner. ClientDep now
+    checks user_carrier_roles exclusively — all users require explicit membership.
     """
     carrier = Client(
         name="PSP Test Carrier",
@@ -97,6 +99,7 @@ async def _make_carrier_with_membership(
         access_scope="full",
     )
     await m.save(db)
+    await auto_assign_carrier_owner(db, user, carrier)
     return carrier
 
 

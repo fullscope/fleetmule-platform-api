@@ -11,8 +11,6 @@ from pydantic import BaseModel
 
 from src.settings import get_settings
 
-settings = get_settings()
-
 
 class Token(BaseModel):
     access_token: str
@@ -81,15 +79,14 @@ def generate_password(length: int = 16) -> str:
 
 
 def create_access_token(subject: str | Any, expires_delta: timedelta | None = None):
+    s = get_settings()
     if expires_delta:
         expire = datetime.now(UTC) + expires_delta
     else:
-        expire = datetime.now(UTC) + timedelta(
-            minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
-        )
+        expire = datetime.now(UTC) + timedelta(minutes=s.ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode = {"exp": expire, "sub": str(subject), "type": "access"}
-    secret = settings.SECRET_KEY
+    secret = s.SECRET_KEY
     if hasattr(secret, "get_secret_value"):
         secret = secret.get_secret_value()
-    encoded_jwt = jwt.encode(to_encode, secret, algorithm=settings.ALGORITHM)
+    encoded_jwt = jwt.encode(to_encode, secret, algorithm=s.ALGORITHM)
     return encoded_jwt

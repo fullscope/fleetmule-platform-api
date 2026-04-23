@@ -5,6 +5,7 @@ Integration tests for document unlinked + link endpoints.
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
@@ -13,8 +14,12 @@ from fleetmule_core.models.document import (
 )
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -250,10 +255,10 @@ class TestLinkDocument:
         # Verify DB state was actually updated
         from sqlmodel import select
 
-        result = await db.execute(
+        result = await db.exec(
             select(EntityDocument).where(EntityDocument.id == doc.id)
         )
-        updated_doc = result.scalar_one()
+        updated_doc = result.one()
         assert updated_doc.entity_id == driver.id
         assert updated_doc.entity_type == EntityType.driver
         assert updated_doc.status == DocumentStatus.pending_review
@@ -589,6 +594,111 @@ class TestGetDocument:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# POST /upload — size limits & document_type sanitization
+# ---------------------------------------------------------------------------
+
+
+class TestUploadDocumentSecurity:
+    """Security tests for POST /api/v1/carriers/{client_id}/documents/upload"""
+
+    @pytest.mark.asyncio
+    async def test_upload_rejects_file_over_25mb(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Files exceeding 25 MB are rejected with 413."""
+        c = await _make_client_with_membership(db, admin_user, usdot="6000001")
+        driver = Driver(
+            client_id=c.id,
+            first_name="Big",
+            last_name="File",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        oversized = b"x" * (25 * 1024 * 1024 + 1)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/upload",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            files={"file": ("big.pdf", oversized, "application/pdf")},
+            data={
+                "entity_type": "driver",
+                "entity_id": str(driver.id),
+                "document_type": "CDL",
+            },
+        )
+
+        assert resp.status_code == 413
+        assert "size" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_upload_sanitizes_document_type_path_traversal(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Path traversal in document_type is stripped from the S3 key segment.
+
+        The DB record stores the original (stripped) value so the frontend can
+        match it against required-document lists. The S3 key must never contain
+        un-sanitized path components — ``sanitize_s3_segment`` guarantees that.
+        """
+        from unittest.mock import MagicMock, call, patch
+
+        c = await _make_client_with_membership(db, admin_user, usdot="6000002")
+        driver = Driver(
+            client_id=c.id,
+            first_name="Traversal",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("test.pdf", b"fakepdf", "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "../../etc/passwd",
+                },
+            )
+
+        assert resp.status_code == 201
+        data = resp.json()
+
+        # The DB record preserves the original value (stripped) — this is
+        # intentional so the frontend can match it against required-doc lists.
+        assert data["document_type"] == "../../etc/passwd"
+
+        # The S3 key must NOT contain the traversal — sanitize_s3_segment
+        # strips path components before building the key.
+        upload_call_kwargs = mock_s3.upload_file.call_args
+        s3_key_used = upload_call_kwargs.kwargs.get(
+            "object_name",
+            upload_call_kwargs.args[1] if len(upload_call_kwargs.args) > 1 else "",
+        )
+        assert "../../" not in s3_key_used
+        assert "etc/passwd" not in s3_key_used
+        # sanitize_s3_segment("../../etc/passwd") → "passwd"
+        assert "passwd" in s3_key_used
+
+
 class TestRequiredDocumentTypesEndpoint:
     """Test GET /api/v1/carriers/{client_id}/documents/required-types"""
 
@@ -670,3 +780,60 @@ class TestRequiredDocumentTypesEndpoint:
         )
 
         assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_required_types_accessible_to_fleet_manager(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A fleet_manager (who lacks documents.view) can read required types.
+
+        This endpoint has no permission gate — ``ClientDep`` carrier
+        membership is sufficient.  Regression guard for the 403 bug fix.
+        """
+        from datetime import timedelta
+
+        # Create a fleet_manager user with carrier membership
+        user = User(
+            email="fleet_mgr_reqtypes@example.com",
+            first_name="Fleet",
+            last_name="Manager",
+            hashed_password=get_password_hash("pass123"),
+            is_active=True,
+        )
+        await user.save(db)
+        token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+
+        carrier = Client(
+            name="ReqTypes FM Co",
+            usdot_number="5000004",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+
+        # Assign fleet_manager carrier role (does NOT include documents.view)
+        result = await db.exec(
+            select(CarrierRole).where(CarrierRole.name == "fleet_manager")
+        )
+        role = result.one()
+        db.add(
+            UserCarrierRole(
+                user_id=user.id,
+                carrier_id=carrier.id,
+                carrier_role_id=role.id,
+            )
+        )
+        await db.commit()
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/documents/required-types",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        # Should return the default required document types
+        assert "driver" in data
+        assert isinstance(data["driver"], list)

@@ -17,11 +17,19 @@ from fastapi import (
     Request,
     Response,
     UploadFile,
+    status,
 )
-from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
+from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Activity, AlertSeverity
+from fleetmule_core.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
 from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
@@ -46,11 +54,13 @@ from fleetmule_core.services.docs.esign import (
 )
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
 from src.api.deps import AsyncSessionDep
+from src.api.v1.endpoints.auth import limiter
 from src.schemas.application import ApplicationSignatureCreate
 from src.schemas.driver_application import (
     AccidentCreate,
@@ -64,7 +74,9 @@ from src.schemas.driver_application import (
 )
 from src.schemas.esign import EsignSignatureCreate, PublicPreviewPdfRequest
 from src.schemas.research import CarrierSuggestion
+from src.settings import get_settings
 from src.utils.address import build_client_full_address
+from src.utils.filenames import sanitize_filename
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -94,12 +106,12 @@ async def get_application(
     It does NOT gate on application_link_last_sent_at, so that consents
     and application pages can independently decide access.
     """
-    result = await db.execute(
+    result = await db.exec(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.scalars().one_or_none()
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -107,6 +119,13 @@ async def get_application(
     # Only block if driver is truly invalid
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
+
+    # Check token expiry
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     # Gate: candidate can only access if at least one link was sent
     if (
@@ -135,14 +154,21 @@ async def get_application(
 
 async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
     """Lookup driver by application token with basic validation."""
-    result = await db.execute(select(Driver).where(Driver.application_token == token))
-    driver = result.scalars().one_or_none()
+    result = await db.exec(select(Driver).where(Driver.application_token == token))
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
+
+    # Check token expiry
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     return driver
 
@@ -189,6 +215,13 @@ def _build_app_response(driver, app):
     return res
 
 
+async def _persist_progress(driver, app, db: AsyncSession) -> None:
+    """Recalculate application progress and persist it on the driver."""
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+
 @router.get("/apply/{token}/consents")
 async def get_consent_info(
     db: AsyncSessionDep,
@@ -200,12 +233,12 @@ async def get_consent_info(
     It does NOT require application_link_last_sent_at, allowing recruiters
     to send consent links independently from application links.
     """
-    result = await db.execute(
+    result = await db.exec(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.scalars().one_or_none()
+    driver = result.one_or_none()
 
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
@@ -234,12 +267,12 @@ async def get_consent_values(
     application_consent_last_sent_at to be set but does NOT check
     application status, so it works even before the app has been submitted.
     """
-    result = await db.execute(
+    result = await db.exec(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.scalars().one_or_none()
+    driver = result.one_or_none()
 
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
@@ -282,19 +315,21 @@ async def get_consent_values(
 
 
 @router.patch("/apply/{token}/consents")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def patch_consents(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: ConsentSubmission,
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Update consent fields for a driver application."""
-    result = await db.execute(
+    result = await db.exec(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.scalars().one_or_none()
+    driver = result.one_or_none()
 
     if not driver or driver.application_consent_last_sent_at is None:
         raise HTTPException(status_code=404, detail="Consent link not found")
@@ -328,11 +363,8 @@ async def patch_consents(
 
     await app.save(db)
 
-    # Recalculate and persist progress; mark consent as submitted
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
     driver.application_consent_status = ApplicationConsentStatus.submitted
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     # Send consent confirmation email with PDF in background
     async def _send_consent_email() -> None:
@@ -347,6 +379,7 @@ async def patch_consents(
                 await db.refresh(driver, ["client"])
                 client_name = driver.client.name if driver.client else "your carrier"
             except Exception:
+                logger.debug("client_name_lookup_failed", exc_info=True)
                 client_name = "your carrier"
             driver_name = f"{driver.first_name} {driver.last_name}"
             signed_date = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -395,7 +428,9 @@ async def patch_consents(
 
 
 @router.patch("/apply/{token}/application")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def patch_application(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: DriverApplicationUpdate,
@@ -429,10 +464,7 @@ async def patch_application(
 
     await app.save(db)
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -447,7 +479,11 @@ async def search_carriers_for_application(
 ) -> list[CarrierSuggestion]:
     """Search FMCSA carriers by name for employment history auto-fill."""
     await _get_driver_by_token(db, token)
-    results = await fmcsa_service_instance.get_carriers_by_name(q)
+    try:
+        results = await get_fmcsa_service().get_carriers_by_name(q)
+    except Exception as exc:
+        logger.warning("fmcsa_carrier_search_failed", query=q, error=str(exc))
+        return []
     return [
         CarrierSuggestion(
             legal_name=c.legal_name,
@@ -483,11 +519,7 @@ async def add_employment(
     await entry.save(db)
     await db.refresh(app, ["employment_history"])
 
-    # Recalculate and persist progress
-    # TODO: repetition
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -502,13 +534,13 @@ async def update_employment(
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(EmploymentHistory).where(
             EmploymentHistory.id == entry_id,
             EmploymentHistory.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -519,10 +551,7 @@ async def update_employment(
     await entry.save(db)
     await db.refresh(app, ["employment_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -536,13 +565,13 @@ async def delete_employment(
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(EmploymentHistory).where(
             EmploymentHistory.id == entry_id,
             EmploymentHistory.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -550,10 +579,7 @@ async def delete_employment(
     await db.commit()
     await db.refresh(app, ["employment_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -576,10 +602,7 @@ async def add_violation(
     await entry.save(db)
     await db.refresh(app, ["violations"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -594,13 +617,13 @@ async def update_violation(
     from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(Violation).where(
             Violation.id == entry_id,
             Violation.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -611,10 +634,7 @@ async def update_violation(
     await entry.save(db)
     await db.refresh(app, ["violations"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -628,13 +648,13 @@ async def delete_violation(
     from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(Violation).where(
             Violation.id == entry_id,
             Violation.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -642,10 +662,7 @@ async def delete_violation(
     await db.commit()
     await db.refresh(app, ["violations"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -666,10 +683,7 @@ async def add_accident(
     await entry.save(db)
     await db.refresh(app, ["accidents"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -684,13 +698,13 @@ async def update_accident(
     from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(Accident).where(
             Accident.id == entry_id,
             Accident.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -701,10 +715,7 @@ async def update_accident(
     await entry.save(db)
     await db.refresh(app, ["accidents"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -718,13 +729,13 @@ async def delete_accident(
     from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(Accident).where(
             Accident.id == entry_id,
             Accident.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -732,10 +743,7 @@ async def delete_accident(
     await db.commit()
     await db.refresh(app, ["accidents"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -758,10 +766,7 @@ async def add_address_history(
     await entry.save(db)
     await db.refresh(app, ["address_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -776,13 +781,13 @@ async def update_address_history(
     from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(AddressHistory).where(
             AddressHistory.id == entry_id,
             AddressHistory.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -793,10 +798,7 @@ async def update_address_history(
     await entry.save(db)
     await db.refresh(app, ["address_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -810,13 +812,13 @@ async def delete_address_history(
     from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(AddressHistory).where(
             AddressHistory.id == entry_id,
             AddressHistory.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -824,10 +826,7 @@ async def delete_address_history(
     await db.commit()
     await db.refresh(app, ["address_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -850,10 +849,7 @@ async def add_unemployment(
     await entry.save(db)
     await db.refresh(app, ["unemployment_periods"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -868,13 +864,13 @@ async def update_unemployment(
     from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(UnemploymentPeriod).where(
             UnemploymentPeriod.id == entry_id,
             UnemploymentPeriod.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -885,10 +881,7 @@ async def update_unemployment(
     await entry.save(db)
     await db.refresh(app, ["unemployment_periods"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -902,13 +895,13 @@ async def delete_unemployment(
     from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(UnemploymentPeriod).where(
             UnemploymentPeriod.id == entry_id,
             UnemploymentPeriod.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -916,10 +909,7 @@ async def delete_unemployment(
     await db.commit()
     await db.refresh(app, ["unemployment_periods"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -942,10 +932,7 @@ async def add_driving_experience(
     await entry.save(db)
     await db.refresh(app, ["driving_experience"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -960,13 +947,13 @@ async def update_driving_experience(
     from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(DrivingExperience).where(
             DrivingExperience.id == entry_id,
             DrivingExperience.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -977,10 +964,7 @@ async def update_driving_experience(
     await entry.save(db)
     await db.refresh(app, ["driving_experience"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -994,13 +978,13 @@ async def delete_driving_experience(
     from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
-    result = await db.execute(
+    result = await db.exec(
         select(DrivingExperience).where(
             DrivingExperience.id == entry_id,
             DrivingExperience.driver_application_id == app.id,
         )
     )
-    entry = result.scalars().one_or_none()
+    entry = result.one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -1008,10 +992,7 @@ async def delete_driving_experience(
     await db.commit()
     await db.refresh(app, ["driving_experience"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -1027,6 +1008,7 @@ async def get_driver_application(
 
 
 @router.post("/apply/{token}/sign")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def sign_application(
     request: Request,
     db: AsyncSessionDep,
@@ -1114,7 +1096,7 @@ async def sign_application(
             from src.settings.settings import get_settings
 
             _settings = get_settings()
-            bot_token = _settings.TELEGRAM_BOT_TOKEN
+            bot_token = _settings.TELEGRAM_BOT_TOKEN.get_secret_value()
             chat_id = _settings.TELEGRAM_HIRING_CHAT_ID
             if not bot_token or not chat_id:
                 return
@@ -1126,7 +1108,9 @@ async def sign_application(
                 if driver.client:
                     client_name = driver.client.name
             except Exception:
-                pass
+                logger.debug(
+                    "driver_client_refresh_failed", driver_id=driver.id, exc_info=True
+                )
 
             text = (
                 f"🚛 New Application Submitted!\n"
@@ -1142,7 +1126,7 @@ async def sign_application(
                     json={"chat_id": chat_id, "text": text},
                 )
         except Exception:
-            pass  # failure must not affect the response
+            logger.warning("telegram_notification_failed", exc_info=True)
 
     background_tasks.add_task(_send_telegram_notification)
 
@@ -1332,8 +1316,6 @@ def _filter_sections_for_signer(
                 }
             )
     return filtered
-
-
 
 
 def _compile_esign_html_public(
@@ -1718,10 +1700,10 @@ async def get_esign_document(
 ) -> Any:
     """Get agreement info for signing."""
     # 1. Fetch Agreement
-    result = await db.execute(
+    result = await db.exec(
         select(EsignAgreement).where(EsignAgreement.uuid == agreement_uuid)
     )
-    agreement = result.scalars().one_or_none()
+    agreement = result.one_or_none()
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found")
 
@@ -1732,13 +1714,13 @@ async def get_esign_document(
         raise HTTPException(status_code=400, detail="Already signed")
 
     # 2. Fetch Signer
-    result = await db.execute(
+    result = await db.exec(
         select(EsignSigner).where(
             EsignSigner.agreement_id == agreement.id,
             EsignSigner.token == signer_token,
         )
     )
-    signer = result.scalars().one_or_none()
+    signer = result.one_or_none()
     if not signer:
         raise HTTPException(status_code=404, detail="Signer not found")
 
@@ -1838,10 +1820,10 @@ async def preview_esign_pdf(
     except ValueError:
         raise HTTPException(status_code=404, detail="Agreement not found") from None
 
-    result = await db.execute(
+    result = await db.exec(
         select(EsignAgreement).where(EsignAgreement.uuid == agreement_uuid_parsed)
     )
-    agreement = result.scalars().one_or_none()
+    agreement = result.one_or_none()
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found")
 
@@ -1854,13 +1836,13 @@ async def preview_esign_pdf(
     except ValueError:
         raise HTTPException(status_code=404, detail="Signer not found") from None
 
-    result = await db.execute(
+    result = await db.exec(
         select(EsignSigner).where(
             EsignSigner.agreement_id == agreement.id,
             EsignSigner.token == signer_token_parsed,
         )
     )
-    signer = result.scalars().one_or_none()
+    signer = result.one_or_none()
     if not signer:
         raise HTTPException(status_code=404, detail="Signer not found")
 
@@ -1879,12 +1861,12 @@ async def preview_esign_pdf(
 
     # 6. Build signer_roles with real names/emails from DB signers so the
     #    preview shows actual signer identities instead of generic labels.
-    all_signers_result = await db.execute(
+    all_signers_result = await db.exec(
         select(EsignSigner)
         .where(EsignSigner.agreement_id == agreement.id)
         .order_by(EsignSigner.order)
     )
-    all_signers = all_signers_result.scalars().all()
+    all_signers = all_signers_result.all()
 
     signer_roles: list[dict] = []
     role_defs = (template.fields_definition or {}).get("signer_roles", [])
@@ -2007,10 +1989,10 @@ async def get_esign_package(
         raise HTTPException(status_code=404, detail="Package not found") from None
 
     # 2. Look up package
-    result = await db.execute(
+    result = await db.exec(
         select(EsignPackage).where(EsignPackage.uuid == package_uuid_parsed)
     )
-    package = result.scalars().one_or_none()
+    package = result.one_or_none()
     if not package:
         raise HTTPException(status_code=404, detail="Package not found")
 
@@ -2089,6 +2071,7 @@ async def get_esign_package(
 
 
 @router.post("/sign/{agreement_uuid}/{signer_token}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def sign_esign_document(
     request: Request,
     db: AsyncSessionDep,
@@ -2114,10 +2097,10 @@ async def sign_esign_document(
     s3_service = get_s3_service()
 
     # 1. Fetch Agreement
-    result = await db.execute(
+    result = await db.exec(
         select(EsignAgreement).where(EsignAgreement.uuid == agreement_uuid)
     )
-    agreement = result.scalars().one_or_none()
+    agreement = result.one_or_none()
     if not agreement:
         raise HTTPException(status_code=404, detail="Agreement not found")
 
@@ -2125,13 +2108,13 @@ async def sign_esign_document(
         raise HTTPException(status_code=400, detail="Agreement is voided")
 
     # 2. Fetch Signer
-    result = await db.execute(
+    result = await db.exec(
         select(EsignSigner).where(
             EsignSigner.agreement_id == agreement.id,
             EsignSigner.token == signer_token,
         )
     )
-    signer = result.scalars().one_or_none()
+    signer = result.one_or_none()
     if not signer:
         raise HTTPException(status_code=404, detail="Signer not found")
 
@@ -2158,14 +2141,14 @@ async def sign_esign_document(
         raise HTTPException(status_code=400, detail="Signer name mismatch")
 
     # Validate turn - all lower order signers must be signed
-    result = await db.execute(
+    result = await db.exec(
         select(EsignSigner).where(
             EsignSigner.agreement_id == agreement.id,
             EsignSigner.order < signer.order,
             EsignSigner.status != EsignSignerStatus.signed,
         )
     )
-    pending_lower_signers = result.scalars().all()
+    pending_lower_signers = result.all()
     if pending_lower_signers:
         raise HTTPException(status_code=400, detail="Not your turn to sign")
 
@@ -2278,7 +2261,7 @@ async def sign_esign_document(
     await db.flush()
 
     # 4. Check if all signers are done
-    result = await db.execute(
+    result = await db.exec(
         select(EsignSigner)
         .where(
             EsignSigner.agreement_id == agreement.id,
@@ -2286,7 +2269,7 @@ async def sign_esign_document(
         )
         .order_by(EsignSigner.order)
     )
-    remaining_signers = result.scalars().all()
+    remaining_signers = result.all()
 
     if not remaining_signers:
         # Everyone signed -> Complete agreement
@@ -2307,12 +2290,12 @@ async def sign_esign_document(
             logger.exception("pev_completion_hook_failed", agreement_id=agreement.id)
 
         # Get all signers and template info
-        result = await db.execute(
+        result = await db.exec(
             select(EsignSigner)
             .where(EsignSigner.agreement_id == agreement.id)
             .order_by(EsignSigner.order)
         )
-        all_signers = result.scalars().all()
+        all_signers = result.all()
 
         # Eagerly extract signer data to avoid MissingGreenlet when
         # accessing ORM attributes after subsequent DB operations.
@@ -2504,10 +2487,10 @@ async def sign_esign_document(
             from fleetmule_core.models.pev import PevRequest
             from fleetmule_core.services.docs.documents import upload_system_document
 
-            pev_result = await db.execute(
+            pev_result = await db.exec(
                 select(PevRequest).where(PevRequest.esign_agreement_id == agreement.id)
             )
-            pev_req = pev_result.scalars().first()
+            pev_req = pev_result.first()
             if pev_req and signed_pdf_bytes:
                 employer_name = pev_req.employer_name or "employer"
                 async with db.begin_nested():
@@ -2529,15 +2512,15 @@ async def sign_esign_document(
         if agreement.package_id:
             from fleetmule_core.models.esign import EsignPackage, EsignPackageStatus
 
-            pkg_result = await db.execute(
+            pkg_result = await db.exec(
                 select(EsignPackage).where(EsignPackage.id == agreement.package_id)
             )
-            pkg = pkg_result.scalar_one_or_none()
+            pkg = pkg_result.one_or_none()
             if pkg:
-                pkg_agreements_result = await db.execute(
+                pkg_agreements_result = await db.exec(
                     select(EsignAgreement).where(EsignAgreement.package_id == pkg.id)
                 )
-                all_pkg_agreements = pkg_agreements_result.scalars().all()
+                all_pkg_agreements = pkg_agreements_result.all()
                 if all(
                     a.status == EsignAgreementStatus.completed
                     for a in all_pkg_agreements
@@ -2768,8 +2751,8 @@ async def chat_with_agent(
     from fleetmule_core.services.agents.application_agent import application_agent
     from fleetmule_core.services.docs.documents import process_document
 
-    result = await db.execute(select(Driver).where(Driver.application_token == token))
-    driver = result.scalars().one_or_none()
+    result = await db.exec(select(Driver).where(Driver.application_token == token))
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -2791,7 +2774,7 @@ async def chat_with_agent(
     display_message = message
     if files:
         for f in files:
-            filename = f.filename or "document"
+            filename = sanitize_filename(f.filename or "", fallback="document")
             file_bytes = await f.read()
             res = await process_document(file_bytes)
 
@@ -2838,8 +2821,8 @@ async def link_telegram_account(
 ) -> Any:
     """Link a Telegram chat to a driver application."""
 
-    result = await db.execute(select(Driver).where(Driver.application_token == token))
-    driver = result.scalars().one_or_none()
+    result = await db.exec(select(Driver).where(Driver.application_token == token))
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -2869,18 +2852,18 @@ async def get_telegram_session(
     """Lookup telegram application context."""
     from fleetmule_core.models.driver_application import DriverApplication
 
-    result = await db.execute(
+    result = await db.exec(
         select(DriverApplication)
         .where(DriverApplication.telegram_chat_id == telegram_chat_id)
         .limit(1)
     )
-    app = result.scalars().one_or_none()
+    app = result.one_or_none()
 
     if not app:
         raise HTTPException(status_code=404, detail="Application context not found")
 
-    result = await db.execute(select(Driver).where(Driver.id == app.driver_id))
-    driver = result.scalars().one_or_none()
+    result = await db.exec(select(Driver).where(Driver.id == app.driver_id))
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Driver not found")
@@ -2905,12 +2888,12 @@ async def export_public_consent_pdf(
 
     from fleetmule_core.services.docs.pdf import pdf_service
 
-    result = await db.execute(
+    result = await db.exec(
         select(Driver)
         .where(Driver.application_token == token)
         .options(selectinload(Driver.client))
     )
-    driver = result.scalars().one_or_none()
+    driver = result.one_or_none()
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
@@ -3060,8 +3043,10 @@ async def export_public_consent_pdf(
         )
         label = "all_consents"
 
+    from src.utils.filename import sanitize_filename
+
     safe_name = driver_name.replace(" ", "_")
-    filename = f"{safe_name}_{label}.pdf"
+    filename = sanitize_filename(f"{safe_name}_{label}.pdf")
 
     return StreamingResponse(
         BytesIO(pdf_bytes),
@@ -3113,11 +3098,127 @@ async def export_public_application_pdf(
         app_data=res, driver_name=driver_name
     )
 
+    from src.utils.filename import sanitize_filename
+
     safe_name = driver_name.replace(" ", "_")
-    filename = f"{safe_name}_application.pdf"
+    filename = sanitize_filename(f"{safe_name}_application.pdf")
 
     return StreamingResponse(
         BytesIO(pdf_bytes),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.get("/apply/{token}/documents")
+async def list_application_documents(
+    token: str,
+    db: AsyncSessionDep,
+) -> list[dict]:
+    driver = await _get_driver_by_token(db, token)
+    result = await db.execute(
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == driver.client_id,
+            EntityDocument.entity_type == EntityType.candidate,
+            EntityDocument.entity_id == driver.id,
+        )
+        .order_by(EntityDocument.created_at.desc())
+    )
+    docs = result.scalars().all()
+    return [
+        {
+            "id": d.id,
+            "document_type": d.document_type,
+            "notes": d.notes,
+            "status": d.status,
+            "created_at": d.created_at.isoformat() + "Z",
+        }
+        for d in docs
+    ]
+
+
+@router.post("/apply/{token}/documents", status_code=201)
+async def upload_application_document(
+    token: str,
+    db: AsyncSessionDep,
+    file: UploadFile = File(...),
+    document_type: str = Form("other"),
+) -> dict:
+    driver = await _get_driver_by_token(db, token)
+
+    MAX_BYTES = 25 * 1024 * 1024  # 25 MB
+    file_content = await file.read()
+    if len(file_content) > MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="File too large (max 25 MB)",
+        )
+
+    safe_filename = sanitize_filename(file.filename or "upload")
+    safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
+    s3_key = (
+        f"clients/{driver.client_id}/candidate/{driver.id}"
+        f"/{safe_doc_type}/{safe_filename}"
+    )
+    content_type = file.content_type or "application/octet-stream"
+
+    s3 = get_s3_service()
+    if not s3.upload_file(
+        file_content=file_content,
+        object_name=s3_key,
+        content_type=content_type,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="File upload failed",
+        )
+
+    doc = EntityDocument(
+        client_id=driver.client_id,
+        entity_type=EntityType.candidate,
+        entity_id=driver.id,
+        document_type=document_type,
+        status=DocumentStatus.pending_review,
+    )
+    await doc.save(db)
+
+    doc_file = EntityDocumentFile(
+        document_id=doc.id,
+        s3_key=s3_key,
+        filename=safe_filename,
+        mime_type=content_type,
+        size_bytes=len(file_content),
+        is_primary=True,
+        uploaded_by_id=None,  # unauthenticated applicant
+    )
+    await doc_file.save(db)
+
+    return {
+        "id": doc.id,
+        "document_type": doc.document_type,
+        "filename": safe_filename,
+        "size_bytes": len(file_content),
+    }
+
+
+@router.delete("/apply/{token}/documents/{document_id}")
+async def delete_application_document(
+    token: str,
+    document_id: int,
+    db: AsyncSessionDep,
+) -> dict:
+    driver = await _get_driver_by_token(db, token)
+    doc = await db.get(EntityDocument, document_id)
+    if (
+        not doc
+        or doc.entity_type != EntityType.candidate
+        or doc.entity_id != driver.id
+        or doc.client_id != driver.client_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found",
+        )
+    await doc.delete(db)
+    return {"status": "ok"}

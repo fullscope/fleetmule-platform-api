@@ -306,10 +306,10 @@ class TestSyncInspections:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaInspection).where(FmcsaInspection.report_number == "INSP001")
         )
-        insp = res.scalar_one_or_none()
+        insp = res.one_or_none()
         assert insp is not None
         assert insp.inspection_date == date(2024, 3, 15)
         assert insp.vin == "1HGC M82633A004352".replace(" ", "")
@@ -367,10 +367,10 @@ class TestSyncInspections:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaInspection).where(FmcsaInspection.report_number == "MERGE001")
         )
-        insp = res.scalar_one_or_none()
+        insp = res.one_or_none()
         assert insp is not None
         # SMS VIN should win
         assert insp.vin == "SMSVIN0000000001"
@@ -427,10 +427,10 @@ class TestSyncInspections:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaInspection).where(FmcsaInspection.report_number == "UPD001")
         )
-        insp = res.scalar_one_or_none()
+        insp = res.one_or_none()
         assert insp is not None
         assert insp.total_violations_count == 3
         assert insp.oos_vehicle is True
@@ -487,13 +487,13 @@ class TestSyncInspections:
             mock_fetch.return_value = []
             await svc.sync_inspections(client_id=client.id, usdot="3333331", db=db)
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaSyncLog).where(
                 FmcsaSyncLog.client_id == client.id,
                 FmcsaSyncLog.data_type == FmcsaDataType.inspections,
             )
         )
-        log = res.scalar_one_or_none()
+        log = res.one_or_none()
         assert log is not None
         assert log.status == FmcsaSyncStatus.success
 
@@ -551,10 +551,10 @@ class TestSyncViolations:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaViolation).where(FmcsaViolation.inspection_id == insp.id)
         )
-        violations = res.scalars().all()
+        violations = res.all()
         assert len(violations) == 2
 
         codes = {v.violation_code for v in violations}
@@ -623,10 +623,10 @@ class TestSyncViolations:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaViolation).where(FmcsaViolation.inspection_id == insp.id)
         )
-        violations = res.scalars().all()
+        violations = res.all()
         assert len(violations) == 2
         codes = {v.violation_code for v in violations}
         assert "393.9A" not in codes  # old one gone
@@ -704,10 +704,10 @@ class TestSyncViolations:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaViolation).where(FmcsaViolation.inspection_id == insp.id)
         )
-        violations = res.scalars().all()
+        violations = res.all()
         by_code = {v.violation_code: v for v in violations}
 
         assert by_code["391.11B3"].violation_type == ViolationType.driver
@@ -758,10 +758,10 @@ class TestSyncCrashes:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaCrash).where(FmcsaCrash.report_number == "CRASH001")
         )
-        crash = res.scalar_one_or_none()
+        crash = res.one_or_none()
         assert crash is not None
         assert crash.crash_date == date(2024, 6, 1)
         assert crash.fatalities == 1
@@ -816,10 +816,10 @@ class TestSyncCrashes:
 
         from sqlmodel import select
 
-        res = await db.execute(
+        res = await db.exec(
             select(FmcsaCrash).where(FmcsaCrash.report_number == "CRSHUPD001")
         )
-        crash = res.scalar_one_or_none()
+        crash = res.one_or_none()
         assert crash is not None
         assert crash.fatalities == 1
         assert crash.tow_away is True

@@ -31,8 +31,8 @@ async def list_bot_dms(
         .where(BotAllowedDM.client_id == client.id)
         .order_by(BotAllowedDM.created_at.desc())
     )
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @router.post(
@@ -53,8 +53,8 @@ async def add_bot_dm(
         BotAllowedDM.client_id == client.id,
         BotAllowedDM.telegram_user_id == dm_in.telegram_user_id,
     )
-    result = await db.execute(stmt)
-    existing = result.scalar_one_or_none()
+    result = await db.exec(stmt)
+    existing = result.one_or_none()
     if existing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

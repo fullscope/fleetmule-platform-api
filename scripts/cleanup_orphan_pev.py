@@ -41,10 +41,9 @@ _repo_root = Path(__file__).resolve().parents[1]
 if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 
-from sqlmodel import select  # noqa: E402
-
 from fleetmule_core.models.driver_application import EmploymentHistory  # noqa: E402
 from fleetmule_core.models.pev import PevRequest, PevRequestStatus  # noqa: E402
+from sqlmodel import select  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Core selection logic (factored out for testability)
@@ -120,7 +119,7 @@ async def find_orphan_pev_rows(
     if not include_non_pending:
         q1 = q1.where(PevRequest.status == PevRequestStatus.pending)
     q1 = _base_filters(q1)
-    rows1 = (await db.execute(q1)).scalars().all()
+    rows1 = (await db.exec(q1)).all()
     result.null_fk_pending = list(rows1)
 
     # Bucket 2: empty/NULL employer_name
@@ -130,13 +129,13 @@ async def find_orphan_pev_rows(
     if not include_non_pending:
         q2 = q2.where(PevRequest.status == PevRequestStatus.pending)
     q2 = _base_filters(q2)
-    rows2 = (await db.execute(q2)).scalars().all()
+    rows2 = (await db.exec(q2)).all()
     result.empty_employer_name_pending = list(rows2)
 
     # Bucket 3: stale FK (employment_history_id is set but the row is missing)
     q3 = select(PevRequest).where(PevRequest.employment_history_id.is_not(None))
     q3 = _base_filters(q3)
-    candidate_rows = (await db.execute(q3)).scalars().all()
+    candidate_rows = (await db.exec(q3)).all()
 
     stale: list[PevRequest] = []
     for row in candidate_rows:

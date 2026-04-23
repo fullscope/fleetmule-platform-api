@@ -8,7 +8,7 @@ from fleetmule_core.integrations.fmcsa import (
     decode_crash_condition,
     get_socrata_service,
 )
-from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
+from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.models.carrier import Alert, AlertSeverity, AlertStatus
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
@@ -209,8 +209,8 @@ async def get_basic_scores(
         )
 
     try:
-        carrier = await fmcsa_service_instance.get_carrier_by_dot(client.usdot_number)
-        basic_scores = fmcsa_service_instance.parse_basics_array(
+        carrier = await get_fmcsa_service().get_carrier_by_dot(client.usdot_number)
+        basic_scores = get_fmcsa_service().parse_basics_array(
             carrier.basics,
             is_passenger_carrier=carrier.is_passenger_carrier or False,
         )
@@ -268,7 +268,7 @@ def _enrich_inspection(
             try:
                 data.time_weight = float(tw)
             except (ValueError, TypeError):
-                pass
+                logger.debug("compliance_value_parse_failed", exc_info=True)
         data.county_code_state = insp.raw_payload.get("county_code_state")
 
         # Location & context
@@ -296,7 +296,7 @@ def _enrich_inspection(
             try:
                 data.gross_comb_veh_wt = int(gcvw)
             except (ValueError, TypeError):
-                pass
+                logger.debug("compliance_value_parse_failed", exc_info=True)
 
         # Unit 2 (trailer) details
         data.unit_type_desc2 = insp.raw_payload.get("unit_type_desc2")
@@ -319,7 +319,7 @@ def _enrich_inspection(
                 try:
                     setattr(data, field, int(val))
                 except (ValueError, TypeError):
-                    pass
+                    logger.debug("compliance_value_parse_failed", exc_info=True)
 
     # Denormalized driver/vehicle names from JOIN
     data.driver_name = f"{first_name} {last_name}".strip() if first_name else None
@@ -424,13 +424,13 @@ async def update_inspection(
     client: ClientDep,
 ) -> Any:
     """Update inspection notes."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
@@ -472,25 +472,25 @@ async def link_driver_to_inspection(
     client: ClientDep,
 ) -> Any:
     """Manually assign a driver to an inspection."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
-    driver_result = await db.execute(
+    driver_result = await db.exec(
         select(Driver).where(
             Driver.id == body.driver_id,
             Driver.client_id == client.id,
         )
     )
-    driver = driver_result.scalar_one_or_none()
+    driver = driver_result.one_or_none()
     if not driver:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Driver not found"
@@ -521,13 +521,13 @@ async def unlink_driver_from_inspection(
     client: ClientDep,
 ) -> Any:
     """Unlink a driver from an inspection."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
@@ -556,25 +556,25 @@ async def link_vehicle_to_inspection(
     client: ClientDep,
 ) -> Any:
     """Manually assign a vehicle to an inspection."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
-    vehicle_result = await db.execute(
+    vehicle_result = await db.exec(
         select(Vehicle).where(
             Vehicle.id == body.vehicle_id,
             Vehicle.client_id == client.id,
         )
     )
-    vehicle = vehicle_result.scalar_one_or_none()
+    vehicle = vehicle_result.one_or_none()
     if not vehicle:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
@@ -604,13 +604,13 @@ async def unlink_vehicle_from_inspection(
     client: ClientDep,
 ) -> Any:
     """Unlink a vehicle from an inspection."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
@@ -639,13 +639,13 @@ async def relink_inspection(
 ) -> Any:
     """Trigger auto-relinking for a specific inspection."""
     # Verify inspection belongs to client
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
@@ -670,21 +670,21 @@ async def get_inspection_violations(
     client: ClientDep,
 ) -> Any:
     """Get violations for a specific inspection belonging to this client."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
     stmt = select(FmcsaViolation).where(FmcsaViolation.inspection_id == inspection_id)
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @router.get(
@@ -709,8 +709,8 @@ async def get_crashes(
         .where(FmcsaCrash.client_id == client.id)
         .order_by(FmcsaCrash.crash_date.desc())
     )
-    result = await db.execute(stmt)
-    crashes = result.scalars().all()
+    result = await db.exec(stmt)
+    crashes = result.all()
 
     enriched: list[CrashRead] = []
     for crash in crashes:
@@ -758,7 +758,7 @@ async def get_crashes(
                 try:
                     data.vehicles_in_accident = int(veh_count)
                 except (ValueError, TypeError):
-                    pass
+                    logger.debug("compliance_value_parse_failed", exc_info=True)
 
             # Vehicle license (fix existing logic - actual Socrata field names)
             data.vehicle_license_number = crash.raw_payload.get(
@@ -801,8 +801,8 @@ async def get_violations(
 
     stmt = stmt.order_by(FmcsaViolation.id)
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @router.get(
@@ -816,10 +816,10 @@ async def get_carrier_profile(
     client: ClientDep,
 ) -> Any:
     """Get the FMCSA carrier profile for this client from the cached database."""
-    result = await db.execute(
+    result = await db.exec(
         select(FmcsaCarrierProfile).where(FmcsaCarrierProfile.client_id == client.id)
     )
-    return result.scalar_one_or_none()
+    return result.one_or_none()
 
 
 @router.get(
@@ -833,12 +833,12 @@ async def get_insurance_records(
     client: ClientDep,
 ) -> Any:
     """Get FMCSA insurance records for this client from the cached database."""
-    result = await db.execute(
+    result = await db.exec(
         select(FmcsaInsurance)
         .where(FmcsaInsurance.client_id == client.id)
         .order_by(FmcsaInsurance.coverage_type)
     )
-    return result.scalars().all()
+    return result.all()
 
 
 @router.get(
@@ -853,7 +853,13 @@ async def get_sync_status(
 ) -> Any:
     """Get the FMCSA data sync status for this client."""
     service = get_socrata_service()
-    raw_statuses = await service.get_sync_status(client.id, db)
+    try:
+        raw_statuses = await service.get_sync_status(client.id, db)
+    except Exception as exc:
+        logger.warning(
+            "fmcsa_get_sync_status_failed", client_id=client.id, error=str(exc)
+        )
+        return []
     return [SyncStatusRead(**s) for s in raw_statuses]
 
 
@@ -879,7 +885,15 @@ async def sync_compliance_data(
 
     # Check if we need to sync (skip if recently synced unless refresh=True)
     if not refresh:
-        sync_statuses_raw = await service.get_sync_status(client.id, db)
+        try:
+            sync_statuses_raw = await service.get_sync_status(client.id, db)
+        except Exception as exc:
+            logger.warning(
+                "fmcsa_get_sync_status_failed_pre_sync",
+                client_id=client.id,
+                error=str(exc),
+            )
+            sync_statuses_raw = []
         one_hour_ago = datetime.now(UTC) - timedelta(hours=1)
         if sync_statuses_raw and all(
             s.get("last_synced_at")
@@ -895,20 +909,32 @@ async def sync_compliance_data(
     # Full sync: inspections -> violations -> crashes
     from fleetmule_core.services import fleet_service
 
-    result = await service.sync_all(
-        client.id,
-        client.usdot_number,
-        db,
-        link_fn=fleet_service.link_inspections_for_client,
-    )
+    try:
+        result = await service.sync_all(
+            client.id,
+            client.usdot_number,
+            db,
+            link_fn=fleet_service.link_inspections_for_client,
+        )
+    except Exception as exc:
+        logger.error(
+            "fmcsa_sync_all_failed",
+            client_id=client.id,
+            usdot_number=client.usdot_number,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="FMCSA sync service encountered an error",
+        ) from None
 
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None
     try:
-        fmcsa_service_instance.cache = type(fmcsa_service_instance.cache)(
-            ttl_seconds=fmcsa_service_instance.cache.ttl
+        get_fmcsa_service().cache = type(get_fmcsa_service().cache)(
+            ttl_seconds=get_fmcsa_service().cache.ttl
         )
-        carrier = await fmcsa_service_instance.get_carrier_by_dot(client.usdot_number)
+        carrier = await get_fmcsa_service().get_carrier_by_dot(client.usdot_number)
         basics_result = {
             "status": "synced",
             "inspections_total": carrier.inspections_total,
@@ -918,7 +944,15 @@ async def sync_compliance_data(
         basics_result = {"status": "failed", "error": str(e)}
 
     # Get final sync statuses
-    sync_statuses_raw = await service.get_sync_status(client.id, db)
+    try:
+        sync_statuses_raw = await service.get_sync_status(client.id, db)
+    except Exception as exc:
+        logger.warning(
+            "fmcsa_get_sync_status_failed_post_sync",
+            client_id=client.id,
+            error=str(exc),
+        )
+        sync_statuses_raw = []
 
     overall_status = "synced"
     if result.get("errors") or any(

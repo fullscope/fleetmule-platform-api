@@ -151,8 +151,9 @@ async def _process_inbound_email_async(raw_payload: dict):
         )
         register_listeners(dispatcher)
 
-        service = IncomingEmailService(db=db, inbox=inbox, dispatcher=dispatcher)
-        await service.process(payload)
-        logger.info("email_task_completed", to_address=to_address)
-
-        await redis.aclose()
+        try:
+            service = IncomingEmailService(db=db, inbox=inbox, dispatcher=dispatcher)
+            await service.process(payload)
+            logger.info("email_task_completed", to_address=to_address)
+        finally:
+            await redis.aclose()

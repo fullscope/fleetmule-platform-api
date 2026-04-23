@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
