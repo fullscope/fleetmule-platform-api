@@ -264,11 +264,20 @@ async def upload_document(
     # Read file content
     file_content = await file.read()
     file_size = len(file_content)
+
+    MAX_FILE_SIZE = 25 * 1024 * 1024  # 25MB
+    if file_size > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"File size exceeds maximum allowed size of {MAX_FILE_SIZE // (1024 * 1024)}MB",
+        )
+
     filename = sanitize_filename(file.filename or "")
+    safe_doc_type = sanitize_filename(document_type, fallback="Other")
     content_type = file.content_type or "application/octet-stream"
 
     # Build S3 key
-    s3_key = f"clients/{client.id}/{et.value}/{entity_id}/{document_type}/{filename}"
+    s3_key = f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type}/{filename}"
 
     # Upload to S3
     s3_service = get_s3_service()
@@ -288,7 +297,7 @@ async def upload_document(
         client_id=client.id,
         entity_type=et,
         entity_id=entity_id,
-        document_type=document_type,
+        document_type=safe_doc_type,
         notes=f"Uploaded: {filename}",
     )
     await document.save(db)
