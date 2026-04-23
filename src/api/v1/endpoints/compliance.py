@@ -1,3 +1,5 @@
+import time
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -51,6 +53,20 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 alerts_router = APIRouter()
+
+
+# ---------- FMCSA basics TTL cache ----------
+
+
+@dataclass
+class _CachedBasics:
+    data: "ComplianceBasicsResponse"
+    expires_at: float  # time.monotonic() deadline
+
+
+# DOT number → cached response; single-process, no locking needed.
+_basics_cache: dict[str, _CachedBasics] = {}
+_BASICS_CACHE_TTL_SECONDS: int = 30 * 60  # 30 minutes
 
 
 # ---------- Alerts ----------
@@ -201,15 +217,28 @@ async def get_basic_scores(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """Get BASIC scores for this client from FMCSA SMS."""
+    """Get BASIC scores for this client from FMCSA SMS.
+
+    Results are cached in-process for 30 minutes — FMCSA data changes at most
+    daily, so this eliminates the 1-1.3 s cold-path cost for repeat callers.
+    Stale cache is returned as a fallback when FMCSA is unreachable.
+    """
     if not client.usdot_number:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Client has no DOT number configured",
         )
 
+    dot = client.usdot_number
+    now = time.monotonic()
+
+    # Return cached response if still fresh.
+    cached = _basics_cache.get(dot)
+    if cached and cached.expires_at > now:
+        return cached.data
+
     try:
-        carrier = await get_fmcsa_service().get_carrier_by_dot(client.usdot_number)
+        carrier = await get_fmcsa_service().get_carrier_by_dot(dot)
         basic_scores = get_fmcsa_service().parse_basics_array(
             carrier.basics,
             is_passenger_carrier=carrier.is_passenger_carrier or False,
@@ -230,7 +259,7 @@ async def get_basic_scores(
             driver_oos_rate_national_average=carrier.driver_oos_rate_national_average,
             vehicle_oos_rate_national_average=carrier.vehicle_oos_rate_national_average,
         )
-        return ComplianceBasicsResponse(
+        response = ComplianceBasicsResponse(
             basic_scores=basic_scores,
             inspections_total=carrier.inspections_total,
             inspections_vehicle_oos_rate=carrier.inspections_vehicle_oos_rate,
@@ -241,7 +270,18 @@ async def get_basic_scores(
             crashes_tow=carrier.crashes_tow,
             carrier_overview=carrier_overview,
         )
+
+        # Store in cache for 30 minutes.
+        _basics_cache[dot] = _CachedBasics(
+            data=response,
+            expires_at=now + _BASICS_CACHE_TTL_SECONDS,
+        )
+        return response
     except Exception as e:
+        # On FMCSA failure return stale cache if we have one (graceful degradation).
+        if cached:
+            logger.warning("fmcsa_fetch_failed_returning_stale", dot=dot, error=str(e))
+            return cached.data
         logger.error("Failed to fetch BASIC scores", error=str(e))
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
