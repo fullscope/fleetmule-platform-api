@@ -13,9 +13,7 @@ from fastapi.testclient import TestClient
 
 from src.api.v1.endpoints import uc_webhook_agentmail
 
-_SECRET_PATCH_TARGET = (
-    "src.api.v1.endpoints.uc_webhook_agentmail._get_webhook_secret"
-)
+_SECRET_PATCH_TARGET = "src.api.v1.endpoints.uc_webhook_agentmail._get_webhook_secret"
 
 
 def _compute_hmac(secret: str, body: bytes) -> str:

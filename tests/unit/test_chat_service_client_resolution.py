@@ -21,7 +21,6 @@ import pytest
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services.chat.chat_service import ChatService
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -232,4 +231,6 @@ class TestPrepareRunClientResolution:
 
         assert result.iter_message == "list drivers"
         assert result.platform_deps.client_id == 3
-        assert preamble_calls == [], "_build_user_clients_preamble must not be called when client_id is set"
+        assert preamble_calls == [], (
+            "_build_user_clients_preamble must not be called when client_id is set"
+        )

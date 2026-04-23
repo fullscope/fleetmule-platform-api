@@ -71,9 +71,7 @@ async def _assign_carrier_role(
     db: AsyncSession, user: User, carrier: Client, role_name: str
 ) -> None:
     """Assign ``role_name`` (carrier-tier) to ``user`` on ``carrier``."""
-    result = await db.exec(
-        select(CarrierRole).where(CarrierRole.name == role_name)
-    )
+    result = await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
     role = result.one()
     db.add(
         UserCarrierRole(

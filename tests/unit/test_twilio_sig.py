@@ -23,49 +23,64 @@ class TestValidateTwilioSignature:
     def test_returns_true_when_no_token_configured(self):
         """Dev-mode: empty auth token skips validation entirely."""
         with patch(_PATCH_TARGET, return_value=_mock_settings("")):
-            assert validate_twilio_signature(
-                "http://example.com/hook",
-                {"Body": "hi"},
-                None,
-            ) is True
+            assert (
+                validate_twilio_signature(
+                    "http://example.com/hook",
+                    {"Body": "hi"},
+                    None,
+                )
+                is True
+            )
 
     def test_returns_true_when_token_is_none(self):
         """Falsy token (None-like) also skips."""
         settings = _mock_settings("")
         settings.TWILIO_AUTH_TOKEN = None
         with patch(_PATCH_TARGET, return_value=settings):
-            assert validate_twilio_signature(
-                "http://example.com/hook",
-                {"Body": "hi"},
-                None,
-            ) is True
+            assert (
+                validate_twilio_signature(
+                    "http://example.com/hook",
+                    {"Body": "hi"},
+                    None,
+                )
+                is True
+            )
 
     def test_returns_false_when_signature_missing(self):
         """Token set but no signature header → reject."""
         with patch(_PATCH_TARGET, return_value=_mock_settings("secret")):
-            assert validate_twilio_signature(
-                "http://example.com/hook",
-                {"Body": "hi"},
-                None,
-            ) is False
+            assert (
+                validate_twilio_signature(
+                    "http://example.com/hook",
+                    {"Body": "hi"},
+                    None,
+                )
+                is False
+            )
 
     def test_returns_false_when_signature_empty_string(self):
         """Empty-string signature also rejected."""
         with patch(_PATCH_TARGET, return_value=_mock_settings("secret")):
-            assert validate_twilio_signature(
-                "http://example.com/hook",
-                {"Body": "hi"},
-                "",
-            ) is False
+            assert (
+                validate_twilio_signature(
+                    "http://example.com/hook",
+                    {"Body": "hi"},
+                    "",
+                )
+                is False
+            )
 
     def test_returns_false_for_invalid_signature(self):
         """Garbage signature → reject."""
         with patch(_PATCH_TARGET, return_value=_mock_settings("secret")):
-            assert validate_twilio_signature(
-                "http://example.com/hook",
-                {"Body": "hi"},
-                "invalid-sig",
-            ) is False
+            assert (
+                validate_twilio_signature(
+                    "http://example.com/hook",
+                    {"Body": "hi"},
+                    "invalid-sig",
+                )
+                is False
+            )
 
     def test_returns_true_for_valid_signature(self):
         """Correctly computed HMAC → accept."""
@@ -86,11 +101,14 @@ class TestValidateTwilioSignature:
         )
 
         with patch(_PATCH_TARGET, return_value=_mock_settings(token)):
-            assert validate_twilio_signature(
-                "http://example.com/webhook",
-                form,
-                sig,
-            ) is False
+            assert (
+                validate_twilio_signature(
+                    "http://example.com/webhook",
+                    form,
+                    sig,
+                )
+                is False
+            )
 
     def test_rejects_signature_for_tampered_payload(self):
         """Signature computed for different form data must be rejected."""
@@ -100,8 +118,11 @@ class TestValidateTwilioSignature:
         sig = RequestValidator(token).compute_signature(url, original_form)
 
         with patch(_PATCH_TARGET, return_value=_mock_settings(token)):
-            assert validate_twilio_signature(
-                url,
-                {"Body": "tampered"},
-                sig,
-            ) is False
+            assert (
+                validate_twilio_signature(
+                    url,
+                    {"Body": "tampered"},
+                    sig,
+                )
+                is False
+            )

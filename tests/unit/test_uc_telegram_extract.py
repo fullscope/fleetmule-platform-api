@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fleetmule_core.models.uc_message import ContentType
+
 from src.events.dispatcher import UcEventDispatcher
 from src.services.unifiedchat_service.telegram.incoming import (
     TelegramIncomingMessageService,

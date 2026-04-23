@@ -750,9 +750,7 @@ class TestDriverVehicleAssignments:
         carrier = await self._setup_carrier_with_admin_membership(
             db, admin_user, "VA111111", "Vehicle Assignment Test"
         )
-        driver = await self._create_driver(
-            db, carrier.id, "va_driver1@example.com"
-        )
+        driver = await self._create_driver(db, carrier.id, "va_driver1@example.com")
         vehicle = await self._create_vehicle(db, carrier.id, "UNIT-VA-001")
         await self._create_assignment(db, vehicle, driver)
 
@@ -785,9 +783,7 @@ class TestDriverVehicleAssignments:
         carrier = await self._setup_carrier_with_admin_membership(
             db, admin_user, "VA222222", "Vehicle Assignment Empty Test"
         )
-        driver = await self._create_driver(
-            db, carrier.id, "va_driver2@example.com"
-        )
+        driver = await self._create_driver(db, carrier.id, "va_driver2@example.com")
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/vehicle-assignments",
@@ -810,9 +806,7 @@ class TestDriverVehicleAssignments:
         carrier = await self._setup_carrier_with_admin_membership(
             db, admin_user, "VA333333", "Vehicle Assignment 401 Test"
         )
-        driver = await self._create_driver(
-            db, carrier.id, "va_driver3@example.com"
-        )
+        driver = await self._create_driver(db, carrier.id, "va_driver3@example.com")
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/vehicle-assignments",
@@ -832,9 +826,7 @@ class TestDriverVehicleAssignments:
         carrier = await self._setup_carrier_with_admin_membership(
             db, admin_user, "VA444444", "Vehicle Assignment History Test"
         )
-        driver = await self._create_driver(
-            db, carrier.id, "va_driver4@example.com"
-        )
+        driver = await self._create_driver(db, carrier.id, "va_driver4@example.com")
         vehicle1 = await self._create_vehicle(db, carrier.id, "UNIT-VA-002")
         vehicle2 = await self._create_vehicle(db, carrier.id, "UNIT-VA-003")
 
