@@ -34,7 +34,7 @@ async def get_telegram_token(
     Returns a JWT for the user linked to the given Telegram chat ID.
     """
     settings = get_settings()
-    expected = settings.BOT_API_KEY
+    expected = settings.BOT_API_KEY.get_secret_value()
 
     if not x_bot_api_key or not expected or x_bot_api_key != expected:
         logger.warning("telegram_token_invalid_bot_key")

@@ -1114,7 +1114,7 @@ async def sign_application(
             from src.settings.settings import get_settings
 
             _settings = get_settings()
-            bot_token = _settings.TELEGRAM_BOT_TOKEN
+            bot_token = _settings.TELEGRAM_BOT_TOKEN.get_secret_value()
             chat_id = _settings.TELEGRAM_HIRING_CHAT_ID
             if not bot_token or not chat_id:
                 return
@@ -1332,8 +1332,6 @@ def _filter_sections_for_signer(
                 }
             )
     return filtered
-
-
 
 
 def _compile_esign_html_public(

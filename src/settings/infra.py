@@ -88,7 +88,7 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
         """
         if not v.strip():
             raise ValueError(
-                'PROXY_TRUSTED_HOSTS must not be blank. '
+                "PROXY_TRUSTED_HOSTS must not be blank. "
                 'Use "*" to trust all proxies, or provide specific IPs/CIDRs.'
             )
         return v

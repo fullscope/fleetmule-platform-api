@@ -23,9 +23,11 @@ class SecuritySettings(BaseSettings):
 
     CORS_ORIGINS: str = ""
 
-    ENCRYPTION_KEY: str = Field("", validation_alias="APP_ENCRYPTION_KEY")
+    ENCRYPTION_KEY: SecretStr = Field(
+        SecretStr(""), validation_alias="APP_ENCRYPTION_KEY"
+    )
 
-    BOT_API_KEY: str = ""
+    BOT_API_KEY: SecretStr = SecretStr("")
 
     MCP_PATH: str = "/mcp"
     # Deprecated alias served during the one-release migration window.
@@ -204,7 +206,7 @@ class SecuritySettings(BaseSettings):
             )
 
         # -- ENCRYPTION_KEY (issue #14) -----------------------------------------
-        if not self.ENCRYPTION_KEY:
+        if not self.ENCRYPTION_KEY.get_secret_value():
             raise ValueError(
                 "ENCRYPTION_KEY must be non-empty in prod/staging. "
                 "SSN encryption uses this key. "
@@ -214,8 +216,9 @@ class SecuritySettings(BaseSettings):
         # -- BOT_API_KEY --------------------------------------------------------
         chat_enabled: bool = getattr(self, "CHAT_ENABLED", False)
         needs_key = chat_enabled or bool(self.MCP_BASE_URL)
-        if needs_key and len(self.BOT_API_KEY) < _MIN_BOT_API_KEY_LENGTH:
-            current_length = len(self.BOT_API_KEY)
+        bot_key_val = self.BOT_API_KEY.get_secret_value()
+        if needs_key and len(bot_key_val) < _MIN_BOT_API_KEY_LENGTH:
+            current_length = len(bot_key_val)
             raise ValueError(
                 f"BOT_API_KEY must be at least {_MIN_BOT_API_KEY_LENGTH} characters "
                 f"when CHAT_ENABLED=True or MCP_BASE_URL is set. "

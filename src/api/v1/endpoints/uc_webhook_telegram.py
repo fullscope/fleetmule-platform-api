@@ -20,7 +20,12 @@ async def receive_update(
     ``setWebhook(secret_token=...)``).
     """
     settings = get_settings()
-    expected_secret = getattr(settings, "TELEGRAM_WEBHOOK_SECRET", "")
+    _telegram_webhook_secret = getattr(settings, "TELEGRAM_WEBHOOK_SECRET", None)
+    expected_secret = (
+        _telegram_webhook_secret.get_secret_value()
+        if _telegram_webhook_secret is not None
+        else ""
+    )
     if expected_secret:
         if x_telegram_bot_api_secret_token != expected_secret:
             logger.warning(
