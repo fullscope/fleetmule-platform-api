@@ -15,12 +15,12 @@ async def receive_update(
 ):
     """Receive a Telegram Bot API webhook update.
 
-    Validates the ``X-Telegram-Bot-Api-Secret-Token`` header when a
-    ``TELEGRAM_WEBHOOK_SECRET`` is configured (set via
+    Validates the ``X-Telegram-Bot-Api-Secret-Token`` header when
+    ``settings.unifiedchat.telegram.webhook_secret`` is configured (set via
     ``setWebhook(secret_token=...)``).
     """
     settings = get_settings()
-    expected_secret = getattr(settings, "TELEGRAM_WEBHOOK_SECRET", "")
+    expected_secret = settings.unifiedchat.telegram.webhook_secret
     if expected_secret:
         if x_telegram_bot_api_secret_token != expected_secret:
             logger.warning(

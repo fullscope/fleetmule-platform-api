@@ -43,7 +43,7 @@ class VoiceTokenResponse(BaseModel):
 OPERATOR_IDENTITY = "fleetmule-operator"
 
 
-@router.post("/voice-token", response_model=VoiceTokenResponse)
+@router.post("/token", response_model=VoiceTokenResponse)
 async def mint_voice_token(
     current_user: CurrentUser,
     db: AsyncSessionDep,
@@ -61,16 +61,18 @@ async def mint_voice_token(
     inbound call fans out to every connected browser and the first to
     answer wins.
     """
-    account_sid = settings.TWILIO_ACCOUNT_SID
-    api_key_sid = settings.TWILIO_API_KEY_SID
-    api_key_secret = settings.TWILIO_API_KEY_SECRET
+    account_sid = settings.unifiedchat.twilio.account_sid
+    api_key_sid = settings.unifiedchat.twilio.api_key_sid
+    api_key_secret = settings.unifiedchat.twilio.api_key_secret
 
     if not (account_sid and api_key_sid and api_key_secret):
         raise HTTPException(
             status_code=503,
             detail=(
-                "Twilio Voice SDK is not configured — "
-                "set TWILIO_ACCOUNT_SID, TWILIO_API_KEY_SID, TWILIO_API_KEY_SECRET"
+                "Twilio Voice SDK is not configured — set "
+                "APP_UNIFIEDCHAT__TWILIO__ACCOUNT_SID, "
+                "APP_UNIFIEDCHAT__TWILIO__API_KEY_SID, "
+                "APP_UNIFIEDCHAT__TWILIO__API_KEY_SECRET"
             ),
         )
 
