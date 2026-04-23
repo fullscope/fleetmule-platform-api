@@ -127,12 +127,12 @@ class TestSendPackageViaTemplatePackageId:
 
         # Re-load agreements from the DB ordered by package_order to verify the
         # template ids landed in the package's defined order.
-        result = await db.execute(
+        result = await db.exec(
             select(EsignAgreement)
             .where(EsignAgreement.package_id == package_id)
             .order_by(EsignAgreement.package_order)
         )
-        agreements = result.scalars().all()
+        agreements = result.all()
         assert [a.template_id for a in agreements] == [tpl_b.id, tpl_a.id, tpl_c.id]
         assert [a.package_order for a in agreements] == [1, 2, 3]
 

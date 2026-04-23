@@ -71,10 +71,10 @@ async def _assign_carrier_role(
     db: AsyncSession, user: User, carrier: Client, role_name: str
 ) -> None:
     """Assign ``role_name`` (carrier-tier) to ``user`` on ``carrier``."""
-    result = await db.execute(
+    result = await db.exec(
         select(CarrierRole).where(CarrierRole.name == role_name)
     )
-    role = result.scalar_one()
+    role = result.one()
     db.add(
         UserCarrierRole(
             user_id=user.id,
@@ -264,13 +264,13 @@ class TestInviteClientUserEndpoint:
         assert data["id"] is not None
 
         # Verify the membership was created in DB
-        membership_result = await db.execute(
+        membership_result = await db.exec(
             select(UserClientMembership).where(
                 UserClientMembership.client_id == carrier.id,
                 UserClientMembership.user_id == data["id"],
             )
         )
-        assert membership_result.scalar_one_or_none() is not None
+        assert membership_result.one_or_none() is not None
 
     @pytest.mark.asyncio
     async def test_invite_existing_user_creates_membership_only(

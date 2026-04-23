@@ -184,8 +184,8 @@ class TestClientsCreateEndpoint:
         stmt = select(UserClientMembership).where(
             UserClientMembership.client_id == client_id
         )
-        result = await db.execute(stmt)
-        memberships = result.scalars().all()
+        result = await db.exec(stmt)
+        memberships = result.all()
 
         assert len(memberships) >= 1
         assert any(m.user_id == admin_user.id for m in memberships)
