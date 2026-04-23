@@ -56,6 +56,7 @@ from src.schemas.esign import (
     EsignAgreementListRead,
     EsignAgreementRead,
     EsignAgreementUpdate,
+    EsignBulkLinkToEntityResponse,
     EsignLinkToEntityRequest,
     EsignLinkToEntityResponse,
     EsignPackageAgreementRead,
@@ -1680,61 +1681,17 @@ async def download_agreement(
     return {"url": url}
 
 
-@router.post(
-    "/agreements/{agreement_id}/link-to-entity",
-    response_model=EsignLinkToEntityResponse,
-    dependencies=[Depends(require_carrier_permission("esign.manage"))],
-)
-async def link_agreement_to_entity(
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    agreement_id: int,
-    client: ClientDep,
-    body: EsignLinkToEntityRequest,
+async def _validate_link_entity(
+    db: AsyncSessionDep, client: ClientDep, body: EsignLinkToEntityRequest
 ) -> Any:
-    """Link a completed agreement's signed PDF to an entity's documents.
+    """Validate that the target entity exists and belongs to this client.
 
-    Creates an EntityDocument + EntityDocumentFile record referencing the
-    agreement's final PDF artifact so it appears in the entity's documents tab.
+    Returns the resolved entity object. Raises HTTPException on any failure.
     """
     from fleetmule_core.models.carrier import Carrier as Client
-    from fleetmule_core.models.document import (
-        DocumentStatus,
-        EntityDocument,
-        EntityDocumentFile,
-        EntityType,
-    )
+    from fleetmule_core.models.document import EntityType
     from fleetmule_core.models.driver import LifecycleStage, Vehicle
 
-    agreement = await EsignAgreement.find(db, agreement_id)
-    if agreement is None or agreement.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
-        )
-
-    if agreement.status != EsignAgreementStatus.completed:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agreement is not completed yet",
-        )
-
-    # Find the final PDF artifact
-    from fleetmule_core.models.esign import EsignArtifact
-
-    result = await db.exec(
-        select(EsignArtifact).where(
-            EsignArtifact.agreement_id == agreement.id,
-            EsignArtifact.type == EsignArtifactType.final_pdf,
-        )
-    )
-    artifact = result.one_or_none()
-    if not artifact:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Signed PDF artifact not found for this agreement",
-        )
-
-    # Validate target entity exists and belongs to this client
     entity_model_map: dict[EntityType, type] = {
         EntityType.driver: Driver,
         EntityType.vehicle: Vehicle,
@@ -1790,7 +1747,27 @@ async def link_agreement_to_entity(
                 detail="Cannot link as driver: driver is still in the hiring pipeline. Use entity_type 'candidate' instead",
             )
 
-    # Create the EntityDocument record
+    return entity
+
+
+async def _create_linked_document(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+    agreement: EsignAgreement,
+    artifact: Any,
+    body: EsignLinkToEntityRequest,
+) -> Any:
+    """Create EntityDocument + EntityDocumentFile records linking an agreement artifact.
+
+    Returns the saved EntityDocument instance.
+    """
+    from fleetmule_core.models.document import (
+        DocumentStatus,
+        EntityDocument,
+        EntityDocumentFile,
+    )
+
     agreement_name = agreement.name or (
         agreement.template.name if agreement.template else f"Agreement #{agreement.id}"
     )
@@ -1804,7 +1781,6 @@ async def link_agreement_to_entity(
     )
     await document.save(db)
 
-    # Create the EntityDocumentFile pointing to the same S3 key
     file_record = EntityDocumentFile(
         document_id=document.id,
         s3_key=artifact.s3_key,
@@ -1815,6 +1791,62 @@ async def link_agreement_to_entity(
         uploaded_by_id=str(current_user.id),
     )
     await file_record.save(db)
+
+    return document
+
+
+@router.post(
+    "/agreements/{agreement_id}/link-to-entity",
+    response_model=EsignLinkToEntityResponse,
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def link_agreement_to_entity(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    agreement_id: int,
+    client: ClientDep,
+    body: EsignLinkToEntityRequest,
+) -> Any:
+    """Link a completed agreement's signed PDF to an entity's documents.
+
+    Creates an EntityDocument + EntityDocumentFile record referencing the
+    agreement's final PDF artifact so it appears in the entity's documents tab.
+    """
+    from fleetmule_core.models.esign import EsignArtifact
+
+    agreement = await EsignAgreement.find(db, agreement_id)
+    if agreement is None or agreement.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+        )
+
+    if agreement.status != EsignAgreementStatus.completed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Agreement is not completed yet",
+        )
+
+    # Find the final PDF artifact
+    result = await db.exec(
+        select(EsignArtifact).where(
+            EsignArtifact.agreement_id == agreement.id,
+            EsignArtifact.type == EsignArtifactType.final_pdf,
+        )
+    )
+    artifact = result.one_or_none()
+    if not artifact:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Signed PDF artifact not found for this agreement",
+        )
+
+    # Validate target entity exists and belongs to this client
+    await _validate_link_entity(db, client, body)
+
+    # Create the EntityDocument + EntityDocumentFile records
+    document = await _create_linked_document(
+        db, client, current_user, agreement, artifact, body
+    )
 
     logger.info(
         "esign_agreement_linked_to_entity",
@@ -1830,6 +1862,92 @@ async def link_agreement_to_entity(
         "entity_type": body.entity_type.value,
         "entity_id": body.entity_id,
         "message": f"Agreement linked to {body.entity_type.value} #{body.entity_id}",
+    }
+
+
+@router.post(
+    "/packages/{package_id}/link-to-entity",
+    response_model=EsignBulkLinkToEntityResponse,
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def link_package_to_entity(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+    body: EsignLinkToEntityRequest,
+) -> Any:
+    """Bulk-link all completed agreements in a package to an entity's documents.
+
+    Iterates every agreement in the package. Completed agreements that have a
+    final PDF artifact are linked (EntityDocument + EntityDocumentFile created).
+    Non-completed agreements or those without a final artifact are skipped and
+    counted in `skipped_count`.
+    """
+    from fleetmule_core.models.esign import EsignArtifact
+
+    # Load the package with all agreements (and their templates for name resolution)
+    result = await db.exec(
+        select(EsignPackage)
+        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+        .options(
+            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+        )
+    )
+    package = result.one_or_none()
+    if package is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+        )
+
+    # Validate the target entity once up-front for all agreements
+    await _validate_link_entity(db, client, body)
+
+    agreements = package.agreements or []
+    linked_count = 0
+    skipped_count = 0
+
+    for agreement in agreements:
+        if agreement.status != EsignAgreementStatus.completed:
+            skipped_count += 1
+            continue
+
+        # Look up the final PDF artifact for this agreement
+        artifact_result = await db.exec(
+            select(EsignArtifact).where(
+                EsignArtifact.agreement_id == agreement.id,
+                EsignArtifact.type == EsignArtifactType.final_pdf,
+            )
+        )
+        artifact = artifact_result.one_or_none()
+        if not artifact:
+            skipped_count += 1
+            continue
+
+        await _create_linked_document(
+            db, client, current_user, agreement, artifact, body
+        )
+        linked_count += 1
+
+    total = len(agreements)
+    logger.info(
+        "esign_package_bulk_linked_to_entity",
+        package_id=package.id,
+        entity_type=body.entity_type.value,
+        entity_id=body.entity_id,
+        linked_count=linked_count,
+        skipped_count=skipped_count,
+        total=total,
+    )
+
+    return {
+        "linked_count": linked_count,
+        "skipped_count": skipped_count,
+        "total": total,
+        "message": (
+            f"Linked {linked_count} of {total} agreements to"
+            f" {body.entity_type.value} #{body.entity_id}"
+        ),
     }
 
 
