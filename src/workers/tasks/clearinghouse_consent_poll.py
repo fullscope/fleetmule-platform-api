@@ -10,7 +10,7 @@ from src.workers.celery_app import app
 logger = structlog.get_logger()
 
 LOCK_KEY = "clearinghouse:consent_poll:lock"
-LOCK_TTL_SECONDS = 1500  # 25 minutes — shorter than the 30-minute beat interval
+LOCK_TTL_SECONDS = 800  # ~13 min — must be > time_limit (600s) and < schedule (900s)
 
 STALE_THRESHOLD_DAYS = 7
 

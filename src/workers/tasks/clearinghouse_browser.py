@@ -32,6 +32,7 @@ def run_clearinghouse_check(
     driver_id: int,
     query_type: str = "full",
     user_id: str | None = None,
+    employer_usdot: str | None = None,
 ) -> dict:
     """Run a Clearinghouse browser check for a driver.
 
@@ -39,7 +40,7 @@ def run_clearinghouse_check(
     in-place by the async handler.
     """
     try:
-        return run_async(_run_check(driver_id, query_type, user_id))
+        return run_async(_run_check(driver_id, query_type, user_id, employer_usdot))
     except Exception as exc:
         logger.error(
             "clearinghouse_browser_check_failed",
@@ -56,7 +57,12 @@ def run_clearinghouse_check(
             raise
 
 
-async def _run_check(driver_id: int, query_type: str, user_id: str | None) -> dict:
+async def _run_check(
+    driver_id: int,
+    query_type: str,
+    user_id: str | None,
+    employer_usdot: str | None = None,
+) -> dict:
     from datetime import UTC, datetime
 
     from fleetmule_core.integrations.clearinghouse import (
@@ -104,7 +110,9 @@ async def _run_check(driver_id: int, query_type: str, user_id: str | None) -> di
             state=driver.license_state,
         )
 
-        result = await service.run_check(driver_info, query_type=qt)
+        result = await service.run_check(
+            driver_info, query_type=qt, employer_usdot=employer_usdot
+        )
 
         now = datetime.now(UTC)
         _result_to_status = {

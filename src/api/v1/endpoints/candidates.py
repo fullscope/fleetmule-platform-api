@@ -1142,10 +1142,20 @@ async def query_clearinghouse_check(
 
     query_type = body.query_type if body else ClearinghouseQueryType.limited
 
+    employer_usdot: str | None = None
+    if body and body.employer_id is not None:
+        from fleetmule_core.models.carrier import Carrier
+
+        employer = await Carrier.find(db, body.employer_id)
+        if not employer:
+            raise HTTPException(status_code=404, detail="Employer carrier not found")
+        employer_usdot = employer.usdot_number
+
     task = run_clearinghouse_check.delay(
         driver_id=candidate.id,
         query_type=str(query_type),
         user_id=str(current_user.id),
+        employer_usdot=employer_usdot,
     )
 
     # Mark as in-progress immediately so the UI updates
