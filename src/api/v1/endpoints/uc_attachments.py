@@ -157,14 +157,38 @@ async def proxy_telegram_file(
 
         # Download the file from Telegram using the cached file_path
         download_url = f"{_TELEGRAM_API_BASE}/file/bot{bot_token}/{file_path}"
-        file_resp = await http.get(download_url)
+        try:
+            file_resp = await http.get(download_url)
+        except httpx.RequestError as exc:
+            logger.warning(
+                "telegram_file_download_failed",
+                file_id=file_id,
+                download_url=download_url,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Telegram file server is unavailable",
+            ) from None
 
         # If the cached file_path is stale, re-resolve and retry once
         if file_resp.status_code != 200:
             file_path = await _resolve_file_path(http, bot_token, file_id)
             await _persist_file_path(db, file_id, file_path)
             download_url = f"{_TELEGRAM_API_BASE}/file/bot{bot_token}/{file_path}"
-            file_resp = await http.get(download_url)
+            try:
+                file_resp = await http.get(download_url)
+            except httpx.RequestError as exc:
+                logger.warning(
+                    "telegram_file_download_retry_failed",
+                    file_id=file_id,
+                    download_url=download_url,
+                    error=str(exc),
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Telegram file server is unavailable",
+                ) from None
 
         if file_resp.status_code != 200:
             raise HTTPException(
@@ -181,9 +205,12 @@ async def proxy_telegram_file(
 
         # Serve inline so PDFs / images render in the browser instead of
         # triggering a download.
+        from src.utils.filename import sanitize_filename
+
         disposition = "inline"
         if stored_name:
-            disposition = f'inline; filename="{stored_name}"'
+            safe_name = sanitize_filename(stored_name)
+            disposition = f'inline; filename="{safe_name}"'
 
         return Response(
             content=file_resp.content,
@@ -306,7 +333,18 @@ async def proxy_email_attachment(
 
     # Download the file from the (possibly cached) presigned URL
     async with httpx.AsyncClient(timeout=30.0) as http:
-        file_resp = await http.get(download_url)
+        try:
+            file_resp = await http.get(download_url)
+        except httpx.RequestError as exc:
+            logger.warning(
+                "attachment_download_request_failed",
+                attachment_id=attachment_id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to download attachment",
+            ) from None
 
         # If the cached URL is stale, re-resolve and retry once
         if file_resp.status_code != 200 and cached_url:
@@ -331,7 +369,10 @@ async def proxy_email_attachment(
                     msg.content_attributes = updated_attrs
                     await msg.save(db)
 
-                file_resp = await http.get(download_url)
+                try:
+                    file_resp = await http.get(download_url)
+                except httpx.RequestError:
+                    logger.warning("attachment_download_retry_failed", exc_info=True)
             except Exception:
                 logger.warning("attachment_download_failed", exc_info=True)
 
