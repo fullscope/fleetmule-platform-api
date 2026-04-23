@@ -182,6 +182,12 @@ class ThirdPartySettings(BaseSettings):
 
     # Background checks — Checkr (used for background screening)
     CHECKR_API_KEY: SecretStr = Field(SecretStr(""), validation_alias="CHECKR_API_KEY")
+    # Checkr webhook HMAC secret — set to the value from the Checkr dashboard.
+    # When empty, signature verification is skipped (dev mode) but a warning is logged.
+    # Env var: APP_CHECKR_WEBHOOK_SECRET
+    CHECKR_WEBHOOK_SECRET: SecretStr = Field(
+        SecretStr(""), validation_alias="CHECKR_WEBHOOK_SECRET"
+    )
 
     # MVR screening — provider selection + per-provider config
     mvr_default_provider: Literal["tazworks"] = "tazworks"

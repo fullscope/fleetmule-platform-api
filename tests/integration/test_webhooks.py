@@ -13,6 +13,9 @@ S3) are mocked to keep tests isolated and fast.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -280,6 +283,159 @@ class TestCheckrWebhook:
 
         assert resp.status_code == 200
         assert resp.json() == {"status": "received"}
+
+
+# ---------------------------------------------------------------------------
+# TestCheckrWebhookSignature — HMAC-SHA256 validation
+# ---------------------------------------------------------------------------
+
+
+def _make_checkr_sig(body: bytes, secret: str) -> str:
+    """Compute the ``sha256=<hex>`` signature Checkr would send."""
+    digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+class TestCheckrWebhookSignature:
+    """HMAC-SHA256 signature validation on POST /api/v1/webhooks/checkr."""
+
+    _SECRET = "test_checkr_webhook_secret"
+
+    @pytest.mark.asyncio
+    async def test_valid_signature_accepted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a correct HMAC-SHA256 signature returns 200."""
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+        sig = _make_checkr_sig(body, self._SECRET)
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = self._SECRET
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={"Content-Type": "application/json", "X-Checkr-Signature": sig},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_invalid_signature_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a wrong HMAC signature is rejected with 401."""
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = self._SECRET
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Checkr-Signature": "sha256=deadbeef",
+                },
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_missing_signature_header_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with no signature header is rejected with 401 when secret is set."""
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = self._SECRET
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={"Content-Type": "application/json"},
+                # No X-Checkr-Signature header
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_no_secret_configured_skips_validation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When CHECKR_WEBHOOK_SECRET is empty, validation is skipped and 200 returned."""
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = ""
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            # No signature header at all — should still pass because secret is empty
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={"Content-Type": "application/json"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_signature_without_sha256_prefix_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A signature without the sha256= prefix that doesn't match is rejected."""
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = self._SECRET
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Checkr-Signature": "notahexdigest",
+                },
+            )
+
+        assert resp.status_code == 401
 
 
 # ---------------------------------------------------------------------------

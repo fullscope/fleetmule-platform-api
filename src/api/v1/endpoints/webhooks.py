@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -8,10 +10,27 @@ from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
+from src.settings import get_settings
 
 logger = structlog.get_logger()
 
 router = APIRouter()
+
+# Checkr signs each webhook request with HMAC-SHA256.
+# The signature is sent in the ``X-Checkr-Signature`` header as
+# ``sha256=<hex_digest>``.  See https://docs.checkr.com/reference/webhooks.
+_CHECKR_SIG_HEADER = "X-Checkr-Signature"
+
+
+def _verify_checkr_signature(body: bytes, header: str, secret: str) -> bool:
+    """Return True if the HMAC-SHA256 signature in *header* matches *body*.
+
+    Checkr sends the header as ``sha256=<hex>``; we strip the prefix before
+    comparing so both ``sha256=abc`` and bare ``abc`` are accepted.
+    """
+    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    received = header.removeprefix("sha256=")
+    return hmac.compare_digest(expected, received)
 
 
 @router.post("/checkr")
@@ -20,8 +39,39 @@ async def checkr_webhook(
     db: AsyncSessionDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    """Handle Checkr webhooks."""
-    payload = await request.json()
+    """Handle Checkr webhooks.
+
+    Signature validation uses HMAC-SHA256 with the shared secret configured
+    via ``APP_CHECKR_WEBHOOK_SECRET``.  When the secret is not configured the
+    request is accepted but a warning is logged (dev/local-only behaviour).
+    """
+    raw_body = await request.body()
+
+    # ------------------------------------------------------------------
+    # Signature validation
+    # ------------------------------------------------------------------
+    webhook_secret = get_settings().CHECKR_WEBHOOK_SECRET.get_secret_value()
+    if webhook_secret:
+        sig_header = request.headers.get(_CHECKR_SIG_HEADER, "")
+        if not sig_header:
+            logger.warning(
+                "checkr_webhook_missing_signature",
+                hint=f"Expected header: {_CHECKR_SIG_HEADER}",
+            )
+            raise HTTPException(status_code=401, detail="Missing webhook signature")
+
+        if not _verify_checkr_signature(raw_body, sig_header, webhook_secret):
+            logger.warning("checkr_webhook_invalid_signature")
+            raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+        logger.info("checkr_webhook_signature_verified")
+    else:
+        logger.warning(
+            "checkr_webhook_no_secret_configured",
+            hint="Set APP_CHECKR_WEBHOOK_SECRET to enable signature validation",
+        )
+
+    payload = json.loads(raw_body)
 
     event_type = payload.get("type")
     obj = payload.get("data", {}).get("object", {})
