@@ -27,16 +27,16 @@ jobs:
             fleetmule-agents
             fleetmule-core
 
-      - name: Configure git to use HTTPS with token for private deps
+      - name: Configure git auth for private deps
         env:
           GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
         run: |
-          # Rewrite SSH URLs to HTTPS (for both full and scp-style URLs)
-          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
-          git config --global url."https://github.com/".insteadOf "git@github.com:"
           # Store credentials in .netrc (works with both git CLI and libgit2)
           echo "machine github.com login x-access-token password ${GH_APP_TOKEN}" > ~/.netrc
           chmod 600 ~/.netrc
+          # Rewrite SSH URLs to HTTPS via git config
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -52,6 +52,13 @@ jobs:
 
       - name: Install dependencies
         run: uv sync
+        env:
+          # Force git URL rewrite at process level (bypasses libgit2 config issues)
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_0: "ssh://git@github.com/"
+          GIT_CONFIG_KEY_1: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_1: "git@github.com:"
 
       - name: Lint
         run: |
