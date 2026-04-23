@@ -428,7 +428,7 @@ async def patch_consents(
 
 
 @router.patch("/apply/{token}/application")
-@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def patch_application(
     request: Request,
     db: AsyncSessionDep,
