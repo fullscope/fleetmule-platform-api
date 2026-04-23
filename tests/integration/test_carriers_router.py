@@ -531,10 +531,10 @@ class TestCreateCarrierAtomicity:
         # re-reads from the underlying connection state.
         db.expire_all()
 
-        result = await db.execute(
+        result = await db.exec(
             select(Client).where(Client.usdot_number == unique_usdot)
         )
-        orphan = result.scalar_one_or_none()
+        orphan = result.one_or_none()
         assert orphan is None, (
             f"Carrier with usdot_number={unique_usdot!r} survived rollback — "
             "transaction atomicity was NOT enforced correctly."
@@ -569,10 +569,10 @@ class TestCreateCarrierAtomicity:
 
         # Verify the carrier is persisted in the shared test transaction.
         db.expire_all()
-        result = await db.execute(
+        result = await db.exec(
             select(Client).where(Client.usdot_number == unique_usdot)
         )
-        saved = result.scalar_one_or_none()
+        saved = result.one_or_none()
         assert saved is not None, "Carrier was not persisted after successful create."
         assert saved.name == "Durable Carrier"
 

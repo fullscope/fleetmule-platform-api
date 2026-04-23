@@ -471,10 +471,10 @@ class TestArchiveTemplate:
         # Verify DB state
         from sqlmodel import select
 
-        result = await db.execute(
+        result = await db.exec(
             select(DocumentTemplate).where(DocumentTemplate.id == t.id)
         )
-        updated = result.scalar_one()
+        updated = result.one()
         assert updated.status == DocumentTemplateStatus.archived
 
     @pytest.mark.asyncio
