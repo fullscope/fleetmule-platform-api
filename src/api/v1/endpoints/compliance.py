@@ -8,7 +8,7 @@ from fleetmule_core.integrations.fmcsa import (
     decode_crash_condition,
     get_socrata_service,
 )
-from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
+from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.models.carrier import Alert, AlertSeverity, AlertStatus
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
@@ -209,8 +209,8 @@ async def get_basic_scores(
         )
 
     try:
-        carrier = await fmcsa_service_instance.get_carrier_by_dot(client.usdot_number)
-        basic_scores = fmcsa_service_instance.parse_basics_array(
+        carrier = await get_fmcsa_service().get_carrier_by_dot(client.usdot_number)
+        basic_scores = get_fmcsa_service().parse_basics_array(
             carrier.basics,
             is_passenger_carrier=carrier.is_passenger_carrier or False,
         )
@@ -931,10 +931,10 @@ async def sync_compliance_data(
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None
     try:
-        fmcsa_service_instance.cache = type(fmcsa_service_instance.cache)(
-            ttl_seconds=fmcsa_service_instance.cache.ttl
+        get_fmcsa_service().cache = type(get_fmcsa_service().cache)(
+            ttl_seconds=get_fmcsa_service().cache.ttl
         )
-        carrier = await fmcsa_service_instance.get_carrier_by_dot(client.usdot_number)
+        carrier = await get_fmcsa_service().get_carrier_by_dot(client.usdot_number)
         basics_result = {
             "status": "synced",
             "inspections_total": carrier.inspections_total,
