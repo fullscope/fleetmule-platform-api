@@ -418,7 +418,7 @@ async def preview_pdf(
             )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"A base PDF is required. Upload a PDF or set base_pdf_asset in the overlay config. ({exc})",
+                detail="A base PDF is required. Upload a PDF or set base_pdf_asset in the overlay config.",
             ) from None
 
         # Build mock signers from signer_roles for the signatures page
