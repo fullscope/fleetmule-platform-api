@@ -448,7 +448,11 @@ async def search_carriers_for_application(
 ) -> list[CarrierSuggestion]:
     """Search FMCSA carriers by name for employment history auto-fill."""
     await _get_driver_by_token(db, token)
-    results = await fmcsa_service_instance.get_carriers_by_name(q)
+    try:
+        results = await fmcsa_service_instance.get_carriers_by_name(q)
+    except Exception as exc:
+        logger.warning("fmcsa_carrier_search_failed", query=q, error=str(exc))
+        return []
     return [
         CarrierSuggestion(
             legal_name=c.legal_name,
