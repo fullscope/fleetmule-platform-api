@@ -853,7 +853,13 @@ async def get_sync_status(
 ) -> Any:
     """Get the FMCSA data sync status for this client."""
     service = get_socrata_service()
-    raw_statuses = await service.get_sync_status(client.id, db)
+    try:
+        raw_statuses = await service.get_sync_status(client.id, db)
+    except Exception as exc:
+        logger.warning(
+            "fmcsa_get_sync_status_failed", client_id=client.id, error=str(exc)
+        )
+        return []
     return [SyncStatusRead(**s) for s in raw_statuses]
 
 
@@ -879,7 +885,15 @@ async def sync_compliance_data(
 
     # Check if we need to sync (skip if recently synced unless refresh=True)
     if not refresh:
-        sync_statuses_raw = await service.get_sync_status(client.id, db)
+        try:
+            sync_statuses_raw = await service.get_sync_status(client.id, db)
+        except Exception as exc:
+            logger.warning(
+                "fmcsa_get_sync_status_failed_pre_sync",
+                client_id=client.id,
+                error=str(exc),
+            )
+            sync_statuses_raw = []
         one_hour_ago = datetime.now(UTC) - timedelta(hours=1)
         if sync_statuses_raw and all(
             s.get("last_synced_at")
@@ -895,12 +909,24 @@ async def sync_compliance_data(
     # Full sync: inspections -> violations -> crashes
     from fleetmule_core.services import fleet_service
 
-    result = await service.sync_all(
-        client.id,
-        client.usdot_number,
-        db,
-        link_fn=fleet_service.link_inspections_for_client,
-    )
+    try:
+        result = await service.sync_all(
+            client.id,
+            client.usdot_number,
+            db,
+            link_fn=fleet_service.link_inspections_for_client,
+        )
+    except Exception as exc:
+        logger.error(
+            "fmcsa_sync_all_failed",
+            client_id=client.id,
+            usdot_number=client.usdot_number,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="FMCSA sync service encountered an error",
+        ) from None
 
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None
@@ -918,7 +944,15 @@ async def sync_compliance_data(
         basics_result = {"status": "failed", "error": str(e)}
 
     # Get final sync statuses
-    sync_statuses_raw = await service.get_sync_status(client.id, db)
+    try:
+        sync_statuses_raw = await service.get_sync_status(client.id, db)
+    except Exception as exc:
+        logger.warning(
+            "fmcsa_get_sync_status_failed_post_sync",
+            client_id=client.id,
+            error=str(exc),
+        )
+        sync_statuses_raw = []
 
     overall_status = "synced"
     if result.get("errors") or any(
