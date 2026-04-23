@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from src.api.v1.endpoints import uc_webhook_sms
 
@@ -23,7 +24,7 @@ class TestTwilioSignatureValidation:
         """Dev-mode: empty TWILIO_AUTH_TOKEN disables signature verification."""
         celery_mock = MagicMock()
         with (
-            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", ""),
+            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", SecretStr("")),
             patch.object(uc_webhook_sms, "celery_app", celery_mock),
         ):
             resp = client.post(
@@ -50,7 +51,7 @@ class TestTwilioSignatureValidation:
     def test_rejects_when_signature_missing_and_token_set(self, client: TestClient):
         celery_mock = MagicMock()
         with (
-            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", "secret"),
+            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", SecretStr("secret")),
             patch.object(uc_webhook_sms, "celery_app", celery_mock),
         ):
             resp = client.post(
@@ -63,7 +64,7 @@ class TestTwilioSignatureValidation:
     def test_rejects_invalid_signature(self, client: TestClient):
         celery_mock = MagicMock()
         with (
-            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", "secret"),
+            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", SecretStr("secret")),
             patch.object(uc_webhook_sms, "celery_app", celery_mock),
         ):
             resp = client.post(
@@ -90,7 +91,7 @@ class TestTwilioSignatureValidation:
 
         celery_mock = MagicMock()
         with (
-            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", token),
+            patch.object(uc_webhook_sms.settings, "TWILIO_AUTH_TOKEN", SecretStr(token)),
             patch.object(uc_webhook_sms, "celery_app", celery_mock),
         ):
             resp = client.post(

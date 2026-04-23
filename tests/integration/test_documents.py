@@ -589,6 +589,94 @@ class TestGetDocument:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# POST /upload — size limits & document_type sanitization
+# ---------------------------------------------------------------------------
+
+
+class TestUploadDocumentSecurity:
+    """Security tests for POST /api/v1/carriers/{client_id}/documents/upload"""
+
+    @pytest.mark.asyncio
+    async def test_upload_rejects_file_over_25mb(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Files exceeding 25 MB are rejected with 413."""
+        c = await _make_client_with_membership(db, admin_user, usdot="6000001")
+        driver = Driver(
+            client_id=c.id,
+            first_name="Big",
+            last_name="File",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        oversized = b"x" * (25 * 1024 * 1024 + 1)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/upload",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            files={"file": ("big.pdf", oversized, "application/pdf")},
+            data={
+                "entity_type": "driver",
+                "entity_id": str(driver.id),
+                "document_type": "CDL",
+            },
+        )
+
+        assert resp.status_code == 413
+        assert "size" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_upload_sanitizes_document_type_path_traversal(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """document_type with path traversal chars is sanitized before S3 key construction."""
+        from unittest.mock import MagicMock, patch
+
+        c = await _make_client_with_membership(db, admin_user, usdot="6000002")
+        driver = Driver(
+            client_id=c.id,
+            first_name="Traversal",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("test.pdf", b"fakepdf", "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "../../etc/passwd",
+                },
+            )
+
+        assert resp.status_code == 201
+        data = resp.json()
+        # The sanitized document_type must not contain path separators
+        assert "/" not in data["document_type"]
+        assert ".." not in data["document_type"]
+        assert data["document_type"] == "passwd"
+
+
 class TestRequiredDocumentTypesEndpoint:
     """Test GET /api/v1/carriers/{client_id}/documents/required-types"""
 

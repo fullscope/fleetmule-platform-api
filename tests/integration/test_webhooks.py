@@ -13,6 +13,11 @@ S3) are mocked to keep tests isolated and fast.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -283,6 +288,165 @@ class TestCheckrWebhook:
 
 
 # ---------------------------------------------------------------------------
+# TestCheckrWebhookSignature — HMAC-SHA256 validation
+# ---------------------------------------------------------------------------
+
+
+def _make_checkr_sig(body: bytes, secret: str) -> str:
+    """Compute the ``sha256=<hex>`` signature Checkr would send."""
+    digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+class TestCheckrWebhookSignature:
+    """HMAC-SHA256 signature validation on POST /api/v1/webhooks/checkr."""
+
+    _SECRET = "test_checkr_webhook_secret"
+
+    @pytest.mark.asyncio
+    async def test_valid_signature_accepted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a correct HMAC-SHA256 signature returns 200."""
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+        sig = _make_checkr_sig(body, self._SECRET)
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = self._SECRET
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={"Content-Type": "application/json", "X-Checkr-Signature": sig},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_invalid_signature_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a wrong HMAC signature is rejected with 401."""
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = self._SECRET
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Checkr-Signature": "sha256=deadbeef",
+                },
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_missing_signature_header_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with no signature header is rejected with 401 when secret is set."""
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = self._SECRET
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={"Content-Type": "application/json"},
+                # No X-Checkr-Signature header
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_no_secret_configured_skips_validation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When CHECKR_WEBHOOK_SECRET is empty, validation is skipped and 200 returned."""
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = ""
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            # No signature header at all — should still pass because secret is empty
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={"Content-Type": "application/json"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_bare_valid_hex_without_sha256_prefix_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A valid HMAC hex digest without the sha256= prefix is rejected.
+
+        Even if the raw hex value matches, the mandatory ``sha256=`` prefix
+        must be present to prevent accidental bypass.
+        """
+        payload = {"type": "candidate.created", "data": {"object": {}}}
+        body = json.dumps(payload).encode()
+        # Compute the correct HMAC hex — but send it WITHOUT the sha256= prefix
+        bare_hex = hmac.new(self._SECRET.encode(), body, hashlib.sha256).hexdigest()
+
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = self._SECRET
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Checkr-Signature": bare_hex,
+                },
+            )
+
+        assert resp.status_code == 401
+
+
+# ---------------------------------------------------------------------------
 # TestTazworksWebhook
 # ---------------------------------------------------------------------------
 
@@ -489,6 +653,135 @@ class TestTazworksWebhook:
 
 
 # ---------------------------------------------------------------------------
+# TestTazWorksWebhookSecret — shared-secret validation
+# ---------------------------------------------------------------------------
+
+
+class TestTazWorksWebhookSecret:
+    """Shared-secret validation for TazWorks postback."""
+
+    TAZWORKS_URL = "/api/v1/webhooks/tazworks"
+    _SECRET = "test_tazworks_webhook_secret"
+    VALID_PAYLOAD = {
+        "orderGuid": "test-guid-001",
+        "orderStatus": "pending",
+    }
+
+    def _make_mock_settings(self, secret: str) -> MagicMock:
+        mock_settings = MagicMock()
+        mock_settings.tazworks.webhook_secret.get_secret_value.return_value = secret
+        return mock_settings
+
+    @pytest.mark.asyncio
+    async def test_accepts_valid_secret_in_query_param(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """A request with the correct secret in ?secret= query param returns 200."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                f"{self.TAZWORKS_URL}?secret={self._SECRET}",
+                json=self.VALID_PAYLOAD,
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_rejects_wrong_secret(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a wrong ?secret= value is rejected with 401."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                f"{self.TAZWORKS_URL}?secret=wrong_secret",
+                json=self.VALID_PAYLOAD,
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_rejects_missing_secret_when_configured(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with no secret at all is rejected with 401 when a secret is set."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                self.TAZWORKS_URL,
+                json=self.VALID_PAYLOAD,
+                # No ?secret= param and no Authorization header
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_accepts_bearer_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """A request with the correct secret as Authorization: Bearer returns 200."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                self.TAZWORKS_URL,
+                json=self.VALID_PAYLOAD,
+                headers={"Authorization": f"Bearer {self._SECRET}"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_skips_validation_when_no_secret_configured(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When webhook_secret is empty, validation is skipped and 200 returned."""
+        mock_settings = self._make_mock_settings("")
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                self.TAZWORKS_URL,
+                json=self.VALID_PAYLOAD,
+                # No secret provided — should still pass because secret is empty
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+
+# ---------------------------------------------------------------------------
 # TestResendWebhook
 # ---------------------------------------------------------------------------
 
@@ -655,3 +948,245 @@ class TestAgentphoneSmsWebhook:
             )
 
         assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# TestResendWebhookSignature — Svix-based signature validation
+# ---------------------------------------------------------------------------
+
+
+class TestResendWebhookSignature:
+    """Svix signature validation for Resend webhooks."""
+
+    # Base64-encoded 32-byte key (with whsec_ prefix as Resend provides)
+    _RAW_KEY = b"test-signing-key-32bytes-long!!"
+    _SECRET = "whsec_" + base64.b64encode(_RAW_KEY).decode()
+    _PAYLOAD = {"type": "email.sent", "data": {"email_id": "re_123"}}
+
+    def _make_mock_settings(self, secret: str) -> MagicMock:
+        mock_settings = MagicMock()
+        mock_settings.resend.webhook_secret.get_secret_value.return_value = secret
+        return mock_settings
+
+    def _sign(
+        self, body: bytes, *, svix_id: str = "msg_test123", ts: int | None = None
+    ) -> dict[str, str]:
+        """Generate valid Svix signature headers for a request body."""
+        if ts is None:
+            ts = int(time.time())
+        signed_content = f"{svix_id}.{ts}.".encode() + body
+        sig = base64.b64encode(
+            hmac.new(self._RAW_KEY, signed_content, hashlib.sha256).digest()
+        ).decode()
+        return {
+            "svix-id": svix_id,
+            "svix-timestamp": str(ts),
+            "svix-signature": f"v1,{sig}",
+        }
+
+    @pytest.mark.asyncio
+    async def test_valid_svix_signature_accepted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A valid Svix signature returns 200."""
+        body = json.dumps(self._PAYLOAD).encode()
+        headers = self._sign(body)
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_wrong_signature_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a wrong Svix signature returns 401."""
+        body = json.dumps(self._PAYLOAD).encode()
+        headers = self._sign(body)
+        # Corrupt the signature
+        headers["svix-signature"] = "v1,AAAA_bad_signature_AAAA"
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_missing_svix_headers_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request missing all Svix headers returns 401."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                json=self._PAYLOAD,
+                # No svix-* headers
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_stale_timestamp_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a timestamp >5 min old is rejected."""
+        body = json.dumps(self._PAYLOAD).encode()
+        stale_ts = int(time.time()) - 600  # 10 minutes ago
+        headers = self._sign(body, ts=stale_ts)
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_no_secret_configured_skips_validation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When no webhook secret is set, requests are accepted without validation."""
+        mock_settings = self._make_mock_settings("")
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                json=self._PAYLOAD,
+                # No svix headers — but that's fine because no secret is configured
+            )
+
+        assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_multiple_v1_signatures_one_valid(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """When the signature header contains multiple entries, accept if any match."""
+        body = json.dumps(self._PAYLOAD).encode()
+        headers = self._sign(body)
+        # Prepend a bad signature — the good one should still match
+        headers["svix-signature"] = (
+            "v1,AAAA_wrong_AAAA " + headers["svix-signature"]
+        )
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_whsec_only_secret_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A secret of just 'whsec_' (no key material) is rejected.
+
+        Regression test: whsec_ with empty payload decodes to b'' which
+        produces a forgeable HMAC key.  The minimum key length guard must
+        catch this.
+        """
+        bad_secret = "whsec_"
+        mock_settings = self._make_mock_settings(bad_secret)
+
+        # Forge a signature using empty key (what an attacker would compute)
+        body = json.dumps(self._PAYLOAD).encode()
+        ts = int(time.time())
+        svix_id = "msg_forge"
+        signed_content = f"{svix_id}.{ts}.".encode() + body
+        forged_sig = base64.b64encode(
+            hmac.new(b"", signed_content, hashlib.sha256).digest()
+        ).decode()
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={
+                    "svix-id": svix_id,
+                    "svix-timestamp": str(ts),
+                    "svix-signature": f"v1,{forged_sig}",
+                    "content-type": "application/json",
+                },
+            )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_future_timestamp_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A request with a timestamp >5 min in the future is rejected."""
+        body = json.dumps(self._PAYLOAD).encode()
+        future_ts = int(time.time()) + 600  # 10 minutes from now
+        headers = self._sign(body, ts=future_ts)
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                content=body,
+                headers={**headers, "content-type": "application/json"},
+            )
+
+        assert resp.status_code == 401

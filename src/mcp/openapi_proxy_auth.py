@@ -58,7 +58,7 @@ async def forward_bot_auth_to_internal_call(request: httpx.Request) -> None:
         return
 
     try:
-        bot_api_key = get_settings().BOT_API_KEY
+        bot_api_key = get_settings().BOT_API_KEY.get_secret_value()
     except Exception:
         return
     if not bot_api_key:

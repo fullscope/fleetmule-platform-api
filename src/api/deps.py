@@ -193,7 +193,7 @@ async def get_current_user(
             pass
 
     if effective_user_id and x_bot_api_key:
-        if x_bot_api_key != settings.BOT_API_KEY:
+        if x_bot_api_key != settings.BOT_API_KEY.get_secret_value():
             logger.warning("bot_auth_invalid_key")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -404,7 +404,7 @@ def require_signed_bot_token(surface: str) -> Callable:
                 headers={"WWW-Authenticate": "Bearer"},
             )
         # Resolve settings at request time so test fixtures can override BOT_API_KEY.
-        bot_api_key = get_settings().BOT_API_KEY
+        bot_api_key = get_settings().BOT_API_KEY.get_secret_value()
         payload = _verify_mcp_jwt(token, bot_api_key)
         if payload is None:
             raise HTTPException(

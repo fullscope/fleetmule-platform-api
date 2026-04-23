@@ -5,6 +5,7 @@ Integration tests for POST /api/v1/carriers/{client_id}/documents/send-telegram
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic import SecretStr
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import (
@@ -141,7 +142,7 @@ class TestSendTelegramEndpoint:
 
         # Patch settings so bot token is empty
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = ""
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("")
 
         with patch(
             "src.api.v1.endpoints.documents.get_settings",
@@ -174,7 +175,7 @@ class TestSendTelegramEndpoint:
         c = await _make_client_with_membership(db, admin_user, usdot="9100003")
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
         mock_s3 = MagicMock()
 
         with (
@@ -234,7 +235,7 @@ class TestSendTelegramEndpoint:
         )
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
 
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=b"fake-pdf-bytes")
@@ -288,7 +289,7 @@ class TestSendTelegramEndpoint:
         )
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
 
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=None)
@@ -337,7 +338,7 @@ class TestSendTelegramEndpoint:
         )
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
 
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=b"fake-bytes")
@@ -467,7 +468,7 @@ class TestSendDriverDocumentsToTelegram:
         driver = await _make_driver(db, c.id)
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = ""
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("")
 
         with patch(
             "src.api.v1.endpoints.documents.get_settings",
@@ -522,7 +523,7 @@ class TestSendDriverDocumentsToTelegram:
         driver = await _make_driver(db, c.id)
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
         mock_s3 = MagicMock()
 
         with (
@@ -584,7 +585,7 @@ class TestSendDriverDocumentsToTelegram:
         )
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
 
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=b"fake-pdf-bytes")
@@ -680,7 +681,7 @@ class TestSendVehicleDocumentsToTelegram:
         vehicle = await _make_vehicle(db, c.id, unit_number="V-003")
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = ""
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("")
 
         with patch(
             "src.api.v1.endpoints.documents.get_settings",
@@ -735,7 +736,7 @@ class TestSendVehicleDocumentsToTelegram:
         vehicle = await _make_vehicle(db, c.id, unit_number="V-005")
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
         mock_s3 = MagicMock()
 
         with (
@@ -797,7 +798,7 @@ class TestSendVehicleDocumentsToTelegram:
         )
 
         mock_settings = MagicMock()
-        mock_settings.TELEGRAM_BOT_TOKEN = "test-bot-token"
+        mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
 
         mock_s3 = MagicMock()
         mock_s3.download_object = AsyncMock(return_value=b"fake-pdf-bytes")
