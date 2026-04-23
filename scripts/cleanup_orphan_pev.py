@@ -41,10 +41,9 @@ _repo_root = Path(__file__).resolve().parents[1]
 if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 
-from sqlmodel import select  # noqa: E402
-
 from fleetmule_core.models.driver_application import EmploymentHistory  # noqa: E402
 from fleetmule_core.models.pev import PevRequest, PevRequestStatus  # noqa: E402
+from sqlmodel import select  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Core selection logic (factored out for testability)
