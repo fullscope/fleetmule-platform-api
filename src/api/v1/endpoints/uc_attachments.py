@@ -83,8 +83,25 @@ async def _resolve_file_path(
 ) -> str:
     """Call Telegram getFile API to resolve file_id → file_path."""
     get_file_url = f"{_TELEGRAM_API_BASE}/bot{bot_token}/getFile"
-    resp = await http.get(get_file_url, params={"file_id": file_id})
-    if resp.status_code != 200 or not resp.json().get("ok"):
+    try:
+        resp = await http.get(get_file_url, params={"file_id": file_id})
+    except httpx.RequestError as exc:
+        logger.warning("telegram_get_file_request_failed", file_id=file_id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Telegram API is unavailable",
+        ) from None
+
+    try:
+        data = resp.json()
+    except ValueError:
+        logger.warning("telegram_get_file_invalid_json", file_id=file_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Invalid response from Telegram API",
+        ) from None
+
+    if resp.status_code != 200 or not data.get("ok"):
         logger.warning(
             "telegram_get_file_failed",
             file_id=file_id,
@@ -94,7 +111,15 @@ async def _resolve_file_path(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found on Telegram",
         )
-    return resp.json()["result"]["file_path"]
+
+    try:
+        return data["result"]["file_path"]
+    except (KeyError, TypeError):
+        logger.warning("telegram_get_file_missing_path", file_id=file_id, data=data)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unexpected response format from Telegram API",
+        ) from None
 
 
 @router.get("/telegram/{file_id:path}")

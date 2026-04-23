@@ -957,10 +957,23 @@ async def vin_decode(
             return result
 
     url = f"https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues/{vin}?format=json"
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        payload = resp.json()
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            payload = resp.json()
+    except httpx.HTTPStatusError as exc:
+        logger.warning("vin_decode_api_error", vin=vin, status=exc.response.status_code)
+        raise HTTPException(
+            status_code=502,
+            detail="VIN decode service returned an error",
+        ) from None
+    except (httpx.RequestError, ValueError) as exc:
+        logger.warning("vin_decode_request_failed", vin=vin, error=str(exc))
+        raise HTTPException(
+            status_code=502,
+            detail="VIN decode service is unavailable",
+        ) from None
 
     results = payload.get("Results", [{}])[0]
     error_code = results.get("ErrorCode", "")
