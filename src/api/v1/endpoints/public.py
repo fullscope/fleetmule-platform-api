@@ -18,7 +18,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from fleetmule_core.integrations.fmcsa.fmcsa_service import fmcsa_service_instance
+from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Activity, AlertSeverity
@@ -472,7 +472,7 @@ async def search_carriers_for_application(
     """Search FMCSA carriers by name for employment history auto-fill."""
     await _get_driver_by_token(db, token)
     try:
-        results = await fmcsa_service_instance.get_carriers_by_name(q)
+        results = await get_fmcsa_service().get_carriers_by_name(q)
     except Exception as exc:
         logger.warning("fmcsa_carrier_search_failed", query=q, error=str(exc))
         return []
