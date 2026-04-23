@@ -46,6 +46,7 @@ from fleetmule_core.services.docs.esign import (
 )
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 from starlette.responses import StreamingResponse
@@ -189,6 +190,13 @@ def _build_app_response(driver, app):
     return res
 
 
+async def _persist_progress(driver, app, db: AsyncSession) -> None:
+    """Recalculate application progress and persist it on the driver."""
+    progress, _, _ = app.get_progress()
+    driver.application_progress = progress
+    await driver.save(db)
+
+
 @router.get("/apply/{token}/consents")
 async def get_consent_info(
     db: AsyncSessionDep,
@@ -328,11 +336,8 @@ async def patch_consents(
 
     await app.save(db)
 
-    # Recalculate and persist progress; mark consent as submitted
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
     driver.application_consent_status = ApplicationConsentStatus.submitted
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     # Send consent confirmation email with PDF in background
     async def _send_consent_email() -> None:
@@ -430,10 +435,7 @@ async def patch_application(
 
     await app.save(db)
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -488,11 +490,7 @@ async def add_employment(
     await entry.save(db)
     await db.refresh(app, ["employment_history"])
 
-    # Recalculate and persist progress
-    # TODO: repetition
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -524,10 +522,7 @@ async def update_employment(
     await entry.save(db)
     await db.refresh(app, ["employment_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -555,10 +550,7 @@ async def delete_employment(
     await db.commit()
     await db.refresh(app, ["employment_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -581,10 +573,7 @@ async def add_violation(
     await entry.save(db)
     await db.refresh(app, ["violations"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -616,10 +605,7 @@ async def update_violation(
     await entry.save(db)
     await db.refresh(app, ["violations"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -647,10 +633,7 @@ async def delete_violation(
     await db.commit()
     await db.refresh(app, ["violations"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -671,10 +654,7 @@ async def add_accident(
     await entry.save(db)
     await db.refresh(app, ["accidents"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -706,10 +686,7 @@ async def update_accident(
     await entry.save(db)
     await db.refresh(app, ["accidents"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -737,10 +714,7 @@ async def delete_accident(
     await db.commit()
     await db.refresh(app, ["accidents"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -763,10 +737,7 @@ async def add_address_history(
     await entry.save(db)
     await db.refresh(app, ["address_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -798,10 +769,7 @@ async def update_address_history(
     await entry.save(db)
     await db.refresh(app, ["address_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -829,10 +797,7 @@ async def delete_address_history(
     await db.commit()
     await db.refresh(app, ["address_history"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -855,10 +820,7 @@ async def add_unemployment(
     await entry.save(db)
     await db.refresh(app, ["unemployment_periods"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -890,10 +852,7 @@ async def update_unemployment(
     await entry.save(db)
     await db.refresh(app, ["unemployment_periods"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -921,10 +880,7 @@ async def delete_unemployment(
     await db.commit()
     await db.refresh(app, ["unemployment_periods"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -947,10 +903,7 @@ async def add_driving_experience(
     await entry.save(db)
     await db.refresh(app, ["driving_experience"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -982,10 +935,7 @@ async def update_driving_experience(
     await entry.save(db)
     await db.refresh(app, ["driving_experience"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
@@ -1013,10 +963,7 @@ async def delete_driving_experience(
     await db.commit()
     await db.refresh(app, ["driving_experience"])
 
-    # Recalculate and persist progress
-    progress, _, _ = app.get_progress()
-    driver.application_progress = progress
-    await driver.save(db)
+    await _persist_progress(driver, app, db)
 
     return _build_app_response(driver, app)
 
