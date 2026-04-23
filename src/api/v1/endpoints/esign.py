@@ -1130,7 +1130,7 @@ async def list_template_packages(
     current_user: CurrentUser,
     client: ClientDep,
     sort: SortParams = Depends(),
-    search: str | None = Query(None),
+    search: str | None = Query(None, max_length=256),
 ) -> Any:
     """List template packages for the client."""
     stmt = (
@@ -1281,7 +1281,7 @@ async def list_agreements(
     sort: SortParams = Depends(),
     archived: bool = False,
     standalone: bool = False,
-    search: str | None = Query(None),
+    search: str | None = Query(None, max_length=256),
 ) -> Any:
     """List eSign agreements for the client."""
     stmt = (
@@ -2238,7 +2238,7 @@ async def list_packages(
     client: ClientDep,
     sort: SortParams = Depends(),
     archived: bool = False,
-    search: str | None = Query(None),
+    search: str | None = Query(None, max_length=256),
 ) -> Any:
     """List eSign packages for the client."""
     stmt = (
