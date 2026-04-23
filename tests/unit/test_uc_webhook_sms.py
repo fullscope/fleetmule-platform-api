@@ -13,9 +13,9 @@ from src.api.v1.endpoints import uc_webhook_sms
 
 
 def _make_mock_settings(twilio_auth_token: str = "") -> MagicMock:
-    """Create a mock settings object with the given TWILIO_AUTH_TOKEN."""
+    """Create a mock settings object with the given unifiedchat.twilio.auth_token."""
     mock = MagicMock()
-    mock.TWILIO_AUTH_TOKEN = twilio_auth_token
+    mock.unifiedchat.twilio.auth_token = twilio_auth_token
     return mock
 
 
@@ -34,7 +34,7 @@ def client() -> TestClient:
 
 class TestTwilioSignatureValidation:
     def test_accepts_when_no_auth_token_configured(self, client: TestClient):
-        """Dev-mode: empty TWILIO_AUTH_TOKEN disables signature verification."""
+        """Dev-mode: empty unifiedchat.twilio.auth_token disables signature verification."""
         celery_mock = MagicMock()
         with (
             patch(
