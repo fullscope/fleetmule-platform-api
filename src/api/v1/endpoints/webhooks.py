@@ -12,6 +12,7 @@ from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
+from src.api.v1.endpoints.auth import limiter
 from src.settings import get_settings
 
 logger = structlog.get_logger()
@@ -92,6 +93,7 @@ def _verify_svix_signature(
 
 
 @router.post("/checkr")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def checkr_webhook(
     request: Request,
     db: AsyncSessionDep,
@@ -232,6 +234,7 @@ async def checkr_webhook(
 
 
 @router.post("/tazworks")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def tazworks_webhook(
     request: Request,
     db: AsyncSessionDep,
@@ -405,6 +408,7 @@ async def tazworks_webhook(
 
 
 @router.post("/resend")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def resend_webhook(
     request: Request,
     db: AsyncSessionDep,
@@ -463,6 +467,7 @@ async def resend_webhook(
 
 
 @router.post("/agentphone/sms")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT_SMS)
 async def agentphone_sms_webhook(
     request: Request,
 ) -> Any:
