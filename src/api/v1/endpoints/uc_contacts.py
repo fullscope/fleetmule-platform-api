@@ -53,8 +53,7 @@ async def list_contacts(
     else:
         stmt = select(UcContact).where(UcContact.is_blocked == False)  # noqa: E712
 
-    if carrier_scope is not None:
-        stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
+    stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
 
     if search:
         escaped = escape_ilike(search)
@@ -105,11 +104,7 @@ async def create_contact(
     Requires a contact_type ('client' or 'driver') and the corresponding
     carrier_id or driver_id.  Manually created contacts are never guests.
     """
-    if (
-        body.carrier_id
-        and carrier_scope is not None
-        and body.carrier_id not in carrier_scope
-    ):
+    if body.carrier_id and body.carrier_id not in carrier_scope:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",

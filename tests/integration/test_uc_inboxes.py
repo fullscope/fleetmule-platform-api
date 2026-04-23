@@ -142,21 +142,28 @@ class TestListInboxes:
         assert response.status_code == 200
         assert response.json() == []
 
-    async def test_list_inboxes_admin_sees_all(
-        self, uc_client: tuple, db: AsyncSession
+    async def test_list_inboxes_admin_sees_only_their_carriers(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
     ):
-        """Admin sees all inboxes regardless of carrier."""
+        """Admin sees only inboxes for carriers they are explicitly a member of."""
         ac, token = uc_client
         carrier = await _make_carrier(db, usdot="9990002")
+        other_carrier = await _make_carrier(db, usdot="9990002b")
+
+        # Give admin membership in carrier (not other_carrier)
+        await _assign_carrier_role(db, admin_user, carrier, "carrier_admin")
+
         await _make_inbox(db, name="Inbox A", carrier_id=carrier.id)
-        await _make_inbox(db, name="Inbox B", carrier_id=None)
+        await _make_inbox(db, name="Inbox B", carrier_id=other_carrier.id)
 
         response = await ac.get(
             BASE + "/", headers={"Authorization": f"Bearer {token}"}
         )
         assert response.status_code == 200
         data = response.json()
-        assert len(data) == 2
+        # Only inbox for carrier (not other_carrier or carrier_id=None) should appear
+        assert len(data) == 1
+        assert data[0]["name"] == "Inbox A"
 
     async def test_list_inboxes_returns_empty_for_user_with_no_carriers(
         self, uc_client: tuple, db: AsyncSession
@@ -245,8 +252,8 @@ class TestListInboxes:
 
 
 class TestCreateInbox:
-    async def test_create_inbox_admin_without_carrier_id(self, uc_client: tuple):
-        """Admin can create an inbox without carrier_id (platform-level)."""
+    async def test_create_inbox_without_carrier_id_returns_400(self, uc_client: tuple):
+        """Creating an inbox without carrier_id returns 400 — all users need carrier_id."""
         ac, token = uc_client
         payload = {"name": "Platform Inbox"}
         response = await ac.post(
@@ -254,24 +261,28 @@ class TestCreateInbox:
             json=payload,
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert response.status_code == 201
-        data = response.json()
-        assert data["name"] == "Platform Inbox"
-        assert data["carrier_id"] is None
-        assert data["type"] == "custom"
+        assert response.status_code == 400
+        assert "carrier_id" in response.json()["detail"].lower()
 
     async def test_create_inbox_admin_with_carrier_id(
-        self, uc_client: tuple, db: AsyncSession
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
     ):
-        """Admin can create an inbox scoped to a specific carrier."""
+        """Admin with carrier membership and inboxes.manage can create an inbox."""
         ac, token = uc_client
         carrier = await _make_carrier(db, usdot="9990006")
-        payload = {"name": "Carrier Inbox", "carrier_id": carrier.id}
-        response = await ac.post(
-            BASE + "/",
-            json=payload,
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        # Admin must have explicit carrier_admin role (which has inboxes.manage)
+        await _assign_carrier_role(db, admin_user, carrier, "carrier_admin")
+
+        with patch(
+            "src.api.v1.endpoints.uc_inboxes._provision_if_applicable",
+            new_callable=AsyncMock,
+        ):
+            payload = {"name": "Carrier Inbox", "carrier_id": carrier.id}
+            response = await ac.post(
+                BASE + "/",
+                json=payload,
+                headers={"Authorization": f"Bearer {token}"},
+            )
         assert response.status_code == 201
         data = response.json()
         assert data["name"] == "Carrier Inbox"
@@ -376,21 +387,31 @@ class TestCreateInbox:
 
         app.dependency_overrides.clear()
 
-    async def test_create_inbox_returns_correct_schema_fields(self, uc_client: tuple):
+    async def test_create_inbox_returns_correct_schema_fields(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
         """Created inbox response includes all expected schema fields."""
         ac, token = uc_client
-        payload = {
-            "name": "Schema Test Inbox",
-            "greeting_enabled": True,
-            "greeting_message": "Hello!",
-            "enable_auto_assignment": False,
-            "lock_to_single_conversation": True,
-        }
-        response = await ac.post(
-            BASE + "/",
-            json=payload,
-            headers={"Authorization": f"Bearer {token}"},
-        )
+        carrier = await _make_carrier(db, usdot="9990008b")
+        await _assign_carrier_role(db, admin_user, carrier, "carrier_admin")
+
+        with patch(
+            "src.api.v1.endpoints.uc_inboxes._provision_if_applicable",
+            new_callable=AsyncMock,
+        ):
+            payload = {
+                "name": "Schema Test Inbox",
+                "carrier_id": carrier.id,
+                "greeting_enabled": True,
+                "greeting_message": "Hello!",
+                "enable_auto_assignment": False,
+                "lock_to_single_conversation": True,
+            }
+            response = await ac.post(
+                BASE + "/",
+                json=payload,
+                headers={"Authorization": f"Bearer {token}"},
+            )
         assert response.status_code == 201
         data = response.json()
         assert data["id"] is not None

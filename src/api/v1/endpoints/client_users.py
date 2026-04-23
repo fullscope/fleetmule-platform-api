@@ -124,17 +124,15 @@ async def invite_client_user(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Invite a user (carrier-tier role, default ``recruiter``) to this client."""
-    # Permission check: admins bypass; otherwise caller needs members.invite on
-    # this carrier.
-    if current_user.role not in _ADMIN_SYSTEM_ROLES:
-        allowed = await has_carrier_permission(
-            db, current_user, client.id, "members.invite"
+    # Permission check: all callers need members.invite on this carrier.
+    allowed = await has_carrier_permission(
+        db, current_user, client.id, "members.invite"
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to invite users",
         )
-        if not allowed:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You do not have permission to invite users",
-            )
 
     # Resolve the requested carrier role.
     role_row = await db.exec(

@@ -3,7 +3,6 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
-from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -12,8 +11,6 @@ from src.api.deps import CarrierScope, CurrentUser, get_uc_db
 from src.schemas.uc_inbox import InboxRead
 from src.services.unifiedchat_service.calls.initialize import provision_voice_for_inbox
 from src.settings import get_settings
-
-ADMIN_ROLES = (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
 
 _MANAGE_PERMISSION = "inboxes.manage"
 
@@ -50,10 +47,6 @@ class InboxUpdate(SQLModel):
     lock_to_single_conversation: bool | None = None
 
 
-def _is_system_admin(user) -> bool:
-    return user.role in ADMIN_ROLES
-
-
 @router.get("/", response_model=list[InboxRead])
 async def list_inboxes(
     current_user: CurrentUser,
@@ -62,18 +55,15 @@ async def list_inboxes(
 ) -> Any:
     """List inboxes the caller can see.
 
-    System admins see all inboxes. All other users see only the custom
-    inboxes belonging to carriers they hold any role in — the platform's
-    primary inbox is hidden from non-admins.
+    Users see only the custom inboxes belonging to carriers they hold any
+    role in — the platform's primary inbox is only visible to carriers the
+    user explicitly belongs to.
     """
-    if carrier_ids is None:  # None = admin, no scope filter
-        result = await db.exec(select(UcInbox))
-    elif not carrier_ids:
+    if not carrier_ids:
         return []
-    else:
-        result = await db.exec(
-            select(UcInbox).where(UcInbox.carrier_id.in_(carrier_ids))
-        )
+    result = await db.exec(
+        select(UcInbox).where(UcInbox.carrier_id.in_(carrier_ids))
+    )
     inboxes = result.all()
     logger.info("inboxes_listed", user_id=current_user.id, count=len(inboxes))
     return inboxes
@@ -87,28 +77,26 @@ async def create_inbox(
 ) -> Any:
     """Create a new (``custom``) inbox.
 
-    System admins: can create for any carrier. Carrier users: must supply
-    ``carrier_id`` and hold ``inboxes.manage`` on that carrier (i.e.
-    ``carrier_owner`` or ``carrier_admin``).
+    All users must supply ``carrier_id`` and hold ``inboxes.manage`` on
+    that carrier (i.e. ``carrier_owner`` or ``carrier_admin``).
 
     If the inbox is voice-capable (``phone_number`` + ``carrier_id``),
     provisions a per-carrier Twilio TwiML App and stores its SID on the
     row. Provisioning failures are logged but don't abort the create.
     """
-    if not _is_system_admin(current_user):
-        if body.carrier_id is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="carrier_id is required for non-admin users",
-            )
-        allowed = await has_carrier_permission(
-            db, current_user, body.carrier_id, _MANAGE_PERMISSION
+    if body.carrier_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="carrier_id is required",
         )
-        if not allowed:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="No inbox management permission for this carrier",
-            )
+    allowed = await has_carrier_permission(
+        db, current_user, body.carrier_id, _MANAGE_PERMISSION
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No inbox management permission for this carrier",
+        )
 
     inbox = UcInbox(type=UcInboxType.custom, **body.model_dump())
     await inbox.save(db)
@@ -131,7 +119,7 @@ async def get_inbox(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
-    if carrier_ids is not None and inbox.carrier_id not in carrier_ids:
+    if inbox.carrier_id not in carrier_ids:
         # 404 rather than 403 — don't leak existence across tenants.
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
@@ -148,9 +136,8 @@ async def update_inbox(
 ) -> Any:
     """Update an existing inbox.
 
-    System admins: can update any inbox. Carrier users: can update only
-    inboxes whose ``carrier_id`` they hold ``inboxes.manage`` on, and
-    cannot move an inbox to a different carrier.
+    All users can update only inboxes whose ``carrier_id`` they hold
+    ``inboxes.manage`` on, and cannot move an inbox to a different carrier.
 
     Re-runs voice provisioning when ``phone_number`` or ``carrier_id``
     changes, or when the inbox is voice-capable but still missing a
@@ -162,28 +149,27 @@ async def update_inbox(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
 
-    if not _is_system_admin(current_user):
-        if inbox.carrier_id is None:
-            # Primary inbox — admin only.
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
-            )
-        allowed = await has_carrier_permission(
-            db, current_user, inbox.carrier_id, _MANAGE_PERMISSION
+    if inbox.carrier_id is None:
+        # Primary inbox — not accessible without carrier membership.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
-        if not allowed:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="No inbox management permission for this carrier",
-            )
-        # Non-admins may not reassign an inbox to a different carrier.
-        updates = body.model_dump(exclude_unset=True)
-        new_carrier_id = updates.get("carrier_id", inbox.carrier_id)
-        if new_carrier_id != inbox.carrier_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot change the carrier of an inbox",
-            )
+    allowed = await has_carrier_permission(
+        db, current_user, inbox.carrier_id, _MANAGE_PERMISSION
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No inbox management permission for this carrier",
+        )
+    # Users may not reassign an inbox to a different carrier.
+    updates = body.model_dump(exclude_unset=True)
+    new_carrier_id = updates.get("carrier_id", inbox.carrier_id)
+    if new_carrier_id != inbox.carrier_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot change the carrier of an inbox",
+        )
 
     previous_phone = inbox.phone_number
     previous_carrier_id = inbox.carrier_id

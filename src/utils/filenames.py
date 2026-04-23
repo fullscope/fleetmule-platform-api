@@ -5,6 +5,22 @@ import re
 import unicodedata
 
 
+def sanitize_s3_segment(value: str, *, fallback: str = "general") -> str:
+    """Sanitize a string for use as an S3 key path segment.
+
+    Unlike sanitize_filename, this preserves spaces and parentheses
+    so that document_type labels remain human-readable.
+    Replaces only characters unsafe in S3 keys or that enable path traversal.
+    """
+    value = value.replace("\\", "/")
+    value = os.path.basename(value)  # strip path components
+    value = unicodedata.normalize("NFKD", value)
+    # Remove control chars and S3-problematic chars, but keep spaces and parens
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f\x80-\x9f]', "_", value)
+    value = value.strip(". _")
+    return value if value else fallback
+
+
 def sanitize_filename(filename: str, *, fallback: str = "untitled") -> str:
     """Sanitize a user-supplied filename for safe use in S3 keys.
 
