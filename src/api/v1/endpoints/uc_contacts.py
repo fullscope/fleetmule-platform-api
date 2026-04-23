@@ -198,9 +198,7 @@ async def update_contact(
 
     # When assigning a client, auto-populate contact fields from the client record
     new_carrier_id = data.get("carrier_id")
-    carrier_changed = (
-        "carrier_id" in data and new_carrier_id != contact.carrier_id
-    )
+    carrier_changed = "carrier_id" in data and new_carrier_id != contact.carrier_id
     if new_carrier_id is not None and new_carrier_id != contact.carrier_id:
         client = await Client.find(db, new_carrier_id)
         if not client:

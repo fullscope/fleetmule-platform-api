@@ -13,6 +13,10 @@ from fleetmule_core.models.uc_message import (
 )
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.builders.conversation_builder import (
+    ConversationBuilder,
+)
+from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.providers import get_twilio_service
 from src.services.unifiedchat_service.providers.twilio_provider import (
     TwilioAuthenticationError,
@@ -20,10 +24,6 @@ from src.services.unifiedchat_service.providers.twilio_provider import (
     TwilioInvalidNumberError,
     TwilioNotConfiguredError,
 )
-from src.services.unifiedchat_service.builders.conversation_builder import (
-    ConversationBuilder,
-)
-from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 
 logger = structlog.get_logger(__name__)
 

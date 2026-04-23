@@ -86,9 +86,7 @@ class TwilioService:
         if self._client is None:
             client = build_twilio_client(self._settings)
             if client is None:
-                raise TwilioNotConfiguredError(
-                    "Twilio credentials are not configured."
-                )
+                raise TwilioNotConfiguredError("Twilio credentials are not configured.")
             self._client = client
         return self._client
 
