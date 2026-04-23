@@ -428,7 +428,7 @@ async def patch_consents(
 
 
 @router.patch("/apply/{token}/application")
-@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def patch_application(
     request: Request,
     db: AsyncSessionDep,
@@ -3123,6 +3123,7 @@ async def list_application_documents(
             EntityDocument.entity_type == EntityType.candidate,
             EntityDocument.entity_id == driver.id,
         )
+        .options(selectinload(EntityDocument.files))
         .order_by(EntityDocument.created_at.desc())
     )
     docs = result.scalars().all()
@@ -3132,7 +3133,8 @@ async def list_application_documents(
             "document_type": d.document_type,
             "notes": d.notes,
             "status": d.status,
-            "created_at": d.created_at.isoformat() + "Z",
+            "created_at": d.created_at.isoformat(),
+            "filename": d.files[0].filename if d.files else None,
         }
         for d in docs
     ]
