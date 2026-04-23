@@ -424,13 +424,13 @@ async def update_inspection(
     client: ClientDep,
 ) -> Any:
     """Update inspection notes."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
@@ -472,25 +472,25 @@ async def link_driver_to_inspection(
     client: ClientDep,
 ) -> Any:
     """Manually assign a driver to an inspection."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
-    driver_result = await db.execute(
+    driver_result = await db.exec(
         select(Driver).where(
             Driver.id == body.driver_id,
             Driver.client_id == client.id,
         )
     )
-    driver = driver_result.scalar_one_or_none()
+    driver = driver_result.one_or_none()
     if not driver:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Driver not found"
@@ -521,13 +521,13 @@ async def unlink_driver_from_inspection(
     client: ClientDep,
 ) -> Any:
     """Unlink a driver from an inspection."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
@@ -556,25 +556,25 @@ async def link_vehicle_to_inspection(
     client: ClientDep,
 ) -> Any:
     """Manually assign a vehicle to an inspection."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
-    vehicle_result = await db.execute(
+    vehicle_result = await db.exec(
         select(Vehicle).where(
             Vehicle.id == body.vehicle_id,
             Vehicle.client_id == client.id,
         )
     )
-    vehicle = vehicle_result.scalar_one_or_none()
+    vehicle = vehicle_result.one_or_none()
     if not vehicle:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
@@ -604,13 +604,13 @@ async def unlink_vehicle_from_inspection(
     client: ClientDep,
 ) -> Any:
     """Unlink a vehicle from an inspection."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
@@ -639,13 +639,13 @@ async def relink_inspection(
 ) -> Any:
     """Trigger auto-relinking for a specific inspection."""
     # Verify inspection belongs to client
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
@@ -670,21 +670,21 @@ async def get_inspection_violations(
     client: ClientDep,
 ) -> Any:
     """Get violations for a specific inspection belonging to this client."""
-    insp_result = await db.execute(
+    insp_result = await db.exec(
         select(FmcsaInspection).where(
             FmcsaInspection.id == inspection_id,
             FmcsaInspection.client_id == client.id,
         )
     )
-    inspection = insp_result.scalar_one_or_none()
+    inspection = insp_result.one_or_none()
     if not inspection:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
     stmt = select(FmcsaViolation).where(FmcsaViolation.inspection_id == inspection_id)
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @router.get(
@@ -709,8 +709,8 @@ async def get_crashes(
         .where(FmcsaCrash.client_id == client.id)
         .order_by(FmcsaCrash.crash_date.desc())
     )
-    result = await db.execute(stmt)
-    crashes = result.scalars().all()
+    result = await db.exec(stmt)
+    crashes = result.all()
 
     enriched: list[CrashRead] = []
     for crash in crashes:
@@ -801,8 +801,8 @@ async def get_violations(
 
     stmt = stmt.order_by(FmcsaViolation.id)
 
-    result = await db.execute(stmt)
-    return result.scalars().all()
+    result = await db.exec(stmt)
+    return result.all()
 
 
 @router.get(
@@ -816,10 +816,10 @@ async def get_carrier_profile(
     client: ClientDep,
 ) -> Any:
     """Get the FMCSA carrier profile for this client from the cached database."""
-    result = await db.execute(
+    result = await db.exec(
         select(FmcsaCarrierProfile).where(FmcsaCarrierProfile.client_id == client.id)
     )
-    return result.scalar_one_or_none()
+    return result.one_or_none()
 
 
 @router.get(
@@ -833,12 +833,12 @@ async def get_insurance_records(
     client: ClientDep,
 ) -> Any:
     """Get FMCSA insurance records for this client from the cached database."""
-    result = await db.execute(
+    result = await db.exec(
         select(FmcsaInsurance)
         .where(FmcsaInsurance.client_id == client.id)
         .order_by(FmcsaInsurance.coverage_type)
     )
-    return result.scalars().all()
+    return result.all()
 
 
 @router.get(

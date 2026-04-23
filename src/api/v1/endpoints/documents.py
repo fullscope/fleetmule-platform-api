@@ -213,12 +213,12 @@ async def create_document(
     # ocr_service.process_document.delay(document.id)
 
     # Reload with files relationship to avoid MissingGreenlet on serialization
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.post(
@@ -329,12 +329,12 @@ async def upload_document(
             )
 
     # Reload with files relationship
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.post(
@@ -359,12 +359,12 @@ async def extract_document_data_endpoint(
         )
 
     # Ensure there is at least one file to extract from
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document_id)
         .options(selectinload(EntityDocument.files))
     )
-    document_with_files = result.scalar_one()
+    document_with_files = result.one()
     if not document_with_files.files:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -380,12 +380,12 @@ async def extract_document_data_endpoint(
         ) from exc
 
     # Reload with files relationship
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document_id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.post(
@@ -426,12 +426,12 @@ async def add_document_label(
     flag_modified(document, "labels")
     await document.save(db)
 
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.patch(
@@ -467,12 +467,12 @@ async def update_document_label(
     flag_modified(document, "labels")  # force SQLAlchemy to emit UPDATE for JSON column
     await document.save(db)
 
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.delete(
@@ -499,12 +499,12 @@ async def delete_document_label(
     flag_modified(document, "labels")
     await document.save(db)
 
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.get(
@@ -517,12 +517,12 @@ async def get_document(
     document: DocumentDep,
 ) -> Any:
     """Get document details."""
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.patch(
@@ -543,12 +543,12 @@ async def update_document(
     await document.save(db)
 
     # Reload with files relationship
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 @router.post(
@@ -709,13 +709,13 @@ async def link_document(
 
     # Verify target entity exists and belongs to the same client
     if body.entity_type == EntityType.inspection:
-        result = await db.execute(
+        result = await db.exec(
             select(FmcsaInspection).where(
                 FmcsaInspection.id == body.entity_id,
                 FmcsaInspection.client_id == client.id,
             )
         )
-        if not result.scalar_one_or_none():
+        if not result.one_or_none():
             raise HTTPException(status_code=404, detail="Inspection not found")
         # Skip the generic entity validation below
         entity = None
@@ -784,12 +784,12 @@ async def link_document(
     await document.save(db)
 
     # Reload with files relationship
-    result = await db.execute(
+    result = await db.exec(
         select(EntityDocument)
         .where(EntityDocument.id == document.id)
         .options(selectinload(EntityDocument.files))
     )
-    return result.scalar_one()
+    return result.one()
 
 
 def _validate_telegram_config(
@@ -849,8 +849,8 @@ async def send_documents_to_telegram(
             EntityDocument.entity_type == EntityType.carrier,
         )
     )
-    result = await db.execute(stmt)
-    doc_files = list(result.scalars().all())
+    result = await db.exec(stmt)
+    doc_files = list(result.all())
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
@@ -920,8 +920,8 @@ async def send_driver_documents_to_telegram(
             EntityDocument.entity_id == driver.id,
         )
     )
-    result = await db.execute(stmt)
-    doc_files = list(result.scalars().all())
+    result = await db.exec(stmt)
+    doc_files = list(result.all())
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
@@ -990,8 +990,8 @@ async def send_vehicle_documents_to_telegram(
             EntityDocument.entity_id == vehicle.id,
         )
     )
-    result = await db.execute(stmt)
-    doc_files = list(result.scalars().all())
+    result = await db.exec(stmt)
+    doc_files = list(result.all())
 
     s3_service = get_s3_service()
     tg_service = TelegramShareService(bot_token=bot_token)
