@@ -1,3 +1,5 @@
+import hmac
+
 import structlog
 from fastapi import APIRouter, Header, HTTPException, status
 
@@ -27,7 +29,9 @@ async def receive_update(
         else ""
     )
     if expected_secret:
-        if x_telegram_bot_api_secret_token != expected_secret:
+        if not hmac.compare_digest(
+            x_telegram_bot_api_secret_token or "", expected_secret
+        ):
             logger.warning(
                 "telegram_webhook_auth_failed",
                 has_token=x_telegram_bot_api_secret_token is not None,
