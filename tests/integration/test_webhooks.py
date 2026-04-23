@@ -410,14 +410,20 @@ class TestCheckrWebhookSignature:
         assert resp.json() == {"status": "received"}
 
     @pytest.mark.asyncio
-    async def test_signature_without_sha256_prefix_rejected(
+    async def test_bare_valid_hex_without_sha256_prefix_rejected(
         self,
         client: AsyncClient,
         db: AsyncSession,
     ):
-        """A signature without the sha256= prefix that doesn't match is rejected."""
+        """A valid HMAC hex digest without the sha256= prefix is rejected.
+
+        Even if the raw hex value matches, the mandatory ``sha256=`` prefix
+        must be present to prevent accidental bypass.
+        """
         payload = {"type": "candidate.created", "data": {"object": {}}}
         body = json.dumps(payload).encode()
+        # Compute the correct HMAC hex — but send it WITHOUT the sha256= prefix
+        bare_hex = hmac.new(self._SECRET.encode(), body, hashlib.sha256).hexdigest()
 
         mock_settings = MagicMock()
         mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = self._SECRET
@@ -431,7 +437,7 @@ class TestCheckrWebhookSignature:
                 content=body,
                 headers={
                     "Content-Type": "application/json",
-                    "X-Checkr-Signature": "notahexdigest",
+                    "X-Checkr-Signature": bare_hex,
                 },
             )
 
