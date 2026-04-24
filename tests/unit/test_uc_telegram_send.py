@@ -7,8 +7,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException, UploadFile
-from pydantic import SecretStr
-
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import (
@@ -18,6 +16,7 @@ from fleetmule_core.models.uc_message import (
     MessageType,
     UcMessage,
 )
+from pydantic import SecretStr
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.telegram import send as send_module
@@ -84,7 +83,9 @@ class TestSendTextResolvesChatIdAndRequiresToken:
         conv = make_conversation(carrier_id=5, additional_attributes={})
         svc = _service(conversation=conv)
 
-        with patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)):
+        with patch.object(
+            send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+        ):
             with patch.object(
                 UcContact,
                 "find",
@@ -109,7 +110,9 @@ class TestSendTextResolvesChatIdAndRequiresToken:
         msg = make_message()
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
@@ -139,7 +142,9 @@ class TestSendTextHappyPath:
         create_mock = AsyncMock(return_value=msg)
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 send_module, "TelegramShareService", return_value=share_service
             ),
@@ -173,7 +178,9 @@ class TestSendTextHappyPath:
         msg = make_message()
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 send_module, "TelegramShareService", return_value=share_service
             ),
@@ -200,7 +207,9 @@ class TestSendTextHappyPath:
         share_service.send_and_get_message_id = AsyncMock(return_value=None)
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 send_module, "TelegramShareService", return_value=share_service
             ),
@@ -234,7 +243,9 @@ class TestSendFile:
         create_mock = AsyncMock(return_value=msg)
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 send_module, "TelegramShareService", return_value=share_service
             ),
@@ -276,7 +287,9 @@ class TestSendFile:
         create_mock = AsyncMock(return_value=msg)
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 send_module, "TelegramShareService", return_value=share_service
             ),
@@ -305,7 +318,9 @@ class TestSendFile:
         share_service.send_media = AsyncMock(return_value=None)
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 send_module, "TelegramShareService", return_value=share_service
             ),
@@ -344,7 +359,9 @@ class TestSendMediaGroup:
         create_mock = AsyncMock(return_value=msg)
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 send_module, "TelegramShareService", return_value=share_service
             ),
@@ -388,7 +405,9 @@ class TestSendMediaGroup:
         create_mock = AsyncMock(return_value=msg)
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 send_module, "TelegramShareService", return_value=share_service
             ),
@@ -414,7 +433,9 @@ class TestSendMediaGroup:
         share_service.send_media_group = AsyncMock(return_value=None)
 
         with (
-            patch.object(send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)),
+            patch.object(
+                send_module.settings, "TELEGRAM_BOT_TOKEN", SecretStr(_BOT_TOKEN)
+            ),
             patch.object(
                 send_module, "TelegramShareService", return_value=share_service
             ),
