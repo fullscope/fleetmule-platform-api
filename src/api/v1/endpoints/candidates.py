@@ -657,7 +657,11 @@ async def add_application_entry(
         # state (InFailedSQLTransactionError).  Roll back the broken
         # transaction, re-fetch the application with all relationships
         # (selectin-loaded), and return a clean response.
+        # NOTE: rollback() expires ALL ORM attributes (including PKs);
+        # db.refresh() uses the identity-key (not __dict__) internally,
+        # so it can re-hydrate the expired candidate object.
         await db.rollback()
+        await db.refresh(candidate)
         app = await candidate.get_application(db)
         return _build_application_response(app)
 
@@ -743,6 +747,7 @@ async def update_application_entry(
         # transaction, re-fetch the application with all relationships
         # (selectin-loaded), and return a clean response.
         await db.rollback()
+        await db.refresh(candidate)
         app = await candidate.get_application(db)
         return _build_application_response(app)
 
@@ -785,19 +790,20 @@ async def delete_application_entry(
                 employment_history_id=entry.id,
             )
         except Exception:
-            # Rollback the broken transaction so subsequent DB operations
-            # (db.delete, db.flush) can proceed.  Re-fetch expired objects.
-            await db.rollback()
-            _pev_txn_broken = True
+            # Log BEFORE rollback — rollback() expires all ORM attributes
+            # (including PKs), making them inaccessible in async context.
             logger.exception(
                 "pev_delete_on_entry_removal_failed",
-                entry_id=entry.id,
+                entry_id=entry_id,
                 driver_id=candidate.id,
             )
+            await db.rollback()
+            _pev_txn_broken = True
 
     if _pev_txn_broken:
-        # Rollback expired ORM state; re-fetch objects for the rest of
-        # this handler.  PKs survive rollback so get_application works.
+        # Rollback expired all ORM objects.  db.refresh() uses the
+        # identity-key (not __dict__) internally to re-hydrate them.
+        await db.refresh(candidate)
         app = await candidate.get_application(db)
         result = await db.exec(
             select(model_cls).where(
@@ -834,6 +840,7 @@ async def delete_application_entry(
         return _build_application_response(app)
     except Exception:
         await db.rollback()
+        await db.refresh(candidate)
         app = await candidate.get_application(db)
         return _build_application_response(app)
 
