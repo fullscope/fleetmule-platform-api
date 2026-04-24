@@ -13,6 +13,7 @@ from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +41,7 @@ async def _make_client_with_membership(
         access_scope="full",
     )
     await membership.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=fleet_client)
     return fleet_client
 
 
