@@ -21,7 +21,12 @@ from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import get_carrier_ids, get_uc_db, get_uc_dispatcher
+from src.api.deps import (
+    get_carrier_ids,
+    get_uc_carrier_scope,
+    get_uc_db,
+    get_uc_dispatcher,
+)
 from src.db import get_db
 from src.db.models import (
     UcContact,
@@ -309,14 +314,14 @@ class TestGetConversation:
         async def override_carrier_scope():
             return [999]  # Different from conv.carrier_id=42
 
-        app.dependency_overrides[get_carrier_ids] = override_carrier_scope
+        app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
             response = await ac.get(
                 BASE + f"/{conv.id}", headers={"Authorization": f"Bearer {token}"}
             )
             assert response.status_code == 403
         finally:
-            app.dependency_overrides.pop(get_carrier_ids, None)
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
 
 
 # ---------------------------------------------------------------------------
@@ -473,7 +478,7 @@ class TestUpdateConversation:
         async def override_carrier_scope():
             return [999]
 
-        app.dependency_overrides[get_carrier_ids] = override_carrier_scope
+        app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
             response = await ac.patch(
                 BASE + f"/{conv.id}",
@@ -482,7 +487,7 @@ class TestUpdateConversation:
             )
             assert response.status_code == 403
         finally:
-            app.dependency_overrides.pop(get_carrier_ids, None)
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
 
 
 # ---------------------------------------------------------------------------
@@ -654,7 +659,7 @@ class TestDeleteConversation:
         async def override_carrier_scope():
             return [999]
 
-        app.dependency_overrides[get_carrier_ids] = override_carrier_scope
+        app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
             response = await ac.delete(
                 BASE + f"/{conv.id}",
@@ -662,4 +667,4 @@ class TestDeleteConversation:
             )
             assert response.status_code == 403
         finally:
-            app.dependency_overrides.pop(get_carrier_ids, None)
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
