@@ -435,11 +435,29 @@ async def get_client(
 ) -> Client:
     """Dependency for ensuring client access.
 
-    Delegates tenant resolution to ``client_service.resolve_for_user`` and
-    translates domain exceptions to HTTP responses:
+    Admin bypass (RBAC v2 policy §3): ``super_admin`` and ``admin`` system
+    roles bypass the carrier-membership check — they only need the carrier to
+    exist.  All other roles delegate to ``client_service.resolve_for_user``
+    which verifies explicit ``user_carrier_roles`` membership.
+
+    Translates domain exceptions to HTTP responses:
     - NotFound       → 404 with an actionable MCP-friendly message
     - PermissionDenied → 403
     """
+    # Admin bypass: verify carrier exists but skip membership check.
+    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        client = await Client.find(db, client_id)
+        if client is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Client with id={client_id} does not exist. "
+                    "Call list_clients_api_v1_clients first to discover valid "
+                    "client ids."
+                ),
+            )
+        return client
+
     try:
         return await client_service.resolve_for_user(db, current_user, hint=client_id)
     except NotFound as exc:
@@ -470,7 +488,23 @@ async def get_carrier(
     parameter ``carrier_id`` so handlers mounted at ``/carriers/{carrier_id}``
     work correctly.  Service-layer calls still use the ``client_id`` kwarg name
     per policy §8 (renamed in RBV2.7).
+
+    Admin bypass (RBAC v2 policy §3): ``super_admin`` and ``admin`` system
+    roles bypass the carrier-membership check.
     """
+    # Admin bypass: verify carrier exists but skip membership check.
+    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        carrier = await Client.find(db, carrier_id)
+        if carrier is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Carrier with id={carrier_id} does not exist. "
+                    "Call list_carriers first to discover valid carrier ids."
+                ),
+            )
+        return carrier
+
     try:
         return await client_service.resolve_for_user(db, current_user, hint=carrier_id)
     except NotFound as exc:
@@ -717,15 +751,21 @@ async def get_carrier_ids(
 ) -> list[int]:
     """Resolve which carrier_ids the current user can access.
 
-    All users (including admin/super_admin) must have explicit
-    user_carrier_roles membership to access carrier data.  The admin bypass
-    has been removed — carrier access is membership-only for everyone.
+    Admin bypass (RBAC v2 policy §3): ``super_admin`` and ``admin`` system
+    roles see ALL carriers.  Other users see only carriers for which they
+    have an explicit ``user_carrier_roles`` membership row.
 
-    Returns a list of carrier_ids the current user is a member of.
+    Returns a list of carrier_ids the current user can access.
     An empty list means the user has no carrier memberships.
     """
-    from fleetmule_core.models.user_carrier_role import UserCarrierRole
     from sqlmodel import select
+
+    # Admin bypass: return ALL carrier ids.
+    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        result = await db.execute(select(Client.id))
+        return list(result.scalars().all())
+
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
 
     result = await db.execute(
         select(distinct(UserCarrierRole.carrier_id)).where(
