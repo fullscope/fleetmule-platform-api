@@ -1,5 +1,6 @@
 from typing import Any
 
+import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.db.utils import escape_ilike
@@ -556,6 +557,81 @@ async def unblock_contact(
 
     logger.info("contact_unblocked", contact_id=contact.id, user_id=current_user.id)
     return contact
+
+
+@router.delete("/{contact_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_contact(
+    contact_id: int,
+    current_user: CurrentUser,
+    carrier_scope: UcCarrierScope,
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> None:
+    """Delete a contact and all of its conversations and messages.
+
+    FK cascades handle uc_contact_inbox, uc_conversations, uc_messages, and
+    uc_conversation_participants. Inboxes that previously held a conversation
+    with this contact get an INBOX_UPDATED event so the UI refreshes.
+    """
+    contact = await UcContact.find(db, contact_id)
+    if not contact:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
+        )
+    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied",
+        )
+
+    convs_result = await db.exec(
+        select(UcConversation.inbox_id, UcConversation.carrier_id).where(
+            UcConversation.contact_id == contact_id
+        )
+    )
+    affected = {(row.inbox_id, row.carrier_id) for row in convs_result.all()}
+
+    carrier_id = contact.carrier_id
+
+    # Bulk-delete dependents via DML so SQLAlchemy's ORM cascade doesn't try
+    # to nullify their NOT NULL contact_id FKs before issuing the parent
+    # DELETE. DB-level CASCADE on uc_conversations handles uc_messages and
+    # uc_conversation_participants.
+    db.expunge(contact)
+    await db.execute(
+        sa.delete(UcContactInbox).where(UcContactInbox.contact_id == contact_id)
+    )
+    await db.execute(
+        sa.delete(UcConversation).where(UcConversation.contact_id == contact_id)
+    )
+    await db.execute(sa.delete(UcContact).where(UcContact.id == contact_id))
+    await db.commit()
+
+    for inbox_id, conv_carrier_id in affected:
+        await dispatcher.dispatch(
+            UcEventType.INBOX_UPDATED,
+            {
+                "carrier_id": conv_carrier_id,
+                "inbox_id": inbox_id,
+                "event": UcEventType.INBOX_UPDATED.value,
+            },
+        )
+
+    await dispatcher.dispatch(
+        UcEventType.CONTACT_UPDATED,
+        {
+            "contact_id": contact_id,
+            "carrier_id": carrier_id,
+            "event": UcEventType.CONTACT_UPDATED.value,
+        },
+    )
+
+    logger.info(
+        "contact_deleted",
+        contact_id=contact_id,
+        user_id=current_user.id,
+        affected_inboxes=len(affected),
+    )
 
 
 @router.get("/{contact_id}/messages", response_model=list[MessageRead])
