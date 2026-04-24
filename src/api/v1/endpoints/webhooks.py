@@ -130,6 +130,17 @@ async def checkr_webhook(
 
         logger.info("checkr_webhook_signature_verified")
     else:
+        env = get_settings().ENV
+        if env in ("prod", "staging"):
+            logger.error(
+                "checkr_webhook_secret_not_configured_in_strict_env",
+                env=env,
+                hint="Set APP_CHECKR_WEBHOOK_SECRET — signature validation is mandatory in prod/staging",
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Webhook signature verification not configured",
+            )
         logger.warning(
             "checkr_webhook_no_secret_configured",
             hint="Set APP_CHECKR_WEBHOOK_SECRET to enable signature validation",
@@ -282,6 +293,17 @@ async def tazworks_webhook(
             raise HTTPException(status_code=401, detail="Invalid webhook secret")
         logger.info("tazworks_webhook_secret_verified")
     else:
+        env = get_settings().ENV
+        if env in ("prod", "staging"):
+            logger.error(
+                "tazworks_webhook_secret_not_configured_in_strict_env",
+                env=env,
+                hint="Set APP_TAZWORKS__WEBHOOK_SECRET — postback verification is mandatory in prod/staging",
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Webhook signature verification not configured",
+            )
         logger.warning(
             "tazworks_webhook_no_secret_configured",
             hint="Set APP_TAZWORKS__WEBHOOK_SECRET to enable postback verification",
@@ -456,6 +478,17 @@ async def resend_webhook(
 
         logger.info("resend_webhook_signature_verified")
     else:
+        env = get_settings().ENV
+        if env in ("prod", "staging"):
+            logger.error(
+                "resend_webhook_secret_not_configured_in_strict_env",
+                env=env,
+                hint="Set APP_RESEND__WEBHOOK_SECRET — signature validation is mandatory in prod/staging",
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Webhook signature verification not configured",
+            )
         logger.warning(
             "resend_webhook_no_secret_configured",
             hint="Set APP_RESEND__WEBHOOK_SECRET to enable signature validation",
@@ -506,8 +539,6 @@ async def agentphone_sms_webhook(
     svc = get_agentphone_sms_service()
     webhook_secret = svc.webhook_secret
     if not webhook_secret:
-        from src.settings.settings import get_settings
-
         webhook_secret = get_settings().agentphone_sms.webhook_secret.get_secret_value()
 
     raw_body = await request.body()
@@ -530,6 +561,17 @@ async def agentphone_sms_webhook(
                 status_code=403, detail="Invalid webhook signature"
             ) from exc
     else:
+        env = get_settings().ENV
+        if env in ("prod", "staging"):
+            logger.error(
+                "agentphone_sms_webhook_secret_not_configured_in_strict_env",
+                env=env,
+                hint="Set APP_AGENTPHONE_SMS__WEBHOOK_SECRET or APP_AGENTPHONE_SMS__WEBHOOK_URL — signature validation is mandatory in prod/staging",
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Webhook signature verification not configured",
+            )
         logger.warning(
             "agentphone_sms_webhook_no_secret",
             hint="Set APP_AGENTPHONE_SMS__WEBHOOK_SECRET or APP_AGENTPHONE_SMS__WEBHOOK_URL to auto-register",
