@@ -24,7 +24,6 @@ import asyncio
 import structlog
 from fleetmule_core.db.session import async_session_factory
 
-from src.services.call_service.twilio_provider import build_twilio_client
 from src.services.unifiedchat_service.calls.initialize import (
     PRIMARY_FRIENDLY_NAME,
     register_call_webhook,
@@ -35,6 +34,9 @@ from src.services.unifiedchat_service.email.initialize import (
 from src.services.unifiedchat_service.inbox_resolver import (
     load_primary_inbox,
     upsert_primary_inbox,
+)
+from src.services.unifiedchat_service.providers.twilio_provider import (
+    build_twilio_client,
 )
 from src.services.unifiedchat_service.sms.initialize import register_sms_webhook
 from src.settings import get_settings
@@ -61,7 +63,7 @@ async def uc_initialize() -> None:
     # Build a single Twilio client shared by the SMS and voice registrars.
     # ``None`` means credentials are missing — skip both Twilio channels.
     twilio_client = build_twilio_client(settings)
-    phone_number = settings.TWILIO_PHONE_NUMBER
+    phone_number = settings.unifiedchat.twilio.phone_number
     known_twiml_app_sid = existing.twiml_app_sid if existing else None
 
     twilio_tasks: list = []
@@ -101,7 +103,7 @@ async def uc_initialize() -> None:
     async with async_session_factory() as db:
         await upsert_primary_inbox(
             db,
-            phone_number=settings.TWILIO_PHONE_NUMBER or None,
+            phone_number=settings.unifiedchat.twilio.phone_number or None,
             twiml_app_sid=twiml_app_sid,
-            email=settings.agentmail.inboxes.get("uc") or None,
+            email=settings.unifiedchat.agentmail.inboxes or None,
         )

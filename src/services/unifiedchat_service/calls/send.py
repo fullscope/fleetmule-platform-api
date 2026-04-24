@@ -13,17 +13,17 @@ from fleetmule_core.models.uc_message import (
 )
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.services.call_service import get_twilio_call_service
-from src.services.call_service.base import (
-    CallAuthenticationError,
-    CallDeliveryError,
-    CallInvalidNumberError,
-    CallNotConfiguredError,
-)
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.providers import get_twilio_service
+from src.services.unifiedchat_service.providers.twilio_provider import (
+    TwilioAuthenticationError,
+    TwilioDeliveryError,
+    TwilioInvalidNumberError,
+    TwilioNotConfiguredError,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -53,7 +53,7 @@ class InitiateCallService:
                 "Contact has no phone number",
             )
 
-        provider = get_twilio_call_service()
+        provider = get_twilio_service()
         if not provider.is_configured():
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -86,18 +86,18 @@ class InitiateCallService:
                 from_phone=from_phone,
                 application_sid=application_sid,
             )
-        except CallNotConfiguredError as exc:
+        except TwilioNotConfiguredError as exc:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-        except CallAuthenticationError as exc:
+        except TwilioAuthenticationError as exc:
             raise HTTPException(
                 status.HTTP_502_BAD_GATEWAY, "Twilio authentication failed"
             ) from exc
-        except CallInvalidNumberError as exc:
+        except TwilioInvalidNumberError as exc:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST,
                 f"Invalid or unreachable phone number '{to_phone}'",
             ) from exc
-        except CallDeliveryError as exc:
+        except TwilioDeliveryError as exc:
             raise HTTPException(
                 status.HTTP_502_BAD_GATEWAY, f"Twilio call error: {exc}"
             ) from exc

@@ -4,7 +4,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
 from twilio.twiml.voice_response import VoiceResponse
 
-from src.api.v1.endpoints.twilio_voice import OPERATOR_IDENTITY
+from src.api.v1.endpoints.uc_twilio_voice import OPERATOR_IDENTITY
 from src.settings import settings
 from src.utils.twilio_sig import validate_twilio_signature
 from src.workers.celery_app import app as celery_app
@@ -56,7 +56,7 @@ async def receive_voice(request: Request):
     # Browser-SDK outbound: operator Device is placing a call out through
     # our TwiML App. Dial the PSTN number from ``To`` with our caller ID.
     if from_field.startswith("client:"):
-        caller_id = settings.TWILIO_PHONE_NUMBER or None
+        caller_id = settings.unifiedchat.twilio.phone_number or None
         vr = VoiceResponse()
         if not to_field.strip():
             vr.say("Missing destination number.")

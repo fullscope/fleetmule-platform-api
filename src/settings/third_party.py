@@ -53,6 +53,51 @@ class AgentMailConfig(BaseModel):
 
 
 # ------------------------------------------------------------------
+# UnifiedChat provider config (nested models)
+# ------------------------------------------------------------------
+class UnifiedChatAgentMailConfig(BaseModel):
+    api_key: str = ""
+    inboxes: str = ""
+
+
+class UnifiedChatTelegramConfig(BaseModel):
+    bot_token: str = ""
+    webhook_secret: str = ""
+
+
+class UnifiedChatTwilioConfig(BaseModel):
+    account_sid: str = ""
+    auth_token: str = ""
+    phone_number: str = ""
+    api_key_sid: str = ""
+    api_key_secret: str = ""
+
+
+class UnifiedChatConfig(BaseModel):
+    """UnifiedChat third-party channel credentials.
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_UNIFIEDCHAT__AGENTMAIL__API_KEY
+        APP_UNIFIEDCHAT__AGENTMAIL__INBOXES
+        APP_UNIFIEDCHAT__TELEGRAM__BOT_TOKEN
+        APP_UNIFIEDCHAT__TELEGRAM__WEBHOOK_SECRET
+        APP_UNIFIEDCHAT__TWILIO__ACCOUNT_SID
+        APP_UNIFIEDCHAT__TWILIO__AUTH_TOKEN
+        APP_UNIFIEDCHAT__TWILIO__PHONE_NUMBER
+        APP_UNIFIEDCHAT__TWILIO__API_KEY_SID
+        APP_UNIFIEDCHAT__TWILIO__API_KEY_SECRET
+    """
+
+    agentmail: UnifiedChatAgentMailConfig = Field(
+        default_factory=UnifiedChatAgentMailConfig
+    )
+    telegram: UnifiedChatTelegramConfig = Field(
+        default_factory=UnifiedChatTelegramConfig
+    )
+    twilio: UnifiedChatTwilioConfig = Field(default_factory=UnifiedChatTwilioConfig)
+
+
+# ------------------------------------------------------------------
 # MVR provider config (nested models)
 # ------------------------------------------------------------------
 class TazWorksConfig(BaseModel):
@@ -224,3 +269,7 @@ class ThirdPartySettings(BaseSettings):
     TELEGRAM_WEBHOOK_SECRET: SecretStr = Field(
         SecretStr(""), validation_alias="TELEGRAM_WEBHOOK_SECRET"
     )
+
+    # UnifiedChat — feature flag (APP_UNIFIEDCHAT_ENABLED) + grouped credentials
+    UNIFIEDCHAT_ENABLED: bool = False
+    unifiedchat: UnifiedChatConfig = Field(default_factory=UnifiedChatConfig)

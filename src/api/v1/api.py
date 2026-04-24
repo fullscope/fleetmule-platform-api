@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from src.api.v1.endpoints import (
     admin,
@@ -24,12 +24,12 @@ from src.api.v1.endpoints import (
     search,
     tasks,
     telegram_auth,
-    twilio_voice,
     uc_attachments,
     uc_contacts,
     uc_conversations,
     uc_inboxes,
     uc_messages,
+    uc_twilio_voice,
     uc_webhook_agentmail,
     uc_webhook_calls,
     uc_webhook_sms,
@@ -41,6 +41,7 @@ from src.api.v1.endpoints import (
 )
 from src.api.v1.endpoints.esign import global_router as esign_global_router
 from src.api.v1.endpoints.search import global_router as search_global_router
+from src.deps.feature_flags import require_unifiedchat_enabled
 
 api_router = APIRouter()
 
@@ -245,31 +246,40 @@ api_router.include_router(
     research.router, prefix="/research", tags=["research", "mcp_exclude"]
 )
 
-# UnifiedChat — API routes
+# UnifiedChat — API routes (feature-gated by APP_UNIFIEDCHAT_ENABLED)
+# Routes are always registered so tests that mount individual routers still
+# work; the dependency returns 404 at request time when the flag is off.
+_uc_gate = [Depends(require_unifiedchat_enabled)]
+
 api_router.include_router(
     uc_conversations.router,
     prefix="/unifiedchat/conversations",
     tags=["unifiedchat-conversations", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_contacts.router,
     prefix="/unifiedchat/contacts",
     tags=["unifiedchat-contacts", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_inboxes.router,
     prefix="/unifiedchat/inboxes",
     tags=["unifiedchat-inboxes", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_messages.router,
     prefix="/unifiedchat/conversations/{conversation_id}/messages",
     tags=["unifiedchat-messages", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_attachments.router,
     prefix="/unifiedchat/attachments",
     tags=["unifiedchat-attachments", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 
 # UnifiedChat — WebSocket
@@ -277,6 +287,7 @@ api_router.include_router(
     uc_ws.router,
     prefix="/unifiedchat/ws",
     tags=["unifiedchat-ws", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 
 # UnifiedChat — Webhook routes
@@ -284,26 +295,34 @@ api_router.include_router(
     uc_webhook_telegram.router,
     prefix="/unifiedchat/webhooks/telegram",
     tags=["unifiedchat-webhooks", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_webhook_agentmail.router,
     prefix="/unifiedchat/webhooks/agentmail",
     tags=["unifiedchat-webhooks", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_webhook_sms.router,
     prefix="/unifiedchat/webhooks/sms",
     tags=["unifiedchat-webhooks", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_webhook_calls.router,
     prefix="/unifiedchat/webhooks/calls",
     tags=["unifiedchat-webhooks", "mcp_exclude"],
+    dependencies=_uc_gate,
 )
 
-# Twilio Voice SDK — browser client access tokens + outbound TwiML
+# UnifiedChat — Twilio Voice SDK browser access tokens (operator browsers
+# registering as Twilio Devices for the unified voice channel).  Gated by
+# the same flag as the rest of UnifiedChat since it depends on the
+# unifiedchat inbox resolver and Twilio credentials under APP_UNIFIEDCHAT__*.
 api_router.include_router(
-    twilio_voice.router,
-    prefix="/twilio",
-    tags=["twilio-voice", "mcp_exclude"],
+    uc_twilio_voice.router,
+    prefix="/unifiedchat/voice",
+    tags=["unifiedchat-voice", "mcp_exclude"],
+    dependencies=_uc_gate,
 )

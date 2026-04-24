@@ -4,7 +4,7 @@ import json
 import jwt
 import structlog
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from redis.asyncio import Redis
 from sqlmodel import select
@@ -21,13 +21,13 @@ _CHANNELS = [e.value for e in UcEventType]
 
 async def _resolve_ws_user(
     websocket: WebSocket, token: str
-) -> tuple[User | None, list[int]]:
+) -> tuple[User | None, list[int] | None]:
     """
     Validate JWT and resolve the user + their accessible carrier_ids.
 
-    Returns (user, carrier_ids) where carrier_ids is the list of carriers
-    the user is a member of (explicit membership required for all users).
-    Returns (None, []) on auth failure.
+    Returns (user, carrier_ids) where carrier_ids is None for super_admin/admin
+    (see every carrier's events) or the list of carriers the user is a member
+    of. Returns (None, []) on auth failure.
     """
     settings = get_settings()
     secret = settings.SECRET_KEY
@@ -47,6 +47,9 @@ async def _resolve_ws_user(
         user = await User.find(db, id=user_id)
         if not user or not user.is_active:
             return None, []
+
+        if user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            return user, None
 
         result = await db.exec(
             select(UserCarrierRole.carrier_id).where(UserCarrierRole.user_id == user.id)
@@ -108,8 +111,13 @@ async def inbox_ws(websocket: WebSocket):
                 # Guest contacts have carrier_id=None — forward those too,
                 # since they originate from shared inboxes the user already
                 # has access to (e.g. an inbound call from an unknown number).
+                # carrier_ids=None means admin: forward every event.
                 event_carrier = data.get("carrier_id")
-                if event_carrier is not None and event_carrier not in carrier_ids:
+                if (
+                    carrier_ids is not None
+                    and event_carrier is not None
+                    and event_carrier not in carrier_ids
+                ):
                     continue
 
                 event = {
