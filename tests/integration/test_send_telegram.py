@@ -15,6 +15,7 @@ from fleetmule_core.models.document import (
 )
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 async def _make_client_with_membership(
     db: AsyncSession, user: User, *, usdot: str = "9000001"
 ) -> Client:
+    """Only UserClientMembership — for permission-denial tests (test_user → 403)."""
     c = Client(
         name="TG Test Client",
         usdot_number=usdot,
@@ -40,6 +42,15 @@ async def _make_client_with_membership(
         access_scope="full",
     )
     await m.save(db)
+    return c
+
+
+async def _make_client_with_carrier_owner(
+    db: AsyncSession, user: User, *, usdot: str = "9000001"
+) -> Client:
+    """Membership + carrier_owner role — for admin tests that need carrier access."""
+    c = await _make_client_with_membership(db, user, usdot=usdot)
+    await auto_assign_carrier_owner(db, user=user, carrier=c)
     return c
 
 
@@ -113,7 +124,7 @@ class TestSendTelegramEndpoint:
         admin_user.telegram_chat_id = None
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9100001")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9100001")
 
         resp = await client.post(
             f"/api/v1/carriers/{c.id}/documents/send-telegram",
@@ -138,7 +149,7 @@ class TestSendTelegramEndpoint:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9100002")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9100002")
 
         # Patch settings so bot token is empty
         mock_settings = MagicMock()
@@ -172,7 +183,7 @@ class TestSendTelegramEndpoint:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9100003")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9100003")
 
         mock_settings = MagicMock()
         mock_settings.TELEGRAM_BOT_TOKEN = SecretStr("test-bot-token")
@@ -216,7 +227,7 @@ class TestSendTelegramEndpoint:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9100004")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9100004")
         await _make_doc_with_file(
             db,
             c.id,
@@ -278,7 +289,7 @@ class TestSendTelegramEndpoint:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9100005")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9100005")
         await _make_doc_with_file(
             db,
             c.id,
@@ -327,7 +338,7 @@ class TestSendTelegramEndpoint:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9100006")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9100006")
         await _make_doc_with_file(
             db,
             c.id,
@@ -395,7 +406,7 @@ class TestSendTelegramEndpoint:
         admin_user: User,
     ):
         """No auth token returns 401."""
-        c = await _make_client_with_membership(db, admin_user, usdot="9100008")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9100008")
 
         resp = await client.post(
             f"/api/v1/carriers/{c.id}/documents/send-telegram",
@@ -420,7 +431,7 @@ class TestSendDriverDocumentsToTelegram:
         admin_user: User,
     ):
         """No auth token returns 401."""
-        c = await _make_client_with_membership(db, admin_user, usdot="9200001")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9200001")
         driver = await _make_driver(db, c.id)
 
         resp = await client.post(
@@ -441,7 +452,7 @@ class TestSendDriverDocumentsToTelegram:
         admin_user.telegram_chat_id = None
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9200002")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9200002")
         driver = await _make_driver(db, c.id)
 
         resp = await client.post(
@@ -464,7 +475,7 @@ class TestSendDriverDocumentsToTelegram:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9200003")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9200003")
         driver = await _make_driver(db, c.id)
 
         mock_settings = MagicMock()
@@ -497,7 +508,7 @@ class TestSendDriverDocumentsToTelegram:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9200004")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9200004")
 
         resp = await client.post(
             f"/api/v1/carriers/{c.id}/documents/drivers/999999/send-telegram",
@@ -519,7 +530,7 @@ class TestSendDriverDocumentsToTelegram:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9200005")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9200005")
         driver = await _make_driver(db, c.id)
 
         mock_settings = MagicMock()
@@ -564,7 +575,7 @@ class TestSendDriverDocumentsToTelegram:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9200006")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9200006")
         driver = await _make_driver(db, c.id)
 
         await _make_doc_with_file(
@@ -633,7 +644,7 @@ class TestSendVehicleDocumentsToTelegram:
         admin_user: User,
     ):
         """No auth token returns 401."""
-        c = await _make_client_with_membership(db, admin_user, usdot="9300001")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9300001")
         vehicle = await _make_vehicle(db, c.id, unit_number="V-001")
 
         resp = await client.post(
@@ -654,7 +665,7 @@ class TestSendVehicleDocumentsToTelegram:
         admin_user.telegram_chat_id = None
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9300002")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9300002")
         vehicle = await _make_vehicle(db, c.id, unit_number="V-002")
 
         resp = await client.post(
@@ -677,7 +688,7 @@ class TestSendVehicleDocumentsToTelegram:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9300003")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9300003")
         vehicle = await _make_vehicle(db, c.id, unit_number="V-003")
 
         mock_settings = MagicMock()
@@ -710,7 +721,7 @@ class TestSendVehicleDocumentsToTelegram:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9300004")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9300004")
 
         resp = await client.post(
             f"/api/v1/carriers/{c.id}/documents/vehicles/999999/send-telegram",
@@ -732,7 +743,7 @@ class TestSendVehicleDocumentsToTelegram:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9300005")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9300005")
         vehicle = await _make_vehicle(db, c.id, unit_number="V-005")
 
         mock_settings = MagicMock()
@@ -777,7 +788,7 @@ class TestSendVehicleDocumentsToTelegram:
         admin_user.telegram_chat_id = "123456789"
         await admin_user.save(db)
 
-        c = await _make_client_with_membership(db, admin_user, usdot="9300006")
+        c = await _make_client_with_carrier_owner(db, admin_user, usdot="9300006")
         vehicle = await _make_vehicle(db, c.id, unit_number="V-006")
 
         await _make_doc_with_file(
