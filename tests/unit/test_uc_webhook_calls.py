@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -31,9 +31,26 @@ _SETTINGS_PATCH_TARGET = "src.utils.twilio_sig.get_settings"
 
 
 @pytest.fixture
-def client() -> TestClient:
+def fake_redis() -> AsyncMock:
+    """Async Redis stub — empty presence set by default."""
+    redis = AsyncMock()
+    redis.zrangebyscore = AsyncMock(return_value=[])
+    redis.zremrangebyscore = AsyncMock(return_value=0)
+    redis.zadd = AsyncMock(return_value=1)
+    redis.zrem = AsyncMock(return_value=1)
+    return redis
+
+
+@pytest.fixture
+def client(fake_redis: AsyncMock) -> TestClient:
     app = FastAPI()
     app.include_router(uc_webhook_calls.router, prefix="/webhooks/calls")
+    # The inbound-voice handler reads app.state.unifiedchat_redis to build the
+    # <Dial><Client>…</Client></Dial> fan-out list. Tests don't spin up the
+    # real Redis, so stub the presence query to return "no operators online"
+    # — which exercises the voicemail-direct branch unless an individual test
+    # overrides the return value.
+    app.state.unifiedchat_redis = fake_redis
     return TestClient(app)
 
 
@@ -247,8 +264,14 @@ class TestInboundVoiceCall:
         assert sent_payload["CallSid"] == "CAabc"
         assert sent_payload["From"] == "+15551234567"
 
-    def test_inbound_ringing_returns_dial_client_twiml(self, client: TestClient):
-        """TwiML response must contain <Dial><Client>fleetmule-operator</Client></Dial>."""
+    def test_inbound_ringing_returns_dial_client_twiml(
+        self, client: TestClient, fake_redis: AsyncMock
+    ):
+        """When operators are online the TwiML fans out one <Client> per identity."""
+        fake_redis.zrangebyscore.return_value = [
+            "operator-1-aabbccdd",
+            "operator-2-11223344",
+        ]
         celery_mock = MagicMock()
         form = {
             "CallSid": "CAabc",
@@ -261,7 +284,27 @@ class TestInboundVoiceCall:
 
         body = resp.text
         assert "<Dial" in body
-        assert "<Client>fleetmule-operator</Client>" in body
+        assert "<Client>operator-1-aabbccdd</Client>" in body
+        assert "<Client>operator-2-11223344</Client>" in body
+
+    def test_inbound_ringing_no_operators_goes_straight_to_voicemail(
+        self, client: TestClient, fake_redis: AsyncMock
+    ):
+        """Empty presence set → skip <Dial>, prompt voicemail directly."""
+        fake_redis.zrangebyscore.return_value = []
+        celery_mock = MagicMock()
+        form = {
+            "CallSid": "CAabc",
+            "From": "+15551234567",
+            "To": "+15550000000",
+            "CallStatus": "ringing",
+            "Direction": "inbound",
+        }
+        resp = self._post(client, form, celery_mock)
+
+        body = resp.text
+        assert "<Dial" not in body
+        assert "<Record" in body
 
     def test_inbound_non_ringing_does_not_enqueue_incoming_call(
         self, client: TestClient
@@ -299,8 +342,11 @@ class TestInboundVoiceCall:
         task_name = celery_mock.send_task.call_args.args[0]
         assert task_name == "src.workers.tasks.uc_calls.process_call_status"
 
-    def test_voicemail_action_url_uses_api_base_url(self, client: TestClient):
+    def test_voicemail_action_url_uses_api_base_url(
+        self, client: TestClient, fake_redis: AsyncMock
+    ):
         """The <Dial action> attribute must include the configured API base URL."""
+        fake_redis.zrangebyscore.return_value = ["operator-1-aabbccdd"]
         celery_mock = MagicMock()
         form = {
             "CallSid": "CAabc",
