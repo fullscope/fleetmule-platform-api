@@ -8,6 +8,7 @@ from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import get_carrier_permissions_for
+from fleetmule_core.rbac.seed import _CARRIER_PERMISSIONS
 from fleetmule_core.rbac.system_role_service import get_system_permissions_for
 from sqlmodel import select
 
@@ -87,9 +88,15 @@ async def read_user_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
             }
 
     # Populate per-carrier permissions (RBV2 task #9)
-    for cid, entry in carrier_map.items():
-        perms = await get_carrier_permissions_for(db, current_user, cid)
-        entry["permissions"] = sorted(perms)
+    # Admin/super_admin bypass: return all carrier permission keys for every carrier.
+    if is_admin:
+        all_carrier_perms = sorted(p["key"] for p in _CARRIER_PERMISSIONS)
+        for entry in carrier_map.values():
+            entry["permissions"] = all_carrier_perms
+    else:
+        for cid, entry in carrier_map.items():
+            perms = await get_carrier_permissions_for(db, current_user, cid)
+            entry["permissions"] = sorted(perms)
 
     user_data["carriers"] = list(carrier_map.values())
 

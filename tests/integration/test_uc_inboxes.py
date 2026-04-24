@@ -22,7 +22,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import get_carrier_ids, get_uc_db
+from src.api.deps import get_carrier_ids, get_uc_carrier_scope, get_uc_db
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.main import app
@@ -142,15 +142,16 @@ class TestListInboxes:
         assert response.status_code == 200
         assert response.json() == []
 
-    async def test_list_inboxes_admin_sees_only_their_carriers(
+    async def test_list_inboxes_admin_sees_all_carriers(
         self, uc_client: tuple, db: AsyncSession, admin_user: User
     ):
-        """Admin sees only inboxes for carriers they are explicitly a member of."""
+        """Admin sees inboxes across ALL carriers, not just their memberships."""
         ac, token = uc_client
         carrier = await _make_carrier(db, usdot="9990002")
         other_carrier = await _make_carrier(db, usdot="9990002b")
 
-        # Give admin membership in carrier (not other_carrier)
+        # Admin only has membership in carrier (not other_carrier),
+        # but UcCarrierScope returns None for admins → no carrier filter.
         await _assign_carrier_role(db, admin_user, carrier, "carrier_admin")
 
         await _make_inbox(db, name="Inbox A", carrier_id=carrier.id)
@@ -161,9 +162,10 @@ class TestListInboxes:
         )
         assert response.status_code == 200
         data = response.json()
-        # Only inbox for carrier (not other_carrier or carrier_id=None) should appear
-        assert len(data) == 1
-        assert data[0]["name"] == "Inbox A"
+        # Admin sees BOTH inboxes (UcCarrierScope → None → no filter).
+        names = {d["name"] for d in data}
+        assert "Inbox A" in names
+        assert "Inbox B" in names
 
     async def test_list_inboxes_returns_empty_for_user_with_no_carriers(
         self, uc_client: tuple, db: AsyncSession
@@ -466,7 +468,7 @@ class TestGetInbox:
         async def override_carrier_scope():
             return [carrier_a.id]
 
-        app.dependency_overrides[get_carrier_ids] = override_carrier_scope
+        app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
             response = await ac.get(
                 BASE + f"/{inbox_b.id}",
@@ -474,7 +476,7 @@ class TestGetInbox:
             )
             assert response.status_code == 404
         finally:
-            app.dependency_overrides.pop(get_carrier_ids, None)
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
 
     async def test_get_inbox_non_admin_owns_carrier_succeeds(self, db: AsyncSession):
         """A carrier member can get their own carrier's inbox."""
