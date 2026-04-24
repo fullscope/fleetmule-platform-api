@@ -1,18 +1,39 @@
 """
 Integration tests for Carrier CRUD endpoints.
 
-RBV2.7: The /api/v1/carriers/* router was removed. All tests now use
-/api/v1/carriers/* which is the sole canonical mount point.
-UserClientMembership is still used internally by list_clients_for_user
-and CarrierDep for non-admin tenant isolation.
+RBV2.7: All tests use /api/v1/carriers/* which is the sole canonical
+mount point.  Carrier listing is scoped via ``user_carrier_roles``
+membership (``list_clients_for_user``); admin bypass only applies to
+permission checks, not data visibility.
 """
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+
+async def _assign_carrier_role(
+    db: AsyncSession, user: User, carrier: Client, role_name: str = "carrier_admin"
+) -> None:
+    """Assign a carrier-tier role to *user* on *carrier*."""
+    result = await db.execute(
+        select(CarrierRole).where(CarrierRole.name == role_name)
+    )
+    role = result.scalars().one()
+    db.add(
+        UserCarrierRole(
+            user_id=user.id,
+            carrier_id=carrier.id,
+            carrier_role_id=role.id,
+        )
+    )
+    await db.commit()
 
 
 class TestClientsListEndpoint:
@@ -44,13 +65,8 @@ class TestClientsListEndpoint:
         )
         await test_client.save(db)
 
-        # Create membership for admin user
-        membership = UserClientMembership(
-            user_id=admin_user.id,
-            client_id=test_client.id,
-            access_scope="full",
-        )
-        await membership.save(db)
+        # Create carrier-role membership so the admin can see this carrier
+        await _assign_carrier_role(db, admin_user, test_client)
 
         response = await client.get(
             "/api/v1/carriers/",
@@ -84,14 +100,9 @@ class TestClientsListEndpoint:
         await client1.save(db)
         await client2.save(db)
 
-        # Add memberships
+        # Add carrier-role memberships
         for c in [client1, client2]:
-            m = UserClientMembership(
-                user_id=admin_user.id,
-                client_id=c.id,
-                access_scope="full",
-            )
-            await m.save(db)
+            await _assign_carrier_role(db, admin_user, c)
 
         # Search by name
         response = await client.get(
