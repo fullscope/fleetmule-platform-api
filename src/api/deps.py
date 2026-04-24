@@ -738,6 +738,11 @@ async def get_uc_dispatcher(request: Request):
     return request.app.state.unifiedchat_dispatcher
 
 
+async def get_uc_redis(request: Request):
+    """Return the UnifiedChat Redis client stored on app state."""
+    return request.app.state.unifiedchat_redis
+
+
 async def get_uc_db(request: Request) -> AsyncSession:
     """Yield a DB session from the host's session factory stored on app state."""
     session_factory = request.app.state.unifiedchat_db_session
