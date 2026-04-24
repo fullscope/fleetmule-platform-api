@@ -1188,3 +1188,294 @@ class TestResendWebhookSignature:
             )
 
         assert resp.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Prod/staging enforcement — webhook secret must be configured
+# ---------------------------------------------------------------------------
+
+
+class TestCheckrWebhookProdEnforcement:
+    """Checkr webhook rejects unsigned requests in prod/staging."""
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_prod_returns_503(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """When CHECKR_WEBHOOK_SECRET is empty in prod, return 503."""
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = ""
+        mock_settings.ENV = "prod"
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                json={"type": "test", "data": {"object": {}}},
+            )
+
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_staging_returns_503(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """When CHECKR_WEBHOOK_SECRET is empty in staging, return 503."""
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = ""
+        mock_settings.ENV = "staging"
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                json={"type": "test", "data": {"object": {}}},
+            )
+
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_dev_still_accepted(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """When CHECKR_WEBHOOK_SECRET is empty in dev, skip validation (200)."""
+        mock_settings = MagicMock()
+        mock_settings.CHECKR_WEBHOOK_SECRET.get_secret_value.return_value = ""
+        mock_settings.ENV = "dev"
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _CHECKR_URL,
+                json={"type": "test", "data": {"object": {}}},
+            )
+
+        assert resp.status_code == 200
+
+
+class TestTazworksWebhookProdEnforcement:
+    """TazWorks webhook rejects unsigned requests in prod/staging."""
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_prod_returns_503(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        mock_settings = MagicMock()
+        mock_settings.tazworks.webhook_secret.get_secret_value.return_value = ""
+        mock_settings.ENV = "prod"
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _TAZWORKS_URL,
+                json={"orderGuid": "test", "orderStatus": "pending"},
+            )
+
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_staging_returns_503(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        mock_settings = MagicMock()
+        mock_settings.tazworks.webhook_secret.get_secret_value.return_value = ""
+        mock_settings.ENV = "staging"
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _TAZWORKS_URL,
+                json={"orderGuid": "test", "orderStatus": "pending"},
+            )
+
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_dev_still_accepted(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        mock_settings = MagicMock()
+        mock_settings.tazworks.webhook_secret.get_secret_value.return_value = ""
+        mock_settings.ENV = "dev"
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _TAZWORKS_URL,
+                json={"orderGuid": "test", "orderStatus": "pending"},
+            )
+
+        assert resp.status_code == 200
+
+
+class TestResendWebhookProdEnforcement:
+    """Resend webhook rejects unsigned requests in prod/staging."""
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_prod_returns_503(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        mock_settings = MagicMock()
+        mock_settings.resend.webhook_secret.get_secret_value.return_value = ""
+        mock_settings.ENV = "prod"
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                json={"type": "email.sent"},
+            )
+
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_staging_returns_503(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        mock_settings = MagicMock()
+        mock_settings.resend.webhook_secret.get_secret_value.return_value = ""
+        mock_settings.ENV = "staging"
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                json={"type": "email.sent"},
+            )
+
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_dev_still_accepted(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        mock_settings = MagicMock()
+        mock_settings.resend.webhook_secret.get_secret_value.return_value = ""
+        mock_settings.ENV = "dev"
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                _RESEND_URL,
+                json={"type": "email.sent"},
+            )
+
+        assert resp.status_code == 200
+
+
+class TestAgentphoneSmsWebhookProdEnforcement:
+    """AgentPhone SMS webhook rejects unsigned requests in prod/staging."""
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_prod_returns_503(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        mock_svc = MagicMock()
+        mock_svc.webhook_secret = None
+
+        mock_settings = MagicMock()
+        mock_settings.agentphone_sms.webhook_secret.get_secret_value.return_value = ""
+        mock_settings.ENV = "prod"
+        mock_settings.WEBHOOK_RATE_LIMIT_SMS = "100/minute"
+
+        with (
+            patch(
+                "fleetmule_core.integrations.sms.get_agentphone_sms_service",
+                return_value=mock_svc,
+            ),
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=mock_settings,
+            ),
+        ):
+            resp = await client.post(
+                _AGENTPHONE_SMS_URL,
+                json={"event": "agent.message", "from": "+15551234567", "body": "Hi"},
+            )
+
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_staging_returns_503(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        mock_svc = MagicMock()
+        mock_svc.webhook_secret = None
+
+        mock_settings = MagicMock()
+        mock_settings.agentphone_sms.webhook_secret.get_secret_value.return_value = ""
+        mock_settings.ENV = "staging"
+        mock_settings.WEBHOOK_RATE_LIMIT_SMS = "100/minute"
+
+        with (
+            patch(
+                "fleetmule_core.integrations.sms.get_agentphone_sms_service",
+                return_value=mock_svc,
+            ),
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=mock_settings,
+            ),
+        ):
+            resp = await client.post(
+                _AGENTPHONE_SMS_URL,
+                json={"event": "agent.message", "from": "+15551234567", "body": "Hi"},
+            )
+
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_no_secret_in_dev_still_accepted(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        mock_svc = MagicMock()
+        mock_svc.webhook_secret = None
+
+        mock_settings = MagicMock()
+        mock_settings.agentphone_sms.webhook_secret.get_secret_value.return_value = ""
+        mock_settings.ENV = "dev"
+        mock_settings.WEBHOOK_RATE_LIMIT_SMS = "100/minute"
+
+        with (
+            patch(
+                "fleetmule_core.integrations.sms.get_agentphone_sms_service",
+                return_value=mock_svc,
+            ),
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=mock_settings,
+            ),
+        ):
+            resp = await client.post(
+                _AGENTPHONE_SMS_URL,
+                json={"event": "agent.message", "from": "+15551234567", "body": "Hi"},
+            )
+
+        assert resp.status_code == 200
