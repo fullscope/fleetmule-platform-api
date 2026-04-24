@@ -18,7 +18,7 @@ For 403 tests we use a user-role fixture (only has system.carriers.create).
 """
 
 from datetime import timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
@@ -93,12 +93,14 @@ class TestResearchCarrierLookup:
     """Tests for GET /api/v1/research/carrier."""
 
     @pytest.mark.asyncio
-    @patch("src.api.v1.endpoints.research.fmcsa_service_instance")
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
     async def test_lookup_by_dot_as_admin(
-        self, mock_fmcsa, client: AsyncClient, admin_token: str
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
     ):
         """Admin can look up a carrier by DOT number and gets carrier data."""
-        mock_fmcsa.get_carrier_by_dot = AsyncMock(return_value=_CARRIER_DOSSIER)
+        mock_instance = MagicMock()
+        mock_instance.get_carrier_by_dot = AsyncMock(return_value=_CARRIER_DOSSIER)
+        mock_fmcsa_factory.return_value = mock_instance
 
         response = await client.get(
             "/api/v1/research/carrier",
@@ -110,16 +112,18 @@ class TestResearchCarrierLookup:
         data = response.json()
         assert data["dot_number"] == "1234567"
         assert data["legal_name"] == "Test Trucking LLC"
-        mock_fmcsa.get_carrier_by_dot.assert_awaited_once_with("1234567")
+        mock_instance.get_carrier_by_dot.assert_awaited_once_with("1234567")
 
     @pytest.mark.asyncio
-    @patch("src.api.v1.endpoints.research.fmcsa_service_instance")
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
     async def test_lookup_by_mc_as_admin(
-        self, mock_fmcsa, client: AsyncClient, admin_token: str
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
     ):
         """Admin can look up a carrier by MC number and gets carrier data."""
         mc_dossier = {**_CARRIER_DOSSIER, "mc_number": "MC-999888"}
-        mock_fmcsa.get_carrier_by_mc = AsyncMock(return_value=mc_dossier)
+        mock_instance = MagicMock()
+        mock_instance.get_carrier_by_mc = AsyncMock(return_value=mc_dossier)
+        mock_fmcsa_factory.return_value = mock_instance
 
         response = await client.get(
             "/api/v1/research/carrier",
@@ -130,7 +134,7 @@ class TestResearchCarrierLookup:
         assert response.status_code == 200
         data = response.json()
         assert data["mc_number"] == "MC-999888"
-        mock_fmcsa.get_carrier_by_mc.assert_awaited_once_with("MC-999888")
+        mock_instance.get_carrier_by_mc.assert_awaited_once_with("MC-999888")
 
     @pytest.mark.asyncio
     async def test_lookup_no_params_returns_400(
@@ -181,17 +185,19 @@ class TestResearchCarriersByName:
     """Tests for GET /api/v1/research/carriers/name/{name}."""
 
     @pytest.mark.asyncio
-    @patch("src.api.v1.endpoints.research.fmcsa_service_instance")
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
     async def test_search_by_name_as_admin(
-        self, mock_fmcsa, client: AsyncClient, admin_token: str
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
     ):
         """Admin can search carriers by name and gets a list of dossiers."""
-        mock_fmcsa.get_carriers_by_name = AsyncMock(
+        mock_instance = MagicMock()
+        mock_instance.get_carriers_by_name = AsyncMock(
             return_value=[
                 _CARRIER_DOSSIER,
                 {**_CARRIER_DOSSIER, "legal_name": "Best Freight Inc"},
             ]
         )
+        mock_fmcsa_factory.return_value = mock_instance
 
         response = await client.get(
             "/api/v1/research/carriers/name/Test%20Trucking",
@@ -204,7 +210,7 @@ class TestResearchCarriersByName:
         assert len(data) == 2
         assert data[0]["legal_name"] == "Test Trucking LLC"
         assert data[1]["legal_name"] == "Best Freight Inc"
-        mock_fmcsa.get_carriers_by_name.assert_awaited_once_with("Test Trucking")
+        mock_instance.get_carriers_by_name.assert_awaited_once_with("Test Trucking")
 
     @pytest.mark.asyncio
     async def test_search_unauthenticated_returns_401(self, client: AsyncClient):
@@ -323,12 +329,14 @@ class TestResearchBasics:
     """Tests for GET /api/v1/research/carrier/{dot}/basics."""
 
     @pytest.mark.asyncio
-    @patch("src.api.v1.endpoints.research.fmcsa_service_instance")
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
     async def test_basics_as_admin(
-        self, mock_fmcsa, client: AsyncClient, admin_token: str
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
     ):
         """Admin can fetch BASIC scores for a carrier."""
-        mock_fmcsa.get_carrier_basics = AsyncMock(return_value=_BASICS_RESPONSE)
+        mock_instance = MagicMock()
+        mock_instance.get_carrier_basics = AsyncMock(return_value=_BASICS_RESPONSE)
+        mock_fmcsa_factory.return_value = mock_instance
 
         response = await client.get(
             "/api/v1/research/carrier/1234567/basics",
@@ -339,7 +347,7 @@ class TestResearchBasics:
         data = response.json()
         assert "unsafe_driving" in data
         assert data["unsafe_driving"]["percentile"] == 42
-        mock_fmcsa.get_carrier_basics.assert_awaited_once_with("1234567")
+        mock_instance.get_carrier_basics.assert_awaited_once_with("1234567")
 
     @pytest.mark.asyncio
     async def test_basics_unauthenticated_returns_401(self, client: AsyncClient):

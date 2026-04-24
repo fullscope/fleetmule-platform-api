@@ -10,7 +10,14 @@ from __future__ import annotations
 import sys
 from unittest.mock import MagicMock, patch
 
+from pydantic import SecretStr
+
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+
+def _maybe_secret(val: str | None) -> SecretStr | None:
+    """Wrap a plain string in SecretStr, matching production settings type."""
+    return SecretStr(val) if val is not None else None
 
 
 def _build_settings_stub(
@@ -26,15 +33,16 @@ def _build_settings_stub(
     """Return a minimal settings stub for _configure_agents()."""
     s = MagicMock()
     s.CHAT_ENABLED = True
-    s.BOT_API_KEY = "x" * 32
+    s.BOT_API_KEY = SecretStr("x" * 32)
     s.ENV = env
     s.API_PORT = 8000
     s.REDIS_URL = redis_url
+    s.FRONTEND_BASE_URL = "https://app.fleetmule.com"
     s.AGENTS_CONFIG = agents_config
-    s.GOOGLE_API_KEY = google_api_key
-    s.OPENAI_API_KEY = openai_api_key
-    s.ANTHROPIC_API_KEY = anthropic_api_key
-    s.DEEPSEEK_API_KEY = deepseek_api_key
+    s.GOOGLE_API_KEY = _maybe_secret(google_api_key)
+    s.OPENAI_API_KEY = _maybe_secret(openai_api_key)
+    s.ANTHROPIC_API_KEY = _maybe_secret(anthropic_api_key)
+    s.DEEPSEEK_API_KEY = _maybe_secret(deepseek_api_key)
     return s
 
 

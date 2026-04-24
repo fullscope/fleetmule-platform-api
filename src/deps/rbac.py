@@ -18,6 +18,7 @@ from collections.abc import Callable
 import structlog
 from fastapi import HTTPException, Request, status
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.rbac.system_role_service import has_system_permission
 
@@ -117,6 +118,14 @@ def require_carrier_permission(permission_key: str) -> Callable:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Carrier with id={resolved} not found",
             )
+
+        # Admin bypass (RBAC v2 policy §3): super_admin and admin system
+        # roles bypass all carrier-level permission checks.
+        if current_user.role in (
+            SystemRoleEnum.super_admin,
+            SystemRoleEnum.admin,
+        ):
+            return
 
         allowed = await has_carrier_permission(
             db, current_user, resolved, permission_key

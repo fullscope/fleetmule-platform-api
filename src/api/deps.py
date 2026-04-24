@@ -435,11 +435,29 @@ async def get_client(
 ) -> Client:
     """Dependency for ensuring client access.
 
-    Delegates tenant resolution to ``client_service.resolve_for_user`` and
-    translates domain exceptions to HTTP responses:
+    Admin bypass (RBAC v2 policy §3): ``super_admin`` and ``admin`` system
+    roles bypass the carrier-membership check — they only need the carrier to
+    exist.  All other roles delegate to ``client_service.resolve_for_user``
+    which verifies explicit ``user_carrier_roles`` membership.
+
+    Translates domain exceptions to HTTP responses:
     - NotFound       → 404 with an actionable MCP-friendly message
     - PermissionDenied → 403
     """
+    # Admin bypass: verify carrier exists but skip membership check.
+    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        client = await Client.find(db, client_id)
+        if client is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Client with id={client_id} does not exist. "
+                    "Call list_clients_api_v1_clients first to discover valid "
+                    "client ids."
+                ),
+            )
+        return client
+
     try:
         return await client_service.resolve_for_user(db, current_user, hint=client_id)
     except NotFound as exc:
@@ -470,7 +488,23 @@ async def get_carrier(
     parameter ``carrier_id`` so handlers mounted at ``/carriers/{carrier_id}``
     work correctly.  Service-layer calls still use the ``client_id`` kwarg name
     per policy §8 (renamed in RBV2.7).
+
+    Admin bypass (RBAC v2 policy §3): ``super_admin`` and ``admin`` system
+    roles bypass the carrier-membership check.
     """
+    # Admin bypass: verify carrier exists but skip membership check.
+    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        carrier = await Client.find(db, carrier_id)
+        if carrier is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f"Carrier with id={carrier_id} does not exist. "
+                    "Call list_carriers first to discover valid carrier ids."
+                ),
+            )
+        return carrier
+
     try:
         return await client_service.resolve_for_user(db, current_user, hint=carrier_id)
     except NotFound as exc:
@@ -736,3 +770,22 @@ async def get_carrier_ids(
 
 
 CarrierScope = Annotated[list[int], Depends(get_carrier_ids)]
+
+
+async def get_uc_carrier_scope(
+    current_user: CurrentUser,
+    db: AsyncSessionDep,
+) -> list[int] | None:
+    """UnifiedChat-only scope: None for super_admin/admin, else membership list.
+
+    Why: rest of the API treats carrier access as membership-only (see
+    get_carrier_ids), but UC endpoints need admins to see conversations
+    across all carriers. Keeping this wrapper scoped to UC avoids reopening
+    the admin-bypass elsewhere.
+    """
+    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        return None
+    return await get_carrier_ids(current_user, db)
+
+
+UcCarrierScope = Annotated[list[int] | None, Depends(get_uc_carrier_scope)]

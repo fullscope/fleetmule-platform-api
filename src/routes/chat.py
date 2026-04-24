@@ -39,6 +39,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
+from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_chat_preference import UserChatPreference
 from fleetmule_core.services.chat.chat_service import ChatService
 from fleetmule_core.services.chat.models_registry import get_model_info
@@ -448,7 +449,8 @@ async def create_global_conversation(
     for themselves — specifying a different ``user_id`` returns 403.
     """
     assert current_user.id is not None
-    if body.user_id is not None and body.user_id != current_user.id:
+    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    if body.user_id is not None and body.user_id != current_user.id and not is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot create conversations on behalf of other users",
