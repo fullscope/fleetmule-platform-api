@@ -284,6 +284,16 @@ app = FastAPI(
     redoc_url="/redoc" if settings.ENABLE_DOCS else None,
     openapi_url="/openapi.json" if settings.ENABLE_DOCS else None,
     lifespan=lifespan,
+    # PERF-001: disable trailing-slash 307 redirects that double API round trips.
+    # The frontend sends requests without trailing slashes; Starlette's default
+    # redirect_slashes=True issues a 307 → extra CORS preflight → 2-4x latency.
+    # See docs/issues/perf-001-trailing-slash-redirect-storm.md for full analysis.
+    ### redirect_slashes=False,
+    # CRITICAL!!! READ THIS: ^^^ This was (redirect_slashes) commented out
+    # intentionally, due to awaiting frontend changes.
+    # The frontend app WILL BREAK if we set redirect_slashes=False before
+    # making changes in frontend app, fleetmule-web.
+    # So, do NOT touch this parameter!!!
 )
 
 # Register slowapi state and exception handler for auth endpoint rate limiting
