@@ -168,6 +168,7 @@ async def get_current_user(
                 raise credentials_exception
 
         except Exception:
+            logger.debug("jwt_decode_error", exc_info=True)
             raise credentials_exception from None
 
         user = await user_service.find_by_id(db, int(user_id))
