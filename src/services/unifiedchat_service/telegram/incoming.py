@@ -56,8 +56,12 @@ class TelegramIncomingMessageService:
         # For group/supergroup chats, the contact is identified by the
         # sender's user ID, not the group chat_id.  For private chats
         # chat_id == sender_id so behaviour is unchanged.
-        contact_telegram_id = sender_id_str if self.is_group else self.chat_id
-        contact_source_id = sender_id_str if self.is_group else self.chat_id
+        contact_telegram_id = (
+            self.chat_id
+        )  # sender_id_str if self.is_group else self.chat_id
+        contact_source_id = (
+            self.chat_id
+        )  # sender_id_str if self.is_group else self.chat_id
 
         # Step 1: identify contact
         contact, contact_inbox = await self._set_contact(
@@ -311,7 +315,7 @@ class TelegramIncomingMessageService:
     @staticmethod
     async def _resolve_telegram_file_path(file_id: str) -> str | None:
         """Call Telegram getFile to resolve a file_id into a file_path."""
-        bot_token = uc_settings.TELEGRAM_BOT_TOKEN.get_secret_value()
+        bot_token = uc_settings.unifiedchat.telegram.bot_token
         if not bot_token:
             return None
         try:

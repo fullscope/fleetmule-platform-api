@@ -330,7 +330,9 @@ class TestUploadTemplate:
         admin_token: str,
     ):
         """Templates exceeding 10 MB are rejected with 413."""
-        oversized = b"PK\x03\x04" + b"x" * (10 * 1024 * 1024)  # >10 MB, starts with PK header
+        oversized = b"PK\x03\x04" + b"x" * (
+            10 * 1024 * 1024
+        )  # >10 MB, starts with PK header
 
         resp = await client.post(
             "/api/v1/document-templates/",

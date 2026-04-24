@@ -71,3 +71,17 @@ class ContactMerge(BaseModel):
     source contact will be reassigned to the target contact."""
 
     source_contact_id: int
+
+
+class ContactMergeResponse(BaseModel):
+    """Result of merging a source (guest) contact into a target contact.
+
+    `target_conversation_id` identifies the conversation the UI should
+    navigate to after the merge. When the target contact already had a
+    conversation, this is the ID that the source conversation's messages
+    were merged into. When the target had no existing conversations, the
+    source conversation is reassigned and its ID is returned.
+    """
+
+    contact: ContactRead
+    target_conversation_id: int | None = None

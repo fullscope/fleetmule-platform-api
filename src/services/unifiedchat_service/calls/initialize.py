@@ -29,7 +29,9 @@ from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from sqlmodel.ext.asyncio.session import AsyncSession
 from twilio.rest import Client as TwilioClient
 
-from src.services.call_service.twilio_provider import build_twilio_client
+from src.services.unifiedchat_service.providers.twilio_provider import (
+    build_twilio_client,
+)
 from src.settings import Settings
 
 logger = structlog.get_logger(__name__)

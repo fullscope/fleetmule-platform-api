@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
 
 from src.api.v1.endpoints import uc_webhook_telegram
 
@@ -15,11 +14,9 @@ _SETTINGS_PATCH_TARGET = "src.api.v1.endpoints.uc_webhook_telegram.get_settings"
 
 
 def _make_mock_settings(telegram_webhook_secret: str = "") -> MagicMock:
-    """Create a mock settings object with TELEGRAM_WEBHOOK_SECRET set."""
+    """Create a mock settings object with unifiedchat.telegram.webhook_secret set."""
     mock = MagicMock()
-    mock.TELEGRAM_WEBHOOK_SECRET = (
-        SecretStr(telegram_webhook_secret) if telegram_webhook_secret else None
-    )
+    mock.unifiedchat.telegram.webhook_secret = telegram_webhook_secret
     return mock
 
 
@@ -32,7 +29,7 @@ def client() -> TestClient:
 
 class TestTelegramWebhookSecretValidation:
     def test_accepts_when_no_secret_configured(self, client: TestClient):
-        """Empty TELEGRAM_WEBHOOK_SECRET disables header validation."""
+        """Empty unifiedchat.telegram.webhook_secret disables header validation."""
         celery_mock = MagicMock()
         with (
             patch(

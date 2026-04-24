@@ -54,7 +54,10 @@ class TestSanitizeFilename:
 
 class TestSanitizeS3Segment:
     def test_preserves_spaces(self):
-        assert sanitize_s3_segment("FMCSA operating authority") == "FMCSA operating authority"
+        assert (
+            sanitize_s3_segment("FMCSA operating authority")
+            == "FMCSA operating authority"
+        )
 
     def test_preserves_parentheses(self):
         result = sanitize_s3_segment("FMCSA operating authority (MC and USDOT)")
