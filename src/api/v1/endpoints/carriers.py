@@ -164,25 +164,11 @@ async def list_carriers(
 ) -> Any:
     """List carriers visible to the current user.
 
-    Admin bypass (RBAC v2 policy §3): ``super_admin`` and ``admin`` see all
-    carriers.  Other users see only carriers they hold a carrier-role in.
+    All users — including ``super_admin`` and ``admin`` — see only carriers
+    they hold a ``user_carrier_roles`` row for.  The admin bypass applies to
+    *permission checks* (RBAC v2 policy §3), **not** to data visibility.
     """
-    # Admin bypass: show all carriers.
-    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        from fleetmule_core.db.utils import escape_ilike
-        from sqlmodel import or_, select
-
-        stmt = select(Client)
-        if search:
-            escaped = escape_ilike(search)
-            stmt = stmt.where(
-                or_(
-                    Client.name.ilike(f"%{escaped}%"),
-                    Client.usdot_number.ilike(f"%{escaped}%"),
-                )
-            )
-    else:
-        stmt = list_clients_for_user(current_user, search=search)
+    stmt = list_clients_for_user(current_user, search=search)
 
     stmt = apply_sorting(
         stmt,
