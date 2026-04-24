@@ -11,6 +11,7 @@ so all tests here use the ``admin_token`` fixture.
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +35,13 @@ async def _make_carrier(
     )
     await carrier.save(db)
     return carrier
+
+
+async def _give_carrier_access(
+    db: AsyncSession, user: User, carrier: Client
+) -> None:
+    """Assign carrier_owner role to *user* on *carrier*."""
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +131,7 @@ class TestCarrierSettingsGet:
     ):
         """GET settings on a carrier with no settings returns hiring_pipeline: null."""
         carrier = await _make_carrier(db, usdot="7800001")
+        await _give_carrier_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/settings",
@@ -143,6 +152,7 @@ class TestCarrierSettingsGet:
     ):
         """After PATCH, GET returns the saved hiring_pipeline config."""
         carrier = await _make_carrier(db, usdot="7800002")
+        await _give_carrier_access(db, admin_user, carrier)
 
         pipeline_payload = {
             "steps": [
@@ -196,6 +206,7 @@ class TestCarrierSettingsPipelinePatch:
     ):
         """PATCH with a valid 3-step pipeline config returns 200 with the saved steps."""
         carrier = await _make_carrier(db, usdot="7800003")
+        await _give_carrier_access(db, admin_user, carrier)
 
         pipeline_payload = {
             "steps": [
@@ -230,6 +241,7 @@ class TestCarrierSettingsPipelinePatch:
     ):
         """PATCH hiring_pipeline: null clears the pipeline config."""
         carrier = await _make_carrier(db, usdot="7800004")
+        await _give_carrier_access(db, admin_user, carrier)
 
         # First save a pipeline.
         await client.patch(
@@ -274,6 +286,7 @@ class TestCarrierSettingsPipelinePatch:
     ):
         """PATCH with an unknown step ID returns 422 Unprocessable Entity."""
         carrier = await _make_carrier(db, usdot="7800005")
+        await _give_carrier_access(db, admin_user, carrier)
 
         response = await client.patch(
             f"/api/v1/carriers/{carrier.id}/settings",
@@ -298,6 +311,7 @@ class TestCarrierSettingsPipelinePatch:
     ):
         """PATCH with two steps sharing the same ID returns 422."""
         carrier = await _make_carrier(db, usdot="7800006")
+        await _give_carrier_access(db, admin_user, carrier)
 
         response = await client.patch(
             f"/api/v1/carriers/{carrier.id}/settings",
@@ -325,6 +339,7 @@ class TestCarrierSettingsPipelinePatch:
     ):
         """PATCH with two steps sharing the same position returns 422."""
         carrier = await _make_carrier(db, usdot="7800007")
+        await _give_carrier_access(db, admin_user, carrier)
 
         response = await client.patch(
             f"/api/v1/carriers/{carrier.id}/settings",
@@ -352,6 +367,7 @@ class TestCarrierSettingsPipelinePatch:
     ):
         """PATCH with pipeline only does not clobber existing required_documents."""
         carrier = await _make_carrier(db, usdot="7800008")
+        await _give_carrier_access(db, admin_user, carrier)
 
         # First set required_documents.
         await client.patch(
