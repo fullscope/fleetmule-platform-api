@@ -58,6 +58,10 @@ RUN --mount=type=secret,id=gh_token \
     && uv sync --frozen --no-dev --extra db-all --extra clearinghouse \
     && git config --global --remove-section "url.https://x-access-token:${TOKEN}@github.com/"
 
+# Remove build-only packages to reduce attack surface and image size.
+RUN apt-get purge -y --auto-remove gcc git pkg-config libcairo2-dev libffi-dev \
+    && rm -rf /var/lib/apt/lists/* /root/.gitconfig
+
 RUN mkdir -p /application/data/logs
 
 # Run as non-root user
