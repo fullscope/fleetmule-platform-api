@@ -21,10 +21,12 @@ import structlog
 from fleetmule_agents.core.deps import PlatformDeps
 from fleetmule_core.db.session import AsyncSessionPool
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.chat import ChatConversation
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services import client_service
 from pydantic_ai import RunContext
+from sqlmodel import select
 
 logger = structlog.get_logger(__name__)
 
@@ -85,14 +87,27 @@ async def select_conversation_client(
             return {"status": "not_found", "client_id": client_id}
 
         # ── 3. Access-control check ────────────────────────────────────────
-        # All users must have explicit carrier membership (user_carrier_roles).
-        if not await client_service.is_member(db, user, client_id):
-            log.info("select_conversation_client_access_denied")
-            return {
-                "status": "forbidden",
-                "client_id": client_id,
-                "message": "You do not have access to this client.",
-            }
+        # Admin and super_admin bypass membership checks; all other users
+        # must have either a carrier-role row or a legacy membership row.
+        is_admin = user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+        if not is_admin:
+            has_carrier_role = await client_service.is_member(db, user, client_id)
+            if not has_carrier_role:
+                # Fall back to legacy UserClientMembership check
+                membership_result = await db.execute(
+                    select(UserClientMembership).where(
+                        UserClientMembership.user_id == user.id,
+                        UserClientMembership.client_id == client_id,
+                    )
+                )
+                has_legacy_membership = membership_result.first() is not None
+                if not has_legacy_membership:
+                    log.info("select_conversation_client_access_denied")
+                    return {
+                        "status": "forbidden",
+                        "client_id": client_id,
+                        "message": "You do not have access to this client.",
+                    }
 
         # ── 4. Persist the binding ─────────────────────────────────────────
         if conversation_id_str:
