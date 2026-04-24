@@ -23,9 +23,7 @@ from src.core.security import create_access_token, get_password_hash
 # ---------------------------------------------------------------------------
 
 
-async def _give_carrier_access(
-    db: AsyncSession, user: User, carrier: Client
-) -> None:
+async def _give_carrier_access(db: AsyncSession, user: User, carrier: Client) -> None:
     """Assign carrier_owner role to *user* on *carrier* (no UserClientMembership needed)."""
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
