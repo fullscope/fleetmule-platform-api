@@ -161,11 +161,18 @@ async def client(db: AsyncSession):
 
     app.dependency_overrides[get_db] = override_get_db
 
+    # Set the readiness gate so /health returns 200 in tests (the lifespan
+    # startup sequence doesn't run under ASGITransport).
+    import src.main as _main_mod
+
+    _main_mod._ready = True
+
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as ac:
         yield ac
 
+    _main_mod._ready = False
     app.dependency_overrides.clear()
 
 
