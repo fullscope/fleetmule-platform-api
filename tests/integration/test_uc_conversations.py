@@ -21,7 +21,12 @@ from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import get_carrier_ids, get_uc_carrier_scope, get_uc_db, get_uc_dispatcher
+from src.api.deps import (
+    get_carrier_ids,
+    get_uc_carrier_scope,
+    get_uc_db,
+    get_uc_dispatcher,
+)
 from src.db import get_db
 from src.db.models import (
     UcContact,

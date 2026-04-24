@@ -1109,9 +1109,7 @@ class TestResendWebhookSignature:
         body = json.dumps(self._PAYLOAD).encode()
         headers = self._sign(body)
         # Prepend a bad signature — the good one should still match
-        headers["svix-signature"] = (
-            "v1,AAAA_wrong_AAAA " + headers["svix-signature"]
-        )
+        headers["svix-signature"] = "v1,AAAA_wrong_AAAA " + headers["svix-signature"]
         mock_settings = self._make_mock_settings(self._SECRET)
 
         with patch(
