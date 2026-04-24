@@ -649,8 +649,17 @@ async def add_application_entry(
                 driver_id=candidate.id,
             )
 
-    await db.refresh(app, ["driving_experience"])
-    return _build_application_response(app)
+    try:
+        await db.refresh(app, ["driving_experience"])
+        return _build_application_response(app)
+    except Exception:
+        # PEV sub-operations may have left the DB transaction in a failed
+        # state (InFailedSQLTransactionError).  Roll back the broken
+        # transaction, re-fetch the application with all relationships
+        # (selectin-loaded), and return a clean response.
+        await db.rollback()
+        app = await candidate.get_application(db)
+        return _build_application_response(app)
 
 
 @internal_router.put(
@@ -725,8 +734,17 @@ async def update_application_entry(
                 driver_id=candidate.id,
             )
 
-    await db.refresh(app, ["driving_experience"])
-    return _build_application_response(app)
+    try:
+        await db.refresh(app, ["driving_experience"])
+        return _build_application_response(app)
+    except Exception:
+        # PEV sub-operations may have left the DB transaction in a failed
+        # state (InFailedSQLTransactionError).  Roll back the broken
+        # transaction, re-fetch the application with all relationships
+        # (selectin-loaded), and return a clean response.
+        await db.rollback()
+        app = await candidate.get_application(db)
+        return _build_application_response(app)
 
 
 @internal_router.delete(
@@ -757,6 +775,7 @@ async def delete_application_entry(
         raise HTTPException(status_code=404, detail="Entry not found")
 
     # Delete the linked pending PevRequest before removing the employment entry
+    _pev_txn_broken = False
     if collection == CollectionName.employment:
         from fleetmule_core.services.pev_service import pev_service
 
@@ -766,11 +785,29 @@ async def delete_application_entry(
                 employment_history_id=entry.id,
             )
         except Exception:
+            # Rollback the broken transaction so subsequent DB operations
+            # (db.delete, db.flush) can proceed.  Re-fetch expired objects.
+            await db.rollback()
+            _pev_txn_broken = True
             logger.exception(
                 "pev_delete_on_entry_removal_failed",
                 entry_id=entry.id,
                 driver_id=candidate.id,
             )
+
+    if _pev_txn_broken:
+        # Rollback expired ORM state; re-fetch objects for the rest of
+        # this handler.  PKs survive rollback so get_application works.
+        app = await candidate.get_application(db)
+        result = await db.exec(
+            select(model_cls).where(
+                model_cls.id == entry_id,
+                model_cls.driver_application_id == app.id,
+            )
+        )
+        entry = result.one_or_none()
+        if not entry:
+            raise HTTPException(status_code=404, detail="Entry not found")
 
     await db.delete(entry)
     await db.flush()
@@ -792,8 +829,13 @@ async def delete_application_entry(
     )
     await activity.save(db)
 
-    await db.refresh(app, ["driving_experience"])
-    return _build_application_response(app)
+    try:
+        await db.refresh(app, ["driving_experience"])
+        return _build_application_response(app)
+    except Exception:
+        await db.rollback()
+        app = await candidate.get_application(db)
+        return _build_application_response(app)
 
 
 @internal_router.get(
