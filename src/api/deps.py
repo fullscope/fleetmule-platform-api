@@ -435,29 +435,14 @@ async def get_client(
 ) -> Client:
     """Dependency for ensuring client access.
 
-    Admin bypass (RBAC v2 policy §3): ``super_admin`` and ``admin`` system
-    roles bypass the carrier-membership check — they only need the carrier to
-    exist.  All other roles delegate to ``client_service.resolve_for_user``
-    which verifies explicit ``user_carrier_roles`` membership.
+    All users — including super_admin and admin — must have explicit
+    ``user_carrier_roles`` membership to access a carrier.  Delegates to
+    ``client_service.resolve_for_user`` which verifies membership.
 
     Translates domain exceptions to HTTP responses:
     - NotFound       → 404 with an actionable MCP-friendly message
     - PermissionDenied → 403
     """
-    # Admin bypass: verify carrier exists but skip membership check.
-    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        client = await Client.find(db, client_id)
-        if client is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=(
-                    f"Client with id={client_id} does not exist. "
-                    "Call list_clients_api_v1_clients first to discover valid "
-                    "client ids."
-                ),
-            )
-        return client
-
     try:
         return await client_service.resolve_for_user(db, current_user, hint=client_id)
     except NotFound as exc:
@@ -489,22 +474,9 @@ async def get_carrier(
     work correctly.  Service-layer calls still use the ``client_id`` kwarg name
     per policy §8 (renamed in RBV2.7).
 
-    Admin bypass (RBAC v2 policy §3): ``super_admin`` and ``admin`` system
-    roles bypass the carrier-membership check.
+    All users — including super_admin and admin — must have explicit
+    ``user_carrier_roles`` membership to access a carrier.  No admin bypass.
     """
-    # Admin bypass: verify carrier exists but skip membership check.
-    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        carrier = await Client.find(db, carrier_id)
-        if carrier is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=(
-                    f"Carrier with id={carrier_id} does not exist. "
-                    "Call list_carriers first to discover valid carrier ids."
-                ),
-            )
-        return carrier
-
     try:
         return await client_service.resolve_for_user(db, current_user, hint=carrier_id)
     except NotFound as exc:
