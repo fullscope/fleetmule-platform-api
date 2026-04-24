@@ -165,8 +165,8 @@ async def list_carriers(
     """List carriers visible to the current user.
 
     All users — including ``super_admin`` and ``admin`` — see only carriers
-    they hold a ``user_carrier_roles`` row for.  The admin bypass applies to
-    *permission checks* (RBAC v2 policy §3), **not** to data visibility.
+    they hold a ``user_carrier_roles`` row for.  There is no admin bypass —
+    admins must have explicit carrier membership to see a carrier.
     """
     stmt = list_clients_for_user(current_user, search=search)
 
