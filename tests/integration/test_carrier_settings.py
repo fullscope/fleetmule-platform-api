@@ -37,9 +37,7 @@ async def _make_carrier(
     return carrier
 
 
-async def _give_carrier_access(
-    db: AsyncSession, user: User, carrier: Client
-) -> None:
+async def _give_carrier_access(db: AsyncSession, user: User, carrier: Client) -> None:
     """Assign carrier_owner role to *user* on *carrier*."""
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 

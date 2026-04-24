@@ -24,9 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 
-async def _give_carrier_access(
-    db: AsyncSession, user: User, carrier: Client
-) -> None:
+async def _give_carrier_access(db: AsyncSession, user: User, carrier: Client) -> None:
     """Add UserClientMembership + carrier_owner role for *user* on *carrier*."""
     m = UserClientMembership(
         user_id=user.id,
