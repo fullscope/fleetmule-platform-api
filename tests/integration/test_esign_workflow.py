@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.esign import (
     EsignAgreement,
@@ -16,8 +17,24 @@ from fleetmule_core.models.esign import (
     EsignSigner,
     EsignTemplate,
 )
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
+
+
+async def _give_carrier_access(
+    db: AsyncSession, user: User, carrier: Client
+) -> None:
+    """Add UserClientMembership + carrier_owner role for *user* on *carrier*."""
+    m = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
 
 class TestEsignAgreementCreation:
@@ -36,6 +53,7 @@ class TestEsignAgreementCreation:
             vehicle_count=20,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         driver = Driver(
             client_id=test_client.id,
@@ -85,7 +103,7 @@ class TestEsignAgreementCreation:
 
     @pytest.mark.asyncio
     async def test_create_agreement_signers_sorted_by_order(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that signers are sorted by order"""
         test_client = Client(
@@ -95,6 +113,7 @@ class TestEsignAgreementCreation:
             vehicle_count=20,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         driver = Driver(
             client_id=test_client.id,
@@ -140,7 +159,7 @@ class TestEsignAgreementCreation:
 
     @pytest.mark.asyncio
     async def test_create_agreement_invalid_template(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test creating agreement with invalid template"""
         test_client = Client(
@@ -150,6 +169,7 @@ class TestEsignAgreementCreation:
             vehicle_count=10,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         driver = Driver(
             client_id=test_client.id,
@@ -187,7 +207,7 @@ class TestEsignAgreementDownload:
 
     @pytest.mark.asyncio
     async def test_download_agreement_success(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test downloading a completed agreement"""
         test_client = Client(
@@ -197,6 +217,7 @@ class TestEsignAgreementDownload:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         agreement = EsignAgreement(
             client_id=test_client.id,
@@ -235,7 +256,7 @@ class TestEsignAgreementDownload:
 
     @pytest.mark.asyncio
     async def test_download_agreement_not_completed(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test downloading uncompleted agreement fails"""
         test_client = Client(
@@ -245,6 +266,7 @@ class TestEsignAgreementDownload:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         agreement = EsignAgreement(
             client_id=test_client.id,
@@ -281,7 +303,7 @@ class TestEsignGetAgreement:
 
     @pytest.mark.asyncio
     async def test_get_agreement_success(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test getting agreement details"""
         test_client = Client(
@@ -291,6 +313,7 @@ class TestEsignGetAgreement:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         agreement = EsignAgreement(
             client_id=test_client.id,
@@ -327,7 +350,7 @@ class TestCreateTemplateValidation:
 
     @pytest.mark.asyncio
     async def test_create_template_with_s3_key_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test creating a template with s3_key passes validation."""
         test_client = Client(
@@ -337,6 +360,7 @@ class TestCreateTemplateValidation:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates",
@@ -351,7 +375,7 @@ class TestCreateTemplateValidation:
 
     @pytest.mark.asyncio
     async def test_create_template_with_content_html_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test creating a template with content_html passes validation."""
         test_client = Client(
@@ -361,6 +385,7 @@ class TestCreateTemplateValidation:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates",
@@ -375,7 +400,7 @@ class TestCreateTemplateValidation:
 
     @pytest.mark.asyncio
     async def test_create_template_without_s3_or_html_fails(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test creating a template with neither s3_key nor content_html returns 400."""
         test_client = Client(
@@ -385,6 +410,7 @@ class TestCreateTemplateValidation:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates",
@@ -400,7 +426,7 @@ class TestCreateTemplateValidation:
 
     @pytest.mark.asyncio
     async def test_create_template_with_both_s3_and_html_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test creating a template with both s3_key and content_html is allowed."""
         test_client = Client(
@@ -410,6 +436,7 @@ class TestCreateTemplateValidation:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates",
@@ -429,7 +456,7 @@ class TestTemplatePreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_preview_template_with_fields_returns_compiled_html(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test preview returns compiled HTML with sample values substituted."""
         test_client = Client(
@@ -439,6 +466,7 @@ class TestTemplatePreviewEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         fields_def = {
             "sections": [
@@ -482,7 +510,7 @@ class TestTemplatePreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_preview_template_custom_values_override_samples(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test preview applies custom_values on top of generated sample values."""
         test_client = Client(
@@ -492,6 +520,7 @@ class TestTemplatePreviewEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -527,7 +556,7 @@ class TestTemplatePreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_preview_template_no_content_html_returns_400(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test preview returns 400 when template has no content_html."""
         test_client = Client(
@@ -537,6 +566,7 @@ class TestTemplatePreviewEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -557,7 +587,7 @@ class TestTemplatePreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_preview_template_not_found_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test preview returns 404 for non-existent template."""
         test_client = Client(
@@ -567,6 +597,7 @@ class TestTemplatePreviewEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates/99999/preview",
@@ -577,7 +608,7 @@ class TestTemplatePreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_preview_template_wrong_client_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test preview returns 404 when template belongs to a different client."""
         client_a = Client(
@@ -595,6 +626,8 @@ class TestTemplatePreviewEndpoint:
             vehicle_count=5,
         )
         await client_b.save(db)
+        # Give admin access to client_b (the routing client)
+        await _give_carrier_access(db, admin_user, client_b)
 
         template = EsignTemplate(
             client_id=client_a.id,
@@ -615,7 +648,7 @@ class TestTemplatePreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_preview_template_empty_fields_definition(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test preview with no fields_definition still compiles HTML."""
         test_client = Client(
@@ -625,6 +658,7 @@ class TestTemplatePreviewEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -648,7 +682,7 @@ class TestTemplatePreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_preview_template_repeat_blocks_expanded(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Admin preview must expand REPEAT blocks for repeatable_group fields.
 
@@ -662,6 +696,7 @@ class TestTemplatePreviewEndpoint:
             vehicle_count=1,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         fields_def = {
             "sections": [
@@ -831,7 +866,7 @@ class TestImportGlobalTemplateEndpoint:
 
     @pytest.mark.asyncio
     async def test_import_global_template_creates_client_copy(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that importing a global template creates an independent client-scoped copy."""
         test_client = Client(
@@ -841,6 +876,7 @@ class TestImportGlobalTemplateEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         global_template = EsignTemplate(
             client_id=None,
@@ -867,7 +903,7 @@ class TestImportGlobalTemplateEndpoint:
 
     @pytest.mark.asyncio
     async def test_import_non_global_template_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that importing a non-global template returns 404."""
         test_client = Client(
@@ -877,6 +913,7 @@ class TestImportGlobalTemplateEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         regular_template = EsignTemplate(
             client_id=test_client.id,
@@ -898,7 +935,7 @@ class TestImportGlobalTemplateEndpoint:
 
     @pytest.mark.asyncio
     async def test_import_nonexistent_template_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that importing a non-existent template returns 404."""
         test_client = Client(
@@ -908,6 +945,7 @@ class TestImportGlobalTemplateEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates/import/99999",
@@ -918,7 +956,7 @@ class TestImportGlobalTemplateEndpoint:
 
     @pytest.mark.asyncio
     async def test_import_global_template_is_independent_copy(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that the imported template is independent — changes to global don't affect it."""
         test_client = Client(
@@ -928,6 +966,7 @@ class TestImportGlobalTemplateEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         global_template = EsignTemplate(
             client_id=None,
@@ -964,7 +1003,7 @@ class TestDeleteAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_delete_pending_agreement_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test deleting a pending agreement returns detail message."""
         test_client = Client(
@@ -974,6 +1013,7 @@ class TestDeleteAgreementEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1003,7 +1043,7 @@ class TestDeleteAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_delete_voided_agreement_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test deleting a voided agreement returns detail message."""
         test_client = Client(
@@ -1013,6 +1053,7 @@ class TestDeleteAgreementEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1042,7 +1083,7 @@ class TestDeleteAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_delete_completed_agreement_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test deleting a completed agreement succeeds."""
         test_client = Client(
@@ -1052,6 +1093,7 @@ class TestDeleteAgreementEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1081,7 +1123,7 @@ class TestDeleteAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_delete_partially_signed_agreement_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test deleting a partially_signed agreement succeeds."""
         test_client = Client(
@@ -1091,6 +1133,7 @@ class TestDeleteAgreementEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1120,7 +1163,7 @@ class TestDeleteAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_delete_agreement_not_found_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test deleting a non-existent agreement returns 404."""
         test_client = Client(
@@ -1130,6 +1173,7 @@ class TestDeleteAgreementEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.delete(
             f"/api/v1/carriers/{test_client.id}/esign/agreements/99999",
@@ -1140,7 +1184,7 @@ class TestDeleteAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_delete_agreement_wrong_client_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test deleting an agreement belonging to a different client returns 404."""
         client_a = Client(
@@ -1158,6 +1202,8 @@ class TestDeleteAgreementEndpoint:
             vehicle_count=5,
         )
         await client_b.save(db)
+        # Give admin access to client_b (the routing client)
+        await _give_carrier_access(db, admin_user, client_b)
 
         template = EsignTemplate(
             client_id=client_a.id,
@@ -1191,7 +1237,7 @@ class TestPatchAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_patch_agreement_name_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test patching the agreement name returns updated agreement."""
         test_client = Client(
@@ -1201,6 +1247,7 @@ class TestPatchAgreementEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1234,7 +1281,7 @@ class TestPatchAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_patch_agreement_name_to_none_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test patching the agreement name to None clears it."""
         test_client = Client(
@@ -1244,6 +1291,7 @@ class TestPatchAgreementEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1276,7 +1324,7 @@ class TestPatchAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_patch_agreement_unknown_fields_ignored(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test patching with unknown fields ignores them silently."""
         test_client = Client(
@@ -1286,6 +1334,7 @@ class TestPatchAgreementEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1324,7 +1373,7 @@ class TestPatchAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_patch_agreement_not_found_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test patching a non-existent agreement returns 404."""
         test_client = Client(
@@ -1334,6 +1383,7 @@ class TestPatchAgreementEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.patch(
             f"/api/v1/carriers/{test_client.id}/esign/agreements/99999",
@@ -1345,7 +1395,7 @@ class TestPatchAgreementEndpoint:
 
     @pytest.mark.asyncio
     async def test_patch_agreement_wrong_client_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test patching an agreement belonging to a different client returns 404."""
         client_a = Client(
@@ -1363,6 +1413,8 @@ class TestPatchAgreementEndpoint:
             vehicle_count=5,
         )
         await client_b.save(db)
+        # Give admin access to client_b (the routing client)
+        await _give_carrier_access(db, admin_user, client_b)
 
         template = EsignTemplate(
             client_id=client_a.id,
@@ -1397,7 +1449,7 @@ class TestAgreementNameField:
 
     @pytest.mark.asyncio
     async def test_create_agreement_with_explicit_name(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that a custom name provided at creation is stored on the agreement."""
         test_client = Client(
@@ -1407,6 +1459,7 @@ class TestAgreementNameField:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         driver = Driver(
             client_id=test_client.id,
@@ -1453,7 +1506,7 @@ class TestAgreementNameField:
 
     @pytest.mark.asyncio
     async def test_create_agreement_without_name_defaults_to_template_name(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that when name is not provided, it defaults to the template's name."""
         test_client = Client(
@@ -1463,6 +1516,7 @@ class TestAgreementNameField:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         driver = Driver(
             client_id=test_client.id,
@@ -1508,7 +1562,7 @@ class TestAgreementNameField:
 
     @pytest.mark.asyncio
     async def test_agreement_read_includes_name_field(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that GET agreement response includes the name field."""
         test_client = Client(
@@ -1518,6 +1572,7 @@ class TestAgreementNameField:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1553,7 +1608,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
     @pytest.mark.asyncio
     async def test_archive_agreement_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test archiving a pending agreement sets archived_at and returns detail."""
         test_client = Client(
@@ -1563,6 +1618,7 @@ class TestArchiveRestoreAgreementEndpoints:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1592,7 +1648,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
     @pytest.mark.asyncio
     async def test_restore_agreement_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test restoring an archived agreement clears archived_at and returns detail."""
         from datetime import UTC, datetime
@@ -1604,6 +1660,7 @@ class TestArchiveRestoreAgreementEndpoints:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1634,7 +1691,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
     @pytest.mark.asyncio
     async def test_archive_already_archived_returns_400(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test archiving an already archived agreement returns 400."""
         from datetime import UTC, datetime
@@ -1646,6 +1703,7 @@ class TestArchiveRestoreAgreementEndpoints:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1676,7 +1734,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
     @pytest.mark.asyncio
     async def test_restore_non_archived_returns_400(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test restoring a non-archived agreement returns 400."""
         test_client = Client(
@@ -1686,6 +1744,7 @@ class TestArchiveRestoreAgreementEndpoints:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1715,7 +1774,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
     @pytest.mark.asyncio
     async def test_list_agreements_excludes_archived(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that list_agreements by default excludes archived agreements."""
         from datetime import UTC, datetime
@@ -1727,6 +1786,7 @@ class TestArchiveRestoreAgreementEndpoints:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1771,7 +1831,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
     @pytest.mark.asyncio
     async def test_list_archived_agreements(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that list_agreements?archived=true returns only archived agreements."""
         from datetime import UTC, datetime
@@ -1783,6 +1843,7 @@ class TestArchiveRestoreAgreementEndpoints:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1827,7 +1888,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
     @pytest.mark.asyncio
     async def test_archive_package_cascades_to_agreements(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that archiving a package also archives all its child agreements."""
         from fleetmule_core.models.esign import EsignPackage
@@ -1839,6 +1900,7 @@ class TestArchiveRestoreAgreementEndpoints:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1890,7 +1952,7 @@ class TestArchiveRestoreAgreementEndpoints:
 
     @pytest.mark.asyncio
     async def test_restore_package_cascades_to_agreements(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Test that restoring a package also restores all its child agreements."""
         from datetime import UTC, datetime
@@ -1904,6 +1966,7 @@ class TestArchiveRestoreAgreementEndpoints:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -1970,7 +2033,7 @@ class TestSendPreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_send_preview_returns_empty_sections_for_template_with_no_fields(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Template with empty fields_definition returns a valid preview with zero counts."""
         test_client = Client(
@@ -1980,6 +2043,7 @@ class TestSendPreviewEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -2005,7 +2069,7 @@ class TestSendPreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_send_preview_marks_sender_required_fields(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Fields with filled_by=sender and required=True appear as sender_required."""
         test_client = Client(
@@ -2015,6 +2079,7 @@ class TestSendPreviewEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -2075,7 +2140,7 @@ class TestSendPreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_send_preview_resolves_auto_fill_values(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Auto-fill values from driver context appear in auto_fill_value."""
         test_client = Client(
@@ -2086,6 +2151,7 @@ class TestSendPreviewEndpoint:
         )
         test_client.name = "Acme Trucking"
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         driver = Driver(
             client_id=test_client.id,
@@ -2150,7 +2216,7 @@ class TestSendPreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_send_preview_returns_404_for_unknown_template(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Unknown template ID returns 404."""
         test_client = Client(
@@ -2160,6 +2226,7 @@ class TestSendPreviewEndpoint:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         response = await client.get(
             f"/api/v1/carriers/{test_client.id}/esign/templates/99999/send-preview",
@@ -2170,7 +2237,7 @@ class TestSendPreviewEndpoint:
 
     @pytest.mark.asyncio
     async def test_send_preview_returns_404_for_other_client_template(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """A template belonging to a different client returns 404."""
         owner_client = Client(
@@ -2188,6 +2255,8 @@ class TestSendPreviewEndpoint:
             vehicle_count=5,
         )
         await requester_client.save(db)
+        # Give admin access to the requester client (the routing client)
+        await _give_carrier_access(db, admin_user, requester_client)
 
         template = EsignTemplate(
             client_id=owner_client.id,
@@ -2211,7 +2280,7 @@ class TestCreateAgreementWithFieldValues:
 
     @pytest.mark.asyncio
     async def test_create_agreement_with_sender_field_values_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Sender can provide field_values that are merged into pre_filled_values."""
         test_client = Client(
@@ -2221,6 +2290,7 @@ class TestCreateAgreementWithFieldValues:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -2267,7 +2337,7 @@ class TestCreateAgreementWithFieldValues:
 
     @pytest.mark.asyncio
     async def test_create_agreement_missing_sender_required_fields_returns_422(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Missing required sender fields return 422 with field details."""
         test_client = Client(
@@ -2277,6 +2347,7 @@ class TestCreateAgreementWithFieldValues:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -2324,7 +2395,7 @@ class TestCreateAgreementWithFieldValues:
 
     @pytest.mark.asyncio
     async def test_create_agreement_field_values_excluded_from_agreement_data(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """field_values from the create payload should not leak into the agreement model."""
         test_client = Client(
@@ -2334,6 +2405,7 @@ class TestCreateAgreementWithFieldValues:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -2367,7 +2439,7 @@ class TestCreatePackageWithFieldValues:
 
     @pytest.mark.asyncio
     async def test_create_package_missing_sender_required_fields_returns_422(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Missing required sender fields in a package template return 422."""
         test_client = Client(
@@ -2377,6 +2449,7 @@ class TestCreatePackageWithFieldValues:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -2424,7 +2497,7 @@ class TestCreatePackageWithFieldValues:
 
     @pytest.mark.asyncio
     async def test_create_package_with_per_template_field_values_succeeds(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Per-template field_values keyed by template_id str are merged correctly."""
         test_client = Client(
@@ -2434,6 +2507,7 @@ class TestCreatePackageWithFieldValues:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
 
         template = EsignTemplate(
             client_id=test_client.id,
@@ -2481,7 +2555,7 @@ class TestEsignTemplateLockAndCopy:
     """Tests for eSign template lock and copy endpoints (API #40)."""
 
     async def _make_client_and_template(
-        self, db, *, usdot: str, name: str = "Test Template"
+        self, db, admin_user, *, usdot: str, name: str = "Test Template"
     ) -> tuple:
         test_client = Client(
             name=f"Lock Test {usdot}",
@@ -2490,6 +2564,7 @@ class TestEsignTemplateLockAndCopy:
             vehicle_count=1,
         )
         await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
         template = EsignTemplate(
             client_id=test_client.id,
             name=name,
@@ -2515,7 +2590,7 @@ class TestEsignTemplateLockAndCopy:
     ):
         """POST /lock sets locked_at and returns the template."""
         test_client, template = await self._make_client_and_template(
-            db, usdot="4010001"
+            db, admin_user, usdot="4010001"
         )
 
         response = await client.post(
@@ -2530,11 +2605,11 @@ class TestEsignTemplateLockAndCopy:
 
     @pytest.mark.asyncio
     async def test_lock_template_idempotent(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Calling /lock twice returns 200 both times without error."""
         test_client, template = await self._make_client_and_template(
-            db, usdot="4010002"
+            db, admin_user, usdot="4010002"
         )
 
         for _ in range(2):
@@ -2546,11 +2621,11 @@ class TestEsignTemplateLockAndCopy:
 
     @pytest.mark.asyncio
     async def test_update_locked_template_returns_409(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """PATCH on a locked template must return 409 Conflict."""
         test_client, template = await self._make_client_and_template(
-            db, usdot="4010003"
+            db, admin_user, usdot="4010003"
         )
 
         # Lock the template
@@ -2571,11 +2646,11 @@ class TestEsignTemplateLockAndCopy:
 
     @pytest.mark.asyncio
     async def test_delete_locked_template_returns_409(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """DELETE on a locked template must return 409 Conflict."""
         test_client, template = await self._make_client_and_template(
-            db, usdot="4010004"
+            db, admin_user, usdot="4010004"
         )
 
         # Lock the template
@@ -2593,11 +2668,11 @@ class TestEsignTemplateLockAndCopy:
 
     @pytest.mark.asyncio
     async def test_copy_locked_template_produces_unlocked_clone(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """POST /copy on a locked template creates an unlocked copy."""
         test_client, template = await self._make_client_and_template(
-            db, usdot="4010005", name="Locked Original"
+            db, admin_user, usdot="4010005", name="Locked Original"
         )
 
         # Lock the source
@@ -2621,11 +2696,11 @@ class TestEsignTemplateLockAndCopy:
 
     @pytest.mark.asyncio
     async def test_copy_preserves_client_id(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Copy of a client-specific template preserves the same client_id."""
         test_client, template = await self._make_client_and_template(
-            db, usdot="4010006"
+            db, admin_user, usdot="4010006"
         )
 
         response = await client.post(
@@ -2639,11 +2714,11 @@ class TestEsignTemplateLockAndCopy:
 
     @pytest.mark.asyncio
     async def test_listing_includes_locked_at(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db, admin_user, admin_token: str
     ):
         """Template listing response includes locked_at field."""
         test_client, template = await self._make_client_and_template(
-            db, usdot="4010007"
+            db, admin_user, usdot="4010007"
         )
 
         # Lock the template
@@ -2665,11 +2740,11 @@ class TestEsignTemplateLockAndCopy:
 
     @pytest.mark.asyncio
     async def test_lock_template_without_permission_returns_403(
-        self, client: AsyncClient, db, test_user, test_token: str
+        self, client: AsyncClient, db, admin_user, test_user, test_token: str
     ):
         """A user with no ESIGN_TEMPLATES_LOCK permission gets 403 on /lock."""
         test_client, template = await self._make_client_and_template(
-            db, usdot="4010008"
+            db, admin_user, usdot="4010008"
         )
         # Attach test_user to the client so ClientDep passes, but give no
         # carrier role that grants esign.templates.lock.
