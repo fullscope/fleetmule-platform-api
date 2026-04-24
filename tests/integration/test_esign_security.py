@@ -57,7 +57,9 @@ async def _give_carrier_access(
             )
         )
 
-    role_result = await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
+    role_result = await db.exec(
+        select(CarrierRole).where(CarrierRole.name == role_name)
+    )
     role = role_result.one()
     ucr_result = await db.exec(
         select(UserCarrierRole).where(
@@ -75,6 +77,7 @@ async def _give_carrier_access(
             )
         )
     await db.commit()
+
 
 _MINIMAL_PDF = (
     b"%PDF-1.4\n"
