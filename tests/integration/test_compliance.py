@@ -810,8 +810,8 @@ class TestPostSyncEndpoint:
                 return_value=mock_service,
             ),
             patch(
-                "src.api.v1.endpoints.compliance.fmcsa_service_instance",
-                mock_fmcsa,
+                "src.api.v1.endpoints.compliance.get_fmcsa_service",
+                return_value=mock_fmcsa,
             ),
         ):
             response = await client.post(
