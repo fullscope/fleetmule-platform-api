@@ -22,7 +22,7 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CarrierScope, CurrentUser, get_uc_db, get_uc_dispatcher
+from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, get_uc_dispatcher
 from src.events.types import UcEventType
 from src.schemas.uc_message import MessageCreate, MessageRead
 from src.services.unifiedchat_service.email.send import SendEmailService
@@ -59,7 +59,7 @@ def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
 async def list_messages(
     conversation_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -102,7 +102,7 @@ async def create_message(
     conversation_id: int,
     body: MessageCreate,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
@@ -228,7 +228,7 @@ async def _create_email_message(
 async def create_file_message(
     conversation_id: int,
     current_user: CurrentUser,
-    carrier_scope: CarrierScope,
+    carrier_scope: UcCarrierScope,
     file: list[UploadFile] = File(...),
     caption: str = Form(""),
     channel_type: str | None = Form(None),

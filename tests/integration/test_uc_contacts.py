@@ -18,7 +18,7 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import ASGITransport, AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import get_carrier_ids, get_uc_db, get_uc_dispatcher
+from src.api.deps import get_carrier_ids, get_uc_carrier_scope, get_uc_db, get_uc_dispatcher
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.db.models import UcContact
@@ -630,7 +630,7 @@ class TestGetContact:
         async def override_carrier_scope():
             return [carrier_a.id]
 
-        app.dependency_overrides[get_carrier_ids] = override_carrier_scope
+        app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
             response = await ac.get(
                 BASE + f"/{contact_b.id}",
@@ -638,7 +638,7 @@ class TestGetContact:
             )
             assert response.status_code == 403
         finally:
-            app.dependency_overrides.pop(get_carrier_ids, None)
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
 
     async def test_get_contact_returns_correct_schema_fields(
         self, uc_client: tuple, db: AsyncSession
@@ -744,7 +744,7 @@ class TestUpdateContact:
         async def override_carrier_scope():
             return [carrier_a.id]
 
-        app.dependency_overrides[get_carrier_ids] = override_carrier_scope
+        app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
             response = await ac.patch(
                 BASE + f"/{contact_b.id}",
@@ -753,7 +753,7 @@ class TestUpdateContact:
             )
             assert response.status_code == 403
         finally:
-            app.dependency_overrides.pop(get_carrier_ids, None)
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
 
     async def test_update_contact_new_carrier_id_not_found_returns_404(
         self, uc_client: tuple, db: AsyncSession

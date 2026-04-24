@@ -751,21 +751,15 @@ async def get_carrier_ids(
 ) -> list[int]:
     """Resolve which carrier_ids the current user can access.
 
-    Admin bypass (RBAC v2 policy §3): ``super_admin`` and ``admin`` system
-    roles see ALL carriers.  Other users see only carriers for which they
-    have an explicit ``user_carrier_roles`` membership row.
+    All users (including admin/super_admin) must have explicit
+    user_carrier_roles membership to access carrier data.  The admin bypass
+    has been removed — carrier access is membership-only for everyone.
 
-    Returns a list of carrier_ids the current user can access.
+    Returns a list of carrier_ids the current user is a member of.
     An empty list means the user has no carrier memberships.
     """
-    from sqlmodel import select
-
-    # Admin bypass: return ALL carrier ids.
-    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        result = await db.execute(select(Client.id))
-        return list(result.scalars().all())
-
     from fleetmule_core.models.user_carrier_role import UserCarrierRole
+    from sqlmodel import select
 
     result = await db.execute(
         select(distinct(UserCarrierRole.carrier_id)).where(
@@ -776,3 +770,22 @@ async def get_carrier_ids(
 
 
 CarrierScope = Annotated[list[int], Depends(get_carrier_ids)]
+
+
+async def get_uc_carrier_scope(
+    current_user: CurrentUser,
+    db: AsyncSessionDep,
+) -> list[int] | None:
+    """UnifiedChat-only scope: None for super_admin/admin, else membership list.
+
+    Why: rest of the API treats carrier access as membership-only (see
+    get_carrier_ids), but UC endpoints need admins to see conversations
+    across all carriers. Keeping this wrapper scoped to UC avoids reopening
+    the admin-bypass elsewhere.
+    """
+    if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        return None
+    return await get_carrier_ids(current_user, db)
+
+
+UcCarrierScope = Annotated[list[int] | None, Depends(get_uc_carrier_scope)]
