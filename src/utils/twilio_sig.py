@@ -13,7 +13,7 @@ def validate_twilio_signature(
     Returns True when signature is valid or when validation is disabled
     (no auth token configured -- development mode).
     """
-    token = get_settings().unifiedchat.twilio.auth_token
+    token = get_settings().unifiedchat.twilio.auth_token.get_secret_value()
     if not token:
         return True
     if not signature:

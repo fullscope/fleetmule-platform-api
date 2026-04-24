@@ -23,7 +23,7 @@ async def receive_update(
     """
     settings = get_settings()
 
-    expected_secret = settings.unifiedchat.telegram.webhook_secret or ""
+    expected_secret = settings.unifiedchat.telegram.webhook_secret.get_secret_value()
 
     if expected_secret:
         if not hmac.compare_digest(
