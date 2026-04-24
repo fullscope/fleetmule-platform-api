@@ -25,7 +25,6 @@ async def _require_auth(request: Request, token: str | None):
     from fleetmule_core.db.session import get_db
 
     from src.api.deps import get_current_active_user, get_current_user
-    from src.settings import get_settings
 
     app_settings = get_settings()
     auth_header = request.headers.get("Authorization", "")
@@ -139,7 +138,7 @@ async def proxy_telegram_file(
     """
     await _require_auth(request, token)
 
-    bot_token = get_settings().TELEGRAM_BOT_TOKEN
+    bot_token = get_settings().unifiedchat.telegram.bot_token
     if not bot_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -299,7 +298,9 @@ async def proxy_email_attachment(
 
     if not download_url:
         # Cache miss or expired — call AgentMail API
-        from src.services.email_service import get_agentmail_email_service
+        from src.services.unifiedchat_service.providers import (
+            get_agentmail_email_service,
+        )
 
         try:
             att_response = get_agentmail_email_service().get_unifiedchat_attachment(
@@ -348,7 +349,9 @@ async def proxy_email_attachment(
 
         # If the cached URL is stale, re-resolve and retry once
         if file_resp.status_code != 200 and cached_url:
-            from src.services.email_service import get_agentmail_email_service
+            from src.services.unifiedchat_service.providers import (
+                get_agentmail_email_service,
+            )
 
             try:
                 att_response = get_agentmail_email_service().get_unifiedchat_attachment(

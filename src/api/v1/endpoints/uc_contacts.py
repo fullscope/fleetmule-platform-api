@@ -20,6 +20,7 @@ from src.events.types import UcEventType
 from src.schemas.uc_contact import (
     ContactCreate,
     ContactMerge,
+    ContactMergeResponse,
     ContactRead,
     ContactUpdate,
 )
@@ -43,6 +44,10 @@ async def list_contacts(
         None,
         description="Filter by blocked status. Defaults to showing only non-blocked.",
     ),
+    carrier_id: int | None = Query(
+        None,
+        description="Narrow results to a single carrier the user has access to.",
+    ),
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_uc_db),
@@ -55,6 +60,14 @@ async def list_contacts(
 
     if carrier_scope is not None:
         stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
+
+    if carrier_id is not None:
+        if carrier_scope is not None and carrier_id not in carrier_scope:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied",
+            )
+        stmt = stmt.where(UcContact.carrier_id == carrier_id)
 
     if search:
         escaped = escape_ilike(search)
@@ -190,6 +203,7 @@ async def update_contact(
 
     # When assigning a client, auto-populate contact fields from the client record
     new_carrier_id = data.get("carrier_id")
+    carrier_changed = "carrier_id" in data and new_carrier_id != contact.carrier_id
     if new_carrier_id is not None and new_carrier_id != contact.carrier_id:
         client = await Client.find(db, new_carrier_id)
         if not client:
@@ -218,6 +232,17 @@ async def update_contact(
 
     for key, value in data.items():
         setattr(contact, key, value)
+
+    # Cascade carrier_id change to this contact's conversations so they stay
+    # in sync with the contact's owning carrier.
+    if carrier_changed:
+        convs_result = await db.exec(
+            select(UcConversation).where(UcConversation.contact_id == contact.id)
+        )
+        for conv in convs_result.all():
+            conv.carrier_id = new_carrier_id
+            db.add(conv)
+
     await contact.save(db)
 
     await dispatcher.dispatch(
@@ -233,7 +258,7 @@ async def update_contact(
     return contact
 
 
-@router.post("/{contact_id}/merge", response_model=ContactRead)
+@router.post("/{contact_id}/merge", response_model=ContactMergeResponse)
 async def merge_contacts(
     contact_id: int,
     body: ContactMerge,
@@ -242,13 +267,24 @@ async def merge_contacts(
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Merge source contact into target contact.
+    """Merge source (guest) contact into target contact.
 
-    All source conversations are merged into the target's existing
-    conversations so the target keeps a single conversation item.
-    If the target has no conversations, the source conversation is
-    reassigned. Channel identifiers (email, phone, telegram) from
-    the source are copied if missing. The source contact is then deleted.
+    Semantics:
+    - Channel identifiers (email, phone_number, telegram_id,
+      telegram_username) and name from the source are copied to the
+      target when the target's field is empty.
+    - For each source conversation: if the target already has a
+      conversation in the same inbox, the source conversation's messages
+      and participants are re-pointed to the target conversation and the
+      source conversation is deleted. If the target has any conversation
+      in a different inbox, source messages are merged into that one so
+      the target keeps a single conversation item. If the target has no
+      conversations yet, the source conversation is reassigned to the
+      target.
+    - The source contact is deleted.
+
+    Returns the updated target contact along with `target_conversation_id`
+    — the conversation the UI should navigate to after the merge.
     """
     target = await UcContact.find(db, contact_id)
     if not target:
@@ -274,7 +310,8 @@ async def merge_contacts(
         ):
             raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
 
-    # Copy missing channel identifiers from source to target
+    # Copy missing channel identifiers from source to target so the target
+    # keeps its own values but inherits any that were only on the guest.
     if not target.email and source.email:
         target.email = source.email
     if not target.phone_number and source.phone_number:
@@ -293,6 +330,12 @@ async def merge_contacts(
     target_conv_by_inbox: dict[int, UcConversation] = {
         c.inbox_id: c for c in target_convs_result.all()
     }
+
+    # The conversation the UI should land on after the merge. Preference:
+    # (1) the target-side conversation the most-recent source conversation
+    # was merged into; (2) a reassigned source conversation; (3) any
+    # pre-existing target conversation.
+    target_conversation_id: int | None = None
 
     # Merge or reassign source conversations
     source_convs_result = await db.exec(
@@ -333,6 +376,7 @@ async def merge_contacts(
                     sp.conversation_id = target_conv.id
                     db.add(sp)
 
+            target_conversation_id = target_conv.id
             # Delete the now-empty source conversation
             await source_conv.delete(db)
         else:
@@ -373,11 +417,13 @@ async def merge_contacts(
                         sp.conversation_id = any_target_conv.id
                         db.add(sp)
 
+                target_conversation_id = any_target_conv.id
                 # Delete the now-empty source conversation
                 await source_conv.delete(db)
             else:
                 # Target has no conversations — reassign
                 source_conv.contact_id = target.id
+                source_conv.carrier_id = target.carrier_id
                 db.add(source_conv)
                 target_conv_by_inbox[source_conv.inbox_id] = source_conv
 
@@ -388,6 +434,16 @@ async def merge_contacts(
                 for msg in msgs_result.all():
                     msg.contact_id = target.id
                     db.add(msg)
+
+                target_conversation_id = source_conv.id
+
+    # If the source had no conversations (e.g. identifier-only merge),
+    # fall back to any existing target conversation so the UI still has
+    # somewhere to navigate to.
+    if target_conversation_id is None:
+        any_target_conv = next(iter(target_conv_by_inbox.values()), None)
+        if any_target_conv:
+            target_conversation_id = any_target_conv.id
 
     # Reassign contact_inboxes from source to target (deduplicate by inbox_id)
     target_ci_result = await db.exec(
@@ -431,9 +487,13 @@ async def merge_contacts(
         "contacts_merged",
         target_id=target.id,
         source_id=body.source_contact_id,
+        target_conversation_id=target_conversation_id,
         user_id=current_user.id,
     )
-    return target
+    return ContactMergeResponse(
+        contact=ContactRead.model_validate(target),
+        target_conversation_id=target_conversation_id,
+    )
 
 
 @router.post("/{contact_id}/block", response_model=ContactRead)
