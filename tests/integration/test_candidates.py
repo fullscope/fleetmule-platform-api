@@ -15,6 +15,7 @@ from fleetmule_core.models.driver_application import (
     EmploymentHistory,
 )
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -40,6 +41,7 @@ async def _make_client_with_membership(
         access_scope="full",
     )
     await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=c)
     return c
 
 
@@ -256,6 +258,7 @@ async def _make_client_with_membership_app(
         access_scope="full",
     )
     await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=c)
     return c
 
 
@@ -746,6 +749,7 @@ async def _make_clearinghouse_client(
         access_scope="full",
     )
     await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=c)
     return c
 
 

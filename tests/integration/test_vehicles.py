@@ -19,6 +19,7 @@ from fleetmule_core.models.driver import (
     VehicleAssignment,
 )
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,6 +37,7 @@ async def _make_client(db: AsyncSession, usdot: str, name: str) -> Client:
 async def _add_membership(db: AsyncSession, user: User, client: Client) -> None:
     m = UserClientMembership(user_id=user.id, client_id=client.id, access_scope="full")
     await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=client)
 
 
 async def _make_vehicle(
@@ -151,6 +153,7 @@ class TestVehiclesListEndpoint:
         """
         tc_a = await _make_client(db, "VL333333", "TenantA")
         tc_b = await _make_client(db, "VL444444", "TenantB")
+        await _add_membership(db, admin_user, tc_a)
 
         await _make_vehicle(db, tc_a.id, "TENANT-A-1")
         await _make_vehicle(db, tc_b.id, "TENANT-B-1")
@@ -175,6 +178,7 @@ class TestVehiclesListEndpoint:
     ):
         """Default listing must not include archived vehicles."""
         tc = await _make_client(db, "VL555555", "Archived Exclusion")
+        await _add_membership(db, admin_user, tc)
         await _make_vehicle(db, tc.id, "ACTIVE-V")
         await _make_vehicle(db, tc.id, "ARCH-V", archived=True)
 
@@ -319,6 +323,7 @@ class TestVehiclesGetEndpoint:
     ):
         """Fetching an existing vehicle returns the full resource."""
         tc = await _make_client(db, "VG111111", "Get Vehicle Happy")
+        await _add_membership(db, admin_user, tc)
         vehicle = await _make_vehicle(db, tc.id, "GET-001", vin="GETVIN0000000001")
 
         response = await client.get(
@@ -343,6 +348,7 @@ class TestVehiclesGetEndpoint:
         """A vehicle that belongs to client B, looked up under client A, must return 404."""
         tc_a = await _make_client(db, "VG222222", "GetA")
         tc_b = await _make_client(db, "VG333333", "GetB")
+        await _add_membership(db, admin_user, tc_a)
 
         vehicle_b = await _make_vehicle(db, tc_b.id, "OTHER-GET-001")
 
