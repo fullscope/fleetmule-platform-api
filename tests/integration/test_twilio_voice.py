@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
+from pydantic import SecretStr
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 URL = "/api/v1/twilio/voice-token"
@@ -34,7 +35,7 @@ def _mock_settings(
     mock = MagicMock()
     mock.TWILIO_ACCOUNT_SID = account_sid
     mock.TWILIO_API_KEY_SID = api_key_sid
-    mock.TWILIO_API_KEY_SECRET = api_key_secret
+    mock.TWILIO_API_KEY_SECRET = SecretStr(api_key_secret)
     return mock
 
 
