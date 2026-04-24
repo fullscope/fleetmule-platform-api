@@ -15,6 +15,7 @@ from fleetmule_core.models.document import (
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -29,6 +30,11 @@ from src.core.security import create_access_token, get_password_hash
 async def _make_client_with_membership(
     db: AsyncSession, user: User, *, usdot: str = "1000001"
 ) -> Client:
+    """Create a carrier with UserClientMembership only — no carrier role.
+
+    Used for permission-denial tests (test_user with membership but no
+    carrier-tier permissions → 403 from require_carrier_permission).
+    """
     c = Client(
         name="Doc Test Client",
         usdot_number=usdot,
@@ -42,6 +48,30 @@ async def _make_client_with_membership(
         access_scope="full",
     )
     await m.save(db)
+    return c
+
+
+async def _make_client_with_carrier_owner_access(
+    db: AsyncSession, user: User, *, usdot: str = "1000001"
+) -> Client:
+    """Create a carrier with UserClientMembership + carrier_owner role.
+
+    Used for tests that need full carrier access (admin_user workflows).
+    """
+    c = Client(
+        name="Doc Test Client",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await c.save(db)
+    m = UserClientMembership(
+        user_id=user.id,
+        client_id=c.id,
+        access_scope="full",
+    )
+    await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=c)
     return c
 
 
@@ -103,7 +133,7 @@ class TestListUnlinkedDocuments:
         admin_token: str,
     ):
         """Happy path: returns only docs with entity_id IS NULL."""
-        c = await _make_client_with_membership(db, admin_user, usdot="2000001")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="2000001")
         driver = Driver(
             client_id=c.id,
             first_name="A",
@@ -135,7 +165,7 @@ class TestListUnlinkedDocuments:
         admin_token: str,
     ):
         """Response contains nested file records with expected fields."""
-        c = await _make_client_with_membership(db, admin_user, usdot="2000002")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="2000002")
         await _make_unlinked_doc(db, c.id, with_file=True)
 
         resp = await client.get(
@@ -163,7 +193,7 @@ class TestListUnlinkedDocuments:
         admin_token: str,
     ):
         """Returns empty list when client has no unlinked documents."""
-        c = await _make_client_with_membership(db, admin_user, usdot="2000010")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="2000010")
 
         # Create only a linked doc — no unlinked docs
         driver = Driver(
@@ -220,7 +250,7 @@ class TestLinkDocument:
         admin_token: str,
     ):
         """Linking sets entity_id, entity_type, status and returns nested files."""
-        c = await _make_client_with_membership(db, admin_user, usdot="3000001")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="3000001")
         driver = Driver(
             client_id=c.id,
             first_name="Link",
@@ -272,7 +302,7 @@ class TestLinkDocument:
         admin_token: str,
     ):
         """Linking to a vehicle entity works correctly."""
-        c = await _make_client_with_membership(db, admin_user, usdot="3000002")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="3000002")
         vehicle = Vehicle(
             client_id=c.id,
             unit_number="V-001",
@@ -301,7 +331,7 @@ class TestLinkDocument:
         admin_token: str,
     ):
         """Linking to an entity that does not exist returns 404."""
-        c = await _make_client_with_membership(db, admin_user, usdot="3000003")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="3000003")
         doc = await _make_unlinked_doc(db, c.id)
 
         resp = await client.patch(
@@ -322,7 +352,7 @@ class TestLinkDocument:
     ):
         """Linking a document that belongs to a different client returns 403."""
         # Client A — admin is member
-        client_a = await _make_client_with_membership(db, admin_user, usdot="3000004")
+        client_a = await _make_client_with_carrier_owner_access(db, admin_user, usdot="3000004")
         # Client B — no membership needed; we just create the doc there
         client_b = Client(
             name="Other Client",
@@ -360,7 +390,7 @@ class TestLinkDocument:
         admin_token: str,
     ):
         """Linking to an entity that belongs to a different client returns 404."""
-        client_a = await _make_client_with_membership(db, admin_user, usdot="3000006")
+        client_a = await _make_client_with_carrier_owner_access(db, admin_user, usdot="3000006")
         client_b = Client(
             name="Entity Owner",
             usdot_number="3000007",
@@ -398,7 +428,7 @@ class TestLinkDocument:
         admin_token: str,
     ):
         """Re-linking an already-linked document updates to the new entity."""
-        c = await _make_client_with_membership(db, admin_user, usdot="3000009")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="3000009")
         driver1 = Driver(
             client_id=c.id,
             first_name="First",
@@ -486,7 +516,7 @@ class TestListDocumentsPermission:
         admin_token: str,
     ):
         """Admin bypasses permissions and can list documents."""
-        c = await _make_client_with_membership(db, admin_user, usdot="4000002")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="4000002")
 
         resp = await client.get(
             f"/api/v1/carriers/{c.id}/documents/",
@@ -513,7 +543,7 @@ class TestGetDocument:
         admin_token: str,
     ):
         """Happy path: returns document with nested files list (no MissingGreenlet)."""
-        c = await _make_client_with_membership(db, admin_user, usdot="6000001")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="6000001")
         doc = await _make_unlinked_doc(db, c.id, with_file=True)
 
         resp = await client.get(
@@ -538,7 +568,7 @@ class TestGetDocument:
         admin_token: str,
     ):
         """Document with no attached files returns an empty files list."""
-        c = await _make_client_with_membership(db, admin_user, usdot="6000002")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="6000002")
         doc = await _make_unlinked_doc(db, c.id, with_file=False)
 
         resp = await client.get(
@@ -560,7 +590,7 @@ class TestGetDocument:
         admin_token: str,
     ):
         """Non-existent document_id returns 404."""
-        c = await _make_client_with_membership(db, admin_user, usdot="6000003")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="6000003")
 
         resp = await client.get(
             f"/api/v1/carriers/{c.id}/documents/999999",
@@ -611,7 +641,7 @@ class TestUploadDocumentSecurity:
         admin_token: str,
     ):
         """Files exceeding 25 MB are rejected with 413."""
-        c = await _make_client_with_membership(db, admin_user, usdot="6000001")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="6000001")
         driver = Driver(
             client_id=c.id,
             first_name="Big",
@@ -652,7 +682,7 @@ class TestUploadDocumentSecurity:
         """
         from unittest.mock import MagicMock, call, patch
 
-        c = await _make_client_with_membership(db, admin_user, usdot="6000002")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="6000002")
         driver = Driver(
             client_id=c.id,
             first_name="Traversal",
@@ -715,7 +745,7 @@ class TestRequiredDocumentTypesEndpoint:
             DEFAULT_REQUIRED_DOCUMENTS,
         )
 
-        c = await _make_client_with_membership(db, admin_user, usdot="5000001")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="5000001")
 
         resp = await client.get(
             f"/api/v1/carriers/{c.id}/documents/required-types",
@@ -740,7 +770,7 @@ class TestRequiredDocumentTypesEndpoint:
         )
         from sqlalchemy.orm.attributes import flag_modified
 
-        c = await _make_client_with_membership(db, admin_user, usdot="5000002")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="5000002")
 
         # Set a custom driver doc list directly on the model
         c.settings = {
@@ -773,7 +803,7 @@ class TestRequiredDocumentTypesEndpoint:
         admin_user: User,
     ):
         """No auth token returns 401."""
-        c = await _make_client_with_membership(db, admin_user, usdot="5000003")
+        c = await _make_client_with_carrier_owner_access(db, admin_user, usdot="5000003")
 
         resp = await client.get(
             f"/api/v1/carriers/{c.id}/documents/required-types",
