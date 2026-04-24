@@ -46,8 +46,18 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 
 
-async def _enrich_pev_request(db: AsyncSession, pev_req: PevRequest) -> PevRequestRead:
-    """Add esign_agreement_status, esign_signing_url, employer_phone, and retry_interval_days."""
+async def _enrich_pev_request(
+    db: AsyncSession,
+    pev_req: PevRequest,
+    emp_histories: dict[int, EmploymentHistory] | None = None,
+) -> PevRequestRead:
+    """Add esign_agreement_status, esign_signing_url, employer_phone, and retry_interval_days.
+
+    ``emp_histories`` is an optional pre-loaded map of ``{employment_history_id:
+    EmploymentHistory}`` that callers can supply to avoid a per-record DB query.
+    When omitted (e.g. single-record detail endpoint), the function falls back to
+    a direct DB lookup so individual endpoints remain unaffected.
+    """
     data = PevRequestRead.model_validate(pev_req, from_attributes=True)
     if pev_req.esign_agreement_id:
         agreement = await EsignAgreement.find(db, pev_req.esign_agreement_id)
@@ -59,14 +69,18 @@ async def _enrich_pev_request(db: AsyncSession, pev_req: PevRequest) -> PevReque
                 data.esign_signing_url = pev_service.get_signing_url(
                     str(agreement.uuid), str(signer.token)
                 )
-    # Load employer_phone from linked EmploymentHistory
+    # Resolve employer_phone from linked EmploymentHistory.
+    # Use the pre-loaded map when available to avoid N+1 queries in the list endpoint.
     if pev_req.employment_history_id:
-        result = await db.exec(
-            select(EmploymentHistory).where(
-                EmploymentHistory.id == pev_req.employment_history_id
+        if emp_histories is not None:
+            employment = emp_histories.get(pev_req.employment_history_id)
+        else:
+            result = await db.exec(
+                select(EmploymentHistory).where(
+                    EmploymentHistory.id == pev_req.employment_history_id
+                )
             )
-        )
-        employment = result.first()
+            employment = result.first()
         if employment:
             data.employer_phone = employment.employer_phone
     # Load attempts from relationship
@@ -252,9 +266,23 @@ async def list_pev_requests(
     )
     pev_requests = result.all()
 
+    # Bulk-fetch all linked EmploymentHistory records in a single query to
+    # avoid an N+1 pattern in _enrich_pev_request (one query per record).
+    emp_hist_ids = [
+        p.employment_history_id
+        for p in pev_requests
+        if p.employment_history_id is not None
+    ]
+    emp_histories: dict[int, EmploymentHistory] = {}
+    if emp_hist_ids:
+        eh_result = await db.exec(
+            select(EmploymentHistory).where(EmploymentHistory.id.in_(emp_hist_ids))
+        )
+        emp_histories = {e.id: e for e in eh_result.all()}
+
     enriched = []
     for pev_req in pev_requests:
-        enriched.append(await _enrich_pev_request(db, pev_req))
+        enriched.append(await _enrich_pev_request(db, pev_req, emp_histories))
     return enriched
 
 

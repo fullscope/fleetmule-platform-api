@@ -31,6 +31,7 @@ from fleetmule_core.models.esign import (
 )
 from fleetmule_core.models.pev import PevAttempt, PevRequest, PevRequestStatus
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -41,7 +42,13 @@ from sqlmodel import select
 
 
 async def _make_carrier(db: AsyncSession, user: User, *, usdot: str) -> Client:
-    """Create a carrier client and give the user full membership."""
+    """Create a carrier client and give the user full membership.
+
+    Under RBAC v2 all users — including admin — must hold an explicit
+    ``user_carrier_roles`` row to pass carrier-permission checks.  We assign
+    ``carrier_owner`` so the user has both ``hiring.view`` and
+    ``hiring.manage`` (and every other carrier permission).
+    """
     carrier = Client(
         name="PEV Test Carrier",
         usdot_number=usdot,
@@ -55,6 +62,8 @@ async def _make_carrier(db: AsyncSession, user: User, *, usdot: str) -> Client:
         access_scope="full",
     )
     await membership.save(db)
+    # Assign carrier_owner role so RBAC v2 carrier-permission checks pass.
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
     return carrier
 
 
@@ -709,6 +718,69 @@ class TestPevUpdateEndpoint:
 
         assert resp.status_code == 401
 
+    @pytest.mark.asyncio
+    async def test_update_retry_interval_days_persists(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with retry_interval_days stores the new value on the PEV request."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"retry_interval_days": 5},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["retry_interval_days"] == 5
+
+        # Verify the value was persisted in the DB
+        refreshed = await PevRequest.find(db, pev.id)
+        assert refreshed.retry_interval_days == 5
+
+    @pytest.mark.asyncio
+    async def test_update_retry_interval_days_zero_clears_value(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with retry_interval_days=0 clears the field (sets to None)."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        # Set a value first
+        await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"retry_interval_days": 7},
+        )
+
+        # Now clear it by sending 0
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"retry_interval_days": 0},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["retry_interval_days"] is None
+
+        refreshed = await PevRequest.find(db, pev.id)
+        assert refreshed.retry_interval_days is None
+
 
 # ---------------------------------------------------------------------------
 # TestPevSendAllEndpoint
@@ -1298,3 +1370,116 @@ class TestPevEmployerResponses:
         assert resp.status_code == 200
         data = resp.json()
         assert data["employer_responses"] is None
+
+
+# ---------------------------------------------------------------------------
+# TestPevEmployerPhoneField
+# ---------------------------------------------------------------------------
+
+
+class TestPevEmployerPhoneField:
+    """Tests that employer_phone from EmploymentHistory appears in list and detail responses."""
+
+    @pytest.mark.asyncio
+    async def test_list_includes_employer_phone_from_employment_history(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """employer_phone is populated in each list item from the linked EmploymentHistory."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(
+            db,
+            app.id,
+            employer_name="Phone Test Co",
+            employer_email="phone@example.com",
+        )
+        # _make_employment_history sets employer_phone="555-111-2222"
+        await _make_pev_request(
+            db,
+            driver.id,
+            carrier.id,
+            entry.id,
+            employer_name="Phone Test Co",
+            employer_email="phone@example.com",
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 1
+        assert data[0]["employer_phone"] == "555-111-2222"
+
+    @pytest.mark.asyncio
+    async def test_list_employer_phone_none_when_no_employment_history(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """employer_phone is None in list response when employment_history_id is null."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, _app = await _make_driver_with_application(db, carrier.id)
+        pev = PevRequest(
+            driver_id=driver.id,
+            client_id=carrier.id,
+            employment_history_id=None,
+            employer_name="Orphan Co",
+            employer_email="orphan@example.com",
+            status=PevRequestStatus.sent,
+        )
+        await pev.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 1
+        assert data[0]["employer_phone"] is None
+
+    @pytest.mark.asyncio
+    async def test_detail_includes_employer_phone_from_employment_history(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """employer_phone is populated in the detail response from the linked EmploymentHistory."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(
+            db,
+            app.id,
+            employer_name="Detail Phone Co",
+            employer_email="detailphone@example.com",
+        )
+        # _make_employment_history sets employer_phone="555-111-2222"
+        pev = await _make_pev_request(
+            db,
+            driver.id,
+            carrier.id,
+            entry.id,
+            employer_name="Detail Phone Co",
+            employer_email="detailphone@example.com",
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["employer_phone"] == "555-111-2222"
