@@ -129,7 +129,7 @@ class TestTelegramProcessContactResolution:
         dispatcher.dispatch.assert_not_called()
 
     async def test_group_chat_uses_sender_id_for_contact(self):
-        """In group chats the contact is the sender, not the group itself."""
+        """In group chats the contact is keyed by the group chat_id, not the sender."""
         dispatcher = mock_dispatcher()
         svc = _service(
             chat_id="group_999",
@@ -169,7 +169,7 @@ class TestTelegramProcessContactResolution:
             )
 
         kwargs = contact_inbox_mock.call_args[1]
-        assert kwargs["telegram_id"] == "5000"
+        assert kwargs["telegram_id"] == "group_999"
 
 
 class TestTelegramProcessConversationRouting:
