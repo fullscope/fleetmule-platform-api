@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "fleetmule-api"
-version = "2.5.0rc1"
+version = "2.7.0"
 source = { virtual = "." }
 dependencies = [
     { name = "agentmail" },
