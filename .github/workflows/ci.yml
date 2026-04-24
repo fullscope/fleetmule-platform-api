@@ -9,9 +9,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -62,8 +66,8 @@ jobs:
 
       - name: Lint
         run: |
-          uv run ruff check src/
-          uv run ruff format --check src/
+          uv run ruff check src/ tests/
+          uv run ruff format --check src/ tests/
       
       - name: Test
         run: uv run pytest tests/ -v

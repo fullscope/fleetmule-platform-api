@@ -15,6 +15,7 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.mcp.bot_auth_middleware import mint_mcp_jwt
@@ -31,7 +32,7 @@ TEST_BOT_API_KEY = "test-admin-bot-api-key-secret"
 def set_bot_api_key(test_settings):
     """Ensure BOT_API_KEY is set for every test in this module."""
     original = test_settings.BOT_API_KEY
-    test_settings.BOT_API_KEY = TEST_BOT_API_KEY
+    test_settings.BOT_API_KEY = SecretStr(TEST_BOT_API_KEY)
     yield
     test_settings.BOT_API_KEY = original
 

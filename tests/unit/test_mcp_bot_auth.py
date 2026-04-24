@@ -762,7 +762,7 @@ class TestResolveUserBySurface:
 
     async def test_tgbot_surface_routes_to_telegram_chat_id(self):
         """tgbot surface looks up via telegram_chat_id, not users.id."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock, MagicMock, patch
 
         from fleetmule_core.models.user import User
 
@@ -772,36 +772,40 @@ class TestResolveUserBySurface:
         fake_user.id = 99
         fake_user.telegram_chat_id = TEST_TELEGRAM_USER_ID
 
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.first.return_value = fake_user
-
         mock_db = AsyncMock()
-        mock_db.execute = AsyncMock(return_value=mock_result)
 
-        result = await _resolve_user_by_surface(mock_db, TEST_TELEGRAM_USER_ID, "tgbot")
-        assert result is fake_user
-        # execute was called with a SELECT query (telegram_chat_id)
-        mock_db.execute.assert_called_once()
+        with patch(
+            "src.api.deps.user_service.find_by_telegram_id",
+            new_callable=AsyncMock,
+            return_value=fake_user,
+        ) as mock_find:
+            result = await _resolve_user_by_surface(
+                mock_db, TEST_TELEGRAM_USER_ID, "tgbot"
+            )
+            assert result is fake_user
+            mock_find.assert_called_once_with(mock_db, TEST_TELEGRAM_USER_ID)
 
     async def test_tgbot_legacy_surface_routes_to_telegram_chat_id(self):
         """tgbot_legacy surface also looks up via telegram_chat_id."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock, MagicMock, patch
 
         from fleetmule_core.models.user import User
 
         from src.api.deps import _resolve_user_by_surface
 
         fake_user = MagicMock(spec=User)
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.first.return_value = fake_user
-
         mock_db = AsyncMock()
-        mock_db.execute = AsyncMock(return_value=mock_result)
 
-        result = await _resolve_user_by_surface(
-            mock_db, TEST_TELEGRAM_USER_ID, "tgbot_legacy"
-        )
-        assert result is fake_user
+        with patch(
+            "src.api.deps.user_service.find_by_telegram_id",
+            new_callable=AsyncMock,
+            return_value=fake_user,
+        ) as mock_find:
+            result = await _resolve_user_by_surface(
+                mock_db, TEST_TELEGRAM_USER_ID, "tgbot_legacy"
+            )
+            assert result is fake_user
+            mock_find.assert_called_once_with(mock_db, TEST_TELEGRAM_USER_ID)
 
     async def test_numeric_user_id_on_tgbot_surface_does_not_use_users_id(self):
         """A numeric X-Fleetmule-User-Id with surface=tgbot MUST NOT resolve
@@ -811,23 +815,23 @@ class TestResolveUserBySurface:
         telegram), and we assert that the result is also None (no fallback
         to users.id).
         """
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock, patch
 
         from src.api.deps import _resolve_user_by_surface
 
-        # DB returns no user for the telegram_chat_id query
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.first.return_value = None
-
         mock_db = AsyncMock()
-        mock_db.execute = AsyncMock(return_value=mock_result)
 
-        # "42" is a numeric string — old code would have fallen back to
-        # User.find(db, id=42); new code must NOT do that for tgbot surface.
-        result = await _resolve_user_by_surface(mock_db, "42", "tgbot")
-        assert result is None
-        # Only one execute call (telegram_chat_id), not two (no fallback to users.id)
-        assert mock_db.execute.call_count == 1
+        with patch(
+            "src.api.deps.user_service.find_by_telegram_id",
+            new_callable=AsyncMock,
+            return_value=None,
+        ) as mock_find:
+            # "42" is a numeric string — old code would have fallen back to
+            # User.find(db, id=42); new code must NOT do that for tgbot surface.
+            result = await _resolve_user_by_surface(mock_db, "42", "tgbot")
+            assert result is None
+            # Only one service call (find_by_telegram_id), no fallback
+            mock_find.assert_called_once_with(mock_db, "42")
 
     async def test_non_telegram_surface_routes_to_users_id(self):
         """A non-telegram surface (e.g. web_chat) uses integer PK lookup."""
@@ -887,24 +891,24 @@ class TestGetCurrentUserPath2NoIsdigitFallback:
         When telegram_chat_id lookup returns None the helper returns None (no
         second lookup by PK happens).
         """
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock, patch
 
         from src.api.deps import _resolve_user_by_surface
 
-        # DB returns no user for telegram_chat_id query
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.first.return_value = None
-
         mock_db = AsyncMock()
-        mock_db.execute = AsyncMock(return_value=mock_result)
 
-        # "42" is a numeric string — old code would have done a second lookup
-        # via User.find(db, id=42); new code must NOT do that for tgbot.
-        result = await _resolve_user_by_surface(mock_db, "42", "tgbot")
-        assert result is None
-
-        # Exactly one execute call (telegram_chat_id), never a second PK lookup.
-        assert mock_db.execute.call_count == 1
+        with patch(
+            "src.api.deps.user_service.find_by_telegram_id",
+            new_callable=AsyncMock,
+            return_value=None,
+        ) as mock_find:
+            # "42" is a numeric string — old code would have done a second
+            # lookup via User.find(db, id=42); new code must NOT do that for
+            # tgbot.
+            result = await _resolve_user_by_surface(mock_db, "42", "tgbot")
+            assert result is None
+            # Only one service call (find_by_telegram_id), no fallback
+            mock_find.assert_called_once_with(mock_db, "42")
 
     async def test_numeric_user_id_on_tgbot_surface_via_get_current_user_returns_401(
         self,
@@ -920,11 +924,7 @@ class TestGetCurrentUserPath2NoIsdigitFallback:
 
         from src.api.deps import get_current_user
 
-        # Simulate DB returning no match for telegram_chat_id query
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.first.return_value = None
         mock_db = AsyncMock()
-        mock_db.execute = AsyncMock(return_value=mock_result)
 
         mock_settings = MagicMock()
         mock_settings.BOT_API_KEY = SecretStr(TEST_BOT_API_KEY)
@@ -932,25 +932,22 @@ class TestGetCurrentUserPath2NoIsdigitFallback:
         mock_settings.SECRET_KEY = SecretStr("secret")
         mock_settings.ALGORITHM = "HS256"
 
-        # Suppress FastMCP ContextVar lookup (not relevant here)
         with patch(
-            "src.api.deps.get_current_user.__wrapped__"
-            if hasattr(get_current_user, "__wrapped__")
-            else "builtins.open"  # dummy — won't be called
+            "src.api.deps.user_service.find_by_telegram_id",
+            new_callable=AsyncMock,
+            return_value=None,
         ):
-            pass
-
-        with pytest.raises(HTTPException) as exc_info:
-            await get_current_user(
-                db=mock_db,
-                token=None,
-                settings=mock_settings,
-                x_fleetmule_user_id="42",  # numeric, but tgbot surface
-                x_telegram_user_id=None,
-                x_bot_api_key=TEST_BOT_API_KEY,
-                x_fleetmule_surface="tgbot",
-            )
-        assert exc_info.value.status_code == 401
+            with pytest.raises(HTTPException) as exc_info:
+                await get_current_user(
+                    db=mock_db,
+                    token=None,
+                    settings=mock_settings,
+                    x_fleetmule_user_id="42",  # numeric, but tgbot surface
+                    x_telegram_user_id=None,
+                    x_bot_api_key=TEST_BOT_API_KEY,
+                    x_fleetmule_surface="tgbot",
+                )
+            assert exc_info.value.status_code == 401
 
 
 # ===========================================================================

@@ -13,6 +13,7 @@ import pytest
 import pytest_asyncio
 from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import AsyncClient
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import get_password_hash
@@ -31,7 +32,7 @@ _TEST_CHAT_ID = "987654321"
 def set_bot_api_key(test_settings):
     """Pin BOT_API_KEY to a known value for every test in this module."""
     original = test_settings.BOT_API_KEY
-    test_settings.BOT_API_KEY = _TEST_BOT_API_KEY
+    test_settings.BOT_API_KEY = SecretStr(_TEST_BOT_API_KEY)
     yield
     test_settings.BOT_API_KEY = original
 
