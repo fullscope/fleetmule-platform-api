@@ -493,9 +493,17 @@ class TestSmsServiceFactory:
         ms.return_value.agentphone_sms.webhook_url = ""
         ms.return_value.agentphone_sms.webhook_secret = ""
 
+    def _patch_sms_settings(self, provider: str):
+        """Return a context-manager that patches get_settings() in the SMS module."""
+        mock_settings = MagicMock()
+        mock_settings.sms_default_provider = provider
+        return patch(
+            "fleetmule_core.integrations.sms.get_settings",
+            return_value=mock_settings,
+        )
+
     def test_default_provider_is_agentphone(self):
-        with patch("fleetmule_core.integrations.sms.settings") as mock_settings:
-            mock_settings.sms_default_provider = "agentphone"
+        with self._patch_sms_settings("agentphone"):
             import fleetmule_core.integrations.sms as sms_pkg
 
             original = sms_pkg._agentphone_instance
@@ -511,14 +519,12 @@ class TestSmsServiceFactory:
                 sms_pkg._agentphone_instance = original
 
     def test_twilio_provider_returned_when_configured(self):
-        with patch("fleetmule_core.integrations.sms.settings") as mock_settings:
-            mock_settings.sms_default_provider = "twilio"
+        with self._patch_sms_settings("twilio"):
             svc = get_sms_service()
         assert isinstance(svc, TwilioSmsService)
 
     def test_agentphone_provider_returned_when_configured(self):
-        with patch("fleetmule_core.integrations.sms.settings") as mock_settings:
-            mock_settings.sms_default_provider = "agentphone"
+        with self._patch_sms_settings("agentphone"):
             # Reset singleton so a fresh one is created
             import fleetmule_core.integrations.sms as sms_pkg
 
@@ -536,8 +542,7 @@ class TestSmsServiceFactory:
 
     def test_unknown_provider_falls_back_to_twilio(self):
         """Any unrecognised provider string falls back to Twilio (safe default)."""
-        with patch("fleetmule_core.integrations.sms.settings") as mock_settings:
-            mock_settings.sms_default_provider = "fax_machine"
+        with self._patch_sms_settings("fax_machine"):
             svc = get_sms_service()
         assert isinstance(svc, TwilioSmsService)
 
