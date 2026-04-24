@@ -31,6 +31,7 @@ from fleetmule_core.models.driver_application import (
 )
 from fleetmule_core.models.pev import PevAttempt, PevRequest, PevRequestStatus
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -62,6 +63,7 @@ async def _make_carrier(db: AsyncSession, user: User, *, usdot: str) -> Client:
         access_scope="full",
     )
     await membership.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
     return carrier
 
 
