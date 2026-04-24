@@ -58,7 +58,7 @@ async def list_inboxes(
 
     Users see only the custom inboxes belonging to carriers they hold any
     role in — the platform's primary inbox is only visible to carriers the
-    user explicitly belongs to.
+    user explicitly belongs to. super_admin/admin see every inbox.
     """
     if carrier_ids is not None and not carrier_ids:
         return []

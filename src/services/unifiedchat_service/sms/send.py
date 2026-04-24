@@ -1,9 +1,5 @@
-import asyncio
-
 import structlog
 from fastapi import HTTPException, status
-from fleetmule_core.integrations.sms import get_twilio_sms_service
-from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
@@ -15,9 +11,15 @@ from fleetmule_core.models.uc_message import (
     UcMessage,
 )
 from sqlmodel.ext.asyncio.session import AsyncSession
-from twilio.base.exceptions import TwilioRestException
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.providers import get_twilio_service
+from src.services.unifiedchat_service.providers.twilio_provider import (
+    TwilioAuthenticationError,
+    TwilioDeliveryError,
+    TwilioInvalidNumberError,
+    TwilioNotConfiguredError,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -45,42 +47,29 @@ class SendSmsService:
         sender_email: str | None = None,
     ) -> UcMessage:
         to_phone = await self._resolve_to_phone()
-        provider = get_twilio_sms_service()
 
-        if not provider.is_configured():
+        try:
+            twilio_msg = await get_twilio_service().send_sms(
+                to_phone=to_phone,
+                body=content,
+                from_phone=self.inbox.phone_number,
+            )
+        except TwilioNotConfiguredError as exc:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 "Twilio SMS is not configured",
-            )
-
-        formatted_to = BaseSmsService.format_phone_number(to_phone)
-        from_number = self.inbox.phone_number or provider._from_number
-
-        try:
-            client = await asyncio.to_thread(provider._get_client)
-            twilio_msg = await asyncio.to_thread(
-                client.messages.create,
-                body=content,
-                to=formatted_to,
-                from_=from_number,
-            )
-        except TwilioRestException as exc:
-            logger.error(
-                "uc_sms_send_failed",
-                twilio_code=exc.code,
-                twilio_status=exc.status,
-                error=str(exc),
-            )
-            if exc.status in (401, 403):
-                raise HTTPException(
-                    status.HTTP_502_BAD_GATEWAY,
-                    "Twilio authentication failed",
-                ) from exc
-            if exc.code in (21211, 21214, 21215, 21216, 21217, 21219, 21612, 21614):
-                raise HTTPException(
-                    status.HTTP_400_BAD_REQUEST,
-                    f"Invalid or unreachable phone number '{formatted_to}'",
-                ) from exc
+            ) from exc
+        except TwilioAuthenticationError as exc:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                "Twilio authentication failed",
+            ) from exc
+        except TwilioInvalidNumberError as exc:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                f"Invalid or unreachable phone number '{to_phone}'",
+            ) from exc
+        except TwilioDeliveryError as exc:
             raise HTTPException(
                 status.HTTP_502_BAD_GATEWAY,
                 f"Twilio delivery error: {exc}",
@@ -89,7 +78,6 @@ class SendSmsService:
         logger.info(
             "uc_sms_sent",
             message_sid=twilio_msg.sid,
-            to=formatted_to,
             conversation_id=self.conversation.id,
         )
 

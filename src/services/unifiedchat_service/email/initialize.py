@@ -22,7 +22,7 @@ def _build_url(base_url: str, path: str) -> str:
 
 
 async def register_agentmail_webhook(settings: Settings, base_url: str) -> None:
-    api_key = settings.agentmail.api_key.get_secret_value()
+    api_key = settings.unifiedchat.agentmail.api_key
     if not api_key:
         logger.info("agentmail_webhook_skipped", reason="api_key not set")
         return

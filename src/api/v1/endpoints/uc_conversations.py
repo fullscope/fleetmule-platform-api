@@ -10,6 +10,7 @@ from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversa
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
+from fleetmule_core.models.user import SystemRoleEnum
 from pydantic import BaseModel, model_validator
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -217,7 +218,7 @@ async def _find_or_create_contact(
 async def list_conversations(
     current_user: CurrentUser,
     carrier_scope: UcCarrierScope,
-    inbox_id: int | None = None,
+    carrier_id: int | None = None,
     status_filter: str | None = Query(None, max_length=20),
     assignee_id: int | None = None,
     contact_type: str | None = Query(None, max_length=20),
@@ -228,6 +229,9 @@ async def list_conversations(
 ) -> Any:
     """List conversations scoped by the user's role.
 
+    carrier_id: when provided, narrows the result to a single carrier the user
+    has access to. Must fall within the user's carrier_scope for non-admins.
+
     contact_type filters by the associated contact:
       - "client": is_guest=False, carrier_id IS NOT NULL, driver_id IS NULL
       - "driver": is_guest=False, driver_id IS NOT NULL
@@ -236,14 +240,24 @@ async def list_conversations(
     blocked_only: when True, returns only conversations with blocked contacts.
     By default, blocked contacts' conversations are excluded.
     """
+    # TODO: SystemRoleEnum.user is disabled from unifiedchat access — revisit
+    # once per-user chat permissions are defined.
+    if current_user.role == SystemRoleEnum.user:
+        return []
+
     stmt = select(UcConversation)
 
     # Admin: no carrier filter. Non-admin: filter to their carriers.
     if carrier_scope is not None:
         stmt = stmt.where(UcConversation.carrier_id.in_(carrier_scope))
 
-    if inbox_id is not None:
-        stmt = stmt.where(UcConversation.inbox_id == inbox_id)
+    if carrier_id is not None:
+        if carrier_scope is not None and carrier_id not in carrier_scope:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied",
+            )
+        stmt = stmt.where(UcConversation.carrier_id == carrier_id)
     if status_filter is not None:
         stmt = stmt.where(UcConversation.status == status_filter)
     if assignee_id is not None:
@@ -322,7 +336,7 @@ async def list_conversations(
         "conversations_listed",
         user_id=current_user.id,
         count=len(conversations),
-        inbox_id=inbox_id,
+        carrier_id=carrier_id,
         status_filter=status_filter,
         contact_type=contact_type,
     )

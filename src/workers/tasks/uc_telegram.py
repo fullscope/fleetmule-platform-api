@@ -68,17 +68,9 @@ async def _process_telegram_event_async(payload: dict):
 
     async with get_async_db_with_factory() as (db, session_factory):
         # Look up inbox by matching telegram_id
-        inbox_result = await db.exec(
-            select(UcInbox).where(UcInbox.telegram_id == chat_id)
-        )
-        inbox = inbox_result.first()
-
-        if not inbox:
-            # Fallback: first inbox with any telegram_id set
-            inbox_result = await db.exec(
-                select(UcInbox).where(UcInbox.telegram_id.is_not(None))
-            )
-            inbox = inbox_result.first()
+        inbox = (
+            await db.exec(select(UcInbox))
+        ).first()  # TODO: check later when work at custom inbox
 
         if not inbox:
             logger.info(

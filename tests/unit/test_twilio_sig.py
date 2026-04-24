@@ -13,7 +13,7 @@ _PATCH_TARGET = "src.utils.twilio_sig.get_settings"
 
 def _mock_settings(token: str = "") -> MagicMock:
     mock = MagicMock()
-    mock.TWILIO_AUTH_TOKEN = token
+    mock.unifiedchat.twilio.auth_token = token
     return mock
 
 
@@ -35,7 +35,7 @@ class TestValidateTwilioSignature:
     def test_returns_true_when_token_is_none(self):
         """Falsy token (None-like) also skips."""
         settings = _mock_settings("")
-        settings.TWILIO_AUTH_TOKEN = None
+        settings.unifiedchat.twilio.auth_token = None
         with patch(_PATCH_TARGET, return_value=settings):
             assert (
                 validate_twilio_signature(
