@@ -147,7 +147,9 @@ class TestUndoCandidateStep:
     ):
         """POST with no Authorization header must return 401."""
         c = await _make_client_with_membership(db, admin_user, usdot="UND100001")
-        candidate = await _make_candidate(db, c.id, first_name="Unauth", last_name="Test")
+        candidate = await _make_candidate(
+            db, c.id, first_name="Unauth", last_name="Test"
+        )
 
         resp = await client.post(
             f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/undo-step",
@@ -209,7 +211,6 @@ class TestUndoCandidateStep:
         )
 
         assert resp.status_code == 404
-
 
 
 # ---------------------------------------------------------------------------
