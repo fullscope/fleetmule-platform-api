@@ -1606,7 +1606,7 @@ async def _generate_signed_document_pdf(
         writer.write(output)
         return output.getvalue()
 
-    elif template.renderer_type == RendererType.weasyprint:
+    if template.renderer_type == RendererType.weasyprint:
         # Inject signature images as <img> tags into field_values so they
         # get compiled into the HTML inline (WeasyPrint handles the layout).
         _inject_signature_field_values(
@@ -2672,12 +2672,11 @@ async def process_media_endpoint(
                     "media_type": "audio",
                     "document_type": "audio",
                 }
-            else:
-                return {
-                    "extracted_text": "",
-                    "media_type": "audio",
-                    "document_type": "audio",
-                }
+            return {
+                "extracted_text": "",
+                "media_type": "audio",
+                "document_type": "audio",
+            }
 
         # Handle as document
         result = await process_document(file_bytes)
