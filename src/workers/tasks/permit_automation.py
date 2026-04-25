@@ -242,10 +242,6 @@ async def _mark_permit_failed(permit_id: int, error: str) -> None:
 
 def _get_automation_class(permit_type: str):
     """Return the automation class for a given permit type, or None."""
-    # Registry of permit type -> automation class
-    # Each state automation (task-40 to task-45) will register here
-    _REGISTRY = {}
-
     try:
         # Lazy imports — only loaded on the permits worker
         from fleetmule_core.integrations.permits import _HAS_DEPS
@@ -253,6 +249,32 @@ def _get_automation_class(permit_type: str):
         if not _HAS_DEPS:
             logger.warning("permit_automation_deps_not_installed")
             return None
+
+        from fleetmule_core.integrations.permits.california_ctc import (
+            CaliforniaCTCPermitAutomation,
+        )
+        from fleetmule_core.integrations.permits.kentucky import (
+            KentuckyPermitAutomation,
+        )
+        from fleetmule_core.integrations.permits.lease_agreement import (
+            LeaseAgreementAutomation,
+        )
+        from fleetmule_core.integrations.permits.new_mexico import (
+            NewMexicoPermitAutomation,
+        )
+        from fleetmule_core.integrations.permits.new_york import (
+            NewYorkPermitAutomation,
+        )
+        from fleetmule_core.integrations.permits.oregon import OregonPermitAutomation
+
+        _REGISTRY = {
+            "oregon": OregonPermitAutomation,
+            "new_mexico": NewMexicoPermitAutomation,
+            "new_york": NewYorkPermitAutomation,
+            "kentucky": KentuckyPermitAutomation,
+            "california_ctc": CaliforniaCTCPermitAutomation,
+            "lease_agreement": LeaseAgreementAutomation,
+        }
     except ImportError:
         return None
 
