@@ -20,6 +20,8 @@ def _calculate_next_run(task) -> datetime:
 
 @app.task(
     name="src.workers.tasks.scheduler.poll_due_tasks",
+    soft_time_limit=240,
+    time_limit=300,
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_backoff_max=600,
