@@ -81,6 +81,9 @@ from src.utils.filenames import sanitize_filename
 router = APIRouter()
 logger = structlog.get_logger()
 
+MAX_MEDIA_SIZE = 25 * 1024 * 1024  # 25 MB
+MAX_CHAT_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
 
 class ConsentType(StrEnum):
     fcra = "fcra"
@@ -2622,6 +2625,8 @@ async def process_media_endpoint(
 
     try:
         file_bytes = await file.read()
+        if len(file_bytes) > MAX_MEDIA_SIZE:
+            raise HTTPException(status_code=413, detail="File too large (max 25 MB)")
 
         # Sniff magic bytes for audio
         header = file_bytes[:12]
@@ -2776,6 +2781,11 @@ async def chat_with_agent(
         for f in files:
             filename = sanitize_filename(f.filename or "", fallback="document")
             file_bytes = await f.read()
+            if len(file_bytes) > MAX_CHAT_FILE_SIZE:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File '{filename}' too large (max 10 MB)",
+                )
             res = await process_document(file_bytes)
 
             extracted_data = {}
