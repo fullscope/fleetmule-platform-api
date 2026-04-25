@@ -9,7 +9,10 @@ from fleetmule_core.services.notification_preferences_service import (
 )
 
 from src.api.deps import AsyncSessionDep, CurrentUser
-from src.schemas.notification import NotificationPreferencesUpdate
+from src.schemas.notification import (
+    NotificationEventCatalogItem,
+    NotificationPreferencesUpdate,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -17,7 +20,7 @@ catalog_router = APIRouter()
 preferences_router = APIRouter()
 
 
-@catalog_router.get("", response_model=list[Any])
+@catalog_router.get("", response_model=list[NotificationEventCatalogItem])
 async def list_notification_events(
     current_user: CurrentUser,
 ) -> Any:
@@ -26,7 +29,7 @@ async def list_notification_events(
     return get_event_catalog()
 
 
-@preferences_router.get("", response_model=dict[str, Any])
+@preferences_router.get("", response_model=dict[str, dict[str, bool]])
 async def get_notification_preferences(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -36,7 +39,7 @@ async def get_notification_preferences(
     return await get_user_preferences(db, current_user.id)
 
 
-@preferences_router.put("", response_model=dict[str, Any])
+@preferences_router.put("", response_model=dict[str, dict[str, bool]])
 async def update_notification_preferences(
     *,
     db: AsyncSessionDep,
