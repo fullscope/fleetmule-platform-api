@@ -2075,6 +2075,29 @@ async def complete_step_manually(
 
 
 @router.post(
+    "/{candidate_id}/undo-step",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+)
+async def undo_step_completion(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: MarkStepCompleteRequest,
+) -> Any:
+    """Clear a hiring pipeline step's completion marker."""
+    return await hiring_service.undo_step_completion(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        candidate=candidate,
+        step=body.step,
+        notes=body.notes,
+    )
+
+
+@router.post(
     "/{candidate_id}/orientation/schedule",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],

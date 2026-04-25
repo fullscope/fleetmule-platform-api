@@ -82,6 +82,137 @@ async def _make_candidate_document(
 
 
 # ---------------------------------------------------------------------------
+# POST /{candidate_id}/undo-step
+# ---------------------------------------------------------------------------
+
+
+class TestUndoCandidateStep:
+    """Test POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/undo-step"""
+
+    @pytest.mark.asyncio
+    async def test_undo_step_returns_updated_candidate(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        from src.api.v1.endpoints import candidates as candidates_endpoint
+
+        c = await _make_client_with_membership(db, admin_user, usdot="CA100000")
+        candidate = await _make_candidate(db, c.id, first_name="Undo", last_name="Step")
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        async def fake_undo_step_completion(
+            db_arg: AsyncSession,
+            *,
+            actor: User,
+            client_id: int,
+            candidate: Driver,
+            step: str,
+            notes: str | None = None,
+        ) -> Driver:
+            assert db_arg is db
+            assert actor.id == admin_user.id
+            assert client_id == c.id
+            assert step == "drug_test"
+            assert notes == "Corrected"
+            candidate.drug_test_status = None
+            return candidate
+
+        monkeypatch.setattr(
+            candidates_endpoint.hiring_service,
+            "undo_step_completion",
+            fake_undo_step_completion,
+            raising=False,
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/undo-step",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"step": "drug_test", "notes": "Corrected"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["drug_test_status"] is None
+
+    @pytest.mark.asyncio
+    async def test_undo_step_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """POST with no Authorization header must return 401."""
+        c = await _make_client_with_membership(db, admin_user, usdot="UND100001")
+        candidate = await _make_candidate(db, c.id, first_name="Unauth", last_name="Test")
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/undo-step",
+            json={"step": "drug_test"},
+        )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_undo_step_unknown_step_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST with a step value not in the Literal union must return 422 (schema validation)."""
+        c = await _make_client_with_membership(db, admin_user, usdot="UND100002")
+        candidate = await _make_candidate(
+            db, c.id, first_name="BadStep", last_name="Test"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/undo-step",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"step": "nonexistent_step"},
+        )
+
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_undo_step_cross_tenant_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A candidate owned by carrier A must not be accessible via carrier B's URL.
+
+        DriverDep verifies candidate.client_id == client.id and returns 404
+        when they do not match.
+        """
+        carrier_a = await _make_client_with_membership(
+            db, admin_user, usdot="UND100003"
+        )
+        carrier_b = await _make_client_with_membership(
+            db, admin_user, usdot="UND100004"
+        )
+        candidate = await _make_candidate(
+            db, carrier_a.id, first_name="CrossTenant", last_name="Test"
+        )
+
+        # Access carrier_a's candidate through carrier_b's URL
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier_b.id}/candidates/{candidate.id}/undo-step",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"step": "drug_test"},
+        )
+
+        assert resp.status_code == 404
+
+
+
+# ---------------------------------------------------------------------------
 # POST /{candidate_id}/advance
 # ---------------------------------------------------------------------------
 
