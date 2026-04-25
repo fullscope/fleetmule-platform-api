@@ -173,10 +173,10 @@ async def _fetch_document_bytes(document) -> tuple[bytes, str]:
     from fleetmule_core.settings import get_settings
 
     settings = get_settings()
-    s3_key = getattr(document, "s3_key", None) or getattr(
-        document, "file_path", None
+    s3_key = getattr(document, "s3_key", None) or getattr(document, "file_path", None)
+    content_type = (
+        getattr(document, "content_type", "application/pdf") or "application/pdf"
     )
-    content_type = getattr(document, "content_type", "application/pdf") or "application/pdf"
 
     if not s3_key:
         return b"", content_type
