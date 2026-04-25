@@ -1,8 +1,9 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
+from sqlalchemy import func
 from sqlmodel import select
 
 from src.api.deps import (
@@ -14,6 +15,7 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.permit import (
+    PermitsSummary,
     VehiclePermitCreate,
     VehiclePermitRead,
     VehiclePermitUpdate,
@@ -149,3 +151,108 @@ async def update_permit(
         user_id=current_user.id,
     )
     return permit
+
+
+@router.get(
+    "/failed",
+    response_model=FleetPage[VehiclePermitRead],
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+)
+async def list_failed_permits(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    sort: SortParams = Depends(),
+) -> Any:
+    """List all failed permits for this carrier."""
+    stmt = select(VehiclePermit).where(
+        VehiclePermit.client_id == client.id,
+        VehiclePermit.status == PermitStatus.failed,
+    )
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": VehiclePermit.created_at,
+            "permit_type": VehiclePermit.permit_type,
+            "status": VehiclePermit.status,
+            "expires_at": VehiclePermit.expires_at,
+        },
+        default_column=VehiclePermit.created_at,
+    )
+    return await paginate(db, stmt)
+
+
+@router.post(
+    "/{permit_id}/retry",
+    response_model=VehiclePermitRead,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+)
+async def retry_permit(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    permit: PermitDep,
+) -> Any:
+    """Manually retry a failed permit by re-dispatching the automation task."""
+    if permit.status != PermitStatus.failed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only failed permits can be retried",
+        )
+
+    permit.status = PermitStatus.triggered
+    permit.error_message = None
+    await permit.save(db)
+
+    from src.workers.celery_app import app as celery_app
+
+    celery_app.send_task(
+        "src.workers.tasks.permit_automation.run_permit_automation",
+        args=[permit.id],
+    )
+
+    logger.info(
+        "permit_retry_dispatched",
+        permit_id=permit.id,
+        client_id=permit.client_id,
+        user_id=current_user.id,
+    )
+    return permit
+
+
+@router.get(
+    "/summary",
+    response_model=PermitsSummary,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+)
+async def get_permits_summary(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get permit counts grouped by status for this carrier."""
+    stmt = (
+        select(
+            VehiclePermit.status,
+            func.count(VehiclePermit.id),
+        )
+        .where(
+            VehiclePermit.client_id == client.id,
+        )
+        .group_by(VehiclePermit.status)
+    )
+
+    result = await db.execute(stmt)
+    counts: dict[str, int] = {}
+    for row in result:
+        key = str(row[0]) if row[0] is not None else ""
+        counts[key] = row[1]
+
+    return PermitsSummary(
+        pending=counts.get(PermitStatus.pending, 0),
+        triggered=counts.get(PermitStatus.triggered, 0),
+        in_progress=counts.get(PermitStatus.in_progress, 0),
+        completed=counts.get(PermitStatus.completed, 0),
+        failed=counts.get(PermitStatus.failed, 0),
+        expired=counts.get(PermitStatus.expired, 0),
+    )
