@@ -249,12 +249,12 @@ class TestGetNotificationPreferences:
         assert response.status_code == 200
         data = response.json()
 
-        # candidate_application_submitted has in_app + email as defaults
+        # candidate_application_submitted has in_app + email + telegram as defaults
         prefs = data.get("candidate_application_submitted", {})
         assert prefs.get("in_app") is True
         assert prefs.get("email") is True
-        # telegram is NOT a default channel for this event
-        assert prefs.get("telegram") is False
+        # telegram IS a default channel for high-priority events
+        assert prefs.get("telegram") is True
 
 
 # ---------------------------------------------------------------------------
