@@ -24,12 +24,11 @@ async def get_carrier(
     """
     if dot:
         return await get_fmcsa_service().get_carrier_by_dot(dot)
-    elif mc:
+    if mc:
         return await get_fmcsa_service().get_carrier_by_mc(mc)
-    else:
-        raise HTTPException(
-            status_code=400, detail="Must provide either dot or mc query parameter"
-        )
+    raise HTTPException(
+        status_code=400, detail="Must provide either dot or mc query parameter"
+    )
 
 
 @router.get(
