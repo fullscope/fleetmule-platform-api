@@ -55,6 +55,8 @@ app.conf.include = [
     "src.workers.tasks.uc_email",
     "src.workers.tasks.uc_sms",
     "src.workers.tasks.uc_telegram",
+    # Notification dispatch (email, Telegram, automation rules)
+    "src.workers.tasks.notification_dispatch",
 ]
 
 app.conf.task_routes = {
