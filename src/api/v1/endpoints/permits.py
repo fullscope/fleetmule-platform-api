@@ -2,6 +2,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.models.irp_data import VehicleIrpData
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 from sqlalchemy import func
 from sqlmodel import select
@@ -16,6 +17,8 @@ from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.permit import (
     PermitsSummary,
+    VehicleIrpDataRead,
+    VehicleIrpDataUpdate,
     VehiclePermitCreate,
     VehiclePermitRead,
     VehiclePermitUpdate,
@@ -256,3 +259,136 @@ async def get_permits_summary(
         failed=counts.get(PermitStatus.failed, 0),
         expired=counts.get(PermitStatus.expired, 0),
     )
+
+
+# ── IRP Data endpoints ─────────────────────────────────────────────────────────
+
+
+@router.get(
+    "/vehicles/{vehicle_id}/irp",
+    response_model=VehicleIrpDataRead,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+)
+async def get_vehicle_irp_data(
+    vehicle_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get the extracted IRP registration data for a specific vehicle."""
+    stmt = (
+        select(VehicleIrpData)
+        .where(VehicleIrpData.client_id == client.id)
+        .where(VehicleIrpData.vehicle_id == vehicle_id)
+    )
+    result = await db.execute(stmt)
+    irp_data = result.scalars().first()
+
+    if irp_data is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No IRP data found for this vehicle",
+        )
+
+    return irp_data
+
+
+@router.patch(
+    "/vehicles/{vehicle_id}/irp",
+    response_model=VehicleIrpDataRead,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+)
+async def update_vehicle_irp_data(
+    vehicle_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    irp_in: VehicleIrpDataUpdate,
+) -> Any:
+    """Manually correct extracted IRP registration data for a vehicle."""
+    stmt = (
+        select(VehicleIrpData)
+        .where(VehicleIrpData.client_id == client.id)
+        .where(VehicleIrpData.vehicle_id == vehicle_id)
+    )
+    result = await db.execute(stmt)
+    irp_data = result.scalars().first()
+
+    if irp_data is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No IRP data found for this vehicle",
+        )
+
+    update_data = irp_in.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(irp_data, field, value)
+
+    await irp_data.save(db)
+    logger.info(
+        "irp_data_updated",
+        vehicle_id=vehicle_id,
+        client_id=client.id,
+        user_id=current_user.id,
+        fields_updated=list(update_data.keys()),
+    )
+    return irp_data
+
+
+@router.post(
+    "/vehicles/{vehicle_id}/irp/extract",
+    response_model=VehicleIrpDataRead,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+)
+async def trigger_irp_extraction(
+    vehicle_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    document_id: int | None = None,
+) -> Any:
+    """Trigger re-extraction of IRP data from an existing document.
+
+    Dispatches a Celery task that loads the document, calls the AI
+    extraction service, and persists the result.  Returns the current
+    IRP data record (or a stub if none exists yet) while the task runs
+    asynchronously.
+    """
+    # Retrieve or create the IRP data record
+    stmt = (
+        select(VehicleIrpData)
+        .where(VehicleIrpData.client_id == client.id)
+        .where(VehicleIrpData.vehicle_id == vehicle_id)
+    )
+    result = await db.execute(stmt)
+    irp_data = result.scalars().first()
+
+    if irp_data is None:
+        irp_data = VehicleIrpData(
+            client_id=client.id,
+            vehicle_id=vehicle_id,
+            document_id=document_id,
+        )
+        await irp_data.save(db)
+    elif document_id is not None:
+        irp_data.document_id = document_id
+        await irp_data.save(db)
+
+    # Dispatch the Celery extraction task
+    from src.workers.celery_app import app as celery_app
+
+    celery_app.send_task(
+        "src.workers.tasks.irp_extraction.run_irp_extraction",
+        args=[irp_data.document_id, vehicle_id, client.id],
+        queue="permits",
+    )
+
+    logger.info(
+        "irp_extraction_dispatched",
+        vehicle_id=vehicle_id,
+        client_id=client.id,
+        document_id=irp_data.document_id,
+        user_id=current_user.id,
+    )
+    return irp_data

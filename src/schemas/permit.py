@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 
 from fleetmule_core.models.permit import PermitStatus, PermitType
 from pydantic import ConfigDict
@@ -55,6 +56,39 @@ class PermitsSummary(SQLModel):
     completed: int = 0
     failed: int = 0
     expired: int = 0
+
+
+class VehicleIrpDataRead(SQLModel):
+    id: int
+    client_id: int
+    vehicle_id: int
+    document_id: int | None = None
+    irp_account_number: str | None = None
+    registered_weight_lbs: int | None = None
+    registered_states: list[str] | None = None
+    cab_card_number: str | None = None
+    effective_date: datetime | None = None
+    expiry_date: datetime | None = None
+    fleet_number: str | None = None
+    usdot_number: str | None = None
+    extracted_at: datetime | None = None
+    extraction_confidence: float | None = None
+    raw_extracted_data: dict[str, Any] | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class VehicleIrpDataUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    irp_account_number: str | None = None
+    registered_weight_lbs: int | None = None
+    registered_states: list[str] | None = None
+    cab_card_number: str | None = None
+    effective_date: datetime | None = None
+    expiry_date: datetime | None = None
+    fleet_number: str | None = None
+    usdot_number: str | None = None
 
 
 class ClientPaymentCardCreate(SQLModel):
