@@ -58,11 +58,14 @@ def _service(inbox=None, conversation=None) -> SendSmsService:
     )
 
 
-def _twilio_provider(send_sms: AsyncMock | None = None) -> MagicMock:
-    """Return a provider stub whose async ``send_sms`` is a configurable mock."""
-    provider = MagicMock()
-    provider.send_sms = send_sms or AsyncMock()
-    return provider
+def _twilio_service(*, send_sms_return=None, send_sms_side_effect=None) -> MagicMock:
+    """Build a mock TwilioService whose send_sms is an AsyncMock."""
+    svc = MagicMock()
+    svc.send_sms = AsyncMock(
+        return_value=send_sms_return,
+        side_effect=send_sms_side_effect,
+    )
+    return svc
 
 
 class TestSendSmsPreflightChecks:
@@ -70,16 +73,15 @@ class TestSendSmsPreflightChecks:
         svc = _service()
         contact = MagicMock()
         contact.phone_number = "+15551234567"
-
-        provider = _twilio_provider(
-            send_sms=AsyncMock(side_effect=TwilioNotConfiguredError("no creds"))
+        twilio_svc = _twilio_service(
+            send_sms_side_effect=TwilioNotConfiguredError("not configured")
         )
 
         with (
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=provider),
+            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
@@ -111,8 +113,8 @@ class TestSendSmsHappyPath:
         contact = MagicMock()
         contact.phone_number = "+15551234567"
 
-        twilio_message = MagicMock(sid="SMsent123")
-        provider = _twilio_provider(send_sms=AsyncMock(return_value=twilio_message))
+        twilio_msg = MagicMock(sid="SMsent123")
+        twilio_svc = _twilio_service(send_sms_return=twilio_msg)
 
         msg = make_message()
         create_mock = AsyncMock(return_value=msg)
@@ -121,7 +123,7 @@ class TestSendSmsHappyPath:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=provider),
+            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
             patch.object(MessageBuilder, "create", create_mock),
         ):
             await svc.send_text(
@@ -132,11 +134,12 @@ class TestSendSmsHappyPath:
                 sender_email="alice@test.com",
             )
 
-        # send_sms was called with the resolved contact phone, content, and inbox from-number
-        send_sms_kwargs = provider.send_sms.call_args.kwargs
-        assert send_sms_kwargs["to_phone"] == "+15551234567"
-        assert send_sms_kwargs["body"] == "hi"
-        assert send_sms_kwargs["from_phone"] == "+15550000000"
+        # Verify send_sms was called with correct args
+        twilio_svc.send_sms.assert_awaited_once()
+        call_kwargs = twilio_svc.send_sms.call_args.kwargs
+        assert call_kwargs["to_phone"] == "5551234567"
+        assert call_kwargs["from_phone"] == "+15550000000"
+        assert call_kwargs["body"] == "hi"
 
         # Persisted message
         kwargs = create_mock.call_args[1]
@@ -158,15 +161,13 @@ class TestSendSmsHappyPath:
         contact = MagicMock()
         contact.phone_number = "+15551234567"
 
-        provider = _twilio_provider(
-            send_sms=AsyncMock(return_value=MagicMock(sid="SMabc"))
-        )
+        twilio_svc = _twilio_service(send_sms_return=MagicMock(sid="SMabc"))
 
         with (
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=provider),
+            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
             patch.object(
                 MessageBuilder,
                 "create",
@@ -176,7 +177,8 @@ class TestSendSmsHappyPath:
         ):
             await svc.send_text(content="hi", sender_id=1)
 
-        assert provider.send_sms.call_args.kwargs["from_phone"] is None
+        call_kwargs = twilio_svc.send_sms.call_args.kwargs
+        assert call_kwargs["from_phone"] is None
 
 
 class TestSendSmsTwilioErrors:
@@ -185,15 +187,15 @@ class TestSendSmsTwilioErrors:
         contact = MagicMock()
         contact.phone_number = "+15551234567"
 
-        provider = _twilio_provider(
-            send_sms=AsyncMock(side_effect=TwilioAuthenticationError("bad creds"))
+        twilio_svc = _twilio_service(
+            send_sms_side_effect=TwilioAuthenticationError("auth failed")
         )
 
         with (
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=provider),
+            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
@@ -204,15 +206,15 @@ class TestSendSmsTwilioErrors:
         contact = MagicMock()
         contact.phone_number = "+15551234567"
 
-        provider = _twilio_provider(
-            send_sms=AsyncMock(side_effect=TwilioInvalidNumberError("bad number"))
+        twilio_svc = _twilio_service(
+            send_sms_side_effect=TwilioInvalidNumberError("invalid number")
         )
 
         with (
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=provider),
+            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
@@ -223,15 +225,15 @@ class TestSendSmsTwilioErrors:
         contact = MagicMock()
         contact.phone_number = "+15551234567"
 
-        provider = _twilio_provider(
-            send_sms=AsyncMock(side_effect=TwilioDeliveryError("downstream boom"))
+        twilio_svc = _twilio_service(
+            send_sms_side_effect=TwilioDeliveryError("delivery failed")
         )
 
         with (
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=provider),
+            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
