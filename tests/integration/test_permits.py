@@ -352,3 +352,233 @@ class TestPermitsByVehicleEndpoint:
         assert response_b.status_code == 200
         assert len(response_b.json()["items"]) == 1
         assert response_b.json()["items"][0]["permit_type"] == "new_york"
+
+
+# ===========================================================================
+# FAILED  GET /api/v1/carriers/{client_id}/permits/failed
+# ===========================================================================
+
+
+class TestListFailedPermits:
+    """GET /api/v1/carriers/{client_id}/permits/failed"""
+
+    @pytest.mark.asyncio
+    async def test_list_failed_permits_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns empty list when carrier has no failed permits."""
+        carrier = await _create_carrier(db, admin_user, "8100001")
+        vehicle = await _create_vehicle(db, carrier.id, "T-800")
+        await _create_permit(db, carrier.id, vehicle.id, status=PermitStatus.pending)
+        await _create_permit(db, carrier.id, vehicle.id, status=PermitStatus.completed)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/failed",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["items"] == []
+
+    @pytest.mark.asyncio
+    async def test_list_failed_permits_returns_only_failed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Creates permits with different statuses; only failed ones are returned."""
+        carrier = await _create_carrier(db, admin_user, "8100002")
+        vehicle = await _create_vehicle(db, carrier.id, "T-801")
+
+        failed_a = await _create_permit(
+            db, carrier.id, vehicle.id,
+            permit_type=PermitType.oregon,
+            status=PermitStatus.failed,
+        )
+        failed_b = await _create_permit(
+            db, carrier.id, vehicle.id,
+            permit_type=PermitType.new_mexico,
+            status=PermitStatus.failed,
+        )
+        await _create_permit(
+            db, carrier.id, vehicle.id,
+            permit_type=PermitType.new_york,
+            status=PermitStatus.completed,
+        )
+        await _create_permit(
+            db, carrier.id, vehicle.id,
+            permit_type=PermitType.oregon,
+            status=PermitStatus.pending,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/failed",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["items"]) == 2
+        returned_ids = {item["id"] for item in data["items"]}
+        assert returned_ids == {failed_a.id, failed_b.id}
+        for item in data["items"]:
+            assert item["status"] == "failed"
+
+
+# ===========================================================================
+# RETRY  POST /api/v1/carriers/{client_id}/permits/{permit_id}/retry
+# ===========================================================================
+
+
+class TestRetryPermit:
+    """POST /api/v1/carriers/{client_id}/permits/{permit_id}/retry"""
+
+    @pytest.mark.asyncio
+    async def test_retry_failed_permit(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Retrying a failed permit changes its status to triggered."""
+        carrier = await _create_carrier(db, admin_user, "8200001")
+        vehicle = await _create_vehicle(db, carrier.id, "T-900")
+        permit = await _create_permit(
+            db, carrier.id, vehicle.id, status=PermitStatus.failed
+        )
+        # Patch celery send_task to avoid real dispatch
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+        import src.workers.celery_app as celery_mod
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/{permit.id}/retry",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "triggered"
+        assert data["error_message"] is None
+        assert data["id"] == permit.id
+
+        # Verify Celery task was dispatched
+        assert len(dispatched) == 1
+        assert "permit_automation" in dispatched[0]["name"]
+        assert dispatched[0]["args"] == [permit.id]
+
+    @pytest.mark.asyncio
+    async def test_retry_non_failed_permit_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Retrying a permit that is not failed returns HTTP 400."""
+        carrier = await _create_carrier(db, admin_user, "8200002")
+        vehicle = await _create_vehicle(db, carrier.id, "T-901")
+        permit = await _create_permit(
+            db, carrier.id, vehicle.id, status=PermitStatus.pending
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/{permit.id}/retry",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 400
+        assert "Only failed permits can be retried" in response.json()["detail"]
+
+
+# ===========================================================================
+# SUMMARY  GET /api/v1/carriers/{client_id}/permits/summary
+# ===========================================================================
+
+
+class TestPermitsSummary:
+    """GET /api/v1/carriers/{client_id}/permits/summary"""
+
+    @pytest.mark.asyncio
+    async def test_permits_summary_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns all-zero summary when carrier has no permits."""
+        carrier = await _create_carrier(db, admin_user, "8300001")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/summary",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["pending"] == 0
+        assert data["triggered"] == 0
+        assert data["in_progress"] == 0
+        assert data["completed"] == 0
+        assert data["failed"] == 0
+        assert data["expired"] == 0
+
+    @pytest.mark.asyncio
+    async def test_permits_summary_counts_by_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Creates permits with different statuses and verifies the summary counts."""
+        carrier = await _create_carrier(db, admin_user, "8300002")
+        vehicle = await _create_vehicle(db, carrier.id, "T-1000")
+
+        # Create permits: 2 pending, 1 failed, 1 completed, 1 triggered
+        await _create_permit(
+            db, carrier.id, vehicle.id,
+            permit_type=PermitType.oregon,
+            status=PermitStatus.pending,
+        )
+        await _create_permit(
+            db, carrier.id, vehicle.id,
+            permit_type=PermitType.new_mexico,
+            status=PermitStatus.pending,
+        )
+        await _create_permit(
+            db, carrier.id, vehicle.id,
+            permit_type=PermitType.new_york,
+            status=PermitStatus.failed,
+        )
+        await _create_permit(
+            db, carrier.id, vehicle.id,
+            permit_type=PermitType.oregon,
+            status=PermitStatus.completed,
+        )
+        await _create_permit(
+            db, carrier.id, vehicle.id,
+            permit_type=PermitType.new_mexico,
+            status=PermitStatus.triggered,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/summary",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["pending"] == 2
+        assert data["failed"] == 1
+        assert data["completed"] == 1
+        assert data["triggered"] == 1
+        assert data["in_progress"] == 0
+        assert data["expired"] == 0
