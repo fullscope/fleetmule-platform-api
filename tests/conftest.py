@@ -88,7 +88,11 @@ def mock_get_settings(test_settings):
     Patches fleetmule-api's ``src.settings.get_settings`` and clears
     fleetmule-core's ``get_settings`` lru_cache so core code re-reads
     from the test environment variables set by the ``test_settings`` fixture.
+    Also patches ``fleetmule_core.integrations.email.base.settings`` when that
+    module-level attribute exists, for compatibility with both old and new core.
     """
+    import importlib
+
     import fleetmule_core.settings
 
     import src.core.security
@@ -104,12 +108,22 @@ def mock_get_settings(test_settings):
     # APP_DEBUG_MOCK_EMAIL_SERVICE, APP_DATABASE_URL set by test_settings).
     fleetmule_core.settings.get_settings.cache_clear()
 
+    # fleetmule_core.integrations.email.base may or may not have a module-level
+    # ``settings`` attribute depending on the installed core version.  Patch it
+    # only when it exists so tests work across both old and new core releases.
+    email_base = importlib.import_module("fleetmule_core.integrations.email.base")
+    original_email_settings = getattr(email_base, "settings", None)
+    if original_email_settings is not None:
+        email_base.settings = test_settings
+
     yield
 
     # Restore originals
     src.settings.get_settings = original_get_settings
     src.core.security.settings = original_get_settings()
     fleetmule_core.settings.get_settings.cache_clear()
+    if original_email_settings is not None:
+        email_base.settings = original_email_settings
 
 
 @pytest_asyncio.fixture(scope="session")
