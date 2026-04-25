@@ -659,6 +659,7 @@ async def add_application_entry(
         # NOTE: rollback() expires ALL ORM attributes (including PKs);
         # db.refresh() uses the identity-key (not __dict__) internally,
         # so it can re-hydrate the expired candidate object.
+        logger.warning("pev_txn_recovery", driver_id=candidate.id, exc_info=True)
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
@@ -745,6 +746,7 @@ async def update_application_entry(
         # state (InFailedSQLTransactionError).  Roll back the broken
         # transaction, re-fetch the application with all relationships
         # (selectin-loaded), and return a clean response.
+        logger.warning("pev_txn_recovery", driver_id=candidate.id, exc_info=True)
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
@@ -838,6 +840,11 @@ async def delete_application_entry(
         await db.refresh(app, ["driving_experience"])
         return _build_application_response(app)
     except Exception:
+        # PEV sub-operations may have left the DB transaction in a failed
+        # state (InFailedSQLTransactionError).  Roll back the broken
+        # transaction, re-fetch the application with all relationships
+        # (selectin-loaded), and return a clean response.
+        logger.warning("pev_txn_recovery", driver_id=candidate.id, exc_info=True)
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
