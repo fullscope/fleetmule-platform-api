@@ -9,6 +9,7 @@ from fastapi import (
     File,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
@@ -48,10 +49,13 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
 )
+from src.api.v1.endpoints.auth import limiter
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission, require_system_permission
 from src.schemas.common import DownloadUrlResponse
 from src.schemas.esign import (
+    AIGenerateTemplateRequest,
+    AIGenerateTemplateResponse,
     EsignAgreementCreate,
     EsignAgreementListRead,
     EsignAgreementRead,
@@ -80,6 +84,7 @@ from src.schemas.esign import (
     EsignTemplateRead,
     EsignTemplateUpdate,
 )
+from src.services.esign_template_ai import generate_template_html
 from src.settings import settings
 from src.utils.filenames import sanitize_filename
 
@@ -2622,3 +2627,48 @@ async def restore_package(
         agreement.archived_at = None
         await agreement.save(db)
     return {"detail": "Package restored"}
+
+
+# ---------------------------------------------------------------------------
+# AI template generation
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/templates/ai-generate",
+    response_model=AIGenerateTemplateResponse,
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+    tags=["esign", "mcp_exclude"],
+)
+@limiter.limit("10/minute")
+async def generate_esign_template_ai(
+    request: Request,
+    body: AIGenerateTemplateRequest,
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+) -> AIGenerateTemplateResponse:
+    """Generate an eSign HTML template from a natural language prompt using AI.
+
+    Rate-limited to 10 requests per minute per IP. Requires esign.manage
+    permission. The generated HTML fragment is compatible with the weasyprint
+    PDF rendering pipeline and uses {{placeholder}} syntax for dynamic fields.
+    """
+    try:
+        html = await generate_template_html(
+            prompt=body.prompt,
+            carrier=client,
+            user=current_user,
+        )
+    except Exception as exc:
+        logger.exception(
+            "esign_ai_generate_failed",
+            carrier_id=client.id,
+            user_id=current_user.id,
+            exc_info=exc,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Template generation service unavailable",
+        ) from None
+    return AIGenerateTemplateResponse(html=html, generated_at=datetime.now(UTC))

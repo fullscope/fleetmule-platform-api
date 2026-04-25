@@ -12,7 +12,7 @@ from fleetmule_core.models.esign import (
     EsignStatus,
     RendererType,
 )
-from pydantic import ConfigDict, EmailStr, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
@@ -532,3 +532,25 @@ class EsignBulkLinkToEntityResponse(SQLModel):
     skipped_count: int
     total: int
     message: str
+
+
+# ---------------------------------------------------------------------------
+# AI template generation schemas
+# ---------------------------------------------------------------------------
+
+
+class AIGenerateTemplateRequest(BaseModel):
+    """Request body for the AI-powered eSign template generator."""
+
+    prompt: str = Field(
+        min_length=10,
+        max_length=2000,
+        description="Natural language description of the template to generate",
+    )
+
+
+class AIGenerateTemplateResponse(BaseModel):
+    """Response from the AI-powered eSign template generator."""
+
+    html: str
+    generated_at: datetime
