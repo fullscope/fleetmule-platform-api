@@ -46,6 +46,17 @@ class VehiclePermitRead(SQLModel):
     updated_at: datetime | None = None
 
 
+class PermitsSummary(SQLModel):
+    """Summary of permit statuses for a vehicle or carrier."""
+
+    pending: int = 0
+    triggered: int = 0
+    in_progress: int = 0
+    completed: int = 0
+    failed: int = 0
+    expired: int = 0
+
+
 class ClientPaymentCardCreate(SQLModel):
     card_label: str
     card_last_four: str
