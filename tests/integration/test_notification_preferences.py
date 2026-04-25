@@ -379,6 +379,20 @@ class TestUpdateNotificationPreferences:
         assert response.status_code == 401
 
     @pytest.mark.asyncio
+    async def test_update_malformed_body_returns_422(
+        self,
+        client: AsyncClient,
+        test_token: str,
+    ):
+        """Structurally invalid body returns 422."""
+        response = await client.put(
+            PREFS_URL,
+            json={"preferences": "not_a_dict"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
     async def test_update_preferences_isolated_per_user(
         self,
         client: AsyncClient,

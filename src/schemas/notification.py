@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from fleetmule_core.models.notification import NotificationPriority, NotificationType
+from pydantic import ConfigDict
 from sqlmodel import SQLModel
 
 
@@ -31,7 +32,19 @@ class BulkReadResponse(SQLModel):
     updated: int
 
 
+class NotificationEventCatalogItem(SQLModel):
+    """A single event type in the notification catalog."""
+
+    event_type: str
+    label: str
+    description: str
+    category: str
+    default_channels: list[str]
+
+
 class NotificationPreferencesUpdate(SQLModel):
     """Bulk-update notification preferences."""
+
+    model_config = ConfigDict(extra="ignore")
 
     preferences: dict[str, dict[str, bool]]
