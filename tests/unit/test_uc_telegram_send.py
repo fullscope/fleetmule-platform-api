@@ -16,7 +16,6 @@ from fleetmule_core.models.uc_message import (
     MessageType,
     UcMessage,
 )
-
 from pydantic import SecretStr
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
@@ -75,7 +74,9 @@ def _upload_file(
 class TestSendTextResolvesChatIdAndRequiresToken:
     async def test_raises_503_when_bot_token_missing(self):
         svc = _service()
-        with patch.object(send_module.settings.unifiedchat.telegram, "bot_token", SecretStr("")):
+        with patch.object(
+            send_module.settings.unifiedchat.telegram, "bot_token", SecretStr("")
+        ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
         assert exc.value.status_code == 503
@@ -333,7 +334,9 @@ class TestSendFile:
 
     async def test_raises_503_when_bot_token_missing(self):
         svc = _service()
-        with patch.object(send_module.settings.unifiedchat.telegram, "bot_token", SecretStr("")):
+        with patch.object(
+            send_module.settings.unifiedchat.telegram, "bot_token", SecretStr("")
+        ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_file(file=_upload_file(), caption="x", sender_id=1)
         assert exc.value.status_code == 503
