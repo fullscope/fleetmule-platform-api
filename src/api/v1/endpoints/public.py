@@ -513,6 +513,7 @@ async def add_employment(
     token: str,
     body: EmploymentHistoryCreate,
 ) -> Any:
+    """Add employment history entry to an application."""
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -534,6 +535,7 @@ async def update_employment(
     entry_id: int,
     body: EmploymentHistoryCreate,
 ) -> Any:
+    """Update an employment history entry."""
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -565,6 +567,7 @@ async def delete_employment(
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete an employment history entry."""
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -596,6 +599,7 @@ async def add_violation(
     token: str,
     body: ViolationCreate,
 ) -> Any:
+    """Add a traffic violation to an application."""
     from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
@@ -617,6 +621,7 @@ async def update_violation(
     entry_id: int,
     body: ViolationCreate,
 ) -> Any:
+    """Update a traffic violation entry."""
     from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
@@ -648,6 +653,7 @@ async def delete_violation(
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete a traffic violation entry."""
     from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
@@ -679,6 +685,7 @@ async def add_accident(
     token: str,
     body: AccidentCreate,
 ) -> Any:
+    """Add an accident record to an application."""
     from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
@@ -698,6 +705,7 @@ async def update_accident(
     entry_id: int,
     body: AccidentCreate,
 ) -> Any:
+    """Update an accident record."""
     from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
@@ -729,6 +737,7 @@ async def delete_accident(
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete an accident record."""
     from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
@@ -760,6 +769,7 @@ async def add_address_history(
     token: str,
     body: AddressHistoryCreate,
 ) -> Any:
+    """Add an address history entry to an application."""
     from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -781,6 +791,7 @@ async def update_address_history(
     entry_id: int,
     body: AddressHistoryCreate,
 ) -> Any:
+    """Update an address history entry."""
     from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -812,6 +823,7 @@ async def delete_address_history(
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete an address history entry."""
     from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -843,6 +855,7 @@ async def add_unemployment(
     token: str,
     body: UnemploymentPeriodCreate,
 ) -> Any:
+    """Add an unemployment period to an application."""
     from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
@@ -864,6 +877,7 @@ async def update_unemployment(
     entry_id: int,
     body: UnemploymentPeriodCreate,
 ) -> Any:
+    """Update an unemployment period."""
     from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
@@ -895,6 +909,7 @@ async def delete_unemployment(
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete an unemployment period."""
     from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
@@ -926,6 +941,7 @@ async def add_driving_experience(
     token: str,
     body: DrivingExperienceCreate,
 ) -> Any:
+    """Add driving experience to an application."""
     from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
@@ -947,6 +963,7 @@ async def update_driving_experience(
     entry_id: int,
     body: DrivingExperienceCreate,
 ) -> Any:
+    """Update a driving experience entry."""
     from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
@@ -978,6 +995,7 @@ async def delete_driving_experience(
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete a driving experience entry."""
     from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
@@ -3125,6 +3143,7 @@ async def list_application_documents(
     token: str,
     db: AsyncSessionDep,
 ) -> list[dict]:
+    """List documents attached to an application."""
     driver = await _get_driver_by_token(db, token)
     result = await db.execute(
         select(EntityDocument)
@@ -3157,6 +3176,7 @@ async def upload_application_document(
     file: UploadFile = File(...),
     document_type: str = Form("other"),
 ) -> dict:
+    """Upload a document for an application."""
     driver = await _get_driver_by_token(db, token)
 
     MAX_BYTES = 25 * 1024 * 1024  # 25 MB
@@ -3220,6 +3240,7 @@ async def delete_application_document(
     document_id: int,
     db: AsyncSessionDep,
 ) -> dict:
+    """Delete a document from an application."""
     driver = await _get_driver_by_token(db, token)
     doc = await db.get(EntityDocument, document_id)
     if (
