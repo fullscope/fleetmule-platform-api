@@ -4,6 +4,7 @@ import base64
 import io
 
 import openpyxl
+import pytest
 
 from src.utils.spreadsheet import (
     MAX_ROWS_PER_SHEET,
@@ -45,9 +46,7 @@ class TestExtractXlsx:
         data = _build_xlsx(2000)
         result = extract_xlsx(data, filename="big.xlsx")
         total_rows_in_sheet = 2001  # header + 2000 data rows
-        expected_suffix = (
-            f"... [truncated — {MAX_ROWS_PER_SHEET} of {total_rows_in_sheet} rows shown]"
-        )
+        expected_suffix = f"... [truncated — {MAX_ROWS_PER_SHEET} of {total_rows_in_sheet} rows shown]"
         assert expected_suffix in result
 
     def test_no_truncation_under_limit(self) -> None:
@@ -93,6 +92,8 @@ class TestExtractCsv:
         result = extract_csv(csv_data)
         assert "col1" in result
         assert "val_0" in result
+        # Verify truncation fires (200 rows * ~20 chars > 4000 char budget)
+        assert "more rows" in result
 
 
 class TestIsSpreadsheetMime:
@@ -128,6 +129,16 @@ class TestDecodeDataUrl:
         result = decode_data_url(url)
         assert result == xlsx_data
 
+    def test_decode_non_base64_data_url_raises(self) -> None:
+        """Non-base64 data URLs (plain text) must be rejected."""
+        with pytest.raises(ValueError, match="base64"):
+            decode_data_url("data:text/plain,Hello%20World")
+
+    def test_decode_malformed_data_url_raises(self) -> None:
+        """data URL missing the comma separator must raise."""
+        with pytest.raises(ValueError, match="base64"):
+            decode_data_url("data:text/csv;base64")
+
 
 class TestExtractSpreadsheet:
     def test_routes_csv(self) -> None:
@@ -143,3 +154,12 @@ class TestExtractSpreadsheet:
             "test.xlsx",
         )
         assert "item_0" in result
+
+    def test_xls_returns_conversion_message(self) -> None:
+        """Legacy .xls MIME returns a user-friendly conversion message."""
+        result = extract_spreadsheet(
+            b"fake-xls-data", "application/vnd.ms-excel", "old.xls"
+        )
+        assert ".xls" in result
+        assert ".xlsx" in result
+        assert "legacy" in result.lower()

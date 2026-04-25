@@ -34,19 +34,36 @@ def is_spreadsheet_mime(mime: str) -> bool:
 def decode_data_url(url: str) -> bytes:
     """Decode a base64 data-URL to raw bytes.
 
-    Handles both ``data:<mime>;base64,<data>`` format and plain base64 strings.
+    Only ``data:<mime>;base64,<data>`` format is accepted for data URLs.
+    Plain base64 strings (without the ``data:`` prefix) are also accepted.
+
+    Raises:
+        ValueError: If the data URL is not base64-encoded.
     """
     if url.startswith("data:"):
-        _, encoded = url.split(",", 1)
+        if ";base64," not in url:
+            raise ValueError("Only base64-encoded data URLs are supported")
+        _, encoded = url.split(";base64,", 1)
     else:
         encoded = url
-    return base64.b64decode(encoded)
+    return base64.b64decode(encoded, validate=True)
 
 
 def extract_spreadsheet(data: bytes, mime: str, filename: str = "spreadsheet") -> str:
-    """Extract readable text from a spreadsheet or CSV file."""
+    """Extract readable text from a spreadsheet or CSV file.
+
+    Legacy ``.xls`` format (``application/vnd.ms-excel``) is not supported
+    by openpyxl.  Rather than letting it fail with ``BadZipFile``, we return
+    a clear message asking the user to convert.
+    """
     if mime == "text/csv":
         return extract_csv(data)
+    if mime == "application/vnd.ms-excel":
+        return (
+            f'File "{filename}" is in legacy .xls format which cannot be '
+            "read directly. Please save it as .xlsx (Excel Workbook) and "
+            "upload again."
+        )
     return extract_xlsx(data, filename=filename)
 
 
