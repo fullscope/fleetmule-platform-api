@@ -722,20 +722,23 @@ def _build_streaming_response(
             if run.iter_message:
                 parts.append(TextUIPart(text=run.iter_message))
             if file_parts:
+                # Upper bound for base64-encoded size (base64 is ~4/3 of
+                # the original, plus a small margin for the data-URL header).
+                _max_encoded = MAX_SPREADSHEET_BYTES * 4 // 3 + 256
+
                 for fp in file_parts:
                     if is_spreadsheet_mime(fp.mediaType):
                         # Extract spreadsheet content as text for the LLM
+                        fname = fp.filename or "file"
                         try:
-                            raw_bytes = decode_data_url(fp.url)
-                            fname = fp.filename or "file"
-                            if len(raw_bytes) > MAX_SPREADSHEET_BYTES:
+                            if len(fp.url) > _max_encoded:
                                 text = (
                                     f'[Spreadsheet: "{fname}" — '
-                                    f"too large ({len(raw_bytes) // (1024 * 1024)} MB). "
-                                    f"Maximum supported size is "
+                                    f"too large. Maximum supported size is "
                                     f"{MAX_SPREADSHEET_BYTES // (1024 * 1024)} MB.]"
                                 )
                             else:
+                                raw_bytes = decode_data_url(fp.url)
                                 text = extract_spreadsheet(
                                     raw_bytes, fp.mediaType, fname
                                 )
@@ -748,9 +751,9 @@ def _build_streaming_response(
                                 exc_info=True,
                             )
                             text = (
-                                f'[Spreadsheet: "{fp.filename or "file"}" — '
-                                f"could not be read. If this is a .xls file, "
-                                f"please convert it to .xlsx and try again.]"
+                                f'[Spreadsheet: "{fname}" — '
+                                f"could not be read. Please check the file "
+                                f"format and try again.]"
                             )
                         parts.append(TextUIPart(text=text))
                     else:
