@@ -137,7 +137,7 @@ class TestSendSmsHappyPath:
         # Verify send_sms was called with correct args
         twilio_svc.send_sms.assert_awaited_once()
         call_kwargs = twilio_svc.send_sms.call_args.kwargs
-        assert call_kwargs["to_phone"] == "5551234567"
+        assert call_kwargs["to_phone"] == "+15551234567"
         assert call_kwargs["from_phone"] == "+15550000000"
         assert call_kwargs["body"] == "hi"
 
