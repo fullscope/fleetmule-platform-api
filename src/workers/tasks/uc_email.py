@@ -64,6 +64,8 @@ def _normalize_payload(raw: dict) -> dict:
 
 @app.task(
     name="src.workers.tasks.uc_email.process_inbound_email",
+    soft_time_limit=120,
+    time_limit=180,
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_backoff_max=300,

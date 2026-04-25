@@ -11,6 +11,8 @@ logger = structlog.get_logger(__name__)
 
 @app.task(
     name="src.workers.tasks.uc_sms.process_sms_event",
+    soft_time_limit=120,
+    time_limit=180,
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_backoff_max=300,
