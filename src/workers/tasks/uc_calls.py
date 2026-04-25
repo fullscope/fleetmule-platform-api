@@ -17,6 +17,7 @@ logger = structlog.get_logger(__name__)
     retry_backoff_max=300,
     retry_jitter=True,
     max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def process_incoming_call(payload: dict):
     run_async(_process_incoming_call_async(payload))
@@ -31,6 +32,7 @@ def process_incoming_call(payload: dict):
     retry_backoff_max=300,
     retry_jitter=True,
     max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def process_call_status(payload: dict):
     run_async(_process_call_status_async(payload))
@@ -45,6 +47,7 @@ def process_call_status(payload: dict):
     retry_backoff_max=300,
     retry_jitter=True,
     max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def process_call_recording(payload: dict):
     run_async(_process_call_recording_async(payload))

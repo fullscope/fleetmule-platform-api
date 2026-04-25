@@ -71,6 +71,7 @@ def _normalize_payload(raw: dict) -> dict:
     retry_backoff_max=300,
     retry_jitter=True,
     max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def process_inbound_email(payload: dict):
     """Celery task: process an inbound email from AgentMail."""

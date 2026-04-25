@@ -26,6 +26,7 @@ logger = structlog.get_logger(__name__)
     soft_time_limit=540,
     time_limit=600,
     queue="clearinghouse",
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def run_clearinghouse_check(
     self,
