@@ -50,6 +50,7 @@ app.conf.include = [
     "src.workers.tasks.clearinghouse_consent_poll",
     "src.workers.tasks.clearinghouse_screenshot",
     "src.workers.tasks.clearinghouse_browser",
+    "src.workers.tasks.permit_automation",
     # UnifiedChat async task handlers
     "src.workers.tasks.uc_calls",
     "src.workers.tasks.uc_email",
@@ -67,6 +68,7 @@ app.conf.task_routes = {
     "src.workers.tasks.clearinghouse_browser.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_screenshot.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
+    "src.workers.tasks.permit_automation.*": {"queue": "permits"},
 }
 
 

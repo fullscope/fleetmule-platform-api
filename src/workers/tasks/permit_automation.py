@@ -1,0 +1,259 @@
+"""Celery task: run permit automation via Playwright."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import structlog
+
+from src.workers.async_bridge import get_async_db, run_async
+from src.workers.celery_app import app
+
+logger = structlog.get_logger(__name__)
+
+
+@app.task(
+    name="src.workers.tasks.permit_automation.run_permit_automation",
+    bind=True,
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    soft_time_limit=540,
+    time_limit=600,
+    queue="permits",
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def run_permit_automation(self, permit_id: int) -> dict:
+    """Run permit automation for a specific VehiclePermit record."""
+    try:
+        return run_async(_run_automation(permit_id))
+    except Exception as exc:
+        logger.error(
+            "permit_automation_task_failed",
+            permit_id=permit_id,
+            error=str(exc),
+            exc_info=True,
+        )
+        try:
+            self.retry(exc=exc)
+        except self.MaxRetriesExceededError:
+            run_async(_mark_permit_failed(permit_id, str(exc)))
+            raise
+
+
+async def _run_automation(permit_id: int) -> dict:
+    """Load permit, credentials, instantiate automation, run, handle results."""
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.models.credential import ClientCredential
+    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.payment_card import ClientPaymentCard
+    from fleetmule_core.models.permit import PermitStatus, VehiclePermit
+    from sqlmodel import select
+
+    from src.services.permit_alert_service import create_permit_failure_task
+    from src.services.permit_document_service import attach_permit_document
+
+    async with get_async_db() as db:
+        permit = await db.get(VehiclePermit, permit_id)
+        if not permit:
+            logger.warning("permit_not_found", permit_id=permit_id)
+            return {"success": False, "error": "Permit not found"}
+
+        # Mark as in_progress
+        permit.status = PermitStatus.in_progress
+        await permit.save(db)
+
+        # Load vehicle info
+        vehicle = await db.get(Vehicle, permit.vehicle_id)
+        if not vehicle:
+            permit.status = PermitStatus.failed
+            permit.error_message = "Vehicle not found"
+            await permit.save(db)
+            return {"success": False, "error": "Vehicle not found"}
+
+        # Load carrier info
+        carrier = await db.get(Client, permit.client_id)
+        carrier_info = {
+            "name": carrier.name if carrier else "Unknown",
+            "usdot_number": carrier.usdot_number if carrier else None,
+        }
+
+        vehicle_info = {
+            "vin": vehicle.vin,
+            "unit_number": vehicle.unit_number,
+            "vehicle_type": vehicle.vehicle_type,
+        }
+
+        # Load credentials for the permit portal
+        portal_name = f"{permit.permit_type}_permit_portal"
+        stmt = select(ClientCredential).where(
+            ClientCredential.client_id == permit.client_id,
+            ClientCredential.portal_name == portal_name,
+        )
+        result = await db.execute(stmt)
+        credential = result.scalars().first()
+
+        if not credential:
+            permit.status = PermitStatus.failed
+            permit.error_message = f"No credentials found for {portal_name}"
+            await permit.save(db)
+            await create_permit_failure_task(db, permit, permit.error_message)
+            return {"success": False, "error": permit.error_message}
+
+        # Load payment card (primary or backup)
+        card_stmt = (
+            select(ClientPaymentCard)
+            .where(
+                ClientPaymentCard.client_id == permit.client_id,
+                ClientPaymentCard.is_active == True,  # noqa: E712
+            )
+            .order_by(ClientPaymentCard.is_default_backup.asc())
+        )
+        card_result = await db.execute(card_stmt)
+        cards = list(card_result.scalars().all())
+
+        payment_card = None
+        if cards:
+            payment_card = {
+                "card_number": cards[0].encrypted_card_number,
+                "expiry": cards[0].encrypted_expiry,
+                "cvv": cards[0].encrypted_cvv,
+                "billing_zip": cards[0].billing_zip,
+            }
+
+        # Get the automation class for this permit type
+        automation_class = _get_automation_class(permit.permit_type)
+        if automation_class is None:
+            permit.status = PermitStatus.failed
+            permit.error_message = f"No automation class for {permit.permit_type}"
+            await permit.save(db)
+            await create_permit_failure_task(db, permit, permit.error_message)
+            return {"success": False, "error": permit.error_message}
+
+        # Run automation
+        automation = automation_class(
+            portal_url="",  # Set by subclass
+            username=credential.username,
+            password=credential.password,
+            totp_secret=credential.totp_secret,
+            vehicle_info=vehicle_info,
+            carrier_info=carrier_info,
+            payment_card=payment_card,
+        )
+
+        automation_result = await automation.run()
+
+        if automation_result.success:
+            permit.status = PermitStatus.completed
+            permit.acquired_at = datetime.now(UTC)
+            permit.permit_number = automation_result.permit_number
+            if automation_result.cost_cents is not None:
+                permit.cost_cents = automation_result.cost_cents
+            permit.error_message = None
+            await permit.save(db)
+
+            # Attach document if available
+            if automation_result.document_bytes:
+                await attach_permit_document(
+                    db,
+                    permit,
+                    automation_result.document_bytes,
+                    filename=f"{permit.permit_type}_permit_{permit.id}.pdf",
+                )
+
+            logger.info(
+                "permit_automation_succeeded",
+                permit_id=permit_id,
+                permit_type=permit.permit_type,
+                permit_number=permit.permit_number,
+            )
+            return {"success": True, "permit_number": permit.permit_number}
+        else:
+            # Check if we should retry with backup payment card
+            if (
+                payment_card
+                and len(cards) > 1
+                and "payment" in (automation_result.error or "").lower()
+            ):
+                logger.info(
+                    "permit_automation_retrying_backup_card",
+                    permit_id=permit_id,
+                )
+                # Try with backup card (last card — default_backup sorted last in asc)
+                backup_card = cards[-1]
+                automation._payment_card = {
+                    "card_number": backup_card.encrypted_card_number,
+                    "expiry": backup_card.encrypted_expiry,
+                    "cvv": backup_card.encrypted_cvv,
+                    "billing_zip": backup_card.billing_zip,
+                }
+                retry_result = await automation.run()
+                if retry_result.success:
+                    permit.status = PermitStatus.completed
+                    permit.acquired_at = datetime.now(UTC)
+                    permit.permit_number = retry_result.permit_number
+                    if retry_result.cost_cents is not None:
+                        permit.cost_cents = retry_result.cost_cents
+                    permit.error_message = None
+                    await permit.save(db)
+                    if retry_result.document_bytes:
+                        await attach_permit_document(
+                            db,
+                            permit,
+                            retry_result.document_bytes,
+                            filename=f"{permit.permit_type}_permit_{permit.id}.pdf",
+                        )
+                    return {
+                        "success": True,
+                        "permit_number": retry_result.permit_number,
+                    }
+
+            # Final failure
+            permit.status = PermitStatus.failed
+            permit.error_message = automation_result.error or automation_result.message
+            permit.retry_count += 1
+            await permit.save(db)
+            await create_permit_failure_task(db, permit, permit.error_message)
+
+            logger.warning(
+                "permit_automation_failed",
+                permit_id=permit_id,
+                error=permit.error_message,
+            )
+            return {"success": False, "error": permit.error_message}
+
+
+async def _mark_permit_failed(permit_id: int, error: str) -> None:
+    """Mark a permit as permanently failed after max retries."""
+    from fleetmule_core.models.permit import PermitStatus, VehiclePermit
+
+    from src.services.permit_alert_service import create_permit_failure_task
+
+    async with get_async_db() as db:
+        permit = await db.get(VehiclePermit, permit_id)
+        if permit:
+            permit.status = PermitStatus.failed
+            permit.error_message = f"Permanently failed after max retries: {error}"
+            permit.retry_count += 1
+            await permit.save(db)
+            await create_permit_failure_task(db, permit, permit.error_message)
+
+
+def _get_automation_class(permit_type: str):
+    """Return the automation class for a given permit type, or None."""
+    # Registry of permit type -> automation class
+    # Each state automation (task-40 to task-45) will register here
+    _REGISTRY = {}
+
+    try:
+        # Lazy imports — only loaded on the permits worker
+        from fleetmule_core.integrations.permits import _HAS_DEPS
+
+        if not _HAS_DEPS:
+            logger.warning("permit_automation_deps_not_installed")
+            return None
+    except ImportError:
+        return None
+
+    return _REGISTRY.get(permit_type)
