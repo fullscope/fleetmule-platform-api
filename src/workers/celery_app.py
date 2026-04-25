@@ -1,6 +1,7 @@
 import ssl
 
 from celery import Celery
+from celery.schedules import crontab
 from celery.signals import worker_process_init  # noqa: F401 — used by decorator
 
 from src.settings import settings
@@ -40,6 +41,10 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
         "schedule": 900.0,  # every 15 minutes
     },
+    "scan-permit-renewals-daily": {
+        "task": "src.workers.tasks.permit_renewal.scan_and_process_renewals",
+        "schedule": crontab(hour=6, minute=0),  # Run daily at 6 AM UTC
+    },
 }
 
 app.conf.include = [
@@ -52,6 +57,7 @@ app.conf.include = [
     "src.workers.tasks.clearinghouse_browser",
     "src.workers.tasks.permit_automation",
     "src.workers.tasks.irp_extraction",
+    "src.workers.tasks.permit_renewal",
     # UnifiedChat async task handlers
     "src.workers.tasks.uc_calls",
     "src.workers.tasks.uc_email",
@@ -71,6 +77,7 @@ app.conf.task_routes = {
     "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
     "src.workers.tasks.permit_automation.*": {"queue": "permits"},
     "src.workers.tasks.irp_extraction.*": {"queue": "permits"},
+    "src.workers.tasks.permit_renewal.*": {"queue": "permits"},
 }
 
 
