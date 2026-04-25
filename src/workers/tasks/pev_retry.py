@@ -20,7 +20,7 @@ logger = structlog.get_logger()
     dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def process_pev_retries():
-    """Poll for PEV requests due for retry and send follow-up emails."""
+    """Poll for PEV requests due for retry or scheduled follow-up emails."""
     run_async(_process_pev_retries())
 
 
@@ -28,6 +28,11 @@ async def _process_pev_retries():
     from fleetmule_core.services.pev_service import pev_service
 
     async with get_async_db() as db:
-        count = await pev_service.process_retries(db)
-        if count:
-            logger.info("pev_retries_processed", count=count)
+        retry_count = await pev_service.process_retries(db)
+        scheduled_count = await pev_service.process_scheduled_sends(db)
+        if retry_count or scheduled_count:
+            logger.info(
+                "pev_followups_processed",
+                retry_count=retry_count,
+                scheduled_count=scheduled_count,
+            )
