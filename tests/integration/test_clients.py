@@ -278,13 +278,8 @@ class TestClientsGetEndpoint:
         )
         await test_client.save(db)
 
-        # Add membership
-        membership = UserClientMembership(
-            user_id=admin_user.id,
-            client_id=test_client.id,
-            access_scope="full",
-        )
-        await membership.save(db)
+        # Add carrier-role membership so ClientDep and get_client resolve correctly
+        await _assign_carrier_role(db, admin_user, test_client)
 
         response = await client.get(
             f"/api/v1/carriers/{test_client.id}",

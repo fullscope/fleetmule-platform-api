@@ -25,6 +25,7 @@ from fleetmule_core.models.fmcsa import (
     ViolationType,
 )
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,12 +46,34 @@ async def _make_client_with_dot(db: AsyncSession, usdot: str = "1234567") -> Cli
 
 
 async def _add_membership(db: AsyncSession, user: User, carrier: Client) -> None:
+    """Add UserClientMembership only (no carrier role).
+
+    Use this for tests that verify permission-denial at the carrier-permission
+    level.  For tests that need the user to fully access the carrier (including
+    carrier-tier permission checks), use ``_add_carrier_owner_access`` below.
+    """
     m = UserClientMembership(
         user_id=user.id,
         client_id=carrier.id,
         access_scope="full",
     )
     await m.save(db)
+    # NOTE: no auto_assign_carrier_owner — test_user will get 403 at ClientDep
+    # (no user_carrier_roles row), which is still a 403 so permission-denial
+    # assertions remain valid.
+
+
+async def _add_carrier_owner_access(
+    db: AsyncSession, user: User, carrier: Client
+) -> None:
+    """Add UserClientMembership + carrier_owner role for *user* on *carrier*."""
+    m = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
 
 async def _make_inspection(
@@ -161,7 +184,7 @@ class TestGetInspectionsEndpoint:
     ):
         """Returns empty list when no inspections exist for client."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/inspections",
@@ -181,7 +204,7 @@ class TestGetInspectionsEndpoint:
     ):
         """Returns inspections belonging to the client, ordered by date desc."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         insp1 = await _make_inspection(
             db,
@@ -219,7 +242,7 @@ class TestGetInspectionsEndpoint:
         """Inspections from other clients are not returned."""
         carrier = await _make_client_with_dot(db, usdot="1111111")
         other_carrier = await _make_client_with_dot(db, usdot="2222222")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         # Add inspection to other carrier
         await _make_inspection(db, other_carrier.id, report_number="OTHER-001")
@@ -246,7 +269,7 @@ class TestGetInspectionsEndpoint:
             name="No DOT Co", usdot_number="", driver_count=1, vehicle_count=1
         )
         await carrier.save(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/inspections",
@@ -266,7 +289,7 @@ class TestGetInspectionsEndpoint:
     ):
         """Response matches InspectionRead schema fields."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         await _make_inspection(
             db,
             carrier.id,
@@ -312,7 +335,7 @@ class TestGetInspectionViolationsEndpoint:
     ):
         """Returns violations for the specified inspection."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id)
         await _make_violation(db, insp.id, violation_code="393.9A")
         await _make_violation(db, insp.id, violation_code="395.8")
@@ -338,7 +361,7 @@ class TestGetInspectionViolationsEndpoint:
     ):
         """Returns empty list when inspection has no violations."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id)
 
         response = await client.get(
@@ -359,7 +382,7 @@ class TestGetInspectionViolationsEndpoint:
     ):
         """Returns 404 when inspection does not exist."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/inspections/99999/violations",
@@ -379,7 +402,7 @@ class TestGetInspectionViolationsEndpoint:
         """Cannot access violations for an inspection belonging to another client."""
         carrier = await _make_client_with_dot(db, usdot="1111111")
         other_carrier = await _make_client_with_dot(db, usdot="2222222")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         # Inspection belongs to other_carrier
         insp = await _make_inspection(db, other_carrier.id)
@@ -402,7 +425,7 @@ class TestGetInspectionViolationsEndpoint:
     ):
         """Response fields match ViolationRead schema."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id)
         await _make_violation(
             db,
@@ -445,7 +468,7 @@ class TestGetCrashesEndpoint:
     ):
         """Returns empty list when no crashes exist."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/crashes",
@@ -465,7 +488,7 @@ class TestGetCrashesEndpoint:
     ):
         """Returns crashes ordered by crash_date descending."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         c1 = await _make_crash(
             db, carrier.id, report_number="CRASH-A", crash_date=date(2024, 1, 1)
@@ -499,7 +522,7 @@ class TestGetCrashesEndpoint:
             name="No DOT", usdot_number="", driver_count=1, vehicle_count=1
         )
         await carrier.save(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/crashes",
@@ -518,7 +541,7 @@ class TestGetCrashesEndpoint:
     ):
         """Response matches CrashRead schema."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         await _make_crash(
             db,
             carrier.id,
@@ -562,7 +585,7 @@ class TestGetViolationsEndpoint:
     ):
         """Returns all violations across all inspections for the client."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id)
         await _make_violation(db, insp.id, violation_code="393.9A")
         await _make_violation(db, insp.id, violation_code="395.8")
@@ -586,7 +609,7 @@ class TestGetViolationsEndpoint:
     ):
         """Filters violations by inspection_id query param."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         insp1 = await _make_inspection(db, carrier.id, report_number="RPT-1")
         insp2 = await _make_inspection(db, carrier.id, report_number="RPT-2")
@@ -615,7 +638,7 @@ class TestGetViolationsEndpoint:
         """Violations from other clients are not returned."""
         carrier = await _make_client_with_dot(db, usdot="1111111")
         other_carrier = await _make_client_with_dot(db, usdot="2222222")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         other_insp = await _make_inspection(db, other_carrier.id)
         await _make_violation(db, other_insp.id)
@@ -638,7 +661,7 @@ class TestGetViolationsEndpoint:
     ):
         """Returns empty list when no violations exist."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/violations",
@@ -667,7 +690,7 @@ class TestGetSyncStatusEndpoint:
     ):
         """Returns empty list when no sync logs exist for client."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/sync-status",
@@ -687,7 +710,7 @@ class TestGetSyncStatusEndpoint:
     ):
         """Returns sync log entries for the client."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         await _make_sync_log(db, carrier.id, FmcsaDataType.inspections)
         await _make_sync_log(db, carrier.id, FmcsaDataType.crashes)
@@ -714,7 +737,7 @@ class TestGetSyncStatusEndpoint:
     ):
         """Response fields match SyncStatusRead schema."""
         carrier = await _make_client_with_dot(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         await _make_sync_log(db, carrier.id, FmcsaDataType.violations)
 
         response = await client.get(
@@ -755,7 +778,7 @@ class TestPostSyncEndpoint:
             name="No DOT Sync", usdot_number="", driver_count=1, vehicle_count=1
         )
         await carrier.save(db)
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/compliance/sync",
@@ -775,7 +798,7 @@ class TestPostSyncEndpoint:
     ):
         """POST /sync calls the socrata service sync_all and returns SyncResponse."""
         carrier = await _make_client_with_dot(db, usdot="9876543")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         mock_service = MagicMock()
         mock_service.sync_all = AsyncMock(
@@ -856,7 +879,7 @@ class TestPostSyncEndpoint:
     ):
         """Returns cached status when all data types were synced within the last hour."""
         carrier = await _make_client_with_dot(db, usdot="5555555")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         recent_ts = datetime.now(UTC).isoformat()
         mock_service = MagicMock()
@@ -915,7 +938,7 @@ class TestInspectionEnrichmentNewFields:
     ):
         """All 17 new InspectionRead fields are populated from raw_payload."""
         carrier = await _make_client_with_dot(db, usdot="3452424")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         raw_payload = {
             # New location/context fields
@@ -1012,7 +1035,7 @@ class TestInspectionEnrichmentNewFields:
     ):
         """insp_facility code 'F' is decoded to 'Fixed'."""
         carrier = await _make_client_with_dot(db, usdot="3452425")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         await _make_inspection(
             db,
@@ -1040,7 +1063,7 @@ class TestInspectionEnrichmentNewFields:
     ):
         """All new enriched fields are None when raw_payload is absent."""
         carrier = await _make_client_with_dot(db, usdot="3452426")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         await _make_inspection(db, carrier.id, report_number="RPT-NORAW")
 
@@ -1078,7 +1101,7 @@ class TestCrashConditionDecoding:
     ):
         """Decoded condition fields are populated from raw_payload numeric IDs."""
         carrier = await _make_client_with_dot(db, usdot="3676133")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         raw_payload = {
             "light_condition_id": "1",
@@ -1155,7 +1178,7 @@ class TestCrashConditionDecoding:
     ):
         """All decoded condition fields are None when raw_payload is absent."""
         carrier = await _make_client_with_dot(db, usdot="3676134")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         await _make_crash(db, carrier.id, report_number="CRASH-NORAW")
 
@@ -1194,7 +1217,7 @@ class TestViolationCitationAndUnitNumber:
     ):
         """citation_number and unit_number are returned in ViolationRead response."""
         carrier = await _make_client_with_dot(db, usdot="9998877")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-CITE")
         await _make_violation(
             db,
@@ -1226,7 +1249,7 @@ class TestViolationCitationAndUnitNumber:
     ):
         """citation_number and unit_number are None when not stored."""
         carrier = await _make_client_with_dot(db, usdot="9998878")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-NOCITE")
         await _make_violation(db, insp.id, violation_code="395.8")
 
@@ -1251,7 +1274,7 @@ class TestViolationCitationAndUnitNumber:
         """citation_number and unit_number are also returned by the
         /inspections/{id}/violations sub-route."""
         carrier = await _make_client_with_dot(db, usdot="9998879")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-SUBCITE")
         await _make_violation(
             db,
@@ -1290,7 +1313,7 @@ class TestGetInspectionsFilterParams:
     ):
         """Filtering by driver_id returns only inspections linked to that driver."""
         carrier = await _make_client_with_dot(db, usdot="7100001")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         driver = await _make_driver(db, carrier.id)
 
         await _make_inspection(
@@ -1319,7 +1342,7 @@ class TestGetInspectionsFilterParams:
     ):
         """Filtering by vehicle_id returns only inspections linked to that vehicle."""
         carrier = await _make_client_with_dot(db, usdot="7100002")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-FV-001")
 
         await _make_inspection(
@@ -1348,7 +1371,7 @@ class TestGetInspectionsFilterParams:
     ):
         """When inspection is linked to a driver the response includes driver_name."""
         carrier = await _make_client_with_dot(db, usdot="7100003")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         driver = await _make_driver(
             db, carrier.id, first_name="Alice", last_name="Walker"
         )
@@ -1377,7 +1400,7 @@ class TestGetInspectionsFilterParams:
     ):
         """When inspection is linked to a vehicle the response includes vehicle_unit_number."""
         carrier = await _make_client_with_dot(db, usdot="7100004")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         vehicle = await _make_vehicle(db, carrier.id, unit_number="TRUCK-42")
 
         await _make_inspection(
@@ -1413,7 +1436,7 @@ class TestGetInspectionDetail:
     ):
         """Returns a single inspection with all expected fields."""
         carrier = await _make_client_with_dot(db, usdot="7200001")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(
             db,
             carrier.id,
@@ -1448,7 +1471,7 @@ class TestGetInspectionDetail:
     ):
         """Returns 404 when the inspection does not exist."""
         carrier = await _make_client_with_dot(db, usdot="7200002")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/inspections/99999",
@@ -1468,7 +1491,7 @@ class TestGetInspectionDetail:
         """Returns 404 when the inspection belongs to a different client."""
         carrier = await _make_client_with_dot(db, usdot="7200003")
         other_carrier = await _make_client_with_dot(db, usdot="7200004")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         insp = await _make_inspection(
             db, other_carrier.id, report_number="RPT-XTEN-001"
@@ -1500,7 +1523,7 @@ class TestUpdateInspection:
     ):
         """PATCH with notes saves the value and returns the updated inspection."""
         carrier = await _make_client_with_dot(db, usdot="7300001")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-UPD-001")
 
         response = await client.patch(
@@ -1524,7 +1547,7 @@ class TestUpdateInspection:
     ):
         """PATCH on a non-existent inspection returns 404."""
         carrier = await _make_client_with_dot(db, usdot="7300002")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
 
         response = await client.patch(
             f"/api/v1/carriers/{carrier.id}/compliance/inspections/99999",
@@ -1553,7 +1576,7 @@ class TestLinkDriverToInspection:
     ):
         """Manual driver assignment sets link_method to manual."""
         carrier = await _make_client_with_dot(db, usdot="7400001")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-LINK-001")
         driver = await _make_driver(
             db, carrier.id, first_name="Jane", last_name="Smith"
@@ -1582,7 +1605,7 @@ class TestLinkDriverToInspection:
     ):
         """Returns 404 when the inspection does not exist."""
         carrier = await _make_client_with_dot(db, usdot="7400002")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         driver = await _make_driver(db, carrier.id)
 
         response = await client.post(
@@ -1603,7 +1626,7 @@ class TestLinkDriverToInspection:
     ):
         """Returns 404 when the specified driver does not exist."""
         carrier = await _make_client_with_dot(db, usdot="7400003")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-LINK-003")
 
         response = await client.post(
@@ -1625,7 +1648,7 @@ class TestLinkDriverToInspection:
         """Returns 404 when the driver belongs to a different client."""
         carrier = await _make_client_with_dot(db, usdot="7400004")
         other_carrier = await _make_client_with_dot(db, usdot="7400005")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-LINK-004")
         other_driver = await _make_driver(db, other_carrier.id)
 
@@ -1656,7 +1679,7 @@ class TestUnlinkDriverFromInspection:
     ):
         """Unlinking a driver clears driver_id, link_method, and linked_at."""
         carrier = await _make_client_with_dot(db, usdot="7500001")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         driver = await _make_driver(db, carrier.id)
         insp = await _make_inspection(
             db,
@@ -1698,7 +1721,7 @@ class TestLinkVehicleToInspection:
     ):
         """Manual vehicle assignment sets vehicle_id and link_method to manual."""
         carrier = await _make_client_with_dot(db, usdot="7600001")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-LVEH-001")
         vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-LVEH-001")
 
@@ -1725,7 +1748,7 @@ class TestLinkVehicleToInspection:
     ):
         """Returns 404 when the inspection does not exist."""
         carrier = await _make_client_with_dot(db, usdot="7600002")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-LVEH-002")
 
         response = await client.post(
@@ -1746,7 +1769,7 @@ class TestLinkVehicleToInspection:
     ):
         """Returns 404 when the specified vehicle does not exist."""
         carrier = await _make_client_with_dot(db, usdot="7600003")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-LVEH-003")
 
         response = await client.post(
@@ -1776,7 +1799,7 @@ class TestUnlinkVehicleFromInspection:
     ):
         """Unlinking a vehicle clears vehicle_id."""
         carrier = await _make_client_with_dot(db, usdot="7700001")
-        await _add_membership(db, admin_user, carrier)
+        await _add_carrier_owner_access(db, admin_user, carrier)
         vehicle = await _make_vehicle(db, carrier.id, unit_number="UNIT-UVEH-001")
         insp = await _make_inspection(
             db,

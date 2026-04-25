@@ -18,6 +18,7 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.services.psp_service.base import PspOrderResult
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -64,6 +65,7 @@ async def _make_carrier_with_membership(
         access_scope="full",
     )
     await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
     return carrier
 
 
