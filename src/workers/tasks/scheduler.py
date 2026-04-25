@@ -52,7 +52,8 @@ def poll_due_tasks():
         try:
             r.delete(LOCK_KEY)
         except Exception:
-            pass  # Lock will expire via TTL anyway
+            logger.warning("poll_due_tasks_lock_release_failed", exc_info=True)
+            # Lock will expire via TTL anyway
 
 
 async def _poll_due_tasks_async():
