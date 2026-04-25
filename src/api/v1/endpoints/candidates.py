@@ -179,10 +179,9 @@ def format_remaining_time(seconds: int) -> str:
 
     if hours > 0:
         return f"{hours} hour{'s' if hours > 1 else ''}"
-    elif minutes > 0:
+    if minutes > 0:
         return f"{minutes} minute{'s' if minutes > 1 else ''}"
-    else:
-        return f"{secs} second{'s' if secs > 1 else ''}"
+    return f"{secs} second{'s' if secs > 1 else ''}"
 
 
 @router.get("/", response_model=FleetPage[DriverRead])
@@ -1247,16 +1246,15 @@ async def get_clearinghouse_check_status(
     result = AsyncResult(task_id)
     if result.state == "PENDING":
         return {"task_id": task_id, "status": "pending"}
-    elif result.state == "STARTED":
+    if result.state == "STARTED":
         return {"task_id": task_id, "status": "running"}
-    elif result.state == "SUCCESS":
+    if result.state == "SUCCESS":
         return {"task_id": task_id, "status": "completed"}
-    elif result.state == "FAILURE":
+    if result.state == "FAILURE":
         return {"task_id": task_id, "status": "failed", "error": str(result.result)}
-    elif result.state == "RETRY":
+    if result.state == "RETRY":
         return {"task_id": task_id, "status": "retrying"}
-    else:
-        return {"task_id": task_id, "status": result.state.lower()}
+    return {"task_id": task_id, "status": result.state.lower()}
 
 
 @router.post(
