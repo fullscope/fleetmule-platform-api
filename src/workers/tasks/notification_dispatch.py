@@ -65,6 +65,7 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
     )
     from fleetmule_core.services.notification_preferences_service import (
         should_notify_user,
+        user_has_role_for_event,
     )
 
     async with get_async_db() as db:
@@ -84,6 +85,19 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
                 "notification_email_skip_invalid_event_type",
                 user_id=user_id,
                 event_type=payload.get("event_type"),
+            )
+            return
+
+        # Re-check RBAC role at delivery time (role may have been revoked
+        # between enqueue and delivery).
+        if not await user_has_role_for_event(
+            db, user_id, payload["client_id"], event_type
+        ):
+            logger.debug(
+                "notification_skip_role_revoked",
+                user_id=user_id,
+                event_type=event_type.value,
+                client_id=payload["client_id"],
             )
             return
 
@@ -115,18 +129,18 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
         )
 
         email_service = get_default_email_service()
-        email_service._send_email_raw(
+        email_service.send_notification_email(
             to=user.email,
             subject=subject,
             html=html,
-            from_email=email_service.get_inbox("default"),
             idempotency_key=idempotency_key,
         )
-        logger.info(
+        logger.debug(
             "notification_email_sent",
             user_id=user_id,
             event_type=event_type.value,
-            to=user.email,
+            client_id=payload["client_id"],
+            outcome="sent",
         )
 
 
@@ -163,6 +177,7 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
     from fleetmule_core.models.user import User
     from fleetmule_core.services.notification_preferences_service import (
         should_notify_user,
+        user_has_role_for_event,
     )
 
     async with get_async_db() as db:
@@ -186,6 +201,19 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
                 "notification_telegram_skip_invalid_event_type",
                 user_id=user_id,
                 event_type=payload.get("event_type"),
+            )
+            return
+
+        # Re-check RBAC role at delivery time (role may have been revoked
+        # between enqueue and delivery).
+        if not await user_has_role_for_event(
+            db, user_id, payload["client_id"], event_type
+        ):
+            logger.debug(
+                "notification_skip_role_revoked",
+                user_id=user_id,
+                event_type=event_type.value,
+                client_id=payload["client_id"],
             )
             return
 
@@ -215,11 +243,12 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
             chat_id=user.telegram_chat_id,
             text=text,
         )
-        logger.info(
+        logger.debug(
             "notification_telegram_sent",
             user_id=user_id,
             event_type=event_type.value,
-            chat_id=user.telegram_chat_id,
+            client_id=payload["client_id"],
+            outcome="sent",
         )
 
 
