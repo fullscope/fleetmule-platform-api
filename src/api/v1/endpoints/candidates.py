@@ -179,10 +179,9 @@ def format_remaining_time(seconds: int) -> str:
 
     if hours > 0:
         return f"{hours} hour{'s' if hours > 1 else ''}"
-    elif minutes > 0:
+    if minutes > 0:
         return f"{minutes} minute{'s' if minutes > 1 else ''}"
-    else:
-        return f"{secs} second{'s' if secs > 1 else ''}"
+    return f"{secs} second{'s' if secs > 1 else ''}"
 
 
 @router.get("/", response_model=FleetPage[DriverRead])
@@ -660,6 +659,11 @@ async def add_application_entry(
         # NOTE: rollback() expires ALL ORM attributes (including PKs);
         # db.refresh() uses the identity-key (not __dict__) internally,
         # so it can re-hydrate the expired candidate object.
+        logger.warning(
+            "add_application_entry_refresh_failed_rolling_back",
+            driver_id=candidate.id,
+            exc_info=True,
+        )
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
@@ -746,6 +750,12 @@ async def update_application_entry(
         # state (InFailedSQLTransactionError).  Roll back the broken
         # transaction, re-fetch the application with all relationships
         # (selectin-loaded), and return a clean response.
+        logger.warning(
+            "update_application_entry_refresh_failed_rolling_back",
+            driver_id=candidate.id,
+            entry_id=entry_id,
+            exc_info=True,
+        )
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
@@ -839,6 +849,12 @@ async def delete_application_entry(
         await db.refresh(app, ["driving_experience"])
         return _build_application_response(app)
     except Exception:
+        logger.warning(
+            "delete_application_entry_refresh_failed_rolling_back",
+            driver_id=candidate.id,
+            entry_id=entry_id,
+            exc_info=True,
+        )
         await db.rollback()
         await db.refresh(candidate)
         app = await candidate.get_application(db)
@@ -1247,16 +1263,15 @@ async def get_clearinghouse_check_status(
     result = AsyncResult(task_id)
     if result.state == "PENDING":
         return {"task_id": task_id, "status": "pending"}
-    elif result.state == "STARTED":
+    if result.state == "STARTED":
         return {"task_id": task_id, "status": "running"}
-    elif result.state == "SUCCESS":
+    if result.state == "SUCCESS":
         return {"task_id": task_id, "status": "completed"}
-    elif result.state == "FAILURE":
+    if result.state == "FAILURE":
         return {"task_id": task_id, "status": "failed", "error": str(result.result)}
-    elif result.state == "RETRY":
+    if result.state == "RETRY":
         return {"task_id": task_id, "status": "retrying"}
-    else:
-        return {"task_id": task_id, "status": result.state.lower()}
+    return {"task_id": task_id, "status": result.state.lower()}
 
 
 @router.post(
@@ -2245,6 +2260,8 @@ async def create_flag(
 # CDL Scan
 # ──────────────────────────────────────────────
 
+MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
 
 @router.post(
     "/scan-cdl",
@@ -2265,6 +2282,8 @@ async def scan_cdl(
     )
 
     front_bytes = await front.read()
+    if len(front_bytes) > MAX_CDL_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
     if not front_bytes:
         raise HTTPException(status_code=400, detail="Front image file is empty")
 
@@ -2277,6 +2296,8 @@ async def scan_cdl(
 
     if back:
         back_bytes = await back.read()
+        if len(back_bytes) > MAX_CDL_FILE_SIZE:
+            raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
         if back_bytes:
             processed_back = preprocess_image(back_bytes)
             back_validation = await detect_document_type(processed_back)
@@ -2301,11 +2322,7 @@ async def scan_cdl(
                     if not getattr(cdl_data, field) and getattr(back_data, field):
                         setattr(cdl_data, field, getattr(back_data, field))
             except Exception:
-                import structlog as _structlog
-
-                _structlog.get_logger().warning(
-                    "cdl_back_extraction_failed", exc_info=True
-                )
+                logger.warning("cdl_back_extraction_failed", exc_info=True)
 
     exp = cdl_data.expiration_date
     return CDLScanResult(
