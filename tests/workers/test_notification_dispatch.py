@@ -97,6 +97,19 @@ async def recruiter_role(db: AsyncSession) -> CarrierRole:
 
 
 @pytest_asyncio.fixture
+async def fleet_manager_role(db: AsyncSession) -> CarrierRole:
+    """Return (or create) a 'fleet_manager' role — NOT in hiring relevant_roles."""
+    result = await db.execute(
+        select(CarrierRole).where(CarrierRole.name == "fleet_manager")
+    )
+    role = result.scalar_one_or_none()
+    if role is None:
+        role = CarrierRole(name="fleet_manager", description="Fleet Manager")
+        await role.save(db)
+    return role
+
+
+@pytest_asyncio.fixture
 async def user_with_email(
     db: AsyncSession, carrier: Client, recruiter_role: CarrierRole
 ) -> User:
@@ -195,8 +208,7 @@ class TestEmailSend:
         )
 
         mock_email_service = MagicMock()
-        mock_email_service.get_inbox.return_value = "noreply@fleetmule.com"
-        mock_email_service._send_email_raw = MagicMock()
+        mock_email_service.send_notification_email = MagicMock()
 
         mock_settings = MagicMock()
         mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
@@ -214,8 +226,8 @@ class TestEmailSend:
         ):
             await _send_notification_email_async(user_with_email.id, payload)
 
-        mock_email_service._send_email_raw.assert_called_once()
-        call_kwargs = mock_email_service._send_email_raw.call_args
+        mock_email_service.send_notification_email.assert_called_once()
+        call_kwargs = mock_email_service.send_notification_email.call_args
         # Verify idempotency_key format: notif:{event_type}:{user_id}:{entity_id}
         expected_key = (
             f"notif:candidate_application_submitted:{user_with_email.id}:42"
@@ -253,7 +265,7 @@ class TestEmailSend:
         )
 
         mock_email_service = MagicMock()
-        mock_email_service._send_email_raw = MagicMock()
+        mock_email_service.send_notification_email = MagicMock()
 
         mock_settings = MagicMock()
         mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
@@ -271,7 +283,79 @@ class TestEmailSend:
         ):
             await _send_notification_email_async(user_with_email.id, payload)
 
-        mock_email_service._send_email_raw.assert_not_called()
+        mock_email_service.send_notification_email.assert_not_called()
+
+    async def test_email_skips_when_role_revoked_between_enqueue_and_delivery(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        fleet_manager_role: CarrierRole,
+    ):
+        """Email is NOT sent when the user's role no longer satisfies relevant_roles at delivery.
+
+        Seeds a user with 'fleet_manager' role only.
+        candidate_application_submitted requires _HIRING_ROLES
+        (carrier_owner, carrier_admin, recruiter) — fleet_manager is excluded.
+        """
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        # Create a user with fleet_manager (not a hiring role)
+        user = User(
+            email="fleet_role_revoked@example.com",
+            first_name="Fleet",
+            last_name="RoleCheck",
+            role=SystemRoleEnum.manager,
+            is_active=True,
+        )
+        await user.save(db)
+        ucr = UserCarrierRole(
+            user_id=user.id,
+            carrier_id=carrier.id,
+            carrier_role_id=fleet_manager_role.id,
+        )
+        await ucr.save(db)
+
+        # Enable email preference so the only skip reason is the role check
+        pref = UserNotificationPreference(
+            user_id=user.id,
+            event_type=NotificationEventType.candidate_application_submitted,
+            channel=NotificationChannel.email,
+            enabled=True,
+        )
+        db.add(pref)
+        await db.flush()
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+            entity_id=99,
+        )
+
+        mock_email_service = MagicMock()
+        mock_email_service.send_notification_email = MagicMock()
+
+        mock_settings = MagicMock()
+        mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+            patch("src.workers.tasks.notification_dispatch.settings", mock_settings),
+        ):
+            await _send_notification_email_async(user.id, payload)
+
+        mock_email_service.send_notification_email.assert_not_called(), (
+            "Email must NOT be sent when user's role is not in relevant_roles "
+            "for candidate_application_submitted"
+        )
 
 
 # ---------------------------------------------------------------------------
