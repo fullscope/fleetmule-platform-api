@@ -10,6 +10,8 @@ logger = structlog.get_logger()
 
 @app.task(
     name="src.workers.tasks.pev_retry.process_pev_retries",
+    soft_time_limit=120,
+    time_limit=180,
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_backoff_max=600,
