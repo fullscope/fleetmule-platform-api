@@ -10,11 +10,14 @@ logger = structlog.get_logger(__name__)
 
 @app.task(
     name="src.workers.tasks.uc_calls.process_incoming_call",
+    soft_time_limit=120,
+    time_limit=180,
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_backoff_max=300,
     retry_jitter=True,
     max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def process_incoming_call(payload: dict):
     run_async(_process_incoming_call_async(payload))
@@ -22,11 +25,14 @@ def process_incoming_call(payload: dict):
 
 @app.task(
     name="src.workers.tasks.uc_calls.process_call_status",
+    soft_time_limit=120,
+    time_limit=180,
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_backoff_max=300,
     retry_jitter=True,
     max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def process_call_status(payload: dict):
     run_async(_process_call_status_async(payload))
@@ -34,11 +40,14 @@ def process_call_status(payload: dict):
 
 @app.task(
     name="src.workers.tasks.uc_calls.process_call_recording",
+    soft_time_limit=120,
+    time_limit=180,
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_backoff_max=300,
     retry_jitter=True,
     max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def process_call_recording(payload: dict):
     run_async(_process_call_recording_async(payload))
