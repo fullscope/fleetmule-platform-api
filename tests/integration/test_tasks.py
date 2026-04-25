@@ -5,6 +5,7 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +39,7 @@ async def _add_membership(db: AsyncSession, user: User, carrier: Client) -> None
         access_scope="full",
     )
     await membership.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
 
 async def _make_task(

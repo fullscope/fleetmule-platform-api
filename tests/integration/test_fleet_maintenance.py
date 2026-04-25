@@ -36,6 +36,7 @@ from fleetmule_core.models.fleet_maintenance import (
     MaintenanceAlertType,
 )
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,6 +54,7 @@ async def _make_client(db: AsyncSession, usdot: str, name: str) -> Client:
 async def _add_membership(db: AsyncSession, user: User, client: Client) -> None:
     m = UserClientMembership(user_id=user.id, client_id=client.id, access_scope="full")
     await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=client)
 
 
 async def _make_vehicle(

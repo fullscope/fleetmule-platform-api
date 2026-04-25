@@ -50,6 +50,12 @@ from sqlmodel import select
 
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.utils.spreadsheet import (
+    MAX_SPREADSHEET_BYTES,
+    decode_data_url,
+    extract_spreadsheet,
+    is_spreadsheet_mime,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -716,14 +722,48 @@ def _build_streaming_response(
             if run.iter_message:
                 parts.append(TextUIPart(text=run.iter_message))
             if file_parts:
+                # Upper bound for base64-encoded size (base64 is ~4/3 of
+                # the original, plus a small margin for the data-URL header).
+                _max_encoded = MAX_SPREADSHEET_BYTES * 4 // 3 + 256
+
                 for fp in file_parts:
-                    parts.append(
-                        FileUIPart(
-                            media_type=fp.mediaType,
-                            url=fp.url,
-                            filename=fp.filename,
+                    if is_spreadsheet_mime(fp.mediaType):
+                        # Extract spreadsheet content as text for the LLM
+                        fname = fp.filename or "file"
+                        try:
+                            if len(fp.url) > _max_encoded:
+                                text = (
+                                    f'[Spreadsheet: "{fname}" — '
+                                    f"too large. Maximum supported size is "
+                                    f"{MAX_SPREADSHEET_BYTES // (1024 * 1024)} MB.]"
+                                )
+                            else:
+                                raw_bytes = decode_data_url(fp.url)
+                                text = extract_spreadsheet(
+                                    raw_bytes, fp.mediaType, fname
+                                )
+                                text = f'[Spreadsheet: "{fname}"]\n{text}'
+                        except Exception:
+                            logger.warning(
+                                "spreadsheet_extraction_failed",
+                                filename=fp.filename,
+                                media_type=fp.mediaType,
+                                exc_info=True,
+                            )
+                            text = (
+                                f'[Spreadsheet: "{fname}" — '
+                                f"could not be read. Please check the file "
+                                f"format and try again.]"
+                            )
+                        parts.append(TextUIPart(text=text))
+                    else:
+                        parts.append(
+                            FileUIPart(
+                                media_type=fp.mediaType,
+                                url=fp.url,
+                                filename=fp.filename,
+                            )
                         )
-                    )
             # Fallback: if somehow both are empty, send empty text to avoid
             # an empty parts list (the validator should prevent this).
             if not parts:

@@ -19,6 +19,7 @@ from fleetmule_core.models.driver import (
     VehicleType,
 )
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,6 +48,7 @@ class TestDriversListEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         response = await client.get(
             f"/api/v1/carriers/{test_client.id}/drivers/",
@@ -79,6 +81,7 @@ class TestDriversListEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         # Create drivers
         driver1 = Driver(
@@ -134,6 +137,7 @@ class TestDriversListEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         # Create drivers with different statuses
         for i, status in enumerate(["active", "inactive", "active"]):
@@ -184,6 +188,7 @@ class TestDriversCreateEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/drivers/",
@@ -225,6 +230,7 @@ class TestDriversCreateEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         response = await client.post(
             f"/api/v1/carriers/{test_client.id}/drivers/",
@@ -281,6 +287,7 @@ class TestDriversGetEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         # Create driver
         driver = Driver(
@@ -326,6 +333,7 @@ class TestDriversGetEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         response = await client.get(
             f"/api/v1/carriers/{test_client.id}/drivers/99999",
@@ -359,6 +367,7 @@ class TestDriversUpdateEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         # Create driver
         driver = Driver(
@@ -421,6 +430,7 @@ class TestDriversDeleteEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         # Create driver
         driver = Driver(
@@ -472,6 +482,7 @@ class TestDriversArchiveFilterEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=user, carrier=test_client)
         return test_client
 
     async def _create_driver(
@@ -599,6 +610,7 @@ class TestDriversRestoreEndpoint:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=user, carrier=test_client)
         return test_client
 
     @pytest.mark.asyncio
@@ -727,6 +739,7 @@ class TestDriverVehicleAssignments:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=user, carrier=carrier)
         return carrier
 
     async def _create_driver(
@@ -931,6 +944,7 @@ class TestDriverGetEnrichment:
             access_scope="full",
         )
         await membership.save(db)
+        await auto_assign_carrier_owner(db, user=user, carrier=carrier)
         return carrier
 
     @pytest.mark.asyncio
