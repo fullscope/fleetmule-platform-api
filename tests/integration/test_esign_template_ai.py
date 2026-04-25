@@ -13,11 +13,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -36,26 +34,14 @@ async def _give_carrier_access(
     carrier: Client,
     role_name: str = "carrier_owner",
 ) -> None:
-    """Give *user* legacy membership + a carrier-tier role on *carrier*.
+    """Give *user* a carrier-tier role on *carrier* (RBAC v2 only).
 
     All users — including admins — must have explicit carrier membership under
     RBAC v2. ``carrier_owner`` has the ``esign.manage`` permission.
-    """
-    membership_result = await db.exec(
-        select(UserClientMembership).where(
-            UserClientMembership.user_id == user.id,
-            UserClientMembership.client_id == carrier.id,
-        )
-    )
-    if membership_result.one_or_none() is None:
-        db.add(
-            UserClientMembership(
-                user_id=user.id,
-                client_id=carrier.id,
-                access_scope="full",
-            )
-        )
 
+    Note: ``UserClientMembership`` is NOT created here — that table is being
+    phased out under RBAC v2. Only ``UserCarrierRole`` rows are needed.
+    """
     role_result = await db.exec(
         select(CarrierRole).where(CarrierRole.name == role_name)
     )

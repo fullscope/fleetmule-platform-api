@@ -78,9 +78,11 @@ async def generate_template_html(
 
         model = build_model("domain", user_id=user.id)
         log.debug("esign_ai_using_platform_model")
-    except Exception as exc:
-        # fleetmule_agents not configured (e.g. CHAT_ENABLED=False) — fall back
-        # to a minimal Google model using the raw GOOGLE_API_KEY setting.
+    except (ImportError, RuntimeError, AttributeError) as exc:
+        # ImportError  — fleetmule_agents package not installed.
+        # AttributeError — build_model not exposed on the installed version.
+        # RuntimeError — agent's own validation/configuration failure.
+        # Any other exception is a real bug and should propagate.
         log.warning("esign_ai_platform_model_unavailable", reason=str(exc))
         from pydantic_ai.models.google import GoogleModel  # noqa: PLC0415
         from pydantic_ai.providers.google import GoogleProvider  # noqa: PLC0415
