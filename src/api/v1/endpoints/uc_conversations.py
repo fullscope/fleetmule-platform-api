@@ -219,6 +219,7 @@ async def list_conversations(
     current_user: CurrentUser,
     carrier_scope: UcCarrierScope,
     carrier_id: int | None = None,
+    inbox_id: int | None = None,
     status_filter: str | None = Query(None, max_length=20),
     assignee_id: int | None = None,
     contact_type: str | None = Query(None, max_length=20),
@@ -258,6 +259,8 @@ async def list_conversations(
                 detail="Access denied",
             )
         stmt = stmt.where(UcConversation.carrier_id == carrier_id)
+    if inbox_id is not None:
+        stmt = stmt.where(UcConversation.inbox_id == inbox_id)
     if status_filter is not None:
         stmt = stmt.where(UcConversation.status == status_filter)
     if assignee_id is not None:
