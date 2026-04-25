@@ -51,6 +51,7 @@ async def list_vehicles(
     search: str | None = Query(None, max_length=200),
     archived_only: bool = False,
 ):
+    """List all vehicles for a carrier."""
     from fleetmule_core.models.driver import Vehicle
 
     stmt = await fleet_service.list_vehicles_stmt(
@@ -88,6 +89,7 @@ async def create_vehicle(
     db: AsyncSessionDep,
     vehicle_in: VehicleCreate,
 ):
+    """Create a new vehicle."""
     try:
         return await fleet_service.create_vehicle(
             db,
@@ -108,6 +110,7 @@ async def get_vehicle_detail(
     vehicle: VehicleDep,
     db: AsyncSessionDep,
 ):
+    """Get detailed information for a specific vehicle."""
     response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
     return VehicleRead.model_validate(response_data)
 
@@ -123,6 +126,7 @@ async def update_vehicle(
     db: AsyncSessionDep,
     vehicle_in: VehicleUpdate,
 ):
+    """Update vehicle details."""
     try:
         return await fleet_service.update_vehicle(
             db,
@@ -145,6 +149,7 @@ async def archive_vehicle(
     db: AsyncSessionDep,
     data: ArchiveReason,
 ):
+    """Archive a vehicle (soft delete)."""
     return await fleet_service.archive_vehicle(
         db,
         actor=current_user,
@@ -164,6 +169,7 @@ async def restore_vehicle(
     current_user: CurrentUser,
     db: AsyncSessionDep,
 ):
+    """Restore an archived vehicle."""
     try:
         vehicle = await fleet_service.find_vehicle_for_client(db, vehicle_id, client.id)
         return await fleet_service.restore_vehicle(
@@ -186,6 +192,7 @@ async def update_odometer(
     db: AsyncSessionDep,
     data: OdometerUpdate,
 ):
+    """Update the current odometer reading for a vehicle."""
     try:
         return await fleet_service.update_odometer(
             db,
@@ -209,6 +216,7 @@ async def list_assignments(
     vehicle: VehicleDep,
     db: AsyncSessionDep,
 ):
+    """List driver assignments for a vehicle."""
     rows = await fleet_service.list_assignments(db, vehicle)
     return [VehicleAssignmentRead.model_validate(r) for r in rows]
 
@@ -224,6 +232,7 @@ async def assign_driver(
     db: AsyncSessionDep,
     data: VehicleAssignmentCreate,
 ):
+    """Assign a driver to a vehicle."""
     try:
         row = await fleet_service.assign_driver(
             db,
@@ -250,6 +259,7 @@ async def unassign_driver(
     db: AsyncSessionDep,
     data: UnassignDriver,
 ):
+    """End a driver's assignment to a vehicle."""
     try:
         row = await fleet_service.unassign_driver(
             db,
