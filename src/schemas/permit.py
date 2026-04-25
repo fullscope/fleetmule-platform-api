@@ -25,6 +25,7 @@ class VehiclePermitUpdate(SQLModel):
     acquired_at: datetime | None = None
     expires_at: datetime | None = None
     renewal_due_at: datetime | None = None
+    auto_renew: bool | None = None
 
 
 class VehiclePermitRead(SQLModel):
@@ -43,6 +44,9 @@ class VehiclePermitRead(SQLModel):
     permit_number: str | None = None
     notes: str | None = None
     document_id: int | None = None
+    auto_renew: bool = False
+    renewed_from_id: int | None = None
+    renewal_triggered_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

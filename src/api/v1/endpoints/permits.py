@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -23,6 +24,7 @@ from src.schemas.permit import (
     VehiclePermitRead,
     VehiclePermitUpdate,
 )
+from src.services.permit_renewal_service import trigger_renewal
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -221,6 +223,72 @@ async def retry_permit(
         user_id=current_user.id,
     )
     return permit
+
+
+@router.get(
+    "/upcoming-renewals",
+    response_model=list[VehiclePermitRead],
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+)
+async def list_upcoming_renewals(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    days_ahead: int = 30,
+) -> Any:
+    """List permits due for renewal within the next N days for this carrier."""
+    now = datetime.now(UTC)
+    cutoff = now + timedelta(days=days_ahead)
+
+    stmt = (
+        select(VehiclePermit)
+        .where(
+            VehiclePermit.client_id == client.id,
+            VehiclePermit.renewal_due_at.is_not(None),
+            VehiclePermit.renewal_due_at <= cutoff,
+            VehiclePermit.renewal_due_at >= now,
+            VehiclePermit.status == PermitStatus.completed,
+        )
+        .order_by(VehiclePermit.renewal_due_at.asc())
+    )
+
+    result = await db.execute(stmt)
+    return list(result.scalars().all())
+
+
+@router.post(
+    "/{permit_id}/renew",
+    response_model=VehiclePermitRead,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+)
+async def renew_permit(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    permit: PermitDep,
+) -> Any:
+    """Manually trigger renewal for a permit.
+
+    The source permit must have status completed or expired.  Creates a new
+    permit record with status=triggered and dispatches the automation task.
+    Returns HTTP 202 with the new permit record.
+    """
+    if permit.status not in (PermitStatus.completed, PermitStatus.expired):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only completed or expired permits can be renewed",
+        )
+
+    new_permit = await trigger_renewal(db, permit)
+
+    logger.info(
+        "permit_manual_renewal_triggered",
+        new_permit_id=new_permit.id,
+        original_permit_id=permit.id,
+        client_id=permit.client_id,
+        user_id=current_user.id,
+    )
+    return new_permit
 
 
 @router.get(
