@@ -1,4 +1,5 @@
 # UC models — re-exported from fleetmule-core so SQLModel.metadata discovers them.
+from fleetmule_core.models.irp_data import VehicleIrpData  # noqa: F401
 from fleetmule_core.models.uc_automation_rule import UcAutomationRule  # noqa: F401
 from fleetmule_core.models.uc_channel_phone import ChannelPhone  # noqa: F401
 from fleetmule_core.models.uc_channel_telegram import ChannelTelegram  # noqa: F401
@@ -32,6 +33,7 @@ except ImportError:
     _USAGE_MODELS_AVAILABLE = False
 
 __all__ = [
+    "VehicleIrpData",
     "UcAutomationRule",
     "ChannelPhone",
     "ChannelTelegram",
