@@ -68,7 +68,11 @@ dev = [
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
 fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.3.11" }
-fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.4.15" }
+# NOTE: kept editable for the local-only feat/notifications branch so the new
+# fleetmule_core.services.notification_dispatch_payload / notification_email_builder
+# additions resolve before they are released as a new fleetmule-core tag. Swap
+# back to a tag pin (e.g. v0.4.16) before opening any PR for this branch.
+fleetmule-core = { path = "../core-notifications", editable = true }
 
 [tool.ruff]
 line-length = 88
