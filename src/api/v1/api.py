@@ -20,6 +20,8 @@ from src.api.v1.endpoints import (
     molly_memories,
     notification_preferences,
     notifications,
+    payment_cards,
+    permits,
     pev,
     public,
     research,
@@ -171,6 +173,18 @@ api_router.include_router(
     credentials.router,
     prefix="/carriers/{client_id}/credentials",
     tags=["credentials", "agent:compliance"],
+)
+# permits: fleet manages vehicle permits
+api_router.include_router(
+    permits.router,
+    prefix="/carriers/{client_id}/permits",
+    tags=["permits", "agent:fleet"],
+)
+# payment-cards: permits portal payment card management
+api_router.include_router(
+    payment_cards.router,
+    prefix="/carriers/{client_id}/payment-cards",
+    tags=["payment-cards", "agent:fleet"],
 )
 api_router.include_router(
     client_users.router,
