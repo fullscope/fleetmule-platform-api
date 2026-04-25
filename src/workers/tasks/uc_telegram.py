@@ -17,6 +17,7 @@ logger = structlog.get_logger(__name__)
     retry_backoff_max=300,
     retry_jitter=True,
     max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def process_telegram_event(payload: dict):
     """Celery task: process a Telegram webhook event."""
