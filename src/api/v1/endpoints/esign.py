@@ -317,7 +317,7 @@ async def preview_pdf(
     if request.renderer_type == RendererType.weasyprint:
         # WeasyPrint: render full HTML+CSS document directly
         try:
-            pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 pdf_service.generate_weasyprint_pdf,
                 compiled_html,
@@ -368,7 +368,7 @@ async def preview_pdf(
             from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
-            base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 s3_svc.download_file,
                 request.s3_key,
@@ -403,7 +403,7 @@ async def preview_pdf(
             buf.close()
 
         try:
-            overlay_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            overlay_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 pdf_service.generate_overlay_pdf,
                 request.overlay_config,
@@ -465,7 +465,7 @@ async def preview_pdf(
             )
 
         # Generate signatures page and merge with overlay PDF
-        sig_page_bytes = await asyncio.get_event_loop().run_in_executor(
+        sig_page_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_signatures_page_pdf,
             request.template_name or "Preview",
@@ -499,7 +499,7 @@ async def preview_pdf(
             )
             signer_roles = fd.get("signer_roles", [])
 
-        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_preview_pdf,
             compiled_html,
