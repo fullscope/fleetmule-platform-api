@@ -8,6 +8,12 @@
 # third-party packages (fastapi-pagination, fleetmule-core).
 import warnings
 
+# Pre-import authlib.deprecate so its ``simplefilter("always",
+# AuthlibDeprecationWarning)`` runs BEFORE our ``ignore`` filter.
+# Python checks filters LIFO (last-added first), so our filter at
+# position 0 will take precedence over authlib's "always" filter.
+import authlib.deprecate  # noqa: F401
+
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 import os  # noqa: E402

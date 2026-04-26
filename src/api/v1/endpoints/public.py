@@ -249,6 +249,13 @@ async def get_consent_info(
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
+    # Check token expiry
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=410, detail="Application link has expired")
+
     return {
         "id": driver.id,
         "driver_id": driver.id,
@@ -282,6 +289,13 @@ async def get_consent_values(
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
+
+    # Check token expiry
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -339,6 +353,13 @@ async def patch_consents(
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
+
+    # Check token expiry
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -2782,6 +2803,13 @@ async def chat_with_agent(
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
+    # Check token expiry
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=410, detail="Application link has expired")
+
     if driver.application_status in {
         ApplicationStatus.submitted,
         ApplicationStatus.approved,
@@ -2853,6 +2881,16 @@ async def link_telegram_account(
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
+
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+        raise HTTPException(status_code=410, detail="Application link expired")
+
+    # Check token expiry
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -2927,6 +2965,13 @@ async def export_public_consent_pdf(
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
+
+    # Check token expiry
+    if (
+        driver.application_token_expires_at
+        and driver.application_token_expires_at < datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 

@@ -322,8 +322,13 @@ app.add_middleware(
     same_site="lax",  # Crucial for OAuth redirects
 )
 
-cors_origins = [origin.strip() for origin in settings.CORS_ORIGINS.split(",")] + [
-    settings.FRONTEND_BASE_URL
+cors_origins = [
+    o
+    for o in (
+        *[origin.strip() for origin in settings.CORS_ORIGINS.split(",")],
+        settings.FRONTEND_BASE_URL,
+    )
+    if o  # Filter out empty strings from unset CORS_ORIGINS
 ]
 
 app.add_middleware(
