@@ -2,7 +2,9 @@ import httpx
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
+from fleetmule_core.db.session import get_db
 from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -21,6 +23,8 @@ async def _require_auth(request: Request, token: str | None):
 
     The query-param path is required because ``<img src>`` cannot send
     custom headers.
+
+    Returns the authenticated active ``User`` instance.
     """
     from fleetmule_core.db.session import get_db
 
@@ -227,6 +231,7 @@ async def proxy_email_attachment(
     request: Request,
     token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
 ):
     """Proxy an email attachment by its AgentMail attachment_id.
 
@@ -234,7 +239,7 @@ async def proxy_email_attachment(
     AgentMail API to obtain a temporary download URL and streams the
     file content back to the client.
     """
-    await _require_auth(request, token)
+    current_user = await _require_auth(request, token)
 
     # Find the message containing this attachment via JSONB text search
     import sqlalchemy as sa
@@ -253,6 +258,25 @@ async def proxy_email_attachment(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment not found",
         )
+
+    # Tenant isolation: verify the requesting user can access this message's carrier.
+    # super_admin and admin can see all carriers (UC-only exception, same as
+    # get_uc_carrier_scope); all other users must have explicit carrier membership.
+    from fleetmule_core.models.user import SystemRoleEnum
+
+    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        if msg.carrier_id is not None:
+            membership_result = await main_db.exec(
+                select(UserCarrierRole.carrier_id).where(
+                    UserCarrierRole.user_id == current_user.id,
+                    UserCarrierRole.carrier_id == msg.carrier_id,
+                )
+            )
+            if membership_result.first() is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Attachment not found",
+                )
 
     attrs = msg.content_attributes or {}
     agentmail_inbox_id = attrs.get("agentmail_inbox_id")
