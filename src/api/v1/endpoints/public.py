@@ -82,6 +82,23 @@ router = APIRouter()
 logger = structlog.get_logger()
 
 MAX_MEDIA_SIZE = 25 * 1024 * 1024  # 25 MB
+
+
+def _token_is_expired(expires_at: datetime | None) -> bool:
+    """Return True if *expires_at* is set and is in the past.
+
+    Normalises both sides to naive UTC before comparing so that the check
+    works correctly in both PostgreSQL (where ``DateTime(timezone=True)``
+    returns an aware datetime) and SQLite (which always returns naive
+    datetimes, stripping timezone info on read-back).
+    """
+    if expires_at is None:
+        return False
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
+    expires_naive = (
+        expires_at.replace(tzinfo=None) if expires_at.tzinfo is not None else expires_at
+    )
+    return expires_naive < now_naive
 MAX_CHAT_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
@@ -124,10 +141,7 @@ async def get_application(
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     # Gate: candidate can only access if at least one link was sent
@@ -167,10 +181,7 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     return driver
@@ -250,10 +261,7 @@ async def get_consent_info(
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     return {
@@ -291,10 +299,7 @@ async def get_consent_values(
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
@@ -355,10 +360,7 @@ async def patch_consents(
         raise HTTPException(status_code=410, detail="Consent link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
@@ -2804,10 +2806,7 @@ async def chat_with_agent(
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     if driver.application_status in {
@@ -2886,10 +2885,7 @@ async def link_telegram_account(
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
@@ -2967,10 +2963,7 @@ async def export_public_consent_pdf(
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
