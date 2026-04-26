@@ -124,9 +124,7 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
         )
 
         entity_id = payload.get("entity_id", "na")
-        idempotency_key = (
-            f"notif:{event_type.value}:{user_id}:{entity_id}"
-        )
+        idempotency_key = f"notif:{event_type.value}:{user_id}:{entity_id}"
 
         email_service = get_default_email_service()
         email_service.send_notification_email(
@@ -227,6 +225,19 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
             )
             return
 
+        # Guard: skip delivery entirely when no bot token is configured.
+        # This prevents 3 retries with exponential backoff when Telegram is
+        # simply not set up in the current environment.
+        bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
+        if not bot_token:
+            logger.warning(
+                "telegram_delivery_skipped",
+                reason="TELEGRAM_BOT_TOKEN not configured",
+                user_id=user_id,
+                event_type=event_type.value,
+            )
+            return
+
         title = payload.get("title", "")
         message = payload.get("message", "")
         action_url = payload.get("action_url")
@@ -237,7 +248,6 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
             base_url = settings.FRONTEND_BASE_URL.rstrip("/")
             text += f"\n\n{base_url}{action_url}"
 
-        bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
         service = TelegramShareService(bot_token=bot_token)
         await service.send_message(
             chat_id=user.telegram_chat_id,
