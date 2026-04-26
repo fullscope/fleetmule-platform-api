@@ -2801,9 +2801,6 @@ async def chat_with_agent(
     files: list[UploadFile] = File(default=[]),
 ) -> Any:
     """Chat with the Application Agent."""
-    from fleetmule_core.services.agents.application_agent import application_agent
-    from fleetmule_core.services.docs.documents import process_document
-
     result = await db.exec(select(Driver).where(Driver.application_token == token))
     driver = result.one_or_none()
 
@@ -2822,6 +2819,12 @@ async def chat_with_agent(
         ApplicationStatus.approved,
     }:
         raise HTTPException(status_code=400, detail="Application already submitted")
+
+    # Lazy-import agent and doc processor AFTER validation so that
+    # early-exit paths (404/410/400) don't trigger agent configuration
+    # (which requires API keys that may not be set in CI).
+    from fleetmule_core.services.agents.application_agent import application_agent
+    from fleetmule_core.services.docs.documents import process_document
 
     if driver.application_status in {None, ApplicationStatus.not_started}:
         driver.application_status = ApplicationStatus.in_progress
