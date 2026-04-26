@@ -1,6 +1,8 @@
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 
+from src.api.v1.endpoints.auth import limiter
+from src.settings import get_settings
 from src.utils.twilio_sig import validate_twilio_signature
 from src.workers.celery_app import app as celery_app
 
@@ -9,6 +11,7 @@ router = APIRouter()
 
 
 @router.post("")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT_SMS)
 async def receive_sms(request: Request):
     """Receive an inbound SMS/MMS from Twilio's messaging webhook.
 
