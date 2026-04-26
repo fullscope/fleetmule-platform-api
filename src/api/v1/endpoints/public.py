@@ -533,7 +533,9 @@ async def search_carriers_for_application(
 
 
 @router.post("/apply/{token}/application/employment")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_employment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: EmploymentHistoryCreate,
@@ -554,7 +556,9 @@ async def add_employment(
 
 
 @router.put("/apply/{token}/application/employment/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_employment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -587,7 +591,9 @@ async def update_employment(
 
 
 @router.delete("/apply/{token}/application/employment/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_employment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -619,7 +625,9 @@ async def delete_employment(
 
 
 @router.post("/apply/{token}/application/violations")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_violation(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: ViolationCreate,
@@ -640,7 +648,9 @@ async def add_violation(
 
 
 @router.put("/apply/{token}/application/violations/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_violation(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -673,7 +683,9 @@ async def update_violation(
 
 
 @router.delete("/apply/{token}/application/violations/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_violation(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -705,7 +717,9 @@ async def delete_violation(
 
 
 @router.post("/apply/{token}/application/accidents")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_accident(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: AccidentCreate,
@@ -724,7 +738,9 @@ async def add_accident(
 
 
 @router.put("/apply/{token}/application/accidents/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_accident(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -757,7 +773,9 @@ async def update_accident(
 
 
 @router.delete("/apply/{token}/application/accidents/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_accident(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -789,7 +807,9 @@ async def delete_accident(
 
 
 @router.post("/apply/{token}/application/address-history")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_address_history(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: AddressHistoryCreate,
@@ -810,7 +830,9 @@ async def add_address_history(
 
 
 @router.put("/apply/{token}/application/address-history/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_address_history(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -843,7 +865,9 @@ async def update_address_history(
 
 
 @router.delete("/apply/{token}/application/address-history/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_address_history(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -875,7 +899,9 @@ async def delete_address_history(
 
 
 @router.post("/apply/{token}/application/unemployment")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_unemployment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: UnemploymentPeriodCreate,
@@ -896,7 +922,9 @@ async def add_unemployment(
 
 
 @router.put("/apply/{token}/application/unemployment/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_unemployment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -929,7 +957,9 @@ async def update_unemployment(
 
 
 @router.delete("/apply/{token}/application/unemployment/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_unemployment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -961,7 +991,9 @@ async def delete_unemployment(
 
 
 @router.post("/apply/{token}/application/driving-experience")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_driving_experience(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: DrivingExperienceCreate,
@@ -982,7 +1014,9 @@ async def add_driving_experience(
 
 
 @router.put("/apply/{token}/application/driving-experience/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_driving_experience(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -1015,7 +1049,9 @@ async def update_driving_experience(
 
 
 @router.delete("/apply/{token}/application/driving-experience/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_driving_experience(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
@@ -2773,12 +2809,13 @@ async def process_media_endpoint(
             "document_type": document_type,
         }
 
-    except Exception as e:
+    except Exception:
+        logger.exception("process_media_failed")
         return {
             "extracted_text": "",
             "media_type": "unknown",
             "document_type": "unknown",
-            "error": str(e),
+            "error": "Processing failed",
         }
 
 
