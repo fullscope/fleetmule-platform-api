@@ -97,10 +97,12 @@ class SecuritySettings(BaseSettings):
     #   APP_PUBLIC_RATE_LIMIT_SUBMIT=10/minute
     PUBLIC_RATE_LIMIT_SUBMIT: str = "10/minute"
 
-    # When True (default for this release), the legacy ``bot:<id>:<hmac>``
-    # token format and the ``X-Telegram-User-Id`` header are still accepted.
-    # Set to False in the next release once all callers have migrated to JWTs.
-    MCP_LEGACY_BOT_TOKEN_ACCEPTED: bool = True
+    # When True, the legacy ``bot:<id>:<hmac>`` token format and the
+    # ``X-Telegram-User-Id`` header are still accepted.  All callers
+    # (fleetmule-agent-tgbot Phase 4) have migrated to JWTs, so this
+    # now defaults to False.  Set to True via env var if a legacy
+    # consumer is temporarily re-enabled.
+    MCP_LEGACY_BOT_TOKEN_ACCEPTED: bool = False
 
     # Strict JTI replay enforcement for MCP tokens (P5.1, P0-R3).
     #
