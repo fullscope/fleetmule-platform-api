@@ -99,6 +99,8 @@ def _token_is_expired(expires_at: datetime | None) -> bool:
         expires_at.replace(tzinfo=None) if expires_at.tzinfo is not None else expires_at
     )
     return expires_naive < now_naive
+
+
 MAX_CHAT_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
@@ -1841,11 +1843,13 @@ async def get_esign_document(
 
 
 @router.post("/sign/{agreement_uuid}/{signer_token}/preview-pdf")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def preview_esign_pdf(
+    request: Request,
     db: AsyncSessionDep,
     agreement_uuid: str,
     signer_token: str,
-    request: PublicPreviewPdfRequest,
+    body: PublicPreviewPdfRequest,
 ) -> Response:
     """Generate a PDF preview for a signer.
 
@@ -1897,10 +1901,10 @@ async def preview_esign_pdf(
     if not template.content_html and template.renderer_type != RendererType.pdf_overlay:
         raise HTTPException(status_code=404, detail="Template not found")
 
-    # 4. Merge stored field values with any values from request
+    # 4. Merge stored field values with any values from request body
     merged: dict[str, str] = {
         **(agreement.field_values or {}),
-        **(request.field_values or {}),
+        **(body.field_values or {}),
     }
 
     # 6. Build signer_roles with real names/emails from DB signers so the
@@ -2655,7 +2659,9 @@ async def sign_esign_document(
 
 
 @router.post("/process-media")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def process_media_endpoint(
+    request: Request,
     file: UploadFile = File(...),
 ) -> Any:
     """Unified endpoint for processing documents and audio transcription."""
@@ -2785,7 +2791,9 @@ class TelegramLinkRequest(BaseModel):
 
 
 @router.post("/apply/{token}/chat")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def chat_with_agent(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     message: str = Form(...),
@@ -2868,7 +2876,9 @@ async def chat_with_agent(
 
 
 @router.post("/apply/{token}/telegram/link")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def link_telegram_account(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: TelegramLinkRequest,
@@ -3207,7 +3217,9 @@ async def list_application_documents(
 
 
 @router.post("/apply/{token}/documents", status_code=201)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def upload_application_document(
+    request: Request,
     token: str,
     db: AsyncSessionDep,
     file: UploadFile = File(...),
