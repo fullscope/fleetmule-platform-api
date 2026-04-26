@@ -235,7 +235,7 @@ class ThirdPartySettings(BaseSettings):
     CHECKR_API_KEY: SecretStr = Field(SecretStr(""), validation_alias="CHECKR_API_KEY")
     # Checkr webhook HMAC secret — set to the value from the Checkr dashboard.
     # When empty, signature verification is skipped (dev mode) but a warning is logged.
-    # Env var: APP_CHECKR_WEBHOOK_SECRET
+    # Env var: CHECKR_WEBHOOK_SECRET (uses validation_alias, no APP_ prefix)
     CHECKR_WEBHOOK_SECRET: SecretStr = Field(
         SecretStr(""), validation_alias="CHECKR_WEBHOOK_SECRET"
     )

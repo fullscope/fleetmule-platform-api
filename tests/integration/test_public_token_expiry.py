@@ -8,7 +8,6 @@ driver-by-token lookups in public.py.
 
 from datetime import UTC, datetime, timedelta
 
-import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
 from httpx import AsyncClient
@@ -96,7 +95,6 @@ async def _make_future_expiry_driver(db: AsyncSession) -> Driver:
 class TestPublicEndpointTokenExpiry:
     """All public /apply endpoints must return 410 when application token is expired."""
 
-    @pytest.mark.asyncio
     async def test_get_consent_info_expired_token_returns_410(
         self, client: AsyncClient, db: AsyncSession
     ):
@@ -107,7 +105,6 @@ class TestPublicEndpointTokenExpiry:
         )
         assert response.status_code == 410
 
-    @pytest.mark.asyncio
     async def test_get_consent_values_expired_token_returns_410(
         self, client: AsyncClient, db: AsyncSession
     ):
@@ -118,7 +115,6 @@ class TestPublicEndpointTokenExpiry:
         )
         assert response.status_code == 410
 
-    @pytest.mark.asyncio
     async def test_patch_consents_expired_token_returns_410(
         self, client: AsyncClient, db: AsyncSession
     ):
@@ -130,7 +126,6 @@ class TestPublicEndpointTokenExpiry:
         )
         assert response.status_code == 410
 
-    @pytest.mark.asyncio
     async def test_chat_with_agent_expired_token_returns_410(
         self, client: AsyncClient, db: AsyncSession
     ):
@@ -142,7 +137,6 @@ class TestPublicEndpointTokenExpiry:
         )
         assert response.status_code == 410
 
-    @pytest.mark.asyncio
     async def test_link_telegram_account_expired_token_returns_410(
         self, client: AsyncClient, db: AsyncSession
     ):
@@ -154,7 +148,6 @@ class TestPublicEndpointTokenExpiry:
         )
         assert response.status_code == 410
 
-    @pytest.mark.asyncio
     async def test_export_public_consent_pdf_expired_token_returns_410(
         self, client: AsyncClient, db: AsyncSession
     ):
@@ -166,7 +159,6 @@ class TestPublicEndpointTokenExpiry:
         )
         assert response.status_code == 410
 
-    @pytest.mark.asyncio
     async def test_get_consent_info_no_expiry_does_not_return_410(
         self, client: AsyncClient, db: AsyncSession
     ):
@@ -177,7 +169,6 @@ class TestPublicEndpointTokenExpiry:
         )
         assert response.status_code != 410
 
-    @pytest.mark.asyncio
     async def test_get_consent_info_future_expiry_does_not_return_410(
         self, client: AsyncClient, db: AsyncSession
     ):
