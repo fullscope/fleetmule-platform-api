@@ -82,6 +82,25 @@ router = APIRouter()
 logger = structlog.get_logger()
 
 MAX_MEDIA_SIZE = 25 * 1024 * 1024  # 25 MB
+
+
+def _token_is_expired(expires_at: datetime | None) -> bool:
+    """Return True if *expires_at* is set and is in the past.
+
+    Normalises both sides to naive UTC before comparing so that the check
+    works correctly in both PostgreSQL (where ``DateTime(timezone=True)``
+    returns an aware datetime) and SQLite (which always returns naive
+    datetimes, stripping timezone info on read-back).
+    """
+    if expires_at is None:
+        return False
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
+    expires_naive = (
+        expires_at.replace(tzinfo=None) if expires_at.tzinfo is not None else expires_at
+    )
+    return expires_naive < now_naive
+
+
 MAX_CHAT_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
@@ -124,10 +143,7 @@ async def get_application(
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     # Gate: candidate can only access if at least one link was sent
@@ -167,10 +183,7 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     return driver
@@ -249,6 +262,10 @@ async def get_consent_info(
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
+
     return {
         "id": driver.id,
         "driver_id": driver.id,
@@ -282,6 +299,10 @@ async def get_consent_values(
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
+
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -339,6 +360,10 @@ async def patch_consents(
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
+
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -1818,11 +1843,13 @@ async def get_esign_document(
 
 
 @router.post("/sign/{agreement_uuid}/{signer_token}/preview-pdf")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def preview_esign_pdf(
+    request: Request,
     db: AsyncSessionDep,
     agreement_uuid: str,
     signer_token: str,
-    request: PublicPreviewPdfRequest,
+    body: PublicPreviewPdfRequest,
 ) -> Response:
     """Generate a PDF preview for a signer.
 
@@ -1874,10 +1901,10 @@ async def preview_esign_pdf(
     if not template.content_html and template.renderer_type != RendererType.pdf_overlay:
         raise HTTPException(status_code=404, detail="Template not found")
 
-    # 4. Merge stored field values with any values from request
+    # 4. Merge stored field values with any values from request body
     merged: dict[str, str] = {
         **(agreement.field_values or {}),
-        **(request.field_values or {}),
+        **(body.field_values or {}),
     }
 
     # 6. Build signer_roles with real names/emails from DB signers so the
@@ -2632,7 +2659,9 @@ async def sign_esign_document(
 
 
 @router.post("/process-media")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def process_media_endpoint(
+    request: Request,
     file: UploadFile = File(...),
 ) -> Any:
     """Unified endpoint for processing documents and audio transcription."""
@@ -2762,7 +2791,9 @@ class TelegramLinkRequest(BaseModel):
 
 
 @router.post("/apply/{token}/chat")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def chat_with_agent(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     message: str = Form(...),
@@ -2770,9 +2801,6 @@ async def chat_with_agent(
     files: list[UploadFile] = File(default=[]),
 ) -> Any:
     """Chat with the Application Agent."""
-    from fleetmule_core.services.agents.application_agent import application_agent
-    from fleetmule_core.services.docs.documents import process_document
-
     result = await db.exec(select(Driver).where(Driver.application_token == token))
     driver = result.one_or_none()
 
@@ -2782,11 +2810,21 @@ async def chat_with_agent(
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
+
     if driver.application_status in {
         ApplicationStatus.submitted,
         ApplicationStatus.approved,
     }:
         raise HTTPException(status_code=400, detail="Application already submitted")
+
+    # Lazy-import agent and doc processor AFTER validation so that
+    # early-exit paths (404/410/400) don't trigger agent configuration
+    # (which requires API keys that may not be set in CI).
+    from fleetmule_core.services.agents.application_agent import application_agent
+    from fleetmule_core.services.docs.documents import process_document
 
     if driver.application_status in {None, ApplicationStatus.not_started}:
         driver.application_status = ApplicationStatus.in_progress
@@ -2841,7 +2879,9 @@ async def chat_with_agent(
 
 
 @router.post("/apply/{token}/telegram/link")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def link_telegram_account(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: TelegramLinkRequest,
@@ -2853,6 +2893,13 @@ async def link_telegram_account(
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
+
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+        raise HTTPException(status_code=410, detail="Application link expired")
+
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -2927,6 +2974,10 @@ async def export_public_consent_pdf(
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
+
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -3169,7 +3220,9 @@ async def list_application_documents(
 
 
 @router.post("/apply/{token}/documents", status_code=201)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def upload_application_document(
+    request: Request,
     token: str,
     db: AsyncSessionDep,
     file: UploadFile = File(...),
