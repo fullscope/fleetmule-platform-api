@@ -99,9 +99,10 @@ class ClientPaymentCardCreate(SQLModel):
     card_label: str
     card_last_four: str
     card_holder_name: str
-    encrypted_card_number: str
-    encrypted_expiry: str
-    encrypted_cvv: str
+    # TODO: encrypt these before storing using EncryptionService from fleetmule_core.db.encryption
+    card_number: str
+    card_expiry: str
+    card_cvv: str
     billing_zip: str | None = None
     is_default_backup: bool = False
 
