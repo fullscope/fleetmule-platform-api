@@ -1,4 +1,12 @@
-"""Celery task: run permit automation via Playwright."""
+"""Celery task: run permit automation via Playwright.
+
+Dependencies: requires ``playwright`` and ``pyotp`` which are listed in the
+main ``[project.dependencies]`` of ``pyproject.toml`` and are installed in
+the standard Docker image.  The ``fleetmule_core.integrations.permits``
+package uses a try/except ImportError guard so the API process starts
+cleanly without them, but this task will fail at runtime if they are absent
+from the worker environment.
+"""
 
 from __future__ import annotations
 
@@ -116,9 +124,9 @@ async def _run_automation(permit_id: int) -> dict:
         payment_card = None
         if cards:
             payment_card = {
-                "card_number": cards[0].encrypted_card_number,
-                "expiry": cards[0].encrypted_expiry,
-                "cvv": cards[0].encrypted_cvv,
+                "card_number": cards[0].card_number,
+                "expiry": cards[0].card_expiry,
+                "cvv": cards[0].card_cvv,
                 "billing_zip": cards[0].billing_zip,
             }
 
@@ -183,9 +191,9 @@ async def _run_automation(permit_id: int) -> dict:
                 # Try with backup card (last card — default_backup sorted last in asc)
                 backup_card = cards[-1]
                 automation._payment_card = {
-                    "card_number": backup_card.encrypted_card_number,
-                    "expiry": backup_card.encrypted_expiry,
-                    "cvv": backup_card.encrypted_cvv,
+                    "card_number": backup_card.card_number,
+                    "expiry": backup_card.card_expiry,
+                    "cvv": backup_card.card_cvv,
                     "billing_zip": backup_card.billing_zip,
                 }
                 retry_result = await automation.run()
