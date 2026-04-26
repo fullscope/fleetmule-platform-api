@@ -1610,7 +1610,7 @@ async def _generate_signed_document_pdf(
             from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
-            base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 s3_svc.download_file,
                 template.s3_key,
@@ -1618,7 +1618,7 @@ async def _generate_signed_document_pdf(
 
         # Generate overlaid PDF (fields + signature stamped on base PDF)
         try:
-            overlay_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            overlay_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 pdf_service.generate_overlay_pdf,
                 template.overlay_config,
@@ -1632,7 +1632,7 @@ async def _generate_signed_document_pdf(
             ) from None
 
         # Generate Fleetmule signatures/audit page
-        sig_page_bytes = await asyncio.get_event_loop().run_in_executor(
+        sig_page_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_signatures_page_pdf,
             template.name,
@@ -1664,7 +1664,7 @@ async def _generate_signed_document_pdf(
             template.fields_definition,
             use_label_fallback=False,
         )
-        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_weasyprint_pdf,
             compiled_html,
@@ -1677,7 +1677,7 @@ async def _generate_signed_document_pdf(
             template.fields_definition,
             use_label_fallback=False,
         )
-        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_signed_document_pdf,
             compiled_html,
@@ -1703,7 +1703,7 @@ async def _generate_pdf_type_signed_document(
     s3_service = get_s3_service()
 
     # Download original PDF from S3 (sync call, safe in executor context via run_in_executor)
-    original_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+    original_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
         None,
         s3_service.download_file,
         template.s3_key,
@@ -1715,7 +1715,7 @@ async def _generate_pdf_type_signed_document(
         )
 
     # Generate signatures page
-    sig_page_bytes = await asyncio.get_event_loop().run_in_executor(
+    sig_page_bytes = await asyncio.get_running_loop().run_in_executor(
         None,
         pdf_service.generate_signatures_page_pdf,
         template.name,
@@ -1964,14 +1964,14 @@ async def preview_esign_pdf(
             from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
-            base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 s3_svc.download_file,
                 template.s3_key,
             )
 
         try:
-            pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 pdf_service.generate_overlay_pdf,
                 template.overlay_config,
@@ -1989,7 +1989,7 @@ async def preview_esign_pdf(
             template.content_html, merged, template.fields_definition
         )
         # WeasyPrint: render full HTML+CSS document directly
-        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_weasyprint_pdf,
             compiled_html,
@@ -2000,7 +2000,7 @@ async def preview_esign_pdf(
             template.content_html, merged, template.fields_definition
         )
         # Default: ReportLab pipeline with appended mock signatures
-        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_preview_pdf,
             compiled_html,
