@@ -106,7 +106,7 @@ async def checkr_webhook(
     """Handle Checkr webhooks.
 
     Signature validation uses HMAC-SHA256 with the shared secret configured
-    via ``APP_CHECKR_WEBHOOK_SECRET``.  When the secret is not configured the
+    via ``CHECKR_WEBHOOK_SECRET``.  When the secret is not configured the
     request is accepted but a warning is logged (dev/local-only behaviour).
     """
     raw_body = await request.body()
@@ -132,7 +132,7 @@ async def checkr_webhook(
     else:
         logger.warning(
             "checkr_webhook_no_secret_configured",
-            hint="Set APP_CHECKR_WEBHOOK_SECRET to enable signature validation",
+            hint="Set CHECKR_WEBHOOK_SECRET to enable signature validation",
         )
 
     payload = json.loads(raw_body)
