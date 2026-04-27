@@ -32,7 +32,9 @@ class AgentMailEmailService:
             self._client = None
             logger.warning("debug_skipped_unifiedchat_agentmail_client_init_by_mock")
         else:
-            self._client = AgentMail(api_key=settings.unifiedchat.agentmail.api_key)
+            self._client = AgentMail(
+                api_key=settings.unifiedchat.agentmail.api_key.get_secret_value()
+            )
 
     async def send_unifiedchat_email(
         self,

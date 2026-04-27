@@ -63,7 +63,7 @@ async def mint_voice_token(
     """
     account_sid = settings.unifiedchat.twilio.account_sid
     api_key_sid = settings.unifiedchat.twilio.api_key_sid
-    api_key_secret = settings.unifiedchat.twilio.api_key_secret
+    api_key_secret = settings.unifiedchat.twilio.api_key_secret.get_secret_value()
 
     if not (account_sid and api_key_sid and api_key_secret):
         raise HTTPException(

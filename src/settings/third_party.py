@@ -56,21 +56,21 @@ class AgentMailConfig(BaseModel):
 # UnifiedChat provider config (nested models)
 # ------------------------------------------------------------------
 class UnifiedChatAgentMailConfig(BaseModel):
-    api_key: str = ""
+    api_key: SecretStr = SecretStr("")
     inboxes: str = ""
 
 
 class UnifiedChatTelegramConfig(BaseModel):
-    bot_token: str = ""
-    webhook_secret: str = ""
+    bot_token: SecretStr = SecretStr("")
+    webhook_secret: SecretStr = SecretStr("")
 
 
 class UnifiedChatTwilioConfig(BaseModel):
     account_sid: str = ""
-    auth_token: str = ""
+    auth_token: SecretStr = SecretStr("")
     phone_number: str = ""
     api_key_sid: str = ""
-    api_key_secret: str = ""
+    api_key_secret: SecretStr = SecretStr("")
 
 
 class UnifiedChatConfig(BaseModel):
@@ -229,7 +229,9 @@ class ThirdPartySettings(BaseSettings):
     fmcsa_clearinghouse: FmcsaClearinghouseConfig = Field(
         default_factory=FmcsaClearinghouseConfig
     )
-    SOCRATA_APP_TOKEN: str = ""  # Optional - higher rate limits with token
+    SOCRATA_APP_TOKEN: SecretStr = SecretStr(
+        ""
+    )  # Optional - higher rate limits with token
 
     # Background checks — Checkr (used for background screening)
     CHECKR_API_KEY: SecretStr = Field(SecretStr(""), validation_alias="CHECKR_API_KEY")
