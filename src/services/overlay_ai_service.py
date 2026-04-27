@@ -9,6 +9,8 @@ from pydantic_ai.messages import BinaryContent
 
 logger = structlog.get_logger(__name__)
 
+MAX_AI_DETECT_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
+
 
 class DetectedOverlayConfig(BaseModel):
     """Structured output from the AI model."""
