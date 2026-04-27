@@ -229,9 +229,7 @@ class TestEmailSend:
         mock_email_service.send_notification_email.assert_called_once()
         call_kwargs = mock_email_service.send_notification_email.call_args
         # Verify idempotency_key format: notif:{event_type}:{user_id}:{entity_id}
-        expected_key = (
-            f"notif:candidate_application_submitted:{user_with_email.id}:42"
-        )
+        expected_key = f"notif:candidate_application_submitted:{user_with_email.id}:42"
         assert call_kwargs.kwargs["idempotency_key"] == expected_key, (
             f"Expected idempotency_key={expected_key!r}, "
             f"got: {call_kwargs.kwargs['idempotency_key']!r}"
@@ -352,9 +350,12 @@ class TestEmailSend:
         ):
             await _send_notification_email_async(user.id, payload)
 
-        mock_email_service.send_notification_email.assert_not_called(), (
-            "Email must NOT be sent when user's role is not in relevant_roles "
-            "for candidate_application_submitted"
+        (
+            mock_email_service.send_notification_email.assert_not_called(),
+            (
+                "Email must NOT be sent when user's role is not in relevant_roles "
+                "for candidate_application_submitted"
+            ),
         )
 
 
