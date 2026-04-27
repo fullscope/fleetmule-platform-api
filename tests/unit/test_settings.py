@@ -87,7 +87,7 @@ class TestSettingsLoading:
         """Test environment property"""
         settings = get_settings()
 
-        assert settings.ENV in ["dev", "test", "prod"]
+        assert settings.ENV in ["dev", "test", "staging", "prod"]
 
 
 class TestSettingsCaching:
