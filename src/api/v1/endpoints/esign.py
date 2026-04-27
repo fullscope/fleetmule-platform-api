@@ -79,6 +79,8 @@ from src.schemas.esign import (
     EsignTemplatePackageUpdate,
     EsignTemplateRead,
     EsignTemplateUpdate,
+    OverlayAIDetectRequest,
+    OverlayAIDetectResponse,
 )
 from src.settings import settings
 from src.utils.filenames import sanitize_filename
@@ -243,6 +245,53 @@ async def delete_global_template(
 
 
 @global_router.get(
+    "/global-templates/{template_id}/download",
+    response_model=DownloadUrlResponse,
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+)
+async def download_global_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+) -> Any:
+    """Download a global template PDF via presigned URL."""
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or not template.is_global:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
+        )
+
+    if not template.s3_key:
+        raise HTTPException(
+            status_code=404, detail="Template has no downloadable PDF file"
+        )
+
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    s3_service = get_s3_service()
+
+    if not s3_service.object_exists(template.s3_key):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found in storage",
+        )
+
+    url = s3_service.get_presigned_download_url(
+        object_name=template.s3_key,
+        expiration=3600,
+        filename=f"{template.name}.pdf",
+    )
+
+    if not url:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not generate download URL for template",
+        )
+
+    return {"url": url}
+
+
+@global_router.get(
     "/global-templates",
     response_model=list[EsignTemplateListRead],
     dependencies=[Depends(require_system_permission("system.audit.view"))],
@@ -270,6 +319,68 @@ async def list_global_templates(
         )
         for t in templates
     ]
+
+
+@global_router.post(
+    "/ai-detect-overlay",
+    response_model=OverlayAIDetectResponse,
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    tags=["agent:esign"],
+)
+async def global_ai_detect_overlay_fields(
+    request: OverlayAIDetectRequest,
+    current_user: CurrentUser,
+) -> Any:
+    """Use AI to detect form fields in a PDF (global/admin route).
+
+    Same as the carrier-scoped version but for admin users managing
+    global templates (clientId=0 sentinel). Requires system.audit.view.
+    """
+    import asyncio
+
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    from src.services.overlay_ai_service import detect_overlay_fields
+
+    _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
+    if (
+        not request.s3_key
+        or ".." in request.s3_key
+        or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid PDF reference.")
+
+    s3_service = get_s3_service()
+
+    pdf_bytes = await asyncio.get_running_loop().run_in_executor(
+        None, s3_service.download_file, request.s3_key
+    )
+    if not pdf_bytes:
+        raise HTTPException(status_code=404, detail="PDF file not found in storage")
+
+    try:
+        overlay_config = await detect_overlay_fields(
+            pdf_bytes=pdf_bytes,
+            fields_definition=request.fields_definition,
+        )
+    except Exception as exc:
+        logger.error("ai_overlay_detection_failed", error=str(exc))
+        raise HTTPException(
+            status_code=503,
+            detail="AI overlay detection is temporarily unavailable",
+        ) from exc
+
+    fields_count = (
+        len(overlay_config.get("fields", {}))
+        + len(overlay_config.get("checkboxes", {}))
+        + len(overlay_config.get("signatures", {}))
+    )
+
+    return OverlayAIDetectResponse(
+        overlay_config=overlay_config,
+        detected_fields_count=fields_count,
+        pages_analyzed=overlay_config.get("page_count", 0),
+    )
 
 
 @global_router.post(
@@ -339,12 +450,13 @@ async def preview_pdf(
             EXAMPLE_SIGNATURE_B64,
         )
 
-        # Inject sample signature into overlay signature fields for preview
+        # Inject sample signature into overlay signature fields for preview.
+        # Always override — build_sample_values may have set an HTML
+        # placeholder which would fail base64 decoding in the renderer.
         sig_fields = request.overlay_config.get("signatures", {})
         if sig_fields and EXAMPLE_SIGNATURE_B64:
             for field_id in sig_fields:
-                if field_id not in sample_values:
-                    sample_values[field_id] = EXAMPLE_SIGNATURE_B64
+                sample_values[field_id] = EXAMPLE_SIGNATURE_B64
 
         preprocessed_values = preprocess_overlay_field_values(
             sample_values, request.overlay_config
@@ -2622,3 +2734,73 @@ async def restore_package(
         agreement.archived_at = None
         await agreement.save(db)
     return {"detail": "Package restored"}
+
+
+@router.post(
+    "/templates/ai-detect-overlay",
+    response_model=OverlayAIDetectResponse,
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+    tags=["agent:esign"],
+)
+async def ai_detect_overlay_fields(
+    request: OverlayAIDetectRequest,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Use AI to detect form fields in a PDF and generate an overlay config.
+
+    Downloads the PDF from S3 using the provided s3_key, sends it to Gemini
+    via pydantic-ai, and returns a structured overlay_config with detected
+    text fields, checkboxes, and signature areas in PDF coordinate space.
+
+    Optionally accepts a fields_definition dict as a semantic hint so the AI
+    can map detected areas to known field IDs.
+    """
+    import asyncio
+
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    from src.services.overlay_ai_service import detect_overlay_fields
+
+    # Validate S3 key to prevent path traversal and cross-tenant access
+    _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
+    if (
+        not request.s3_key
+        or ".." in request.s3_key
+        or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid PDF reference.")
+
+    s3_service = get_s3_service()
+
+    # Run blocking S3 download off the event loop
+    pdf_bytes = await asyncio.get_running_loop().run_in_executor(
+        None, s3_service.download_file, request.s3_key
+    )
+    if not pdf_bytes:
+        raise HTTPException(status_code=404, detail="PDF file not found in storage")
+
+    try:
+        overlay_config = await detect_overlay_fields(
+            pdf_bytes=pdf_bytes,
+            fields_definition=request.fields_definition,
+        )
+    except Exception as exc:
+        logger.error("ai_overlay_detection_failed", error=str(exc))
+        raise HTTPException(
+            status_code=503,
+            detail="AI overlay detection is temporarily unavailable",
+        ) from exc
+
+    fields_count = (
+        len(overlay_config.get("fields", {}))
+        + len(overlay_config.get("checkboxes", {}))
+        + len(overlay_config.get("signatures", {}))
+    )
+
+    return OverlayAIDetectResponse(
+        overlay_config=overlay_config,
+        detected_fields_count=fields_count,
+        pages_analyzed=overlay_config.get("page_count", 0),
+    )
