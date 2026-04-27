@@ -15,7 +15,13 @@ from pydantic import BaseModel, model_validator
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, get_uc_dispatcher
+from src.api.deps import (
+    CurrentUser,
+    UcCarrierScope,
+    assert_in_uc_scope,
+    get_uc_db,
+    get_uc_dispatcher,
+)
 from src.events.types import UcEventType
 from src.schemas.uc_contact import ContactRead
 from src.schemas.uc_conversation import (
@@ -253,11 +259,7 @@ async def list_conversations(
         stmt = stmt.where(UcConversation.carrier_id.in_(carrier_scope))
 
     if carrier_id is not None:
-        if carrier_scope is not None and carrier_id not in carrier_scope:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access denied",
-            )
+        assert_in_uc_scope(carrier_scope, carrier_id)
         stmt = stmt.where(UcConversation.carrier_id == carrier_id)
     if inbox_id is not None:
         stmt = stmt.where(UcConversation.inbox_id == inbox_id)
@@ -492,11 +494,7 @@ async def get_conversation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
     unread_map, last_msg_map = await _gather_conversation_meta(
         db,
@@ -534,11 +532,7 @@ async def update_conversation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
     old_status = conversation.status
     data = body.model_dump(exclude_unset=True)
@@ -608,11 +602,7 @@ async def mark_conversation_read(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
     # Upsert participant row
     stmt = select(UcConversationParticipant).where(
@@ -656,11 +646,7 @@ async def restore_conversation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
     if conversation.status != ConversationStatus.archived:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -728,11 +714,7 @@ async def delete_conversation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
     inbox_id = conversation.inbox_id
     carrier_id = conversation.carrier_id
