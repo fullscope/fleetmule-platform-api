@@ -9,10 +9,9 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
-
 from fleetmule_core.db.session import get_db
 from fleetmule_core.models.user import SystemRoleEnum
+from pydantic import SecretStr
 
 from src.api.deps import get_uc_db
 from src.api.v1.endpoints import uc_attachments
