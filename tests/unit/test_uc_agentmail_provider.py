@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from pydantic import SecretStr
 
 from src.services.unifiedchat_service.providers.agentmail_provider import (
     AgentMailEmailService,
@@ -21,7 +22,7 @@ _MODULE = "src.services.unifiedchat_service.providers.agentmail_provider"
 def _mock_settings(mock_email: bool = False, api_key: str = "test-key"):
     s = MagicMock()
     s.DEBUG_MOCK_EMAIL_SERVICE = mock_email
-    s.unifiedchat.agentmail.api_key = api_key
+    s.unifiedchat.agentmail.api_key = SecretStr(api_key)
     return s
 
 

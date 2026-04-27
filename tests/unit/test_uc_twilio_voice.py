@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from src.api.v1.endpoints import uc_twilio_voice
 
@@ -20,6 +21,13 @@ _MODULE = "src.api.v1.endpoints.uc_twilio_voice"
 def _build_app() -> FastAPI:
     app = FastAPI()
     app.include_router(uc_twilio_voice.router, prefix="/voice")
+
+    from src.api.deps import get_uc_redis
+
+    async def _fake_redis():
+        return AsyncMock()
+
+    app.dependency_overrides[get_uc_redis] = _fake_redis
     return app
 
 
@@ -38,7 +46,7 @@ def _mock_settings(
     s = MagicMock()
     s.unifiedchat.twilio.account_sid = account_sid
     s.unifiedchat.twilio.api_key_sid = api_key_sid
-    s.unifiedchat.twilio.api_key_secret = api_key_secret
+    s.unifiedchat.twilio.api_key_secret = SecretStr(api_key_secret)
     return s
 
 
@@ -163,7 +171,7 @@ class TestMintVoiceToken:
         assert resp.status_code == 200
         data = resp.json()
         assert data["token"] == "fake-jwt-token"
-        assert data["identity"] == "fleetmule-operator"
+        assert data["identity"].startswith("operator-5-")
         assert data["ttl"] == 3600
 
         # Verify VoiceGrant was created with correct params
@@ -270,13 +278,11 @@ class TestMintVoiceToken:
             resp = client.post("/voice/token", json={})
 
         assert resp.status_code == 200
-        mock_at.assert_called_once_with(
-            "ACabc",
-            "SKxyz",
-            "s3cret",
-            identity="fleetmule-operator",
-            ttl=3600,
-        )
+        mock_at.assert_called_once()
+        args, kwargs = mock_at.call_args
+        assert args == ("ACabc", "SKxyz", "s3cret")
+        assert kwargs["ttl"] == 3600
+        assert kwargs["identity"].startswith("operator-1-")
 
     def test_all_twilio_fields_empty_returns_503(self):
         """When all three Twilio fields are empty strings, return 503."""
