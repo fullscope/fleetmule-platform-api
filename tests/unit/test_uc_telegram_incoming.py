@@ -128,8 +128,10 @@ class TestTelegramProcessContactResolution:
         await svc.process({"from": {}, "text": "hi"})
         dispatcher.dispatch.assert_not_called()
 
-    async def test_group_chat_uses_sender_id_for_contact(self):
-        """In group chats the contact is keyed by the group chat_id, not the sender."""
+    async def test_group_chat_uses_chat_id_for_contact(self):
+        """In group chats the contact is keyed by the group chat_id so all
+        members' messages map to the same contact row; the individual sender
+        is surfaced via sender_name and content_attributes."""
         dispatcher = mock_dispatcher()
         svc = _service(
             chat_id="group_999",

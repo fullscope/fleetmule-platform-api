@@ -1,5 +1,6 @@
 from typing import Any
 
+import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.db.utils import escape_ilike
@@ -11,11 +12,19 @@ from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.user import SystemRoleEnum
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from pydantic import BaseModel
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, get_uc_dispatcher
+from src.api.deps import (
+    CurrentUser,
+    UcCarrierScope,
+    assert_in_uc_scope,
+    get_uc_db,
+    get_uc_dispatcher,
+)
 from src.events.types import UcEventType
 from src.schemas.uc_contact import (
     ContactCreate,
@@ -62,11 +71,7 @@ async def list_contacts(
         stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
 
     if carrier_id is not None:
-        if carrier_scope is not None and carrier_id not in carrier_scope:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access denied",
-            )
+        assert_in_uc_scope(carrier_scope, carrier_id)
         stmt = stmt.where(UcContact.carrier_id == carrier_id)
 
     if search:
@@ -118,15 +123,8 @@ async def create_contact(
     Requires a contact_type ('client' or 'driver') and the corresponding
     carrier_id or driver_id.  Manually created contacts are never guests.
     """
-    if (
-        body.carrier_id
-        and carrier_scope is not None
-        and body.carrier_id not in carrier_scope
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    if body.carrier_id:
+        assert_in_uc_scope(carrier_scope, body.carrier_id)
 
     # Validate that the referenced client or driver exists
     if body.carrier_id:
@@ -171,11 +169,7 @@ async def get_contact(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
     return contact
 
 
@@ -194,11 +188,7 @@ async def update_contact(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
     data = body.model_dump(exclude_unset=True)
 
     # When assigning a client, auto-populate contact fields from the client record
@@ -303,12 +293,8 @@ async def merge_contacts(
             status.HTTP_400_BAD_REQUEST, detail="Cannot merge a contact into itself"
         )
 
-    if carrier_scope is not None:
-        if (
-            target.carrier_id not in carrier_scope
-            or source.carrier_id not in carrier_scope
-        ):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
+    assert_in_uc_scope(carrier_scope, target.carrier_id)
+    assert_in_uc_scope(carrier_scope, source.carrier_id)
 
     # Copy missing channel identifiers from source to target so the target
     # keeps its own values but inherits any that were only on the guest.
@@ -508,8 +494,7 @@ async def block_contact(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
     contact.is_blocked = True
     await contact.save(db)
@@ -539,8 +524,7 @@ async def unblock_contact(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
     contact.is_blocked = False
     await contact.save(db)
@@ -558,6 +542,95 @@ async def unblock_contact(
     return contact
 
 
+@router.delete("/{contact_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_contact(
+    contact_id: int,
+    current_user: CurrentUser,
+    carrier_scope: UcCarrierScope,
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> None:
+    """Delete a contact and all of its conversations and messages.
+
+    FK cascades handle uc_contact_inbox, uc_conversations, uc_messages, and
+    uc_conversation_participants. Inboxes that previously held a conversation
+    with this contact get an INBOX_UPDATED event so the UI refreshes.
+    """
+    contact = await UcContact.find(db, contact_id)
+    if not contact:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
+        )
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
+
+    # Carrier-tier permission gate. super_admin/admin bypass per RBAC v2 §3;
+    # all other roles must have `contacts.delete` on the contact's carrier.
+    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        allowed = await has_carrier_permission(
+            db, current_user, contact.carrier_id, "contacts.delete"
+        )
+        if not allowed:
+            logger.warning(
+                "rbac.carrier_permission_denied",
+                user_id=current_user.id,
+                carrier_id=contact.carrier_id,
+                permission="contacts.delete",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Permission denied",
+            )
+
+    convs_result = await db.exec(
+        select(UcConversation.inbox_id, UcConversation.carrier_id).where(
+            UcConversation.contact_id == contact_id
+        )
+    )
+    affected = {(row.inbox_id, row.carrier_id) for row in convs_result.all()}
+
+    carrier_id = contact.carrier_id
+
+    # Bulk-delete dependents via DML so SQLAlchemy's ORM cascade doesn't try
+    # to nullify their NOT NULL contact_id FKs before issuing the parent
+    # DELETE. DB-level CASCADE on uc_conversations handles uc_messages and
+    # uc_conversation_participants.
+    db.expunge(contact)
+    await db.execute(
+        sa.delete(UcContactInbox).where(UcContactInbox.contact_id == contact_id)
+    )
+    await db.execute(
+        sa.delete(UcConversation).where(UcConversation.contact_id == contact_id)
+    )
+    await db.execute(sa.delete(UcContact).where(UcContact.id == contact_id))
+    await db.commit()
+
+    for inbox_id, conv_carrier_id in affected:
+        await dispatcher.dispatch(
+            UcEventType.INBOX_UPDATED,
+            {
+                "carrier_id": conv_carrier_id,
+                "inbox_id": inbox_id,
+                "event": UcEventType.INBOX_UPDATED.value,
+            },
+        )
+
+    await dispatcher.dispatch(
+        UcEventType.CONTACT_UPDATED,  # TODO: update it to CONTACT_DELETE event with deleted contact id for efficieny
+        {
+            "contact_id": contact_id,
+            "carrier_id": carrier_id,
+            "event": UcEventType.CONTACT_UPDATED.value,  # TODO: update it to CONTACT_DELETE event with deleted contact id for efficieny
+        },
+    )
+
+    logger.info(
+        "contact_deleted",
+        contact_id=contact_id,
+        user_id=current_user.id,
+        affected_inboxes=len(affected),
+    )
+
+
 @router.get("/{contact_id}/messages", response_model=list[MessageRead])
 async def list_contact_messages(
     contact_id: int,
@@ -571,8 +644,7 @@ async def list_contact_messages(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
     # Get all conversation IDs for this contact
     conv_result = await db.exec(
@@ -639,8 +711,7 @@ async def initiate_contact_call(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Contact not found")
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
     if contact.is_blocked:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Contact is blocked")
 

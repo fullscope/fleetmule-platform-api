@@ -711,6 +711,11 @@ async def get_uc_dispatcher(request: Request):
     return request.app.state.unifiedchat_dispatcher
 
 
+async def get_uc_redis(request: Request):
+    """Return the UnifiedChat Redis client stored on app state."""
+    return request.app.state.unifiedchat_redis
+
+
 async def get_uc_db(request: Request) -> AsyncSession:
     """Yield a DB session from the host's session factory stored on app state."""
     session_factory = request.app.state.unifiedchat_db_session
@@ -765,3 +770,16 @@ async def get_uc_carrier_scope(
 
 
 UcCarrierScope = Annotated[list[int] | None, Depends(get_uc_carrier_scope)]
+
+
+def assert_in_uc_scope(carrier_scope: list[int] | None, carrier_id: int | None) -> None:
+    """Raise 403 if the carrier_id is outside the user's UC carrier scope.
+
+    A `None` scope means unrestricted (super_admin/admin) — see
+    `get_uc_carrier_scope`.
+    """
+    if carrier_scope is not None and carrier_id not in carrier_scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied",
+        )

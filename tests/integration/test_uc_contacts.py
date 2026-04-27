@@ -6,6 +6,7 @@ Endpoints tested:
   POST   /api/v1/unifiedchat/contacts/
   GET    /api/v1/unifiedchat/contacts/{id}
   PATCH  /api/v1/unifiedchat/contacts/{id}
+  DELETE /api/v1/unifiedchat/contacts/{id}
 """
 
 from datetime import timedelta
@@ -26,7 +27,13 @@ from src.api.deps import (
 )
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
-from src.db.models import UcContact
+from src.db.models import (
+    UcContact,
+    UcContactInbox,
+    UcConversation,
+    UcInbox,
+    UcMessage,
+)
 from src.main import app
 
 BASE = "/api/v1/unifiedchat/contacts"
@@ -826,3 +833,310 @@ class TestUpdateContact:
         data = response.json()
         assert data["carrier_id"] == new_carrier.id
         assert data["name"] == "Big Trucking Co"
+
+
+# ---------------------------------------------------------------------------
+# TestDeleteContact
+# ---------------------------------------------------------------------------
+
+
+async def _make_inbox(
+    db: AsyncSession,
+    *,
+    carrier_id: int | None = None,
+    name: str = "Inbox",
+    email: str | None = "inbox@example.com",
+    phone_number: str | None = None,
+) -> UcInbox:
+    inbox = UcInbox(
+        carrier_id=carrier_id,
+        name=name,
+        email=email,
+        phone_number=phone_number,
+    )
+    await inbox.save(db)
+    return inbox
+
+
+async def _make_conversation(
+    db: AsyncSession,
+    *,
+    inbox_id: int,
+    contact_id: int,
+    carrier_id: int | None = None,
+) -> UcConversation:
+    from sqlmodel import select
+
+    result = await db.exec(select(UcConversation))
+    display_id = max((c.display_id for c in result.all()), default=0) + 1
+    conv = UcConversation(
+        inbox_id=inbox_id,
+        contact_id=contact_id,
+        carrier_id=carrier_id,
+        status="open",
+        display_id=display_id,
+    )
+    await conv.save(db)
+    return conv
+
+
+class TestDeleteContact:
+    async def test_delete_contact_success_admin(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """DELETE /{id} returns 204, removes the contact and dispatches events."""
+        ac, mock_dispatcher, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880030")
+        inbox = await _make_inbox(db, carrier_id=carrier.id)
+        contact = await _make_contact(
+            db,
+            name="Doomed",
+            carrier_id=carrier.id,
+            email="doomed@example.com",
+        )
+        conv = await _make_conversation(
+            db, inbox_id=inbox.id, contact_id=contact.id, carrier_id=carrier.id
+        )
+        msg = UcMessage(
+            conversation_id=conv.id,
+            inbox_id=inbox.id,
+            contact_id=contact.id,
+            content="hi",
+            channel_type="email",
+            message_type="incoming",
+        )
+        await msg.save(db)
+        ci = UcContactInbox(contact_id=contact.id, inbox_id=inbox.id, source_id="src-1")
+        await ci.save(db)
+        contact_id = contact.id
+        conv_id = conv.id
+        ci_id = ci.id
+
+        response = await ac.delete(
+            BASE + f"/{contact_id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 204
+        assert response.content == b""
+
+        assert await UcContact.find(db, contact_id) is None
+        assert await UcConversation.find(db, conv_id) is None
+        assert await UcContactInbox.find(db, ci_id) is None
+
+        # CONTACT_UPDATED is always dispatched; INBOX_UPDATED is dispatched
+        # once per affected (inbox, carrier) pair — here, exactly one.
+        events = [call.args[0] for call in mock_dispatcher.dispatch.await_args_list]
+        from src.events.types import UcEventType
+
+        assert UcEventType.CONTACT_UPDATED in events
+        assert events.count(UcEventType.INBOX_UPDATED) == 1
+
+    async def test_delete_contact_with_no_conversations_dispatches_no_inbox_event(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A contact without conversations skips INBOX_UPDATED but still emits CONTACT_UPDATED."""
+        ac, mock_dispatcher, token = uc_client
+        carrier = await _make_carrier(db, usdot="8880031")
+        contact = await _make_contact(
+            db, name="NoConvs", carrier_id=carrier.id, email="nc@example.com"
+        )
+
+        response = await ac.delete(
+            BASE + f"/{contact.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 204
+
+        from src.events.types import UcEventType
+
+        events = [call.args[0] for call in mock_dispatcher.dispatch.await_args_list]
+        assert UcEventType.CONTACT_UPDATED in events
+        assert UcEventType.INBOX_UPDATED not in events
+
+    async def test_delete_contact_not_found_returns_404(self, uc_client: tuple):
+        """DELETE /{id} returns 404 for a nonexistent contact."""
+        ac, _, token = uc_client
+        response = await ac.delete(
+            BASE + "/99999",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 404
+
+    async def test_delete_contact_cross_tenant_returns_403(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """DELETE /{id} returns 403 when carrier_scope excludes the contact's carrier."""
+        ac, _, token = uc_client
+        carrier_a = await _make_carrier(db, usdot="8880032")
+        carrier_b = await _make_carrier(db, usdot="8880033")
+        contact_b = await _make_contact(
+            db,
+            name="Other Tenant",
+            carrier_id=carrier_b.id,
+            email="ot@example.com",
+        )
+
+        async def override_carrier_scope():
+            return [carrier_a.id]
+
+        app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
+        try:
+            response = await ac.delete(
+                BASE + f"/{contact_b.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 403
+        finally:
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
+
+        # Contact must still exist after a forbidden delete
+        assert await UcContact.find(db, contact_b.id) is not None
+
+    async def test_delete_contact_requires_auth(self, db: AsyncSession):
+        """DELETE /{id} without a token returns 401."""
+        carrier = await _make_carrier(db, usdot="8880034")
+        contact = await _make_contact(
+            db, name="Anon", carrier_id=carrier.id, email="anon@example.com"
+        )
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            response = await ac.delete(BASE + f"/{contact.id}")
+        assert response.status_code == 401
+
+    async def test_delete_contact_non_admin_with_permission_succeeds(
+        self, db: AsyncSession, monkeypatch
+    ):
+        """A non-admin user with contacts.delete granted can delete the contact.
+
+        The endpoint's permission check (`has_carrier_permission`) is patched to
+        avoid coupling the test to fleetmule-core's RBAC seed contents.
+        """
+        from fleetmule_core.models.carrier_role import CarrierRole
+        from fleetmule_core.models.user_carrier_role import UserCarrierRole
+        from sqlmodel import select
+
+        carrier = await _make_carrier(db, usdot="8880035")
+        contact = await _make_contact(
+            db, name="Bye", carrier_id=carrier.id, email="bye@example.com"
+        )
+
+        member = await _make_user(
+            db, email="carrier_admin_del@example.com", system_role=SystemRoleEnum.user
+        )
+        result = await db.exec(
+            select(CarrierRole).where(CarrierRole.name == "carrier_admin")
+        )
+        role = result.one()
+        db.add(
+            UserCarrierRole(
+                user_id=member.id,
+                carrier_id=carrier.id,
+                carrier_role_id=role.id,
+            )
+        )
+        await db.commit()
+        token = _token_for(member)
+
+        async def fake_has_perm(session, user, carrier_id, key):
+            return True
+
+        import src.api.v1.endpoints.uc_contacts as uc_contacts_mod
+
+        monkeypatch.setattr(uc_contacts_mod, "has_carrier_permission", fake_has_perm)
+
+        mock_dispatcher = AsyncMock()
+        mock_dispatcher.dispatch = AsyncMock()
+
+        async def override_get_db():
+            yield db
+
+        async def override_get_uc_db(request=None):
+            yield db
+
+        async def override_get_uc_dispatcher(request=None):
+            return mock_dispatcher
+
+        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[get_uc_db] = override_get_uc_db
+        app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
+
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as ac:
+                response = await ac.delete(
+                    BASE + f"/{contact.id}",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+            assert response.status_code == 204
+            assert await UcContact.find(db, contact.id) is None
+        finally:
+            app.dependency_overrides.clear()
+
+    async def test_delete_contact_non_admin_without_permission_returns_403(
+        self, db: AsyncSession, monkeypatch
+    ):
+        """A non-admin user without contacts.delete is rejected with 403."""
+        from fleetmule_core.models.carrier_role import CarrierRole
+        from fleetmule_core.models.user_carrier_role import UserCarrierRole
+        from sqlmodel import select
+
+        carrier = await _make_carrier(db, usdot="8880036")
+        contact = await _make_contact(
+            db, name="Spared", carrier_id=carrier.id, email="spared@example.com"
+        )
+
+        member = await _make_user(
+            db, email="viewer_del@example.com", system_role=SystemRoleEnum.user
+        )
+        # Membership row puts the carrier in the user's UC scope so the 403
+        # comes from the contacts.delete gate, not from cross-tenant scope.
+        result = await db.exec(select(CarrierRole).where(CarrierRole.name == "viewer"))
+        role = result.one()
+        db.add(
+            UserCarrierRole(
+                user_id=member.id,
+                carrier_id=carrier.id,
+                carrier_role_id=role.id,
+            )
+        )
+        await db.commit()
+        token = _token_for(member)
+
+        async def fake_has_perm(session, user, carrier_id, key):
+            return False
+
+        import src.api.v1.endpoints.uc_contacts as uc_contacts_mod
+
+        monkeypatch.setattr(uc_contacts_mod, "has_carrier_permission", fake_has_perm)
+
+        mock_dispatcher = AsyncMock()
+        mock_dispatcher.dispatch = AsyncMock()
+
+        async def override_get_db():
+            yield db
+
+        async def override_get_uc_db(request=None):
+            yield db
+
+        async def override_get_uc_dispatcher(request=None):
+            return mock_dispatcher
+
+        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[get_uc_db] = override_get_uc_db
+        app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
+
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as ac:
+                response = await ac.delete(
+                    BASE + f"/{contact.id}",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+            assert response.status_code == 403
+            assert await UcContact.find(db, contact.id) is not None
+        finally:
+            app.dependency_overrides.clear()
