@@ -126,7 +126,15 @@ class TestEnsureUtc:
 class TestExecuteAutomation:
     def test_execute_automation_calls_run_async(self):
         """execute_automation() must delegate to run_async with the async coroutine."""
-        with patch("src.workers.tasks.automation_runner.run_async") as mock_run_async:
+
+        def _close_coro(coro):
+            """Close the coroutine so it doesn't trigger a 'never awaited' warning at GC."""
+            coro.close()
+
+        with patch(
+            "src.workers.tasks.automation_runner.run_async",
+            side_effect=_close_coro,
+        ) as mock_run_async:
             from src.workers.tasks.automation_runner import execute_automation
 
             execute_automation(task_id=1, run_id=100)
