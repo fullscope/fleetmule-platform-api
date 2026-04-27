@@ -309,8 +309,8 @@ async def _dispatch_notification_automations_async(payload: dict) -> None:
             UcAutomationRule.active.is_(True),
             UcAutomationRule.carrier_id == client_id,
         )
-        result = await db.execute(stmt)
-        rules = list(result.scalars().all())
+        result = await db.exec(stmt)
+        rules = list(result.all())
 
         if not rules:
             logger.debug(
