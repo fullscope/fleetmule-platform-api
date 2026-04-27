@@ -12,6 +12,8 @@ from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.user import SystemRoleEnum
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from pydantic import BaseModel
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -560,6 +562,24 @@ async def delete_contact(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
+
+    # Carrier-tier permission gate. super_admin/admin bypass per RBAC v2 §3;
+    # all other roles must have `contacts.delete` on the contact's carrier.
+    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        allowed = await has_carrier_permission(
+            db, current_user, contact.carrier_id, "contacts.delete"
+        )
+        if not allowed:
+            logger.warning(
+                "rbac.carrier_permission_denied",
+                user_id=current_user.id,
+                carrier_id=contact.carrier_id,
+                permission="contacts.delete",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Permission denied",
+            )
 
     convs_result = await db.exec(
         select(UcConversation.inbox_id, UcConversation.carrier_id).where(
