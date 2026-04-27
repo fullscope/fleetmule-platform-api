@@ -18,6 +18,32 @@ from sqlmodel import SQLModel
 
 from src.utils.filenames import sanitize_filename
 
+_ALLOWED_CONTENT_TYPES = frozenset(
+    {
+        "application/pdf",
+        # Images
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/gif",
+        "image/heic",
+        "image/heif",
+        "image/webp",
+        "image/tiff",
+        "image/bmp",
+        # Office documents
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        # Text
+        "text/plain",
+        "text/csv",
+        # Generic binary
+        "application/octet-stream",
+    }
+)
+
 
 class PresignedUrlRequest(SQLModel):
     filename: str
@@ -25,6 +51,14 @@ class PresignedUrlRequest(SQLModel):
     entity_type: EntityType
     entity_id: int
     document_type: str
+
+    @field_validator("content_type")
+    @classmethod
+    def validate_content_type(cls, v: str) -> str:
+        """Restrict to a safe MIME type allowlist to prevent stored XSS."""
+        if v not in _ALLOWED_CONTENT_TYPES:
+            raise ValueError("Unsupported content type")
+        return v
 
     @field_validator("filename")
     @classmethod

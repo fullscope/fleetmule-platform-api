@@ -5,6 +5,7 @@ Unit tests for schema validation and data serialization.
 import pytest
 from pydantic import ValidationError
 
+from src.schemas.document import PresignedUrlRequest
 from src.schemas.user import UserPublic, UserUpdate
 
 
@@ -114,3 +115,63 @@ class TestSchemaFieldConstraints:
         assert update.email is None
         assert update.first_name is None
         assert update.password is None
+
+
+_PRESIGNED_BASE = {
+    "filename": "test.pdf",
+    "content_type": "application/pdf",
+    "entity_type": "driver",
+    "entity_id": 1,
+    "document_type": "license",
+}
+
+
+class TestPresignedUrlRequestContentType:
+    """Test PresignedUrlRequest content_type allowlist validation."""
+
+    @pytest.mark.parametrize(
+        "content_type",
+        [
+            "application/pdf",
+            "image/jpeg",
+            "image/jpg",
+            "image/png",
+            "image/gif",
+            "image/heic",
+            "image/heif",
+            "image/webp",
+            "image/tiff",
+            "image/bmp",
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.ms-excel",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "text/plain",
+            "text/csv",
+            "application/octet-stream",
+        ],
+    )
+    def test_allowed_content_type_accepted(self, content_type):
+        """All explicitly allowed MIME types must pass validation."""
+        req = PresignedUrlRequest(**{**_PRESIGNED_BASE, "content_type": content_type})
+        assert req.content_type == content_type
+
+    @pytest.mark.parametrize(
+        "content_type",
+        [
+            "text/html",
+            "application/javascript",
+            "text/javascript",
+            "application/x-php",
+            "application/x-sh",
+            "image/svg+xml",
+            "application/xml",
+            "text/xml",
+            "",
+            "application/pdf; charset=utf-8",
+        ],
+    )
+    def test_disallowed_content_type_rejected(self, content_type):
+        """Unsafe MIME types must raise a validation error."""
+        with pytest.raises(ValidationError, match="Unsupported content type"):
+            PresignedUrlRequest(**{**_PRESIGNED_BASE, "content_type": content_type})
