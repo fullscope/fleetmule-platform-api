@@ -1,6 +1,4 @@
-"""Integration tests for the Twilio Voice SDK token endpoint.
-
-Endpoint: POST /api/v1/twilio/voice-token
+"""Integration tests for the Twilio Voice SDK token + presence endpoints.
 
 Covers:
   1. Admin user with valid Twilio creds + inbox with TwiML App SID → 200 with token.
@@ -8,6 +6,8 @@ Covers:
   3. Inbox with no TwiML App SID → 503.
   4. Unauthenticated request → 401.
   5. carrier_id passed in body → resolve_inbox_for_user called with that carrier_id.
+  6. Identity reuse when caller passes their own identity.
+  7. Heartbeat / offline identity-ownership enforcement.
 """
 
 from __future__ import annotations
@@ -20,10 +20,34 @@ from httpx import AsyncClient
 from pydantic import SecretStr
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.api.deps import get_uc_redis
+from src.main import app
+
 URL = "/api/v1/unifiedchat/voice/token"
+HEARTBEAT_URL = "/api/v1/unifiedchat/voice/heartbeat"
+OFFLINE_URL = "/api/v1/unifiedchat/voice/offline"
 
 _PATCH_SETTINGS = "src.api.v1.endpoints.uc_twilio_voice.settings"
 _PATCH_RESOLVER = "src.api.v1.endpoints.uc_twilio_voice.resolve_inbox_for_user"
+
+
+@pytest.fixture
+def fake_redis():
+    """Stub async Redis that records calls and survives zadd/zrem/zrangebyscore."""
+    redis = AsyncMock()
+    redis.zadd = AsyncMock(return_value=1)
+    redis.zrem = AsyncMock(return_value=1)
+    redis.zrangebyscore = AsyncMock(return_value=[])
+    redis.zremrangebyscore = AsyncMock(return_value=0)
+
+    async def _override():
+        return redis
+
+    app.dependency_overrides[get_uc_redis] = _override
+    try:
+        yield redis
+    finally:
+        app.dependency_overrides.pop(get_uc_redis, None)
 
 
 def _mock_settings(
@@ -57,8 +81,10 @@ class TestMintVoiceToken:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        fake_redis,
     ):
-        """Admin user with valid Twilio creds and provisioned inbox → 200 with token."""
+        """Admin user with valid Twilio creds and provisioned inbox → 200 with
+        a per-session identity + presence registered in Redis."""
         with (
             patch(_PATCH_SETTINGS, _mock_settings()),
             patch(_PATCH_RESOLVER, new=AsyncMock(return_value=_mock_inbox("AP123"))),
@@ -73,8 +99,10 @@ class TestMintVoiceToken:
         assert "token" in data
         assert isinstance(data["token"], str)
         assert len(data["token"]) > 0
-        assert data["identity"] == "fleetmule-operator"
+        assert data["identity"].startswith(f"operator-{admin_user.id}-")
         assert data["ttl"] == 3600
+        # Presence was registered on mint.
+        fake_redis.zadd.assert_called_once()
 
     async def test_mint_voice_token_twilio_not_configured_returns_503(
         self,
@@ -82,6 +110,7 @@ class TestMintVoiceToken:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        fake_redis,
     ):
         """Empty Twilio credentials → 503 Service Unavailable."""
         with patch(
@@ -102,6 +131,7 @@ class TestMintVoiceToken:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        fake_redis,
     ):
         """Inbox with twiml_app_sid=None → 503 Service Unavailable."""
         with (
@@ -138,6 +168,7 @@ class TestMintVoiceToken:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        fake_redis,
     ):
         """carrier_id in request body is forwarded to resolve_inbox_for_user."""
         mock_resolver = AsyncMock(return_value=_mock_inbox("AP456"))
@@ -158,3 +189,120 @@ class TestMintVoiceToken:
         mock_resolver.assert_called_once()
         _db_arg, _user_arg = mock_resolver.call_args.args
         assert mock_resolver.call_args.kwargs.get("carrier_id") == 123
+
+    async def test_mint_voice_token_reuses_identity_on_refresh(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        """When the caller passes an identity belonging to them, the server
+        reuses it so hourly token refreshes don't rotate the presence entry."""
+        with (
+            patch(_PATCH_SETTINGS, _mock_settings()),
+            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=_mock_inbox("AP123"))),
+        ):
+            existing = f"operator-{admin_user.id}-deadbeef"
+            resp = await client.post(
+                URL,
+                json={"identity": existing},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["identity"] == existing
+
+    async def test_mint_voice_token_rejects_foreign_identity(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        """An identity belonging to a different user is ignored (new one issued)."""
+        with (
+            patch(_PATCH_SETTINGS, _mock_settings()),
+            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=_mock_inbox("AP123"))),
+        ):
+            foreign = f"operator-{admin_user.id + 999}-feedface"
+            resp = await client.post(
+                URL,
+                json={"identity": foreign},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        # Server generated a fresh identity prefixed for the caller, not the foreign one.
+        assert resp.json()["identity"] != foreign
+        assert resp.json()["identity"].startswith(f"operator-{admin_user.id}-")
+
+
+class TestVoicePresence:
+    """Heartbeat / offline — presence endpoints backing the <Dial> fan-out."""
+
+    async def test_heartbeat_rejects_foreign_identity(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        foreign = f"operator-{admin_user.id + 1}-aabbccdd"
+        resp = await client.post(
+            HEARTBEAT_URL,
+            json={"identity": foreign},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 403
+        fake_redis.zadd.assert_not_called()
+
+    async def test_heartbeat_accepts_own_identity(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        own = f"operator-{admin_user.id}-aabbccdd"
+        resp = await client.post(
+            HEARTBEAT_URL,
+            json={"identity": own},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        fake_redis.zadd.assert_called_once()
+
+    async def test_offline_rejects_foreign_identity(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        foreign = f"operator-{admin_user.id + 1}-aabbccdd"
+        resp = await client.post(
+            OFFLINE_URL,
+            json={"identity": foreign},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 403
+        fake_redis.zrem.assert_not_called()
+
+    async def test_offline_accepts_own_identity(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        own = f"operator-{admin_user.id}-aabbccdd"
+        resp = await client.post(
+            OFFLINE_URL,
+            json={"identity": own},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        fake_redis.zrem.assert_called_once()

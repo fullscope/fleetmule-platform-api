@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from twilio.twiml.voice_response import VoiceResponse
 
 from src.api.v1.endpoints.auth import limiter
-from src.api.v1.endpoints.uc_twilio_voice import OPERATOR_IDENTITY
+from src.api.v1.endpoints.uc_twilio_voice import get_online_operators
 from src.settings import get_settings, settings
 from src.utils.twilio_sig import validate_twilio_signature
 from src.workers.celery_app import app as celery_app
@@ -24,8 +24,12 @@ async def receive_voice(request: Request):
     """Unified Twilio voice URL — configured on the platform TwiML App, so
     both legs of the call flow hit this endpoint:
 
-      - Inbound PSTN call to our number: ``From`` is a phone number →
-        ring every operator browser registered under ``OPERATOR_IDENTITY``.
+      - Inbound PSTN call to our number: ``From`` is a phone number → fan
+        out to every online operator's Device by emitting one ``<Client>``
+        child per presence-set entry. Each leg is independent, so the
+        first Device to ``accept()`` wins and the others get ``cancel``
+        automatically, while ``reject()`` on any single Device only drops
+        that leg.
       - Browser-SDK outbound call: ``From`` is ``client:<identity>`` (the
         operator's Device) and ``To`` is a phone number → dial that PSTN
         number using our configured caller ID.
@@ -91,14 +95,51 @@ async def receive_voice(request: Request):
     voicemail_action = (
         f"{base}/api/v1/unifiedchat/webhooks/calls/voice/voicemail" if base else None
     )
+    recording_action = (
+        f"{base}/api/v1/unifiedchat/webhooks/calls/voice/recorded" if base else None
+    )
+
+    redis = request.app.state.unifiedchat_redis
+    try:
+        online = await get_online_operators(redis)
+    except Exception as exc:
+        # Redis unavailable — degrade to voicemail rather than 500ing on Twilio.
+        logger.exception(
+            "twilio_voice_presence_lookup_failed",
+            call_sid=payload.get("CallSid"),
+            error=str(exc),
+        )
+        online = []
 
     vr = VoiceResponse()
+    if not online:
+        # No operator is currently signed in — skip the <Dial> entirely and
+        # drop the caller straight into voicemail so they don't sit through a
+        # 25 s ring to dead Devices.
+        logger.info("twilio_voice_no_operators_online", call_sid=payload.get("CallSid"))
+        vr.say(
+            "Sorry, no one is available. Please leave a message after the tone.",
+            voice="alice",
+        )
+        if recording_action:
+            vr.record(max_length=120, play_beep=True, action=recording_action)
+        else:
+            vr.record(max_length=120, play_beep=True)
+        vr.hangup()
+        return Response(content=str(vr), media_type="application/xml")
+
+    logger.info(
+        "twilio_voice_fanout",
+        call_sid=payload.get("CallSid"),
+        operator_count=len(online),
+    )
     dial = vr.dial(
         timeout=25,
         answer_on_bridge=True,
         action=voicemail_action,
     )
-    dial.client(OPERATOR_IDENTITY)
+    for identity in online:
+        dial.client(identity)
     return Response(content=str(vr), media_type="application/xml")
 
 
