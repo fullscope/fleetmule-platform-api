@@ -49,4 +49,5 @@ async def update_notification_preferences(
     """Bulk-update notification preferences for the current user."""
     logger.debug("notification_preferences.update", user_id=current_user.id)
     await bulk_set_preferences(db, current_user.id, body.preferences)
+    await db.commit()
     return await get_user_preferences(db, current_user.id)
