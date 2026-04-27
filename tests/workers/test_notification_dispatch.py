@@ -46,7 +46,7 @@ def _make_payload(
     title: str = "App Submitted",
     message: str = "A candidate applied.",
     entity_id: int = 42,
-    action_url: str | None = "/clients/1/hiring/42",
+    action_url: str | None = "/carriers/1/hiring/42",
 ) -> dict:
     return {
         "event_type": event_type,
@@ -391,7 +391,7 @@ class TestTelegramSend:
             client_id=carrier.id,
             title="App Submitted",
             message="A candidate applied.",
-            action_url="/clients/1/hiring/42",
+            action_url="/carriers/1/hiring/42",
         )
 
         mock_tg_instance = MagicMock()
