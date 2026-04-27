@@ -441,3 +441,37 @@ class TestAIDetectOverlayEndpoint:
             )
 
         assert response.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_rejects_oversized_pdf(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Returns 413 when the downloaded PDF exceeds MAX_AI_DETECT_PDF_BYTES."""
+        from src.services.overlay_ai_service import MAX_AI_DETECT_PDF_BYTES
+
+        carrier = Client(
+            name="CarrierSizeCheck",
+            usdot_number="9990012",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        oversized_pdf = b"X" * (MAX_AI_DETECT_PDF_BYTES + 1)
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = oversized_pdf
+
+        with patch(_PATCH_S3, return_value=mock_s3):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                json={"s3_key": f"esign/{carrier.id}/big.pdf"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 413
+        assert "20 MB" in response.json()["detail"]
