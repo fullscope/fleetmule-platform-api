@@ -4,8 +4,8 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
 from twilio.twiml.voice_response import VoiceResponse
 
-from src.api.v1.endpoints.uc_twilio_voice import get_online_operators
 from src.api.v1.endpoints.auth import limiter
+from src.api.v1.endpoints.uc_twilio_voice import get_online_operators
 from src.settings import get_settings, settings
 from src.utils.twilio_sig import validate_twilio_signature
 from src.workers.celery_app import app as celery_app
