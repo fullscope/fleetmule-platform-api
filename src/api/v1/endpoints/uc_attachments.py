@@ -260,8 +260,10 @@ async def proxy_email_attachment(
         )
 
     # Tenant isolation: verify the requesting user can access this message's carrier.
-    # super_admin and admin can see all carriers (UC-only exception, same as
-    # get_uc_carrier_scope); all other users must have explicit carrier membership.
+    # TODO: Remove the super_admin/admin bypass below — the admin-sees-all-carriers
+    #  policy was removed; all users must have explicit user_carrier_roles membership
+    #  (see get_carrier_ids). This bypass was copied from the stale
+    #  get_uc_carrier_scope() pattern which also needs the same cleanup.
     from fleetmule_core.models.user import SystemRoleEnum
 
     if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
