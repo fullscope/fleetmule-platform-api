@@ -350,6 +350,12 @@ async def global_ai_detect_overlay_fields(
     ):
         raise HTTPException(status_code=400, detail="Invalid PDF reference.")
 
+    logger.info(
+        "global_ai_detect_overlay_access",
+        admin_user_id=current_user.id,
+        s3_key=request.s3_key,
+    )
+
     s3_service = get_s3_service()
 
     pdf_bytes = await asyncio.get_running_loop().run_in_executor(
@@ -2771,6 +2777,14 @@ async def ai_detect_overlay_fields(
         or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
     ):
         raise HTTPException(status_code=400, detail="Invalid PDF reference.")
+
+    # Enforce per-tenant S3 key ownership — the key must belong to this carrier.
+    _TENANT_PREFIXES = (f"clients/{client.id}/", f"esign/{client.id}/")
+    if not any(request.s3_key.startswith(p) for p in _TENANT_PREFIXES):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: S3 key does not belong to this carrier.",
+        )
 
     s3_service = get_s3_service()
 

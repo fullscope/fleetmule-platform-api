@@ -90,7 +90,7 @@ class TestAIDetectOverlayEndpoint:
         ):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
-                json={"s3_key": "esign/templates/test.pdf"},
+                json={"s3_key": f"esign/{carrier.id}/templates/test.pdf"},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -156,7 +156,7 @@ class TestAIDetectOverlayEndpoint:
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
                 json={
-                    "s3_key": "esign/templates/test2.pdf",
+                    "s3_key": f"esign/{carrier.id}/templates/test2.pdf",
                     "fields_definition": fields_def,
                 },
                 headers={"Authorization": f"Bearer {admin_token}"},
@@ -190,7 +190,7 @@ class TestAIDetectOverlayEndpoint:
         with patch(_PATCH_S3, return_value=mock_s3):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
-                json={"s3_key": "esign/templates/missing.pdf"},
+                json={"s3_key": f"esign/{carrier.id}/templates/missing.pdf"},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -229,7 +229,7 @@ class TestAIDetectOverlayEndpoint:
         ):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
-                json={"s3_key": "esign/templates/test.pdf"},
+                json={"s3_key": f"esign/{carrier.id}/templates/test.pdf"},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
@@ -363,3 +363,81 @@ class TestAIDetectOverlayEndpoint:
         )
 
         assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_rejects_cross_tenant_s3_key(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Returns 403 when s3_key belongs to a different carrier (cross-tenant read)."""
+        carrier = Client(
+            name="CarrierTenantA",
+            usdot_number="9990009",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+
+        other_carrier = Client(
+            name="CarrierTenantB",
+            usdot_number="9990010",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await other_carrier.save(db)
+
+        await give_carrier_access(db, admin_user, carrier)
+
+        # Key starts with allowed prefix but belongs to other_carrier's namespace
+        cross_tenant_key = f"clients/{other_carrier.id}/esign/secret.pdf"
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+            json={"s3_key": cross_tenant_key},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 403
+        assert "Access denied" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_accepts_own_tenant_clients_prefix(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Returns 200 for a clients/<own_carrier_id>/... prefixed key."""
+        carrier = Client(
+            name="CarrierOwn",
+            usdot_number="9990011",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        own_key = f"clients/{carrier.id}/esign/template.pdf"
+        fake_pdf_bytes = b"%PDF-1.4 own carrier pdf"
+
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = fake_pdf_bytes
+
+        with (
+            patch(_PATCH_S3, return_value=mock_s3),
+            patch(
+                _PATCH_DETECT,
+                new=AsyncMock(return_value=_SAMPLE_OVERLAY_CONFIG),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                json={"s3_key": own_key},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
