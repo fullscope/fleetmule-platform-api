@@ -457,6 +457,93 @@ async def send_consents(
     return SendConsentsResponse(candidate=candidate, warnings=warnings)
 
 
+@router.post(
+    "/{candidate_id}/withdraw-application",
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def withdraw_application(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    user: CurrentUser,
+    candidate: DriverDep,
+    body: dict | None = Body(default=None),
+) -> Any:
+    """Withdraw/cancel the application link for a candidate."""
+    reason = body.get("reason") if body else None
+
+    try:
+        await hiring_service.withdraw_application_link(
+            db,
+            actor=user,
+            candidate=candidate,
+            reason=reason,
+        )
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await db.commit()
+    return {"status": "withdrawn"}
+
+
+@router.post(
+    "/{candidate_id}/withdraw-consents",
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def withdraw_consents(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    user: CurrentUser,
+    candidate: DriverDep,
+    body: dict | None = Body(default=None),
+) -> Any:
+    """Withdraw/cancel the consent link for a candidate."""
+    reason = body.get("reason") if body else None
+
+    try:
+        await hiring_service.withdraw_consent_link(
+            db,
+            actor=user,
+            candidate=candidate,
+            reason=reason,
+        )
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await db.commit()
+    return {"status": "withdrawn"}
+
+
+@router.post(
+    "/{candidate_id}/reject-application",
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def reject_application(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    user: CurrentUser,
+    candidate: DriverDep,
+    body: dict | None = Body(default=None),
+) -> Any:
+    """Reject a submitted application."""
+    reason = body.get("reason") if body else None
+
+    try:
+        await hiring_service.reject_application(
+            db,
+            actor=user,
+            candidate=candidate,
+            reason=reason,
+        )
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await db.commit()
+    return {"status": "rejected"}
+
+
 @router.get(
     "/{candidate_id}/application",
     response_model=DriverApplicationRead,
