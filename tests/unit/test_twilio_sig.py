@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+from pydantic import SecretStr
 from twilio.request_validator import RequestValidator
 
 from src.utils.twilio_sig import validate_twilio_signature
@@ -13,7 +14,7 @@ _PATCH_TARGET = "src.utils.twilio_sig.get_settings"
 
 def _mock_settings(token: str = "") -> MagicMock:
     mock = MagicMock()
-    mock.unifiedchat.twilio.auth_token = token
+    mock.unifiedchat.twilio.auth_token = SecretStr(token)
     return mock
 
 
@@ -33,9 +34,8 @@ class TestValidateTwilioSignature:
             )
 
     def test_returns_true_when_token_is_none(self):
-        """Falsy token (None-like) also skips."""
+        """Falsy token (empty SecretStr) also skips."""
         settings = _mock_settings("")
-        settings.unifiedchat.twilio.auth_token = None
         with patch(_PATCH_TARGET, return_value=settings):
             assert (
                 validate_twilio_signature(

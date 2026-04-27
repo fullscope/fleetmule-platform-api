@@ -756,6 +756,9 @@ async def get_uc_carrier_scope(
     across all carriers. Keeping this wrapper scoped to UC avoids reopening
     the admin-bypass elsewhere.
     """
+    # TODO: Remove admin bypass — the admin-sees-all-carriers policy was removed.
+    #  All users should go through get_carrier_ids (membership-only). This is the
+    #  last remaining admin bypass and it leaks cross-tenant UC data to any admin.
     if current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
         return None
     return await get_carrier_ids(current_user, db)

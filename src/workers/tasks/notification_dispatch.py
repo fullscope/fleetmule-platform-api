@@ -1,0 +1,398 @@
+"""Celery tasks: notification delivery for email, Telegram, and automation rules.
+
+Three tasks are registered here:
+
+- ``notifications.send_email``       — deliver an email notification to a user.
+- ``notifications.send_telegram``    — deliver a Telegram message notification.
+- ``notifications.dispatch_notification_automations``  — trigger matching UcAutomationRule rows.
+
+All tasks use the async bridge pattern (``run_async``) and re-check user
+preferences at delivery time so that a preference change after enqueue is
+respected.
+
+# TODO(task-34-followup): Alembic — add user_notification_preferences table
+# TODO(task-34-followup): Alembic — add UcAutomationRule index on (event_name, active, carrier_id)
+"""
+
+from __future__ import annotations
+
+import structlog
+from fleetmule_core.models.uc_automation_rule import UcAutomationRule
+from fleetmule_core.services.telegram_share_service import TelegramShareService
+
+from src.settings import settings
+from src.workers.async_bridge import get_async_db, run_async
+from src.workers.celery_app import app
+
+logger = structlog.get_logger()
+
+
+# ---------------------------------------------------------------------------
+# Email dispatch
+# ---------------------------------------------------------------------------
+
+
+@app.task(
+    name="notifications.send_email",
+    autoretry_for=(Exception,),
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    time_limit=60,
+    soft_time_limit=45,
+)
+def send_notification_email(user_id: int, payload: dict) -> None:
+    """Deliver a notification email to *user_id*.
+
+    Re-checks the user's email preference at delivery time so that a
+    preference change after the task was enqueued is honoured.
+    """
+    run_async(_send_notification_email_async(user_id, payload))
+
+
+async def _send_notification_email_async(user_id: int, payload: dict) -> None:
+    from fleetmule_core.integrations.email import get_default_email_service
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.models.notification_preferences import (
+        NotificationChannel,
+        NotificationEventType,
+    )
+    from fleetmule_core.models.user import User
+    from fleetmule_core.services.notification_email_builder import (
+        build_notification_email_html,
+    )
+    from fleetmule_core.services.notification_preferences_service import (
+        should_notify_user,
+        user_has_role_for_event,
+    )
+
+    async with get_async_db() as db:
+        user = await db.get(User, user_id)
+        if not user or not user.email:
+            logger.debug(
+                "notification_email_skip_no_email",
+                user_id=user_id,
+            )
+            return
+
+        # Re-check preference at delivery time (may have changed since enqueue).
+        try:
+            event_type = NotificationEventType(payload["event_type"])
+        except (KeyError, ValueError):
+            logger.warning(
+                "notification_email_skip_invalid_event_type",
+                user_id=user_id,
+                event_type=payload.get("event_type"),
+            )
+            return
+
+        # Re-check RBAC role at delivery time (role may have been revoked
+        # between enqueue and delivery).
+        if not await user_has_role_for_event(
+            db, user_id, payload["client_id"], event_type
+        ):
+            logger.debug(
+                "notification_skip_role_revoked",
+                user_id=user_id,
+                event_type=event_type.value,
+                client_id=payload["client_id"],
+            )
+            return
+
+        if not await should_notify_user(
+            db, user_id, event_type, NotificationChannel.email
+        ):
+            logger.debug(
+                "notification_email_skip_preference",
+                user_id=user_id,
+                event_type=event_type.value,
+            )
+            return
+
+        client_id = payload.get("client_id")
+        carrier = await db.get(Client, client_id) if client_id else None
+        carrier_name = carrier.name if carrier else "Fleetmule"
+
+        subject, html = build_notification_email_html(
+            title=payload.get("title", ""),
+            message=payload.get("message", ""),
+            action_url=payload.get("action_url"),
+            carrier_name=carrier_name,
+            frontend_base_url=settings.FRONTEND_BASE_URL,
+        )
+
+        entity_id = payload.get("entity_id", "na")
+        idempotency_key = f"notif:{event_type.value}:{user_id}:{entity_id}"
+
+        email_service = get_default_email_service()
+        email_service.send_notification_email(
+            to=user.email,
+            subject=subject,
+            html=html,
+            idempotency_key=idempotency_key,
+        )
+        logger.debug(
+            "notification_email_sent",
+            user_id=user_id,
+            event_type=event_type.value,
+            client_id=payload["client_id"],
+            outcome="sent",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Telegram dispatch
+# ---------------------------------------------------------------------------
+
+
+@app.task(
+    name="notifications.send_telegram",
+    autoretry_for=(Exception,),
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    time_limit=60,
+    soft_time_limit=45,
+)
+def send_notification_telegram(user_id: int, payload: dict) -> None:
+    """Deliver a Telegram notification message to *user_id*.
+
+    Skips silently when the user has no ``telegram_chat_id`` configured.
+    Re-checks the user's telegram preference at delivery time.
+    """
+    run_async(_send_notification_telegram_async(user_id, payload))
+
+
+async def _send_notification_telegram_async(user_id: int, payload: dict) -> None:
+    from fleetmule_core.models.notification_preferences import (
+        NotificationChannel,
+        NotificationEventType,
+    )
+    from fleetmule_core.models.user import User
+    from fleetmule_core.services.notification_preferences_service import (
+        should_notify_user,
+        user_has_role_for_event,
+    )
+
+    async with get_async_db() as db:
+        user = await db.get(User, user_id)
+        if not user:
+            logger.debug("notification_telegram_skip_no_user", user_id=user_id)
+            return
+
+        if not user.telegram_chat_id:
+            logger.debug(
+                "notification_telegram_skip_no_chat_id",
+                user_id=user_id,
+            )
+            return
+
+        # Re-check preference at delivery time.
+        try:
+            event_type = NotificationEventType(payload["event_type"])
+        except (KeyError, ValueError):
+            logger.warning(
+                "notification_telegram_skip_invalid_event_type",
+                user_id=user_id,
+                event_type=payload.get("event_type"),
+            )
+            return
+
+        # Re-check RBAC role at delivery time (role may have been revoked
+        # between enqueue and delivery).
+        if not await user_has_role_for_event(
+            db, user_id, payload["client_id"], event_type
+        ):
+            logger.debug(
+                "notification_skip_role_revoked",
+                user_id=user_id,
+                event_type=event_type.value,
+                client_id=payload["client_id"],
+            )
+            return
+
+        if not await should_notify_user(
+            db, user_id, event_type, NotificationChannel.telegram
+        ):
+            logger.debug(
+                "notification_telegram_skip_preference",
+                user_id=user_id,
+                event_type=event_type.value,
+            )
+            return
+
+        # Guard: skip delivery entirely when no bot token is configured.
+        # This prevents 3 retries with exponential backoff when Telegram is
+        # simply not set up in the current environment.
+        bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
+        if not bot_token:
+            logger.warning(
+                "telegram_delivery_skipped",
+                reason="TELEGRAM_BOT_TOKEN not configured",
+                user_id=user_id,
+                event_type=event_type.value,
+            )
+            return
+
+        title = payload.get("title", "")
+        message = payload.get("message", "")
+        action_url = payload.get("action_url")
+
+        # Build Telegram Markdown message
+        text = f"*{title}*\n\n{message}"
+        if action_url:
+            base_url = settings.FRONTEND_BASE_URL.rstrip("/")
+            text += f"\n\n{base_url}{action_url}"
+
+        service = TelegramShareService(bot_token=bot_token)
+        await service.send_message(
+            chat_id=user.telegram_chat_id,
+            text=text,
+        )
+        logger.debug(
+            "notification_telegram_sent",
+            user_id=user_id,
+            event_type=event_type.value,
+            client_id=payload["client_id"],
+            outcome="sent",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Automation dispatch
+# ---------------------------------------------------------------------------
+
+
+@app.task(
+    name="notifications.dispatch_notification_automations",
+    autoretry_for=(Exception,),
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    time_limit=120,
+    soft_time_limit=90,
+)
+def dispatch_notification_automations(payload: dict) -> None:
+    """Trigger ``UcAutomationRule`` rows that match the notification event.
+
+    Queries rules where ``event_name == payload["event_type"]``,
+    ``active == True``, and ``carrier_id == payload["client_id"]``.
+    For each matching rule the ``actions`` dict is evaluated against the
+    payload.
+    """
+    run_async(_dispatch_notification_automations_async(payload))
+
+
+async def _dispatch_notification_automations_async(payload: dict) -> None:
+    from sqlmodel import select
+
+    event_type_value: str = payload.get("event_type", "")
+    client_id: int | None = payload.get("client_id")
+
+    if not event_type_value or client_id is None:
+        logger.warning(
+            "notification_automations_skip_missing_fields",
+            event_type=event_type_value,
+            client_id=client_id,
+        )
+        return
+
+    async with get_async_db() as db:
+        stmt = select(UcAutomationRule).where(
+            UcAutomationRule.event_name == event_type_value,
+            UcAutomationRule.active.is_(True),
+            UcAutomationRule.carrier_id == client_id,
+        )
+        result = await db.execute(stmt)
+        rules = list(result.scalars().all())
+
+        if not rules:
+            logger.debug(
+                "notification_automations_no_matching_rules",
+                event_type=event_type_value,
+                client_id=client_id,
+            )
+            return
+
+        for rule in rules:
+            try:
+                await _execute_automation_rule(rule, payload)
+            except Exception as exc:
+                logger.exception(
+                    "notification_automations_rule_error",
+                    rule_id=rule.id,
+                    rule_name=rule.name,
+                    event_type=event_type_value,
+                    exc_info=exc,
+                )
+
+        logger.info(
+            "notification_automations_dispatched",
+            event_type=event_type_value,
+            client_id=client_id,
+            rule_count=len(rules),
+        )
+
+
+async def _execute_automation_rule(rule: UcAutomationRule, payload: dict) -> None:
+    """Evaluate rule conditions and execute rule actions against the event payload.
+
+    Conditions dict — simple key/value match against payload fields.
+    If ``conditions`` is empty or all key/value pairs match, the rule fires.
+
+    Actions dict — supports the following action types from the existing
+    automation vocabulary:
+    - ``{"type": "log", "message": "..."}`` — log an info message.
+    - ``{"type": "notify_channel", ...}`` — reserved for future use.
+
+    # TODO(task-34-followup): Extend _execute_automation_rule to support the
+    # full automation action vocabulary from automation_runner.py (e.g.
+    # send_email, send_sms, create_task actions).  Add Alembic index on
+    # (event_name, active, carrier_id) for query performance.
+    """
+    # -- Condition evaluation: simple match-all --
+    conditions = rule.conditions or {}
+    for key, expected in conditions.items():
+        actual = payload.get(key)
+        if actual != expected:
+            logger.debug(
+                "notification_automations_condition_not_met",
+                rule_id=rule.id,
+                key=key,
+                expected=expected,
+                actual=actual,
+            )
+            return
+
+    # -- Action execution --
+    actions = rule.actions or {}
+    action_type = actions.get("type")
+
+    if action_type == "log":
+        logger.info(
+            "notification_automations_rule_log_action",
+            rule_id=rule.id,
+            rule_name=rule.name,
+            message=actions.get("message", ""),
+            payload_event_type=payload.get("event_type"),
+        )
+    elif action_type is not None:
+        # TODO(task-34-followup): Wire remaining action types from
+        # automation_runner.AUTOMATION_HANDLERS vocabulary.
+        logger.info(
+            "notification_automations_rule_action_stub",
+            rule_id=rule.id,
+            rule_name=rule.name,
+            action_type=action_type,
+        )
+    else:
+        logger.debug(
+            "notification_automations_rule_no_action_type",
+            rule_id=rule.id,
+        )
