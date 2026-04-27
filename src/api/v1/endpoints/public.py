@@ -81,6 +81,28 @@ from src.utils.filenames import sanitize_filename
 router = APIRouter()
 logger = structlog.get_logger()
 
+MAX_MEDIA_SIZE = 25 * 1024 * 1024  # 25 MB
+
+
+def _token_is_expired(expires_at: datetime | None) -> bool:
+    """Return True if *expires_at* is set and is in the past.
+
+    Normalises both sides to naive UTC before comparing so that the check
+    works correctly in both PostgreSQL (where ``DateTime(timezone=True)``
+    returns an aware datetime) and SQLite (which always returns naive
+    datetimes, stripping timezone info on read-back).
+    """
+    if expires_at is None:
+        return False
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
+    expires_naive = (
+        expires_at.replace(tzinfo=None) if expires_at.tzinfo is not None else expires_at
+    )
+    return expires_naive < now_naive
+
+
+MAX_CHAT_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
 
 class ConsentType(StrEnum):
     fcra = "fcra"
@@ -121,10 +143,7 @@ async def get_application(
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     # Gate: candidate can only access if at least one link was sent
@@ -164,10 +183,7 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
         raise HTTPException(status_code=410, detail="Application link expired")
 
     # Check token expiry
-    if (
-        driver.application_token_expires_at
-        and driver.application_token_expires_at < datetime.now(UTC)
-    ):
+    if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
     return driver
@@ -246,6 +262,10 @@ async def get_consent_info(
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
 
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
+
     return {
         "id": driver.id,
         "driver_id": driver.id,
@@ -279,6 +299,10 @@ async def get_consent_values(
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
+
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -336,6 +360,10 @@ async def patch_consents(
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Consent link expired")
+
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -505,11 +533,14 @@ async def search_carriers_for_application(
 
 
 @router.post("/apply/{token}/application/employment")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_employment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: EmploymentHistoryCreate,
 ) -> Any:
+    """Add employment history entry to an application."""
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -525,12 +556,15 @@ async def add_employment(
 
 
 @router.put("/apply/{token}/application/employment/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_employment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
     body: EmploymentHistoryCreate,
 ) -> Any:
+    """Update an employment history entry."""
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -557,11 +591,14 @@ async def update_employment(
 
 
 @router.delete("/apply/{token}/application/employment/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_employment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete an employment history entry."""
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -588,11 +625,14 @@ async def delete_employment(
 
 
 @router.post("/apply/{token}/application/violations")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_violation(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: ViolationCreate,
 ) -> Any:
+    """Add a traffic violation to an application."""
     from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
@@ -608,12 +648,15 @@ async def add_violation(
 
 
 @router.put("/apply/{token}/application/violations/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_violation(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
     body: ViolationCreate,
 ) -> Any:
+    """Update a traffic violation entry."""
     from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
@@ -640,11 +683,14 @@ async def update_violation(
 
 
 @router.delete("/apply/{token}/application/violations/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_violation(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete a traffic violation entry."""
     from fleetmule_core.models.driver_application import Violation
 
     driver, app = await _get_app_by_token(db, token)
@@ -671,11 +717,14 @@ async def delete_violation(
 
 
 @router.post("/apply/{token}/application/accidents")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_accident(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: AccidentCreate,
 ) -> Any:
+    """Add an accident record to an application."""
     from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
@@ -689,12 +738,15 @@ async def add_accident(
 
 
 @router.put("/apply/{token}/application/accidents/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_accident(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
     body: AccidentCreate,
 ) -> Any:
+    """Update an accident record."""
     from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
@@ -721,11 +773,14 @@ async def update_accident(
 
 
 @router.delete("/apply/{token}/application/accidents/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_accident(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete an accident record."""
     from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
@@ -752,11 +807,14 @@ async def delete_accident(
 
 
 @router.post("/apply/{token}/application/address-history")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_address_history(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: AddressHistoryCreate,
 ) -> Any:
+    """Add an address history entry to an application."""
     from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -772,12 +830,15 @@ async def add_address_history(
 
 
 @router.put("/apply/{token}/application/address-history/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_address_history(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
     body: AddressHistoryCreate,
 ) -> Any:
+    """Update an address history entry."""
     from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -804,11 +865,14 @@ async def update_address_history(
 
 
 @router.delete("/apply/{token}/application/address-history/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_address_history(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete an address history entry."""
     from fleetmule_core.models.driver_application import AddressHistory
 
     driver, app = await _get_app_by_token(db, token)
@@ -835,11 +899,14 @@ async def delete_address_history(
 
 
 @router.post("/apply/{token}/application/unemployment")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_unemployment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: UnemploymentPeriodCreate,
 ) -> Any:
+    """Add an unemployment period to an application."""
     from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
@@ -855,12 +922,15 @@ async def add_unemployment(
 
 
 @router.put("/apply/{token}/application/unemployment/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_unemployment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
     body: UnemploymentPeriodCreate,
 ) -> Any:
+    """Update an unemployment period."""
     from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
@@ -887,11 +957,14 @@ async def update_unemployment(
 
 
 @router.delete("/apply/{token}/application/unemployment/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_unemployment(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete an unemployment period."""
     from fleetmule_core.models.driver_application import UnemploymentPeriod
 
     driver, app = await _get_app_by_token(db, token)
@@ -918,11 +991,14 @@ async def delete_unemployment(
 
 
 @router.post("/apply/{token}/application/driving-experience")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def add_driving_experience(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: DrivingExperienceCreate,
 ) -> Any:
+    """Add driving experience to an application."""
     from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
@@ -938,12 +1014,15 @@ async def add_driving_experience(
 
 
 @router.put("/apply/{token}/application/driving-experience/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def update_driving_experience(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
     body: DrivingExperienceCreate,
 ) -> Any:
+    """Update a driving experience entry."""
     from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
@@ -970,11 +1049,14 @@ async def update_driving_experience(
 
 
 @router.delete("/apply/{token}/application/driving-experience/{entry_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def delete_driving_experience(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     entry_id: int,
 ) -> Any:
+    """Delete a driving experience entry."""
     from fleetmule_core.models.driver_application import DrivingExperience
 
     driver, app = await _get_app_by_token(db, token)
@@ -1564,7 +1646,7 @@ async def _generate_signed_document_pdf(
             from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
-            base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 s3_svc.download_file,
                 template.s3_key,
@@ -1572,7 +1654,7 @@ async def _generate_signed_document_pdf(
 
         # Generate overlaid PDF (fields + signature stamped on base PDF)
         try:
-            overlay_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            overlay_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 pdf_service.generate_overlay_pdf,
                 template.overlay_config,
@@ -1586,7 +1668,7 @@ async def _generate_signed_document_pdf(
             ) from None
 
         # Generate Fleetmule signatures/audit page
-        sig_page_bytes = await asyncio.get_event_loop().run_in_executor(
+        sig_page_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_signatures_page_pdf,
             template.name,
@@ -1606,7 +1688,7 @@ async def _generate_signed_document_pdf(
         writer.write(output)
         return output.getvalue()
 
-    elif template.renderer_type == RendererType.weasyprint:
+    if template.renderer_type == RendererType.weasyprint:
         # Inject signature images as <img> tags into field_values so they
         # get compiled into the HTML inline (WeasyPrint handles the layout).
         _inject_signature_field_values(
@@ -1618,7 +1700,7 @@ async def _generate_signed_document_pdf(
             template.fields_definition,
             use_label_fallback=False,
         )
-        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_weasyprint_pdf,
             compiled_html,
@@ -1631,7 +1713,7 @@ async def _generate_signed_document_pdf(
             template.fields_definition,
             use_label_fallback=False,
         )
-        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_signed_document_pdf,
             compiled_html,
@@ -1657,7 +1739,7 @@ async def _generate_pdf_type_signed_document(
     s3_service = get_s3_service()
 
     # Download original PDF from S3 (sync call, safe in executor context via run_in_executor)
-    original_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+    original_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
         None,
         s3_service.download_file,
         template.s3_key,
@@ -1669,7 +1751,7 @@ async def _generate_pdf_type_signed_document(
         )
 
     # Generate signatures page
-    sig_page_bytes = await asyncio.get_event_loop().run_in_executor(
+    sig_page_bytes = await asyncio.get_running_loop().run_in_executor(
         None,
         pdf_service.generate_signatures_page_pdf,
         template.name,
@@ -1797,11 +1879,13 @@ async def get_esign_document(
 
 
 @router.post("/sign/{agreement_uuid}/{signer_token}/preview-pdf")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def preview_esign_pdf(
+    request: Request,
     db: AsyncSessionDep,
     agreement_uuid: str,
     signer_token: str,
-    request: PublicPreviewPdfRequest,
+    body: PublicPreviewPdfRequest,
 ) -> Response:
     """Generate a PDF preview for a signer.
 
@@ -1853,10 +1937,10 @@ async def preview_esign_pdf(
     if not template.content_html and template.renderer_type != RendererType.pdf_overlay:
         raise HTTPException(status_code=404, detail="Template not found")
 
-    # 4. Merge stored field values with any values from request
+    # 4. Merge stored field values with any values from request body
     merged: dict[str, str] = {
         **(agreement.field_values or {}),
-        **(request.field_values or {}),
+        **(body.field_values or {}),
     }
 
     # 6. Build signer_roles with real names/emails from DB signers so the
@@ -1916,14 +2000,14 @@ async def preview_esign_pdf(
             from fleetmule_core.integrations.s3 import get_s3_service
 
             s3_svc = get_s3_service()
-            base_pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 s3_svc.download_file,
                 template.s3_key,
             )
 
         try:
-            pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+            pdf_bytes = await asyncio.get_running_loop().run_in_executor(
                 None,
                 pdf_service.generate_overlay_pdf,
                 template.overlay_config,
@@ -1941,7 +2025,7 @@ async def preview_esign_pdf(
             template.content_html, merged, template.fields_definition
         )
         # WeasyPrint: render full HTML+CSS document directly
-        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_weasyprint_pdf,
             compiled_html,
@@ -1952,7 +2036,7 @@ async def preview_esign_pdf(
             template.content_html, merged, template.fields_definition
         )
         # Default: ReportLab pipeline with appended mock signatures
-        pdf_bytes = await asyncio.get_event_loop().run_in_executor(
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_preview_pdf,
             compiled_html,
@@ -2611,7 +2695,9 @@ async def sign_esign_document(
 
 
 @router.post("/process-media")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def process_media_endpoint(
+    request: Request,
     file: UploadFile = File(...),
 ) -> Any:
     """Unified endpoint for processing documents and audio transcription."""
@@ -2622,6 +2708,8 @@ async def process_media_endpoint(
 
     try:
         file_bytes = await file.read()
+        if len(file_bytes) > MAX_MEDIA_SIZE:
+            raise HTTPException(status_code=413, detail="File too large (max 25 MB)")
 
         # Sniff magic bytes for audio
         header = file_bytes[:12]
@@ -2672,12 +2760,11 @@ async def process_media_endpoint(
                     "media_type": "audio",
                     "document_type": "audio",
                 }
-            else:
-                return {
-                    "extracted_text": "",
-                    "media_type": "audio",
-                    "document_type": "audio",
-                }
+            return {
+                "extracted_text": "",
+                "media_type": "audio",
+                "document_type": "audio",
+            }
 
         # Handle as document
         result = await process_document(file_bytes)
@@ -2722,12 +2809,13 @@ async def process_media_endpoint(
             "document_type": document_type,
         }
 
-    except Exception as e:
+    except Exception:
+        logger.exception("process_media_failed")
         return {
             "extracted_text": "",
             "media_type": "unknown",
             "document_type": "unknown",
-            "error": str(e),
+            "error": "Processing failed",
         }
 
 
@@ -2740,7 +2828,9 @@ class TelegramLinkRequest(BaseModel):
 
 
 @router.post("/apply/{token}/chat")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def chat_with_agent(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     message: str = Form(...),
@@ -2748,9 +2838,6 @@ async def chat_with_agent(
     files: list[UploadFile] = File(default=[]),
 ) -> Any:
     """Chat with the Application Agent."""
-    from fleetmule_core.services.agents.application_agent import application_agent
-    from fleetmule_core.services.docs.documents import process_document
-
     result = await db.exec(select(Driver).where(Driver.application_token == token))
     driver = result.one_or_none()
 
@@ -2760,11 +2847,21 @@ async def chat_with_agent(
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
 
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
+
     if driver.application_status in {
         ApplicationStatus.submitted,
         ApplicationStatus.approved,
     }:
         raise HTTPException(status_code=400, detail="Application already submitted")
+
+    # Lazy-import agent and doc processor AFTER validation so that
+    # early-exit paths (404/410/400) don't trigger agent configuration
+    # (which requires API keys that may not be set in CI).
+    from fleetmule_core.services.agents.application_agent import application_agent
+    from fleetmule_core.services.docs.documents import process_document
 
     if driver.application_status in {None, ApplicationStatus.not_started}:
         driver.application_status = ApplicationStatus.in_progress
@@ -2776,6 +2873,11 @@ async def chat_with_agent(
         for f in files:
             filename = sanitize_filename(f.filename or "", fallback="document")
             file_bytes = await f.read()
+            if len(file_bytes) > MAX_CHAT_FILE_SIZE:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File '{filename}' too large (max 10 MB)",
+                )
             res = await process_document(file_bytes)
 
             extracted_data = {}
@@ -2814,7 +2916,9 @@ async def chat_with_agent(
 
 
 @router.post("/apply/{token}/telegram/link")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def link_telegram_account(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     body: TelegramLinkRequest,
@@ -2826,6 +2930,13 @@ async def link_telegram_account(
 
     if not driver:
         raise HTTPException(status_code=404, detail="Application not found")
+
+    if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
+        raise HTTPException(status_code=410, detail="Application link expired")
+
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -2900,6 +3011,10 @@ async def export_public_consent_pdf(
 
     if driver.lifecycle_stage in {LifecycleStage.terminated, LifecycleStage.inactive}:
         raise HTTPException(status_code=410, detail="Application link expired")
+
+    # Check token expiry
+    if _token_is_expired(driver.application_token_expires_at):
+        raise HTTPException(status_code=410, detail="Application link has expired")
 
     app = await driver.get_application(db)
 
@@ -3115,6 +3230,7 @@ async def list_application_documents(
     token: str,
     db: AsyncSessionDep,
 ) -> list[dict]:
+    """List documents attached to an application."""
     driver = await _get_driver_by_token(db, token)
     result = await db.execute(
         select(EntityDocument)
@@ -3141,12 +3257,15 @@ async def list_application_documents(
 
 
 @router.post("/apply/{token}/documents", status_code=201)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def upload_application_document(
+    request: Request,
     token: str,
     db: AsyncSessionDep,
     file: UploadFile = File(...),
     document_type: str = Form("other"),
 ) -> dict:
+    """Upload a document for an application."""
     driver = await _get_driver_by_token(db, token)
 
     MAX_BYTES = 25 * 1024 * 1024  # 25 MB
@@ -3210,6 +3329,7 @@ async def delete_application_document(
     document_id: int,
     db: AsyncSessionDep,
 ) -> dict:
+    """Delete a document from an application."""
     driver = await _get_driver_by_token(db, token)
     doc = await db.get(EntityDocument, document_id)
     if (

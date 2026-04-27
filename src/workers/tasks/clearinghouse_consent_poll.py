@@ -53,7 +53,7 @@ def poll_clearinghouse_consents():
         try:
             r.delete(LOCK_KEY)
         except Exception:
-            pass  # Lock will expire via TTL anyway
+            logger.debug("redis_lock_delete_failed", lock_key=LOCK_KEY, exc_info=True)
 
 
 async def _poll_clearinghouse_consents() -> None:

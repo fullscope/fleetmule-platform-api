@@ -8,6 +8,12 @@
 # third-party packages (fastapi-pagination, fleetmule-core).
 import warnings
 
+# Pre-import authlib.deprecate so its ``simplefilter("always",
+# AuthlibDeprecationWarning)`` runs BEFORE our ``ignore`` filter.
+# Python checks filters LIFO (last-added first), so our filter at
+# position 0 will take precedence over authlib's "always" filter.
+import authlib.deprecate  # noqa: F401
+
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 import os  # noqa: E402
@@ -16,7 +22,10 @@ from datetime import timedelta
 import boto3
 import pytest
 import pytest_asyncio
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from fleetmule_core.rbac.seed import seed_rbac_v2
 from httpx import ASGITransport, AsyncClient
 from moto import mock_aws
@@ -262,6 +271,23 @@ def super_admin_token(super_admin_user) -> str:
     return create_access_token(
         subject=super_admin_user.id, expires_delta=timedelta(hours=24)
     )
+
+
+async def give_carrier_access(db, user: User, carrier: Client) -> None:
+    """Give a user full carrier access (membership + carrier_owner role).
+
+    Under RBAC v2 all users — including super_admin and admin — must hold an
+    explicit ``user_carrier_roles`` row to pass ``require_carrier_permission``
+    and ``get_client`` / ``get_carrier`` checks.  Call this helper in test
+    setup whenever an admin or any user needs to interact with a carrier.
+    """
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
 
 @pytest.fixture

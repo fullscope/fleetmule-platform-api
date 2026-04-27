@@ -24,7 +24,10 @@ from fleetmule_core.models.esign import (
     EsignStatus,
     EsignTemplate,
 )
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.settings import settings
 
@@ -69,7 +72,11 @@ class TestGetPackageSigningLink:
 
     @pytest.mark.asyncio
     async def test_returns_signing_link_components_on_happy_path(
-        self, client: AsyncClient, db, admin_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
     ):
         """Manager fetches the signing link → response has package_uuid,
         signer_token, and a fully-formed signing_url built from
@@ -83,6 +90,7 @@ class TestGetPackageSigningLink:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         package = await _make_package_with_agreement(
             db, client_id=test_client.id, suffix="happy"
@@ -107,7 +115,11 @@ class TestGetPackageSigningLink:
 
     @pytest.mark.asyncio
     async def test_returns_404_for_other_tenants_package(
-        self, client: AsyncClient, db, admin_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
     ):
         """A signing-link request scoped to client B for a package belonging
         to client A must return 404 (not silently succeed). Locks the
@@ -128,6 +140,8 @@ class TestGetPackageSigningLink:
             vehicle_count=5,
         )
         await client_b.save(db)
+        # Admin must have access to client_b (the routing client)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=client_b)
 
         package_a = await _make_package_with_agreement(
             db, client_id=client_a.id, suffix="tenant-a"
@@ -144,7 +158,11 @@ class TestGetPackageSigningLink:
 
     @pytest.mark.asyncio
     async def test_returns_404_for_unknown_package_id(
-        self, client: AsyncClient, db, admin_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
     ):
         """Unknown package id under a valid client must 404 cleanly."""
         test_client = Client(
@@ -154,6 +172,7 @@ class TestGetPackageSigningLink:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         response = await client.get(
             f"/api/v1/carriers/{test_client.id}/esign/packages/999999/signing-link",
@@ -165,7 +184,11 @@ class TestGetPackageSigningLink:
 
     @pytest.mark.asyncio
     async def test_signing_url_has_no_trailing_slash_artifacts(
-        self, client: AsyncClient, db, admin_token: str
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
     ):
         """If FRONTEND_BASE_URL ever ends with a trailing slash, the
         endpoint should still produce a clean URL with exactly one slash
@@ -178,6 +201,7 @@ class TestGetPackageSigningLink:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         package = await _make_package_with_agreement(
             db, client_id=test_client.id, suffix="slash"

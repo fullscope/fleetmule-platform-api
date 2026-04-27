@@ -1,18 +1,41 @@
 from datetime import date, datetime
 
-from pydantic import ConfigDict, EmailStr
+from pydantic import ConfigDict, EmailStr, Field
 from sqlmodel import SQLModel
 
 
 class PevAttemptRead(SQLModel):
     id: int
-    email_sent_to: str
-    method: str  # "auto" | "manual"
+    email_sent_to: str | None = None
+    phone_number: str | None = None
+    method: str  # "auto" | "manual" | "scheduled" | "phone_call"
     triggered_by_user_id: int | None = None
     sent_at: datetime
     success: bool
     error_message: str | None = None
+    note: str | None = None
     created_at: datetime
+
+
+class PevScheduledSendRead(SQLModel):
+    id: int
+    pev_request_id: int
+    scheduled_at: datetime
+    status: str  # "pending" | "sent" | "cancelled" | "failed"
+    created_by_user_id: int | None = None
+    sent_attempt_id: int | None = None
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+
+
+class PevTimelineEventRead(SQLModel):
+    id: str
+    type: str  # "email_attempt" | "scheduled_send" | "call_log"
+    occurred_at: datetime
+    status: str | None = None
+    title: str
+    description: str | None = None
 
 
 class PevRequestRead(SQLModel):
@@ -35,6 +58,8 @@ class PevRequestRead(SQLModel):
     created_at: datetime
     updated_at: datetime | None = None
     attempts: list[PevAttemptRead] = []
+    scheduled_sends: list[PevScheduledSendRead] = []
+    timeline_events: list[PevTimelineEventRead] = []
 
 
 class PevRequestDetailRead(PevRequestRead):
@@ -72,3 +97,13 @@ class PevUpdateRequest(SQLModel):
 
     employer_email: EmailStr | None = None
     retry_interval_days: int | None = None
+
+
+class PevScheduleCreateRequest(SQLModel):
+    scheduled_at: datetime
+
+
+class PevCallLogCreateRequest(SQLModel):
+    occurred_at: datetime | None = None
+    phone_number: str | None = Field(default=None, max_length=50)
+    note: str = Field(min_length=1, max_length=1000)

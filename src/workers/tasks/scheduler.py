@@ -20,6 +20,8 @@ def _calculate_next_run(task) -> datetime:
 
 @app.task(
     name="src.workers.tasks.scheduler.poll_due_tasks",
+    soft_time_limit=240,
+    time_limit=300,
     autoretry_for=(Exception,),
     retry_backoff=True,
     retry_backoff_max=600,
@@ -52,7 +54,7 @@ def poll_due_tasks():
         try:
             r.delete(LOCK_KEY)
         except Exception:
-            pass  # Lock will expire via TTL anyway
+            logger.debug("redis_lock_delete_failed", lock_key=LOCK_KEY, exc_info=True)
 
 
 async def _poll_due_tasks_async():

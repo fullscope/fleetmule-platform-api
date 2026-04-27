@@ -11,6 +11,7 @@ from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -20,6 +21,11 @@ from src.core.security import create_access_token, get_password_hash
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+async def _give_carrier_access(db: AsyncSession, user: User, carrier: Client) -> None:
+    """Assign carrier_owner role to *user* on *carrier* (no UserClientMembership needed)."""
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
 
 async def _make_carrier(
@@ -123,6 +129,7 @@ class TestSearchAuth:
     ):
         """A query string shorter than 2 characters returns 422."""
         carrier = await _make_carrier(db, usdot="9910002")
+        await _give_carrier_access(db, admin_user, carrier)
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/search/",
             params={"q": "a"},
@@ -140,6 +147,7 @@ class TestSearchAuth:
     ):
         """A request without the required q parameter returns 422."""
         carrier = await _make_carrier(db, usdot="9910003")
+        await _give_carrier_access(db, admin_user, carrier)
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/search/",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -165,6 +173,7 @@ class TestSearchBasic:
     ):
         """Query matching a driver's first name returns that driver in results."""
         carrier = await _make_carrier(db, usdot="9920001")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(db, carrier, first_name="Johnathan", last_name="Smith")
 
         response = await client.get(
@@ -190,6 +199,7 @@ class TestSearchBasic:
     ):
         """Query matching a driver's last name returns that driver in results."""
         carrier = await _make_carrier(db, usdot="9920002")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(db, carrier, first_name="Alice", last_name="Wonderland")
 
         response = await client.get(
@@ -213,6 +223,7 @@ class TestSearchBasic:
     ):
         """Query matching a driver's full name returns that driver."""
         carrier = await _make_carrier(db, usdot="9920003")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(db, carrier, first_name="Bob", last_name="Marley")
 
         response = await client.get(
@@ -236,6 +247,7 @@ class TestSearchBasic:
     ):
         """Query matching a driver's email returns that driver."""
         carrier = await _make_carrier(db, usdot="9920004")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(
             db,
             carrier,
@@ -266,6 +278,7 @@ class TestSearchBasic:
     ):
         """Query matching a driver's license number returns that driver."""
         carrier = await _make_carrier(db, usdot="9920005")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(
             db,
             carrier,
@@ -295,6 +308,7 @@ class TestSearchBasic:
     ):
         """Query matching a vehicle's unit number returns that vehicle."""
         carrier = await _make_carrier(db, usdot="9920006")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_vehicle(db, carrier, unit_number="TRUCK-042")
 
         response = await client.get(
@@ -319,6 +333,7 @@ class TestSearchBasic:
     ):
         """Query matching a vehicle's VIN returns that vehicle."""
         carrier = await _make_carrier(db, usdot="9920007")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_vehicle(db, carrier, unit_number="U-007", vin="1FUJGBDV0CLBP8050")
 
         response = await client.get(
@@ -342,6 +357,7 @@ class TestSearchBasic:
     ):
         """Search returns both driver and vehicle results when type filter is absent."""
         carrier = await _make_carrier(db, usdot="9920008")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(
             db, carrier, first_name="Freighter", last_name="Pilot", email="fp@test.com"
         )
@@ -370,6 +386,7 @@ class TestSearchBasic:
     ):
         """A query that matches nothing returns an empty results list."""
         carrier = await _make_carrier(db, usdot="9920009")
+        await _give_carrier_access(db, admin_user, carrier)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/search/",
@@ -402,6 +419,7 @@ class TestSearchTypeFilter:
     ):
         """type=driver filter returns only driver results."""
         carrier = await _make_carrier(db, usdot="9930001")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(db, carrier, first_name="FilterTest", last_name="Driver")
         await _make_vehicle(db, carrier, unit_number="FilterTest-V1")
 
@@ -426,6 +444,7 @@ class TestSearchTypeFilter:
     ):
         """type=vehicle filter returns only vehicle results."""
         carrier = await _make_carrier(db, usdot="9930002")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(db, carrier, first_name="VehicleOnly", last_name="Test")
         await _make_vehicle(db, carrier, unit_number="VehicleOnly-001")
 
@@ -476,6 +495,7 @@ class TestSearchIlikeEscape:
         literal substring '%uniqueterm%', not rows containing 'uniqueterm'.
         """
         carrier = await _make_carrier(db, usdot="9935001")
+        await _give_carrier_access(db, admin_user, carrier)
         # Driver whose name contains the word 'uniqueterm' but NOT the literal
         # '%uniqueterm%'. A correct implementation must NOT return this record
         # when the query is '%uniqueterm%'.
@@ -519,6 +539,7 @@ class TestSearchIlikeEscape:
         position.
         """
         carrier = await _make_carrier(db, usdot="9935002")
+        await _give_carrier_access(db, admin_user, carrier)
         # Vehicle whose unit number differs from the query only in the special
         # character position. If underscore is left unescaped it would be a
         # wildcard and would match this vehicle erroneously.
@@ -558,6 +579,7 @@ class TestSearchArchivedEntities:
     ):
         """Archived drivers appear in search results."""
         carrier = await _make_carrier(db, usdot="9940001")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(
             db,
             carrier,
@@ -588,6 +610,7 @@ class TestSearchArchivedEntities:
     ):
         """Archived vehicles appear in search results."""
         carrier = await _make_carrier(db, usdot="9940002")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_vehicle(db, carrier, unit_number="ARCHIVED-V1", archived=True)
 
         response = await client.get(
@@ -621,6 +644,7 @@ class TestSearchResultShape:
     ):
         """Driver result contains entity_type, title, status, lifecycle_stage, and url."""
         carrier = await _make_carrier(db, usdot="9950001")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(
             db,
             carrier,
@@ -661,6 +685,7 @@ class TestSearchResultShape:
     ):
         """Vehicle result contains entity_type, title, status, url, and no lifecycle_stage."""
         carrier = await _make_carrier(db, usdot="9950002")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_vehicle(
             db,
             carrier,
@@ -701,6 +726,7 @@ class TestSearchResultShape:
     ):
         """Driver subtitle contains CDL and email when both are set."""
         carrier = await _make_carrier(db, usdot="9950003")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(
             db,
             carrier,
@@ -735,6 +761,7 @@ class TestSearchResultShape:
     ):
         """Vehicle subtitle contains VIN and license plate when both are set."""
         carrier = await _make_carrier(db, usdot="9950004")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_vehicle(
             db,
             carrier,
@@ -768,6 +795,7 @@ class TestSearchResultShape:
     ):
         """When both drivers and vehicles match, drivers appear first."""
         carrier = await _make_carrier(db, usdot="9950005")
+        await _give_carrier_access(db, admin_user, carrier)
         await _make_driver(db, carrier, first_name="Order", last_name="Test")
         await _make_vehicle(db, carrier, unit_number="Order-V1")
 
@@ -810,6 +838,8 @@ class TestSearchTenantIsolation:
         """Entities belonging to a different carrier are not returned."""
         carrier_a = await _make_carrier(db, usdot="9960001", name="Carrier A")
         carrier_b = await _make_carrier(db, usdot="9960002", name="Carrier B")
+        # Give admin access to carrier_a (the carrier being searched)
+        await _give_carrier_access(db, admin_user, carrier_a)
 
         # Create driver in carrier B only.
         await _make_driver(db, carrier_b, first_name="IsolatedDriver", last_name="B")

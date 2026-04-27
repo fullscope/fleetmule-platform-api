@@ -5,7 +5,8 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from twilio.twiml.voice_response import VoiceResponse
 
 from src.api.v1.endpoints.uc_twilio_voice import get_online_operators
-from src.settings import settings
+from src.api.v1.endpoints.auth import limiter
+from src.settings import get_settings, settings
 from src.utils.twilio_sig import validate_twilio_signature
 from src.workers.celery_app import app as celery_app
 
@@ -18,6 +19,7 @@ def _webhook_base() -> str:
 
 
 @router.post("/voice")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def receive_voice(request: Request):
     """Unified Twilio voice URL — configured on the platform TwiML App, so
     both legs of the call flow hit this endpoint:
@@ -142,6 +144,7 @@ async def receive_voice(request: Request):
 
 
 @router.post("/voice/voicemail")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def voice_voicemail(request: Request):
     """Fallback TwiML invoked when no browser client answered the inbound call.
 
@@ -187,6 +190,7 @@ async def voice_voicemail(request: Request):
 
 
 @router.post("/voice/recorded")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def voice_recorded(request: Request):
     """Terminal endpoint for Twilio's <Record action> callback.
 
@@ -218,6 +222,7 @@ async def voice_recorded(request: Request):
 
 
 @router.post("/status")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def call_status(request: Request):
     """Twilio status callback — fires on call lifecycle transitions."""
     form = await request.form()

@@ -27,6 +27,7 @@ logger = structlog.get_logger(__name__)
     soft_time_limit=540,
     time_limit=600,
     queue="clearinghouse",
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
 def take_clearinghouse_result_screenshot(self, driver_id: int) -> None:
     """Screenshot the completed query card for a driver and update the stored S3 key."""

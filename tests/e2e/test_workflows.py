@@ -7,6 +7,7 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -272,6 +273,7 @@ class TestPermissionEnforcementFlow:
         db: AsyncSession,
         test_user: User,
         test_token: str,
+        admin_user: User,
         admin_token: str,
     ):
         """Test that users can access clients they have membership to"""
@@ -284,13 +286,16 @@ class TestPermissionEnforcementFlow:
         )
         await permitted_client.save(db)
 
-        # Add membership
+        # Add membership for test_user (legacy)
         membership = UserClientMembership(
             user_id=test_user.id,
             client_id=permitted_client.id,
             access_scope="full",
         )
         await membership.save(db)
+
+        # Give admin_user carrier_owner role so the request succeeds
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=permitted_client)
 
         # Try to access the carrier (RBV2.7: canonical path is /carriers)
         response = await client.get(

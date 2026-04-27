@@ -1,8 +1,9 @@
 import hmac
 
 import structlog
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, Request, status
 
+from src.api.v1.endpoints.auth import limiter
 from src.settings import get_settings
 from src.workers.celery_app import app as celery_app
 
@@ -11,7 +12,9 @@ router = APIRouter()
 
 
 @router.post("")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def receive_update(
+    request: Request,
     payload: dict,
     x_telegram_bot_api_secret_token: str | None = Header(None),
 ):
@@ -23,7 +26,7 @@ async def receive_update(
     """
     settings = get_settings()
 
-    expected_secret = settings.unifiedchat.telegram.webhook_secret or ""
+    expected_secret = settings.unifiedchat.telegram.webhook_secret.get_secret_value()
 
     if expected_secret:
         if not hmac.compare_digest(

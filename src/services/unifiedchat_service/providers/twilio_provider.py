@@ -46,9 +46,9 @@ def build_twilio_client(settings: Settings) -> TwilioClient | None:
     ``your_value_here``) are treated as missing.
     """
     account_sid = settings.unifiedchat.twilio.account_sid
-    auth_token = settings.unifiedchat.twilio.auth_token
+    auth_token = settings.unifiedchat.twilio.auth_token.get_secret_value()
     api_key_sid = settings.unifiedchat.twilio.api_key_sid
-    api_key_secret = settings.unifiedchat.twilio.api_key_secret
+    api_key_secret = settings.unifiedchat.twilio.api_key_secret.get_secret_value()
 
     has_account_sid = bool(account_sid) and account_sid not in _PLACEHOLDER_VALUES
     has_api_key = (

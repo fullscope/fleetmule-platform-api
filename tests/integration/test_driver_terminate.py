@@ -24,6 +24,7 @@ from fleetmule_core.models.driver import (
 )
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def _make_client(db: AsyncSession, user: User, usdot: str) -> Client:
-    """Create a carrier client and give *user* a membership."""
+    """Create a carrier client and give *user* membership + carrier_owner role."""
     carrier = Client(
         name="Terminate Test Carrier",
         usdot_number=usdot,
@@ -47,6 +48,7 @@ async def _make_client(db: AsyncSession, user: User, usdot: str) -> Client:
         access_scope="full",
     )
     await membership.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
     return carrier
 
 

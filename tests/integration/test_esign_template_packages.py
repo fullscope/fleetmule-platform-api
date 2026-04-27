@@ -20,7 +20,10 @@ from fleetmule_core.models.esign import (
     EsignTemplatePackage,
     EsignTemplatePackageItem,
 )
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 
@@ -75,7 +78,7 @@ class TestSendPackageViaTemplatePackageId:
 
     @pytest.mark.asyncio
     async def test_send_package_with_template_package_id_expands_in_order(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """The template package's items must be expanded into agreements in the
         order defined on the template package, NOT the natural id order.
@@ -87,6 +90,7 @@ class TestSendPackageViaTemplatePackageId:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         # Create three templates. We'll add them to the package in a NON-ascending
         # order so we can prove the package's `order` column drives expansion.
@@ -138,7 +142,7 @@ class TestSendPackageViaTemplatePackageId:
 
     @pytest.mark.asyncio
     async def test_send_package_with_archived_template_package_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """An archived template package must not be usable as a send source."""
         test_client = Client(
@@ -148,6 +152,7 @@ class TestSendPackageViaTemplatePackageId:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         tpl = await _make_template(
             db,
@@ -181,7 +186,7 @@ class TestSendPackageViaTemplatePackageId:
 
     @pytest.mark.asyncio
     async def test_send_package_with_both_template_ids_and_package_id_returns_400(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """Caller must pick exactly one input mode — providing both is ambiguous
         and must be rejected with 400 to avoid silent precedence rules.
@@ -193,6 +198,7 @@ class TestSendPackageViaTemplatePackageId:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         tpl_in_pkg = await _make_template(
             db,
@@ -232,7 +238,7 @@ class TestSendPackageViaTemplatePackageId:
 
     @pytest.mark.asyncio
     async def test_send_package_with_other_tenants_template_package_returns_404(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """A `template_package_id` belonging to another tenant must surface as
         404, not as a successful expansion. Locks the cross-tenant boundary.
@@ -252,6 +258,8 @@ class TestSendPackageViaTemplatePackageId:
             vehicle_count=5,
         )
         await client_b.save(db)
+        # Admin needs access to client_b (the routing client for the request)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=client_b)
 
         tpl_a = await _make_template(
             db,
@@ -299,7 +307,7 @@ class TestTemplatePackageCrudResponseShape:
 
     @pytest.mark.asyncio
     async def test_create_template_package_response_includes_templates_in_order(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """POST must return `templates[]` populated with name/category/order —
         this forces `items.template` to be loaded. Serializing with a
@@ -312,6 +320,7 @@ class TestTemplatePackageCrudResponseShape:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         tpl_a = await _make_template(
             db, client_id=test_client.id, name="Create A", s3_key="docs/cr-a.pdf"
@@ -348,7 +357,7 @@ class TestTemplatePackageCrudResponseShape:
 
     @pytest.mark.asyncio
     async def test_update_template_package_response_reflects_reordered_templates(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """PATCH that replaces `template_ids` must return the new templates in
         the submitted order, with the response shape fully serializable.
@@ -360,6 +369,7 @@ class TestTemplatePackageCrudResponseShape:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         tpl_x = await _make_template(
             db, client_id=test_client.id, name="Update X", s3_key="docs/up-x.pdf"
@@ -398,7 +408,7 @@ class TestTemplatePackageCrudResponseShape:
 
     @pytest.mark.asyncio
     async def test_update_template_package_without_template_ids_keeps_templates(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """PATCH that only changes name/description must still return the
         existing templates serialized correctly (regression for the lazy-load
@@ -411,6 +421,7 @@ class TestTemplatePackageCrudResponseShape:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         tpl_1 = await _make_template(
             db, client_id=test_client.id, name="Meta 1", s3_key="docs/m1.pdf"
@@ -442,7 +453,7 @@ class TestTemplatePackageCrudResponseShape:
 
     @pytest.mark.asyncio
     async def test_archive_template_package_response_still_includes_templates(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """DELETE (soft archive) must still serialize `templates[]`. This is
         the exact code path that failed on main with MissingGreenlet when the
@@ -456,6 +467,7 @@ class TestTemplatePackageCrudResponseShape:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         tpl_one = await _make_template(
             db, client_id=test_client.id, name="Archive One", s3_key="docs/ar1.pdf"
@@ -487,7 +499,7 @@ class TestTemplatePackageCrudResponseShape:
 
     @pytest.mark.asyncio
     async def test_get_template_package_response_includes_templates(
-        self, client: AsyncClient, db, admin_token: str
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
         """GET detail serialization must include templates — already the case
         today; pinned here so a future simplification does not regress.
@@ -499,6 +511,7 @@ class TestTemplatePackageCrudResponseShape:
             vehicle_count=5,
         )
         await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
 
         tpl_first = await _make_template(
             db, client_id=test_client.id, name="Get First", s3_key="docs/gf.pdf"
