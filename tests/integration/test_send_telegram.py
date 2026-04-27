@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
@@ -28,7 +27,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 async def _make_client_with_membership(
     db: AsyncSession, user: User, *, usdot: str = "9000001"
 ) -> Client:
-    """Only UserClientMembership — for permission-denial tests (test_user → 403)."""
+    """Create a carrier and assign *user* as carrier_owner.
+
+    Under RBAC v2 all users — including admin/super_admin — must hold an
+    explicit ``user_carrier_roles`` row.  ``auto_assign_carrier_owner`` creates
+    the carrier_owner row that satisfies ``require_carrier_permission`` checks.
+    """
     c = Client(
         name="TG Test Client",
         usdot_number=usdot,
@@ -36,12 +40,7 @@ async def _make_client_with_membership(
         vehicle_count=0,
     )
     await c.save(db)
-    m = UserClientMembership(
-        user_id=user.id,
-        client_id=c.id,
-        access_scope="full",
-    )
-    await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=c)
     return c
 
 
@@ -385,11 +384,17 @@ class TestSendTelegramEndpoint:
         self,
         client: AsyncClient,
         db: AsyncSession,
-        test_user: User,
         test_token: str,
     ):
-        """Manager without documents.view permission is denied."""
-        c = await _make_client_with_membership(db, test_user, usdot="9100007")
+        """User without a carrier role on the carrier is denied (403).
+
+        Under RBAC v2 there is no admin bypass — all users must hold an
+        explicit ``user_carrier_roles`` row.  Creating the carrier WITHOUT
+        calling ``auto_assign_carrier_owner`` for ``test_user`` ensures the
+        permission check fails.
+        """
+        c = Client(name="No-Access Carrier", usdot_number="9100007")
+        await c.save(db)
 
         resp = await client.post(
             f"/api/v1/carriers/{c.id}/documents/send-telegram",
