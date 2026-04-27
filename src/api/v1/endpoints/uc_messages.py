@@ -22,7 +22,13 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, get_uc_dispatcher
+from src.api.deps import (
+    CurrentUser,
+    UcCarrierScope,
+    assert_in_uc_scope,
+    get_uc_db,
+    get_uc_dispatcher,
+)
 from src.events.types import UcEventType
 from src.schemas.uc_message import MessageCreate, MessageRead
 from src.services.unifiedchat_service.email.send import SendEmailService
@@ -71,11 +77,7 @@ async def list_messages(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Conversation not found",
         )
-    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
     result = await db.exec(
         select(UcMessage)
@@ -113,8 +115,7 @@ async def create_message(
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
-    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
     inbox = await UcInbox.find(db, conversation.inbox_id)
     if not inbox:
@@ -243,8 +244,7 @@ async def create_file_message(
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
-    if carrier_scope is not None and conversation.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
     inbox = await UcInbox.find(db, conversation.inbox_id)
     if not inbox:

@@ -794,3 +794,16 @@ async def get_uc_carrier_scope(
 
 
 UcCarrierScope = Annotated[list[int] | None, Depends(get_uc_carrier_scope)]
+
+
+def assert_in_uc_scope(carrier_scope: list[int] | None, carrier_id: int | None) -> None:
+    """Raise 403 if the carrier_id is outside the user's UC carrier scope.
+
+    A `None` scope means unrestricted (super_admin/admin) — see
+    `get_uc_carrier_scope`.
+    """
+    if carrier_scope is not None and carrier_id not in carrier_scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied",
+        )

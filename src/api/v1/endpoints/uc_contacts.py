@@ -16,7 +16,13 @@ from pydantic import BaseModel
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, get_uc_dispatcher
+from src.api.deps import (
+    CurrentUser,
+    UcCarrierScope,
+    assert_in_uc_scope,
+    get_uc_db,
+    get_uc_dispatcher,
+)
 from src.events.types import UcEventType
 from src.schemas.uc_contact import (
     ContactCreate,
@@ -63,11 +69,7 @@ async def list_contacts(
         stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
 
     if carrier_id is not None:
-        if carrier_scope is not None and carrier_id not in carrier_scope:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access denied",
-            )
+        assert_in_uc_scope(carrier_scope, carrier_id)
         stmt = stmt.where(UcContact.carrier_id == carrier_id)
 
     if search:
@@ -119,15 +121,8 @@ async def create_contact(
     Requires a contact_type ('client' or 'driver') and the corresponding
     carrier_id or driver_id.  Manually created contacts are never guests.
     """
-    if (
-        body.carrier_id
-        and carrier_scope is not None
-        and body.carrier_id not in carrier_scope
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    if body.carrier_id:
+        assert_in_uc_scope(carrier_scope, body.carrier_id)
 
     # Validate that the referenced client or driver exists
     if body.carrier_id:
@@ -172,11 +167,7 @@ async def get_contact(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
     return contact
 
 
@@ -195,11 +186,7 @@ async def update_contact(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
     data = body.model_dump(exclude_unset=True)
 
     # When assigning a client, auto-populate contact fields from the client record
@@ -304,12 +291,8 @@ async def merge_contacts(
             status.HTTP_400_BAD_REQUEST, detail="Cannot merge a contact into itself"
         )
 
-    if carrier_scope is not None:
-        if (
-            target.carrier_id not in carrier_scope
-            or source.carrier_id not in carrier_scope
-        ):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
+    assert_in_uc_scope(carrier_scope, target.carrier_id)
+    assert_in_uc_scope(carrier_scope, source.carrier_id)
 
     # Copy missing channel identifiers from source to target so the target
     # keeps its own values but inherits any that were only on the guest.
@@ -509,8 +492,7 @@ async def block_contact(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
     contact.is_blocked = True
     await contact.save(db)
@@ -540,8 +522,7 @@ async def unblock_contact(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
     contact.is_blocked = False
     await contact.save(db)
@@ -578,11 +559,7 @@ async def delete_contact(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found"
         )
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
     convs_result = await db.exec(
         select(UcConversation.inbox_id, UcConversation.carrier_id).where(
@@ -647,8 +624,7 @@ async def list_contact_messages(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Contact not found")
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Access denied")
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
     # Get all conversation IDs for this contact
     conv_result = await db.exec(
@@ -715,8 +691,7 @@ async def initiate_contact_call(
     contact = await UcContact.find(db, contact_id)
     if not contact:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Contact not found")
-    if carrier_scope is not None and contact.carrier_id not in carrier_scope:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Access denied")
+    assert_in_uc_scope(carrier_scope, contact.carrier_id)
     if contact.is_blocked:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Contact is blocked")
 
