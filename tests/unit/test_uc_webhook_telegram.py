@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from src.api.v1.endpoints import uc_webhook_telegram
 
@@ -16,7 +17,7 @@ _SETTINGS_PATCH_TARGET = "src.api.v1.endpoints.uc_webhook_telegram.get_settings"
 def _make_mock_settings(telegram_webhook_secret: str = "") -> MagicMock:
     """Create a mock settings object with unifiedchat.telegram.webhook_secret set."""
     mock = MagicMock()
-    mock.unifiedchat.telegram.webhook_secret = telegram_webhook_secret
+    mock.unifiedchat.telegram.webhook_secret = SecretStr(telegram_webhook_secret)
     return mock
 
 

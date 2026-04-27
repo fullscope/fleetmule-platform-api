@@ -15,7 +15,7 @@ from src.api.v1.endpoints import uc_webhook_sms
 def _make_mock_settings(twilio_auth_token: str = "") -> MagicMock:
     """Create a mock settings object with the given unifiedchat.twilio.auth_token."""
     mock = MagicMock()
-    mock.unifiedchat.twilio.auth_token = twilio_auth_token
+    mock.unifiedchat.twilio.auth_token = SecretStr(twilio_auth_token)
     return mock
 
 

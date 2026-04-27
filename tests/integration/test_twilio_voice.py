@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
+from pydantic import SecretStr
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 URL = "/api/v1/unifiedchat/voice/token"
@@ -34,7 +35,7 @@ def _mock_settings(
     mock = MagicMock()
     mock.unifiedchat.twilio.account_sid = account_sid
     mock.unifiedchat.twilio.api_key_sid = api_key_sid
-    mock.unifiedchat.twilio.api_key_secret = api_key_secret
+    mock.unifiedchat.twilio.api_key_secret = SecretStr(api_key_secret)
     return mock
 
 

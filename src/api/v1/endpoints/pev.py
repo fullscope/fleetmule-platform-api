@@ -272,9 +272,11 @@ async def _sync_pev_with_employment(
                     status=PevRequestStatus.pending,
                 )
                 try:
-                    await pev_request.save(db)
+                    async with db.begin_nested():
+                        db.add(pev_request)
+                        await db.flush()
+                    await db.refresh(pev_request)
                 except IntegrityError:
-                    await db.rollback()
                     logger.debug(
                         "pev_sync_race_duplicate",
                         employment_history_id=entry.id,
@@ -299,7 +301,9 @@ async def _sync_pev_with_employment(
                     changed = True
                 if changed:
                     try:
-                        await existing.save(db)
+                        async with db.begin_nested():
+                            db.add(existing)
+                            await db.flush()
                     except Exception:
                         logger.exception(
                             "pev_sync_repair_failed",
@@ -327,8 +331,9 @@ async def _sync_pev_with_employment(
             ):
                 try:
                     orphan_id = pev_req.id
-                    await db.delete(pev_req)
-                    await db.flush()
+                    async with db.begin_nested():
+                        await db.delete(pev_req)
+                        await db.flush()
                     logger.info(
                         "pev_sync_pruned_orphan",
                         pev_request_id=orphan_id,
@@ -342,6 +347,7 @@ async def _sync_pev_with_employment(
                         driver_id=driver_id,
                     )
     except Exception:
+        await db.rollback()
         logger.exception(
             "pev_sync_failed",
             driver_id=driver_id,
@@ -366,18 +372,23 @@ async def list_pev_requests(
     driver_id: int,
 ) -> Any:
     """List all PEV requests for a candidate."""
+    # Capture as plain int so a potential session rollback inside
+    # _sync_pev_with_employment cannot expire the ORM object and trigger
+    # a MissingGreenlet lazy-load in the queries below.
+    client_id_val: int = client.id  # type: ignore[assignment]
+
     # Verify driver belongs to this client
     driver = await Driver.find(db, driver_id)
-    if not driver or driver.client_id != client.id:
+    if not driver or driver.client_id != client_id_val:
         raise HTTPException(status_code=404, detail="Driver not found")
 
     # Lazy-sync: ensure every employment entry has a PEV request
-    await _sync_pev_with_employment(db, driver_id, client.id)
+    await _sync_pev_with_employment(db, driver_id, client_id_val)
 
     result = await db.exec(
         select(PevRequest).where(
             PevRequest.driver_id == driver_id,
-            PevRequest.client_id == client.id,
+            PevRequest.client_id == client_id_val,
         )
     )
     pev_requests = result.all()

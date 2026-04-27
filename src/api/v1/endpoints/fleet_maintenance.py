@@ -359,7 +359,7 @@ async def list_work_orders(
             v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
                 Vehicle.id.in_(vehicle_ids)
             )
-            v_result = await db.execute(v_stmt)
+            v_result = await db.exec(v_stmt)
             unit_map = {row[0]: row[1] for row in v_result.all()}
 
         return [
@@ -652,7 +652,7 @@ async def list_dvir_reports(
             v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
                 Vehicle.id.in_(vehicle_ids)
             )
-            v_result = await db.execute(v_stmt)
+            v_result = await db.exec(v_stmt)
             unit_map = {row[0]: row[1] for row in v_result.all()}
 
         # Batch defect counts — one GROUP BY query instead of one COUNT per report (PGFU-003)
@@ -664,7 +664,7 @@ async def list_dvir_reports(
                 .where(DVIRDefect.dvir_id.in_(report_ids))
                 .group_by(DVIRDefect.dvir_id)
             )
-            cnt_result = await db.execute(cnt_stmt)
+            cnt_result = await db.exec(cnt_stmt)
             defect_map = {row[0]: row[1] for row in cnt_result.all()}
 
         enriched = []
@@ -742,8 +742,8 @@ async def get_dvir_detail(
         .select_from(DVIRDefect)
         .where(DVIRDefect.dvir_id == dvir.id)
     )
-    cnt_result = await db.execute(cnt_stmt)
-    resp.defect_count = cnt_result.scalar_one()
+    cnt_result = await db.exec(cnt_stmt)
+    resp.defect_count = cnt_result.one()
     return resp
 
 
@@ -829,7 +829,7 @@ async def list_dvir_defects(
         v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
             Vehicle.id.in_(vehicle_ids)
         )
-        v_result = await db.execute(v_stmt)
+        v_result = await db.exec(v_stmt)
         unit_map = {row[0]: row[1] for row in v_result.all()}
 
     enriched = []
