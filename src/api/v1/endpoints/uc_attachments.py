@@ -138,7 +138,7 @@ async def proxy_telegram_file(
     """
     await _require_auth(request, token)
 
-    bot_token = get_settings().unifiedchat.telegram.bot_token
+    bot_token = get_settings().unifiedchat.telegram.bot_token.get_secret_value()
     if not bot_token:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
