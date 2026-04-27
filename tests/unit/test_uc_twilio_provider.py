@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from pydantic import SecretStr
 from twilio.base.exceptions import TwilioRestException
 
 from src.services.unifiedchat_service.providers.twilio_provider import (
@@ -33,9 +34,9 @@ def _mock_settings(
 ) -> MagicMock:
     s = MagicMock()
     s.unifiedchat.twilio.account_sid = account_sid
-    s.unifiedchat.twilio.auth_token = auth_token
+    s.unifiedchat.twilio.auth_token = SecretStr(auth_token)
     s.unifiedchat.twilio.api_key_sid = api_key_sid
-    s.unifiedchat.twilio.api_key_secret = api_key_secret
+    s.unifiedchat.twilio.api_key_secret = SecretStr(api_key_secret)
     s.unifiedchat.twilio.phone_number = phone_number
     return s
 

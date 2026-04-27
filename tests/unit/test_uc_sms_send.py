@@ -111,7 +111,7 @@ class TestSendSmsHappyPath:
     async def test_persists_outgoing_message_with_expected_fields(self):
         svc = _service()
         contact = MagicMock()
-        contact.phone_number = "5551234567"
+        contact.phone_number = "+15551234567"
 
         twilio_msg = MagicMock(sid="SMsent123")
         twilio_svc = _twilio_service(send_sms_return=twilio_msg)
@@ -137,7 +137,7 @@ class TestSendSmsHappyPath:
         # Verify send_sms was called with correct args
         twilio_svc.send_sms.assert_awaited_once()
         call_kwargs = twilio_svc.send_sms.call_args.kwargs
-        assert call_kwargs["to_phone"] == "5551234567"
+        assert call_kwargs["to_phone"] == "+15551234567"
         assert call_kwargs["from_phone"] == "+15550000000"
         assert call_kwargs["body"] == "hi"
 
@@ -154,7 +154,9 @@ class TestSendSmsHappyPath:
         assert kwargs["sender_name"] == "Alice"
         assert kwargs["sender_email"] == "alice@test.com"
 
-    async def test_falls_back_to_provider_from_number_when_inbox_has_none(self):
+    async def test_passes_none_from_phone_when_inbox_has_none(self):
+        """When the inbox has no phone_number the service forwards ``None``
+        and lets the provider fall back to its configured platform number."""
         svc = _service(inbox=mock_inbox(phone_number=None))
         contact = MagicMock()
         contact.phone_number = "+15551234567"
@@ -199,7 +201,7 @@ class TestSendSmsTwilioErrors:
                 await svc.send_text(content="hi", sender_id=1)
         assert exc.value.status_code == 502
 
-    async def test_maps_invalid_number_code_to_400(self):
+    async def test_maps_invalid_number_error_to_400(self):
         svc = _service()
         contact = MagicMock()
         contact.phone_number = "+15551234567"
@@ -218,7 +220,7 @@ class TestSendSmsTwilioErrors:
                 await svc.send_text(content="hi", sender_id=1)
         assert exc.value.status_code == 400
 
-    async def test_maps_other_twilio_errors_to_502(self):
+    async def test_maps_delivery_errors_to_502(self):
         svc = _service()
         contact = MagicMock()
         contact.phone_number = "+15551234567"
