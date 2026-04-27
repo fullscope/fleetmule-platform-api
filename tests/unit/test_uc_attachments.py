@@ -9,6 +9,9 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from fleetmule_core.db.session import get_db
+from fleetmule_core.models.user import SystemRoleEnum
+from pydantic import SecretStr
 
 from src.api.deps import get_uc_db
 from src.api.v1.endpoints import uc_attachments
@@ -31,7 +34,7 @@ _AGENTMAIL_PATCH = (
 
 def _make_mock_settings(bot_token: str = "test-bot-token") -> MagicMock:
     mock = MagicMock()
-    mock.unifiedchat.telegram.bot_token = bot_token
+    mock.unifiedchat.telegram.bot_token = SecretStr(bot_token)
     return mock
 
 
@@ -78,7 +81,11 @@ def _build_app(db: AsyncMock) -> FastAPI:
     async def _override_db():
         yield db
 
+    async def _override_main_db():
+        yield AsyncMock()
+
     app.dependency_overrides[get_uc_db] = _override_db
+    app.dependency_overrides[get_db] = _override_main_db
     return app
 
 
@@ -96,7 +103,9 @@ def _auth_raises_401():
 
 def _auth_ok():
     async def _side_effect(request, token):
-        return MagicMock()
+        user = MagicMock()
+        user.role = SystemRoleEnum.super_admin
+        return user
 
     return patch(_REQUIRE_AUTH_PATCH, side_effect=_side_effect)
 

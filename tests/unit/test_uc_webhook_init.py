@@ -11,6 +11,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic import SecretStr
 
 _SMS_MOD = "src.services.unifiedchat_service.sms.initialize"
 _EMAIL_MOD = "src.services.unifiedchat_service.email.initialize"
@@ -150,7 +151,7 @@ class TestRegisterAgentmailWebhook:
 
     def _make_settings(self, api_key: str = "am_key_123") -> MagicMock:
         mock_settings = MagicMock()
-        mock_settings.unifiedchat.agentmail.api_key = api_key
+        mock_settings.unifiedchat.agentmail.api_key = SecretStr(api_key)
         return mock_settings
 
     def _make_agentmail_module(
@@ -309,8 +310,8 @@ class TestRegisterTelegramWebhook:
         webhook_secret: str = "",
     ) -> MagicMock:
         mock_settings = MagicMock()
-        mock_settings.unifiedchat.telegram.bot_token = bot_token
-        mock_settings.unifiedchat.telegram.webhook_secret = webhook_secret
+        mock_settings.unifiedchat.telegram.bot_token = SecretStr(bot_token)
+        mock_settings.unifiedchat.telegram.webhook_secret = SecretStr(webhook_secret)
         return mock_settings
 
     def _make_httpx_client(
