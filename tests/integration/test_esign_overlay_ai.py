@@ -1,0 +1,365 @@
+"""
+Integration tests for the AI overlay field detection endpoint.
+
+POST /api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay
+"""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from tests.conftest import give_carrier_access
+
+# The endpoint uses local imports so we patch at the source module level:
+#   from fleetmule_core.integrations.s3 import get_s3_service
+#   from src.services.overlay_ai_service import detect_overlay_fields
+
+_PATCH_S3 = "fleetmule_core.integrations.s3.get_s3_service"
+_PATCH_DETECT = "src.services.overlay_ai_service.detect_overlay_fields"
+
+_SAMPLE_OVERLAY_CONFIG = {
+    "page_count": 1,
+    "fields": {
+        "driver_name": {
+            "page": 0,
+            "x": 100.0,
+            "y": 700.0,
+            "font_size": 10,
+            "max_width": 200.0,
+        },
+        "date_of_birth": {
+            "page": 0,
+            "x": 350.0,
+            "y": 700.0,
+            "font_size": 10,
+            "max_width": 150.0,
+        },
+    },
+    "checkboxes": {
+        "agree_terms": {"page": 0, "x": 72.0, "y": 600.0, "size": 12},
+    },
+    "signatures": {
+        "driver_signature": {
+            "page": 0,
+            "x": 72.0,
+            "y": 100.0,
+            "width": 200.0,
+            "height": 50.0,
+        },
+    },
+}
+
+
+class TestAIDetectOverlayEndpoint:
+    """Tests for POST /carriers/{client_id}/esign/templates/ai-detect-overlay."""
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_returns_detected_config(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """A user with esign.manage permission gets a detected overlay config."""
+        carrier = Client(
+            name="Test Carrier",
+            usdot_number="9990001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        fake_pdf_bytes = b"%PDF-1.4 fake pdf content"
+
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = fake_pdf_bytes
+
+        with (
+            patch(_PATCH_S3, return_value=mock_s3),
+            patch(
+                _PATCH_DETECT,
+                new=AsyncMock(return_value=_SAMPLE_OVERLAY_CONFIG),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                json={"s3_key": "esign/templates/test.pdf"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["overlay_config"] == _SAMPLE_OVERLAY_CONFIG
+        # 2 fields + 1 checkbox + 1 signature
+        assert data["detected_fields_count"] == 4
+        assert data["pages_analyzed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_with_fields_definition_hint(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Passing fields_definition as hint is forwarded to the service."""
+        carrier = Client(
+            name="Carrier2",
+            usdot_number="9990002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        fake_pdf_bytes = b"%PDF-1.4 another fake pdf"
+
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = fake_pdf_bytes
+
+        fields_def = {
+            "sections": [
+                {
+                    "id": "personal",
+                    "title": "Personal Info",
+                    "fields": [
+                        {
+                            "id": "full_name",
+                            "label": "Full Name",
+                            "type": "text",
+                        },
+                    ],
+                }
+            ]
+        }
+
+        captured_args: dict = {}
+
+        async def _mock_detect(
+            pdf_bytes: bytes, fields_definition: dict | None = None
+        ) -> dict:
+            captured_args["pdf_bytes"] = pdf_bytes
+            captured_args["fields_definition"] = fields_definition
+            return _SAMPLE_OVERLAY_CONFIG
+
+        with (
+            patch(_PATCH_S3, return_value=mock_s3),
+            patch(_PATCH_DETECT, new=_mock_detect),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                json={
+                    "s3_key": "esign/templates/test2.pdf",
+                    "fields_definition": fields_def,
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert captured_args["pdf_bytes"] == fake_pdf_bytes
+        assert captured_args["fields_definition"] == fields_def
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_returns_404_when_pdf_not_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Returns 404 when S3 download_file returns None (file missing)."""
+        carrier = Client(
+            name="Carrier3",
+            usdot_number="9990003",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = None
+
+        with patch(_PATCH_S3, return_value=mock_s3):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                json={"s3_key": "esign/templates/missing.pdf"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 404
+        assert "not found" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_returns_503_when_ai_fails(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Returns 503 when the AI service raises an exception."""
+        carrier = Client(
+            name="Carrier4",
+            usdot_number="9990004",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = b"%PDF-1.4 pdf bytes"
+
+        async def _failing_detect(
+            pdf_bytes: bytes, fields_definition: dict | None = None
+        ) -> dict:
+            raise RuntimeError("Gemini API is unreachable")
+
+        with (
+            patch(_PATCH_S3, return_value=mock_s3),
+            patch(_PATCH_DETECT, new=_failing_detect),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                json={"s3_key": "esign/templates/test.pdf"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 503
+        assert "unavailable" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_rejects_invalid_s3_key(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Returns 400 when s3_key contains path traversal or wrong prefix."""
+        carrier = Client(
+            name="Carrier7",
+            usdot_number="9990007",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        # Path traversal attempt
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+            json={"s3_key": "../../../etc/passwd"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 400
+
+        # Wrong prefix (cross-tenant attempt)
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+            json={"s3_key": "other-tenant/private.pdf"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 400
+
+        # Empty key
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+            json={"s3_key": ""},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_requires_authentication(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        """Returns 401/403 when no auth token is provided."""
+        carrier = Client(
+            name="Carrier5",
+            usdot_number="9990005",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+            json={"s3_key": "esign/templates/test.pdf"},
+        )
+
+        assert response.status_code in (401, 403)
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_requires_carrier_membership(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ) -> None:
+        """Returns 403 when the user has no carrier membership."""
+        carrier = Client(
+            name="Carrier6",
+            usdot_number="9990006",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        # Note: test_user is NOT given carrier access.
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+            json={"s3_key": "esign/templates/test.pdf"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_requires_esign_manage_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        test_user: User,
+        test_token: str,
+    ) -> None:
+        """Returns 403 for a user with carrier membership but only viewer role
+        (which does not have esign.manage permission)."""
+        carrier = Client(
+            name="Carrier8",
+            usdot_number="9990008",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+
+        # Give membership + viewer role (no esign.manage permission)
+        from fleetmule_core.models.carrier import UserClientMembership
+
+        membership = UserClientMembership(
+            user_id=test_user.id,
+            client_id=carrier.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await assign_carrier_role(db, test_user, carrier.id, "viewer", super_admin_user)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+            json={"s3_key": "esign/templates/test.pdf"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 403
