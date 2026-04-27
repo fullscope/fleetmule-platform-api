@@ -615,11 +615,11 @@ async def delete_contact(
         )
 
     await dispatcher.dispatch(
-        UcEventType.CONTACT_UPDATED, # TODO: update it to CONTACT_DELETE event with deleted contact id for efficieny
+        UcEventType.CONTACT_UPDATED,  # TODO: update it to CONTACT_DELETE event with deleted contact id for efficieny
         {
             "contact_id": contact_id,
             "carrier_id": carrier_id,
-            "event": UcEventType.CONTACT_UPDATED.value, # TODO: update it to CONTACT_DELETE event with deleted contact id for efficieny
+            "event": UcEventType.CONTACT_UPDATED.value,  # TODO: update it to CONTACT_DELETE event with deleted contact id for efficieny
         },
     )
 

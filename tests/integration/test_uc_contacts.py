@@ -906,9 +906,7 @@ class TestDeleteContact:
             message_type="incoming",
         )
         await msg.save(db)
-        ci = UcContactInbox(
-            contact_id=contact.id, inbox_id=inbox.id, source_id="src-1"
-        )
+        ci = UcContactInbox(contact_id=contact.id, inbox_id=inbox.id, source_id="src-1")
         await ci.save(db)
         contact_id = contact.id
         conv_id = conv.id
@@ -927,9 +925,7 @@ class TestDeleteContact:
 
         # CONTACT_UPDATED is always dispatched; INBOX_UPDATED is dispatched
         # once per affected (inbox, carrier) pair — here, exactly one.
-        events = [
-            call.args[0] for call in mock_dispatcher.dispatch.await_args_list
-        ]
+        events = [call.args[0] for call in mock_dispatcher.dispatch.await_args_list]
         from src.events.types import UcEventType
 
         assert UcEventType.CONTACT_UPDATED in events
@@ -953,9 +949,7 @@ class TestDeleteContact:
 
         from src.events.types import UcEventType
 
-        events = [
-            call.args[0] for call in mock_dispatcher.dispatch.await_args_list
-        ]
+        events = [call.args[0] for call in mock_dispatcher.dispatch.await_args_list]
         assert UcEventType.CONTACT_UPDATED in events
         assert UcEventType.INBOX_UPDATED not in events
 
@@ -1099,9 +1093,7 @@ class TestDeleteContact:
         )
         # Membership row puts the carrier in the user's UC scope so the 403
         # comes from the contacts.delete gate, not from cross-tenant scope.
-        result = await db.exec(
-            select(CarrierRole).where(CarrierRole.name == "viewer")
-        )
+        result = await db.exec(select(CarrierRole).where(CarrierRole.name == "viewer"))
         role = result.one()
         db.add(
             UserCarrierRole(
