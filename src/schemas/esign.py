@@ -532,3 +532,23 @@ class EsignBulkLinkToEntityResponse(SQLModel):
     skipped_count: int
     total: int
     message: str
+
+
+# ---------------------------------------------------------------------------
+# AI overlay detection schemas
+# ---------------------------------------------------------------------------
+
+
+class OverlayAIDetectRequest(SQLModel):
+    """Request body for AI overlay field detection."""
+
+    s3_key: str
+    fields_definition: dict | None = None  # Optional hint with field IDs/labels
+
+
+class OverlayAIDetectResponse(SQLModel):
+    """Response from AI overlay field detection."""
+
+    overlay_config: dict
+    detected_fields_count: int
+    pages_analyzed: int
