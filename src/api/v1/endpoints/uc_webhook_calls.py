@@ -98,7 +98,16 @@ async def receive_voice(request: Request):
     )
 
     redis = request.app.state.unifiedchat_redis
-    online = await get_online_operators(redis)
+    try:
+        online = await get_online_operators(redis)
+    except Exception as exc:
+        # Redis unavailable — degrade to voicemail rather than 500ing on Twilio.
+        logger.exception(
+            "twilio_voice_presence_lookup_failed",
+            call_sid=payload.get("CallSid"),
+            error=str(exc),
+        )
+        online = []
 
     vr = VoiceResponse()
     if not online:
