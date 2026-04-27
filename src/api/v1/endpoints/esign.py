@@ -348,9 +348,7 @@ async def global_ai_detect_overlay_fields(
         or ".." in request.s3_key
         or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
     ):
-        raise HTTPException(
-            status_code=400, detail="Invalid PDF reference."
-        )
+        raise HTTPException(status_code=400, detail="Invalid PDF reference.")
 
     s3_service = get_s3_service()
 
@@ -2772,9 +2770,7 @@ async def ai_detect_overlay_fields(
         or ".." in request.s3_key
         or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
     ):
-        raise HTTPException(
-            status_code=400, detail="Invalid PDF reference."
-        )
+        raise HTTPException(status_code=400, detail="Invalid PDF reference.")
 
     s3_service = get_s3_service()
 
