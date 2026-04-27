@@ -1,0 +1,561 @@
+"""Tests for src/workers/tasks/notification_dispatch.py.
+
+Tests cover:
+- Email send calls the email service with the correct idempotency_key.
+- Email is skipped when preference is disabled at delivery time.
+- Telegram send calls the Telegram service with formatted text.
+- Telegram is skipped when the user has no telegram_chat_id.
+- Automation rule is triggered for a matching active rule.
+- Inactive automation rules are skipped.
+
+asyncio_mode = "auto" — bare async def test_* functions work without decorator.
+
+Strategy: test the ``_*_async`` inner functions directly, injecting the test
+DB session via a patched ``get_async_db`` context manager.  Carrier roles are
+looked up from the seeded RBAC data rather than created fresh to avoid unique
+constraint violations.
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest_asyncio
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier_role import CarrierRole
+from fleetmule_core.models.notification_preferences import (
+    NotificationChannel,
+    NotificationEventType,
+    UserNotificationPreference,
+)
+from fleetmule_core.models.uc_automation_rule import UcAutomationRule
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_payload(
+    event_type: str = "candidate_application_submitted",
+    client_id: int = 1,
+    title: str = "App Submitted",
+    message: str = "A candidate applied.",
+    entity_id: int = 42,
+    action_url: str | None = "/clients/1/hiring/42",
+) -> dict:
+    return {
+        "event_type": event_type,
+        "client_id": client_id,
+        "title": title,
+        "message": message,
+        "entity_id": entity_id,
+        "action_url": action_url,
+    }
+
+
+def _db_ctx(db: AsyncSession):
+    """Return an async context manager that yields the given DB session.
+
+    Used to patch ``get_async_db`` so task functions use the test DB.
+    """
+
+    @asynccontextmanager
+    async def _ctx():
+        yield db
+
+    return _ctx()
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def carrier(db: AsyncSession) -> Client:
+    c = Client(name="Notif Test Carrier", usdot_number="7771111")
+    await c.save(db)
+    return c
+
+
+@pytest_asyncio.fixture
+async def recruiter_role(db: AsyncSession) -> CarrierRole:
+    """Re-use the seeded 'recruiter' role rather than creating a new one."""
+    result = await db.execute(
+        select(CarrierRole).where(CarrierRole.name == "recruiter")
+    )
+    role = result.scalar_one_or_none()
+    if role is None:
+        role = CarrierRole(name="recruiter_dispatch_test", description="Recruiter")
+        await role.save(db)
+    return role
+
+
+@pytest_asyncio.fixture
+async def fleet_manager_role(db: AsyncSession) -> CarrierRole:
+    """Return (or create) a 'fleet_manager' role — NOT in hiring relevant_roles."""
+    result = await db.execute(
+        select(CarrierRole).where(CarrierRole.name == "fleet_manager")
+    )
+    role = result.scalar_one_or_none()
+    if role is None:
+        role = CarrierRole(name="fleet_manager", description="Fleet Manager")
+        await role.save(db)
+    return role
+
+
+@pytest_asyncio.fixture
+async def user_with_email(
+    db: AsyncSession, carrier: Client, recruiter_role: CarrierRole
+) -> User:
+    u = User(
+        email="notif_email_user@example.com",
+        first_name="Email",
+        last_name="User",
+        role=SystemRoleEnum.manager,
+        is_active=True,
+    )
+    await u.save(db)
+    ucr = UserCarrierRole(
+        user_id=u.id,
+        carrier_id=carrier.id,
+        carrier_role_id=recruiter_role.id,
+    )
+    await ucr.save(db)
+    return u
+
+
+@pytest_asyncio.fixture
+async def user_with_telegram(
+    db: AsyncSession, carrier: Client, recruiter_role: CarrierRole
+) -> User:
+    u = User(
+        email="notif_telegram_user@example.com",
+        first_name="Telegram",
+        last_name="User",
+        role=SystemRoleEnum.manager,
+        is_active=True,
+        telegram_chat_id="12345678",
+    )
+    await u.save(db)
+    ucr = UserCarrierRole(
+        user_id=u.id,
+        carrier_id=carrier.id,
+        carrier_role_id=recruiter_role.id,
+    )
+    await ucr.save(db)
+    return u
+
+
+@pytest_asyncio.fixture
+async def user_no_telegram(
+    db: AsyncSession, carrier: Client, recruiter_role: CarrierRole
+) -> User:
+    u = User(
+        email="notif_notelegram_user@example.com",
+        first_name="NoTelegram",
+        last_name="User",
+        role=SystemRoleEnum.manager,
+        is_active=True,
+        telegram_chat_id=None,
+    )
+    await u.save(db)
+    ucr = UserCarrierRole(
+        user_id=u.id,
+        carrier_id=carrier.id,
+        carrier_role_id=recruiter_role.id,
+    )
+    await ucr.save(db)
+    return u
+
+
+# ---------------------------------------------------------------------------
+# Email dispatch tests
+# ---------------------------------------------------------------------------
+
+
+class TestEmailSend:
+    async def test_email_send_calls_email_service(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        user_with_email: User,
+    ):
+        """Email task calls _send_email_raw with the correct idempotency_key."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        # Enable email preference explicitly
+        pref = UserNotificationPreference(
+            user_id=user_with_email.id,
+            event_type=NotificationEventType.candidate_application_submitted,
+            channel=NotificationChannel.email,
+            enabled=True,
+        )
+        db.add(pref)
+        await db.flush()
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+            entity_id=42,
+        )
+
+        mock_email_service = MagicMock()
+        mock_email_service.send_notification_email = MagicMock()
+
+        mock_settings = MagicMock()
+        mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+            patch("src.workers.tasks.notification_dispatch.settings", mock_settings),
+        ):
+            await _send_notification_email_async(user_with_email.id, payload)
+
+        mock_email_service.send_notification_email.assert_called_once()
+        call_kwargs = mock_email_service.send_notification_email.call_args
+        # Verify idempotency_key format: notif:{event_type}:{user_id}:{entity_id}
+        expected_key = (
+            f"notif:candidate_application_submitted:{user_with_email.id}:42"
+        )
+        assert call_kwargs.kwargs["idempotency_key"] == expected_key, (
+            f"Expected idempotency_key={expected_key!r}, "
+            f"got: {call_kwargs.kwargs['idempotency_key']!r}"
+        )
+        assert call_kwargs.kwargs["to"] == user_with_email.email
+
+    async def test_email_skips_when_preference_disabled_at_delivery_time(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        user_with_email: User,
+    ):
+        """Even if enqueued, email is skipped when preference is disabled at delivery."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        # Disable email preference at delivery time
+        pref = UserNotificationPreference(
+            user_id=user_with_email.id,
+            event_type=NotificationEventType.candidate_application_submitted,
+            channel=NotificationChannel.email,
+            enabled=False,
+        )
+        db.add(pref)
+        await db.flush()
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+        )
+
+        mock_email_service = MagicMock()
+        mock_email_service.send_notification_email = MagicMock()
+
+        mock_settings = MagicMock()
+        mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+            patch("src.workers.tasks.notification_dispatch.settings", mock_settings),
+        ):
+            await _send_notification_email_async(user_with_email.id, payload)
+
+        mock_email_service.send_notification_email.assert_not_called()
+
+    async def test_email_skips_when_role_revoked_between_enqueue_and_delivery(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        fleet_manager_role: CarrierRole,
+    ):
+        """Email is NOT sent when the user's role no longer satisfies relevant_roles at delivery.
+
+        Seeds a user with 'fleet_manager' role only.
+        candidate_application_submitted requires _HIRING_ROLES
+        (carrier_owner, carrier_admin, recruiter) — fleet_manager is excluded.
+        """
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        # Create a user with fleet_manager (not a hiring role)
+        user = User(
+            email="fleet_role_revoked@example.com",
+            first_name="Fleet",
+            last_name="RoleCheck",
+            role=SystemRoleEnum.manager,
+            is_active=True,
+        )
+        await user.save(db)
+        ucr = UserCarrierRole(
+            user_id=user.id,
+            carrier_id=carrier.id,
+            carrier_role_id=fleet_manager_role.id,
+        )
+        await ucr.save(db)
+
+        # Enable email preference so the only skip reason is the role check
+        pref = UserNotificationPreference(
+            user_id=user.id,
+            event_type=NotificationEventType.candidate_application_submitted,
+            channel=NotificationChannel.email,
+            enabled=True,
+        )
+        db.add(pref)
+        await db.flush()
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+            entity_id=99,
+        )
+
+        mock_email_service = MagicMock()
+        mock_email_service.send_notification_email = MagicMock()
+
+        mock_settings = MagicMock()
+        mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+            patch("src.workers.tasks.notification_dispatch.settings", mock_settings),
+        ):
+            await _send_notification_email_async(user.id, payload)
+
+        mock_email_service.send_notification_email.assert_not_called(), (
+            "Email must NOT be sent when user's role is not in relevant_roles "
+            "for candidate_application_submitted"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Telegram dispatch tests
+# ---------------------------------------------------------------------------
+
+
+class TestTelegramSend:
+    async def test_telegram_send_calls_telegram_service(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        user_with_telegram: User,
+    ):
+        """Telegram task calls TelegramShareService.send_message with correct args."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        # Enable telegram preference
+        pref = UserNotificationPreference(
+            user_id=user_with_telegram.id,
+            event_type=NotificationEventType.candidate_application_submitted,
+            channel=NotificationChannel.telegram,
+            enabled=True,
+        )
+        db.add(pref)
+        await db.flush()
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+            title="App Submitted",
+            message="A candidate applied.",
+            action_url="/clients/1/hiring/42",
+        )
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+
+        mock_settings = MagicMock()
+        mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
+        mock_settings.TELEGRAM_BOT_TOKEN.get_secret_value.return_value = "test-token"
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                return_value=mock_tg_instance,
+            ),
+            patch("src.workers.tasks.notification_dispatch.settings", mock_settings),
+        ):
+            await _send_notification_telegram_async(user_with_telegram.id, payload)
+
+        mock_tg_instance.send_message.assert_called_once()
+        call_args = mock_tg_instance.send_message.call_args
+        assert call_args.kwargs["chat_id"] == user_with_telegram.telegram_chat_id
+        assert "App Submitted" in call_args.kwargs["text"]
+
+    async def test_telegram_skips_user_without_chat_id(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        user_no_telegram: User,
+    ):
+        """Telegram task logs debug and skips when telegram_chat_id is None."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+        )
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+
+        mock_settings = MagicMock()
+        mock_settings.FRONTEND_BASE_URL = "https://app.fleetmule.com"
+        mock_settings.TELEGRAM_BOT_TOKEN.get_secret_value.return_value = "test-token"
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                return_value=mock_tg_instance,
+            ),
+            patch("src.workers.tasks.notification_dispatch.settings", mock_settings),
+        ):
+            await _send_notification_telegram_async(user_no_telegram.id, payload)
+
+        # No send_message call when chat_id is None
+        mock_tg_instance.send_message.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Automation dispatch tests
+# ---------------------------------------------------------------------------
+
+
+class TestAutomationDispatch:
+    async def test_automation_rule_triggered_for_matching_event(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+    ):
+        """A matching active UcAutomationRule is executed when the event fires."""
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        rule = UcAutomationRule(
+            carrier_id=carrier.id,
+            name="Test Rule Active",
+            event_name="candidate_application_submitted",
+            conditions={},
+            actions={"type": "log", "message": "candidate applied"},
+            active=True,
+        )
+        await rule.save(db)
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+        )
+
+        executed_rule_ids: list[int] = []
+
+        from src.workers.tasks import notification_dispatch as nd_mod
+
+        original_execute = nd_mod._execute_automation_rule
+
+        async def tracking_execute(rule_obj: UcAutomationRule, payload_obj: dict):
+            executed_rule_ids.append(rule_obj.id)
+            return await original_execute(rule_obj, payload_obj)
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch.object(nd_mod, "_execute_automation_rule", tracking_execute),
+        ):
+            await _dispatch_notification_automations_async(payload)
+
+        assert rule.id in executed_rule_ids, (
+            f"Expected rule {rule.id} to be executed, got: {executed_rule_ids}"
+        )
+
+    async def test_automation_inactive_rule_skipped(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+    ):
+        """An inactive UcAutomationRule is NOT executed."""
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        rule = UcAutomationRule(
+            carrier_id=carrier.id,
+            name="Inactive Rule Test",
+            event_name="candidate_application_submitted",
+            conditions={},
+            actions={"type": "log", "message": "should not run"},
+            active=False,
+        )
+        await rule.save(db)
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+        )
+
+        executed_rule_ids: list[int] = []
+
+        from src.workers.tasks import notification_dispatch as nd_mod
+
+        original_execute = nd_mod._execute_automation_rule
+
+        async def tracking_execute(rule_obj: UcAutomationRule, payload_obj: dict):
+            executed_rule_ids.append(rule_obj.id)
+            return await original_execute(rule_obj, payload_obj)
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch.object(nd_mod, "_execute_automation_rule", tracking_execute),
+        ):
+            await _dispatch_notification_automations_async(payload)
+
+        assert rule.id not in executed_rule_ids, (
+            f"Inactive rule {rule.id} should not have been executed"
+        )
