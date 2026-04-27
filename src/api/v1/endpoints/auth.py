@@ -43,6 +43,7 @@ async def login(
     db: AsyncSessionDep,
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
 ):
+    """Authenticate with email and password, returns JWT tokens."""
     statement = select(User).where(User.email == form_data.username)
     result = await db.exec(statement)
     user = result.one_or_none()
@@ -79,6 +80,7 @@ async def login(
 @router.get("/google/login")
 @limiter.limit(lambda: settings.AUTH_RATE_LIMIT_OAUTH)
 async def google_login(request: Request):
+    """Initiate Google OAuth login flow."""
     redirect_uri = request.url_for("auth_callback")
     return await oauth.google.authorize_redirect(request, redirect_uri)
 
@@ -86,6 +88,7 @@ async def google_login(request: Request):
 @router.get("/google/callback", name="auth_callback")
 @limiter.limit(lambda: settings.AUTH_RATE_LIMIT_OAUTH)
 async def auth_callback(request: Request, db: AsyncSessionDep):
+    """Handle Google OAuth callback and issue JWT tokens."""
     try:
         token = await oauth.google.authorize_access_token(request)
     except Exception as exc:

@@ -55,7 +55,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --frozen
         env:
           # Force git URL rewrite at process level (bypasses libgit2 config issues)
           GIT_CONFIG_COUNT: "2"

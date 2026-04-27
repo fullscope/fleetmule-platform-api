@@ -3,6 +3,8 @@
 Nested under /clients/{client_id}/candidates/{driver_id}/pev.
 """
 
+from collections import defaultdict
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -13,7 +15,14 @@ from fleetmule_core.models.driver_application import (
     EmploymentHistory,
 )
 from fleetmule_core.models.esign import EsignAgreement, EsignArtifactType
-from fleetmule_core.models.pev import PevAttemptMethod, PevRequest, PevRequestStatus
+from fleetmule_core.models.pev import (
+    PevAttempt,
+    PevAttemptMethod,
+    PevRequest,
+    PevRequestStatus,
+    PevScheduledSend,
+    PevScheduledSendStatus,
+)
 from fleetmule_core.services.pev_service import pev_service
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,9 +39,13 @@ from src.schemas.common import DownloadUrlResponse
 from src.schemas.pev import (
     PevAttemptRead,
     PevBulkSendResponse,
+    PevCallLogCreateRequest,
     PevRequestDetailRead,
     PevRequestRead,
+    PevScheduleCreateRequest,
+    PevScheduledSendRead,
     PevSendRequest,
+    PevTimelineEventRead,
     PevUpdateRequest,
 )
 
@@ -46,10 +59,19 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 
 
+def _as_aware_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 async def _enrich_pev_request(
     db: AsyncSession,
     pev_req: PevRequest,
     emp_histories: dict[int, EmploymentHistory] | None = None,
+    *,
+    preloaded_attempts: list[PevAttempt] | None = None,
+    preloaded_scheduled_sends: list[PevScheduledSend] | None = None,
 ) -> PevRequestRead:
     """Add esign_agreement_status, esign_signing_url, employer_phone, and retry_interval_days.
 
@@ -57,6 +79,11 @@ async def _enrich_pev_request(
     EmploymentHistory}`` that callers can supply to avoid a per-record DB query.
     When omitted (e.g. single-record detail endpoint), the function falls back to
     a direct DB lookup so individual endpoints remain unaffected.
+
+    ``preloaded_attempts`` and ``preloaded_scheduled_sends`` are optional
+    pre-filtered lists for the current PEV request.  When supplied (list
+    endpoint bulk-fetch), the function skips the per-record DB queries.  When
+    omitted (detail / mutation endpoints), it falls back to per-record queries.
     """
     data = PevRequestRead.model_validate(pev_req, from_attributes=True)
     if pev_req.esign_agreement_id:
@@ -83,11 +110,100 @@ async def _enrich_pev_request(
             employment = result.first()
         if employment:
             data.employer_phone = employment.employer_phone
-    # Load attempts from relationship
+    # Load PEV-local timeline rows directly so same-session updates are reflected
+    # even when SQLAlchemy has an older PevRequest instance in the identity map.
+    # Use pre-loaded data when available (list endpoint bulk-fetch); fall back to
+    # per-record queries for detail / mutation endpoints.
+    if preloaded_attempts is not None:
+        attempts = preloaded_attempts
+    else:
+        attempts_result = await db.exec(
+            select(PevAttempt)
+            .where(PevAttempt.pev_request_id == pev_req.id)
+            .order_by(PevAttempt.sent_at.desc())
+        )
+        attempts = list(attempts_result.all())
+
+    if preloaded_scheduled_sends is not None:
+        scheduled_sends = preloaded_scheduled_sends
+    else:
+        schedules_result = await db.exec(
+            select(PevScheduledSend)
+            .where(PevScheduledSend.pev_request_id == pev_req.id)
+            .order_by(PevScheduledSend.scheduled_at.desc())
+        )
+        scheduled_sends = list(schedules_result.all())
+
     data.attempts = [
-        PevAttemptRead.model_validate(a, from_attributes=True) for a in pev_req.attempts
+        PevAttemptRead.model_validate(a, from_attributes=True) for a in attempts
     ]
+    data.scheduled_sends = [
+        PevScheduledSendRead.model_validate(s, from_attributes=True)
+        for s in scheduled_sends
+    ]
+    data.timeline_events = _build_pev_timeline_events(
+        attempts=attempts,
+        scheduled_sends=scheduled_sends,
+    )
     return data
+
+
+def _build_pev_timeline_events(
+    *,
+    attempts: list[PevAttempt],
+    scheduled_sends: list[PevScheduledSend],
+) -> list[PevTimelineEventRead]:
+    events: list[PevTimelineEventRead] = []
+
+    for attempt in attempts:
+        method = getattr(attempt.method, "value", str(attempt.method))
+        if method == PevAttemptMethod.phone_call.value:
+            events.append(
+                PevTimelineEventRead(
+                    id=f"attempt-{attempt.id}",
+                    type="call_log",
+                    occurred_at=attempt.sent_at,
+                    status=None,
+                    title="Phone call logged",
+                    description=attempt.note,
+                )
+            )
+            continue
+
+        status_label = "sent" if attempt.success else "failed"
+        events.append(
+            PevTimelineEventRead(
+                id=f"attempt-{attempt.id}",
+                type="email_attempt",
+                occurred_at=attempt.sent_at,
+                status=status_label,
+                title="Email sent" if attempt.success else "Email failed",
+                description=f"{method} email to {attempt.email_sent_to or '-'}",
+            )
+        )
+        if attempt.error_message:
+            events[-1].description = attempt.error_message
+
+    for schedule in scheduled_sends:
+        status_label = getattr(schedule.status, "value", str(schedule.status))
+        title = {
+            "pending": "Email scheduled",
+            "sent": "Scheduled email sent",
+            "cancelled": "Scheduled email cancelled",
+            "failed": "Scheduled email failed",
+        }.get(status_label, "Scheduled email")
+        events.append(
+            PevTimelineEventRead(
+                id=f"schedule-{schedule.id}",
+                type="scheduled_send",
+                occurred_at=schedule.scheduled_at,
+                status=status_label,
+                title=title,
+                description=schedule.error_message,
+            )
+        )
+
+    return sorted(events, key=lambda e: _as_aware_utc(e.occurred_at), reverse=True)
 
 
 async def _get_pev_request_or_404(
@@ -156,9 +272,11 @@ async def _sync_pev_with_employment(
                     status=PevRequestStatus.pending,
                 )
                 try:
-                    await pev_request.save(db)
+                    async with db.begin_nested():
+                        db.add(pev_request)
+                        await db.flush()
+                    await db.refresh(pev_request)
                 except IntegrityError:
-                    await db.rollback()
                     logger.debug(
                         "pev_sync_race_duplicate",
                         employment_history_id=entry.id,
@@ -183,7 +301,9 @@ async def _sync_pev_with_employment(
                     changed = True
                 if changed:
                     try:
-                        await existing.save(db)
+                        async with db.begin_nested():
+                            db.add(existing)
+                            await db.flush()
                     except Exception:
                         logger.exception(
                             "pev_sync_repair_failed",
@@ -211,8 +331,9 @@ async def _sync_pev_with_employment(
             ):
                 try:
                     orphan_id = pev_req.id
-                    await db.delete(pev_req)
-                    await db.flush()
+                    async with db.begin_nested():
+                        await db.delete(pev_req)
+                        await db.flush()
                     logger.info(
                         "pev_sync_pruned_orphan",
                         pev_request_id=orphan_id,
@@ -226,6 +347,7 @@ async def _sync_pev_with_employment(
                         driver_id=driver_id,
                     )
     except Exception:
+        await db.rollback()
         logger.exception(
             "pev_sync_failed",
             driver_id=driver_id,
@@ -250,21 +372,28 @@ async def list_pev_requests(
     driver_id: int,
 ) -> Any:
     """List all PEV requests for a candidate."""
+    # Capture as plain int so a potential session rollback inside
+    # _sync_pev_with_employment cannot expire the ORM object and trigger
+    # a MissingGreenlet lazy-load in the queries below.
+    client_id_val: int = client.id  # type: ignore[assignment]
+
     # Verify driver belongs to this client
     driver = await Driver.find(db, driver_id)
-    if not driver or driver.client_id != client.id:
+    if not driver or driver.client_id != client_id_val:
         raise HTTPException(status_code=404, detail="Driver not found")
 
     # Lazy-sync: ensure every employment entry has a PEV request
-    await _sync_pev_with_employment(db, driver_id, client.id)
+    await _sync_pev_with_employment(db, driver_id, client_id_val)
 
     result = await db.exec(
         select(PevRequest).where(
             PevRequest.driver_id == driver_id,
-            PevRequest.client_id == client.id,
+            PevRequest.client_id == client_id_val,
         )
     )
     pev_requests = result.all()
+
+    pev_ids = [p.id for p in pev_requests]
 
     # Bulk-fetch all linked EmploymentHistory records in a single query to
     # avoid an N+1 pattern in _enrich_pev_request (one query per record).
@@ -280,9 +409,39 @@ async def list_pev_requests(
         )
         emp_histories = {e.id: e for e in eh_result.all()}
 
+    # Bulk-fetch all PevAttempt rows for these PEV requests.
+    attempts_by_pev: dict[int, list[PevAttempt]] = defaultdict(list)
+    if pev_ids:
+        all_attempts_result = await db.exec(
+            select(PevAttempt)
+            .where(PevAttempt.pev_request_id.in_(pev_ids))
+            .order_by(PevAttempt.sent_at.desc())
+        )
+        for a in all_attempts_result.all():
+            attempts_by_pev[a.pev_request_id].append(a)
+
+    # Bulk-fetch all PevScheduledSend rows for these PEV requests.
+    schedules_by_pev: dict[int, list[PevScheduledSend]] = defaultdict(list)
+    if pev_ids:
+        all_schedules_result = await db.exec(
+            select(PevScheduledSend)
+            .where(PevScheduledSend.pev_request_id.in_(pev_ids))
+            .order_by(PevScheduledSend.scheduled_at.desc())
+        )
+        for s in all_schedules_result.all():
+            schedules_by_pev[s.pev_request_id].append(s)
+
     enriched = []
     for pev_req in pev_requests:
-        enriched.append(await _enrich_pev_request(db, pev_req, emp_histories))
+        enriched.append(
+            await _enrich_pev_request(
+                db,
+                pev_req,
+                emp_histories,
+                preloaded_attempts=attempts_by_pev.get(pev_req.id, []),
+                preloaded_scheduled_sends=schedules_by_pev.get(pev_req.id, []),
+            )
+        )
     return enriched
 
 
@@ -447,6 +606,138 @@ async def update_pev_request(
     )
 
     return await _enrich_pev_request(db, pev_req)
+
+
+@router.post(
+    "/{pev_id}/schedules",
+    response_model=PevScheduledSendRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+)
+async def create_pev_schedule(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    pev_id: int,
+    body: PevScheduleCreateRequest,
+) -> Any:
+    """Add a one-off future PEV email send schedule."""
+    pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
+    if pev_req.status == PevRequestStatus.completed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot schedule a completed PEV request",
+        )
+    if not pev_req.employer_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Employer email is required before scheduling",
+        )
+
+    scheduled_at = _as_aware_utc(body.scheduled_at)
+    if scheduled_at <= datetime.now(UTC):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Scheduled time must be in the future",
+        )
+
+    scheduled_send = PevScheduledSend(
+        pev_request_id=pev_req.id,
+        scheduled_at=scheduled_at,
+        status=PevScheduledSendStatus.pending,
+        created_by_user_id=current_user.id,
+    )
+    await scheduled_send.save(db)
+
+    logger.info(
+        "pev_schedule_created",
+        pev_request_id=pev_req.id,
+        schedule_id=scheduled_send.id,
+        scheduled_at=scheduled_at.isoformat(),
+        created_by=current_user.id,
+    )
+
+    return PevScheduledSendRead.model_validate(scheduled_send, from_attributes=True)
+
+
+@router.delete(
+    "/{pev_id}/schedules/{schedule_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+)
+async def cancel_pev_schedule(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    pev_id: int,
+    schedule_id: int,
+) -> None:
+    """Cancel a pending one-off PEV email schedule."""
+    await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
+    scheduled_send = await PevScheduledSend.find(db, schedule_id)
+    if scheduled_send is None or scheduled_send.pev_request_id != pev_id:
+        raise HTTPException(status_code=404, detail="PEV schedule not found")
+    if scheduled_send.status != PevScheduledSendStatus.pending:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only pending schedules can be cancelled",
+        )
+
+    scheduled_send.status = PevScheduledSendStatus.cancelled
+    await scheduled_send.save(db)
+
+    logger.info(
+        "pev_schedule_cancelled",
+        pev_request_id=pev_id,
+        schedule_id=schedule_id,
+        cancelled_by=current_user.id,
+    )
+
+
+@router.post(
+    "/{pev_id}/call-logs",
+    response_model=PevAttemptRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+)
+async def create_pev_call_log(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    pev_id: int,
+    body: PevCallLogCreateRequest,
+) -> Any:
+    """Add a manual one-line PEV phone call log to pev_attempts."""
+    await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
+
+    note = body.note.strip()
+    if not note:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Call log note is required",
+        )
+
+    attempt = PevAttempt(
+        pev_request_id=pev_id,
+        sent_at=_as_aware_utc(body.occurred_at or datetime.now(UTC)),
+        method=PevAttemptMethod.phone_call,
+        triggered_by_user_id=current_user.id,
+        success=True,
+        email_sent_to=None,
+        phone_number=(body.phone_number or "").strip() or None,
+        note=note,
+    )
+    await attempt.save(db)
+
+    logger.info(
+        "pev_call_log_created",
+        pev_request_id=pev_id,
+        attempt_id=attempt.id,
+        created_by=current_user.id,
+    )
+
+    return PevAttemptRead.model_validate(attempt, from_attributes=True)
 
 
 @router.post(

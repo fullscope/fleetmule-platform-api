@@ -46,6 +46,7 @@ async def list_users(
     current_user: AdminUser,
     sort: SortParams = Depends(),
 ) -> Any:
+    """List all users (admin only)."""
     stmt = select(User)
     # Non-super-admins cannot see super_admin users (RBV2.7: filter via users.role column).
     if current_user.role != SystemRoleEnum.super_admin:
@@ -82,6 +83,7 @@ async def create_user(
     user_in: UserAdminCreate,
     background_tasks: BackgroundTasks,
 ) -> Any:
+    """Create a new user account (admin only)."""
     existing = await db.exec(select(User).where(User.email == user_in.email))
     if existing.one_or_none():
         raise HTTPException(
@@ -149,6 +151,7 @@ async def update_user(
     user_id: int,
     user_in: UserAdminUpdate,
 ) -> Any:
+    """Update user details (admin only)."""
     user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -219,6 +222,7 @@ async def update_user(
 async def delete_user(
     *, db: AsyncSessionDep, current_user: AdminUser, user_id: int
 ) -> Any:
+    """Soft-delete a user account (admin only)."""
     user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -250,6 +254,7 @@ async def delete_user(
 async def hard_delete_user(
     *, db: AsyncSessionDep, current_user: AdminUser, user_id: int
 ) -> Any:
+    """Permanently delete a user and all associated data (admin only)."""
     # Only super_admin can permanently delete
     if current_user.role != SystemRoleEnum.super_admin:
         raise HTTPException(
@@ -278,6 +283,7 @@ async def hard_delete_user(
 async def reset_password(
     *, db: AsyncSessionDep, current_user: AdminUser, user_id: int, data: PasswordReset
 ) -> None:
+    """Reset a user's password (admin only)."""
     user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -303,6 +309,7 @@ async def reset_password(
 
 @router.get("/roles", response_model=list[RoleRead])
 async def list_roles(db: AsyncSessionDep, current_user: AdminUser) -> Any:
+    """List all available roles."""
     # Single OUTER JOIN query — avoids N+1 (one query per role) that caused
     # slow admin dashboard responses under connection pool pressure.
     stmt = (
@@ -340,6 +347,7 @@ async def list_permissions(
         description="Include soft-retired permissions in the response",
     ),
 ) -> Any:
+    """List all available permissions."""
     stmt = select(Permission)
     if not include_inactive:
         stmt = stmt.where(Permission.is_active == True)  # noqa: E712
@@ -364,6 +372,7 @@ async def update_role_permissions(
     role_id: int,
     data: RolePermissionsUpdate,
 ) -> Any:
+    """Update permissions assigned to a role."""
     role = await db.get(Role, role_id)
     if not role:
         raise HTTPException(status_code=404, detail="Role not found")
@@ -401,6 +410,7 @@ async def update_role_permissions(
 async def create_role(
     *, db: AsyncSessionDep, current_user: AdminUser, data: RoleCreate
 ) -> Any:
+    """Create a new role."""
     existing = await db.exec(select(Role).where(Role.key == data.key))
     if existing.one_or_none():
         raise HTTPException(status_code=409, detail="Role key already exists")
@@ -443,6 +453,7 @@ async def delete_role(
     current_user: AdminUser,
     role_id: int,
 ) -> None:
+    """Delete a role."""
     role = await db.get(Role, role_id)
     if not role:
         raise HTTPException(status_code=404, detail="Role not found")

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from src.api.v1.endpoints import uc_webhook_calls
 
@@ -18,7 +19,7 @@ def _make_mock_settings(
 ) -> MagicMock:
     """Create a mock settings object."""
     mock = MagicMock()
-    mock.unifiedchat.twilio.auth_token = twilio_auth_token
+    mock.unifiedchat.twilio.auth_token = SecretStr(twilio_auth_token)
     mock.unifiedchat.twilio.phone_number = twilio_phone_number
     mock.API_BASE_URL = api_base_url
     return mock

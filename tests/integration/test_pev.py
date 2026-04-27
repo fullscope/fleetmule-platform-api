@@ -9,6 +9,7 @@ Covers:
   GET  /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/download
 """
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -29,7 +30,14 @@ from fleetmule_core.models.esign import (
     EsignSigner,
     EsignTemplate,
 )
-from fleetmule_core.models.pev import PevAttempt, PevRequest, PevRequestStatus
+from fleetmule_core.models.pev import (
+    PevAttempt,
+    PevAttemptMethod,
+    PevRequest,
+    PevRequestStatus,
+    PevScheduledSend,
+    PevScheduledSendStatus,
+)
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
@@ -780,6 +788,312 @@ class TestPevUpdateEndpoint:
 
         refreshed = await PevRequest.find(db, pev.id)
         assert refreshed.retry_interval_days is None
+
+
+# ---------------------------------------------------------------------------
+# TestPevScheduleAndCallLogEndpoints
+# ---------------------------------------------------------------------------
+
+
+class TestPevScheduleAndCallLogEndpoints:
+    """PEV manual schedules and phone call logs."""
+
+    @pytest.mark.asyncio
+    async def test_create_schedule_appears_on_pev_timeline(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+        scheduled_at = datetime.now(UTC) + timedelta(days=3)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"scheduled_at": scheduled_at.isoformat()},
+        )
+
+        assert resp.status_code == 200
+        schedule = resp.json()
+        assert schedule["status"] == "pending"
+        assert schedule["pev_request_id"] == pev.id
+
+        list_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert list_resp.status_code == 200
+        data = list_resp.json()[0]
+        assert data["scheduled_sends"][0]["id"] == schedule["id"]
+        assert data["timeline_events"][0]["type"] == "scheduled_send"
+
+    @pytest.mark.asyncio
+    async def test_cancel_pending_schedule_updates_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+        schedule = PevScheduledSend(
+            pev_request_id=pev.id,
+            scheduled_at=datetime.now(UTC) + timedelta(days=1),
+            status=PevScheduledSendStatus.pending,
+            created_by_user_id=admin_user.id,
+        )
+        await schedule.save(db)
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/schedules/{schedule.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 204
+        refreshed = await PevScheduledSend.find(db, schedule.id)
+        assert refreshed.status == PevScheduledSendStatus.cancelled
+
+    @pytest.mark.asyncio
+    async def test_create_call_log_uses_pev_attempts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+        occurred_at = datetime.now(UTC).replace(microsecond=0)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/call-logs",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "occurred_at": occurred_at.isoformat(),
+                "phone_number": "555-111-2222",
+                "note": "Called at 12:45, left voicemail",
+            },
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["method"] == "phone_call"
+        assert data["email_sent_to"] is None
+        assert data["phone_number"] == "555-111-2222"
+        assert data["note"] == "Called at 12:45, left voicemail"
+
+        result = await db.exec(select(PevAttempt).where(PevAttempt.id == data["id"]))
+        attempt = result.one()
+        assert attempt.method == PevAttemptMethod.phone_call
+        assert attempt.note == "Called at 12:45, left voicemail"
+
+        list_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert list_resp.status_code == 200
+        timeline = list_resp.json()[0]["timeline_events"]
+        assert timeline[0]["type"] == "call_log"
+        assert timeline[0]["description"] == "Called at 12:45, left voicemail"
+
+    @pytest.mark.asyncio
+    async def test_create_schedule_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """401 returned when no auth header is provided on POST schedules."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+        scheduled_at = datetime.now(UTC) + timedelta(days=1)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/schedules",
+            json={"scheduled_at": scheduled_at.isoformat()},
+        )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_cancel_schedule_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """401 returned when no auth header is provided on DELETE schedules."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+        schedule = PevScheduledSend(
+            pev_request_id=pev.id,
+            scheduled_at=datetime.now(UTC) + timedelta(days=1),
+            status=PevScheduledSendStatus.pending,
+            created_by_user_id=admin_user.id,
+        )
+        await schedule.save(db)
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/schedules/{schedule.id}",
+        )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_create_call_log_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """401 returned when no auth header is provided on POST call-logs."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/call-logs",
+            json={
+                "occurred_at": datetime.now(UTC).isoformat(),
+                "note": "Left voicemail",
+            },
+        )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_cancel_schedule_wrong_pev_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """404 when cancelling a schedule that belongs to a different PEV request."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry_a = await _make_employment_history(
+            db, app.id, employer_name="Employer A", employer_email="a@example.com"
+        )
+        entry_b = await _make_employment_history(
+            db, app.id, employer_name="Employer B", employer_email="b@example.com"
+        )
+        pev_a = await _make_pev_request(
+            db, driver.id, carrier.id, entry_a.id, employer_email="a@example.com"
+        )
+        pev_b = await _make_pev_request(
+            db, driver.id, carrier.id, entry_b.id, employer_email="b@example.com"
+        )
+
+        # Create a schedule for PEV A
+        schedule = PevScheduledSend(
+            pev_request_id=pev_a.id,
+            scheduled_at=datetime.now(UTC) + timedelta(days=2),
+            status=PevScheduledSendStatus.pending,
+            created_by_user_id=admin_user.id,
+        )
+        await schedule.save(db)
+
+        # Try to cancel PEV A's schedule via PEV B's URL
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev_b.id}/schedules/{schedule.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_create_schedule_completed_pev_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """400 returned when trying to schedule a PEV request that is already completed."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(
+            db, driver.id, carrier.id, entry.id, status=PevRequestStatus.completed
+        )
+        scheduled_at = datetime.now(UTC) + timedelta(days=1)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"scheduled_at": scheduled_at.isoformat()},
+        )
+
+        assert resp.status_code == 400
+        assert "completed" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_create_schedule_past_time_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """400 returned when scheduled_at is in the past."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+        past_time = datetime.now(UTC) - timedelta(hours=1)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"scheduled_at": past_time.isoformat()},
+        )
+
+        assert resp.status_code == 400
+        assert "future" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_create_call_log_empty_note_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """422 returned when call-log note is an empty string (min_length=1 on schema)."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        pev = await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}/call-logs",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "occurred_at": datetime.now(UTC).isoformat(),
+                "note": "",
+            },
+        )
+
+        assert resp.status_code == 422
 
 
 # ---------------------------------------------------------------------------

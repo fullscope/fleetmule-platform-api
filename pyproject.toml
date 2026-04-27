@@ -16,7 +16,6 @@ dependencies = [
     "fastapi[standard]>=0.129.0",
     "fastmcp>=2.0",
     "httpx>=0.28.1",
-    "humanize>=4.15.0",
     "itsdangerous>=2.2.0",
     "pillow>=12.1.1",
     "python-dateutil>=2.9.0",
@@ -25,6 +24,7 @@ dependencies = [
     "pydantic-settings>=2.13.0",
     "pyjwt>=2.11.0",
     "mammoth>=1.8.0",
+    "openpyxl>=3.1.0",
     "pypdf>=5.0.0",
     "reportlab>=4.4.10",
     "weasyprint>=65.1",
@@ -67,8 +67,8 @@ dev = [
 # For local development against unreleased sibling-package changes, swap to
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
-fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.3.11" }
-fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.4.15" }
+fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.3.12" }
+fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.4.16" }
 
 [tool.ruff]
 line-length = 88

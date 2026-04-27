@@ -22,13 +22,13 @@ def _build_url(base_url: str, path: str) -> str:
 
 
 async def register_telegram_webhook(settings: Settings, base_url: str) -> None:
-    token = settings.unifiedchat.telegram.bot_token
+    token = settings.unifiedchat.telegram.bot_token.get_secret_value()
     if not token:
         logger.info("telegram_webhook_skipped", reason="bot_token not set")
         return
 
     url = _build_url(base_url, _TELEGRAM_WEBHOOK_PATH)
-    secret = settings.unifiedchat.telegram.webhook_secret or None
+    secret = settings.unifiedchat.telegram.webhook_secret.get_secret_value() or None
     api_base = f"{_TELEGRAM_API_BASE}/bot{token}"
 
     try:

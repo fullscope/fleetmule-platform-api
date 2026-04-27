@@ -52,6 +52,9 @@ def _resolve_channel_type(inbox: UcInbox, explicit: str | None = None) -> str | 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
 
+MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB
+MAX_FILES = 10
+
 
 def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
     """Return (sender_name, sender_email) from the authenticated user."""
@@ -241,6 +244,16 @@ async def create_file_message(
     For email: all files are bundled as attachments in a single email message.
     For Telegram: multiple files are sent as a single grouped message via sendMediaGroup.
     """
+    if len(file) > MAX_FILES:
+        raise HTTPException(status_code=413, detail=f"Too many files (max {MAX_FILES})")
+    for f in file:
+        size = f.size or 0
+        if size > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File '{f.filename}' too large (max 25 MB)",
+            )
+
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")

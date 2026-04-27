@@ -3,7 +3,6 @@ Integration tests for RBAC and permissions in API endpoints.
 """
 
 import pytest
-from fleetmule_core.models.user import UserRole
 from httpx import AsyncClient
 
 

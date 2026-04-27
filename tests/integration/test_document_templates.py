@@ -20,6 +20,7 @@ from fleetmule_core.models.document_template import (
 )
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -67,6 +68,7 @@ async def _make_client_with_membership(
     *,
     usdot: str | None = None,
 ) -> Client:
+    """Only UserClientMembership — for permission-denial tests (test_user → 403)."""
     c = Client(
         name="Template Test Client",
         usdot_number=usdot or _next_usdot(),
@@ -80,6 +82,18 @@ async def _make_client_with_membership(
         access_scope="full",
     )
     await m.save(db)
+    return c
+
+
+async def _make_client_with_carrier_owner(
+    db: AsyncSession,
+    user: User,
+    *,
+    usdot: str | None = None,
+) -> Client:
+    """Membership + carrier_owner role — for admin tests that need carrier access."""
+    c = await _make_client_with_membership(db, user, usdot=usdot)
+    await auto_assign_carrier_owner(db, user=user, carrier=c)
     return c
 
 
@@ -624,7 +638,7 @@ class TestGenerateDocument:
         admin_token: str,
     ):
         """Admin can generate a PDF document from a template."""
-        carrier = await _make_client_with_membership(db, admin_user)
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
         driver = Driver(
             client_id=carrier.id,
             first_name="John",
@@ -675,7 +689,7 @@ class TestGenerateDocument:
         admin_token: str,
     ):
         """Generation works with no driver/vehicle (carrier entity type)."""
-        carrier = await _make_client_with_membership(db, admin_user)
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
         t = await _make_template(db, name="Carrier-Doc", created_by=admin_user.id)
 
         fake_pdf = b"%PDF-1.4 fake content"
@@ -713,7 +727,7 @@ class TestGenerateDocument:
         admin_token: str,
     ):
         """Generation links to a vehicle when vehicle_id is provided."""
-        carrier = await _make_client_with_membership(db, admin_user)
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
         vehicle = Vehicle(
             client_id=carrier.id,
             unit_number="V-999",
@@ -757,7 +771,7 @@ class TestGenerateDocument:
         admin_token: str,
     ):
         """Returns 422 when the template does not exist."""
-        carrier = await _make_client_with_membership(db, admin_user)
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
 
         mock_s3 = MagicMock()
         with patch(
@@ -781,7 +795,7 @@ class TestGenerateDocument:
         admin_token: str,
     ):
         """Returns 422 when driver belongs to a different client."""
-        carrier_a = await _make_client_with_membership(db, admin_user)
+        carrier_a = await _make_client_with_carrier_owner(db, admin_user)
         carrier_b = Client(
             name="Other Carrier",
             usdot_number=_next_usdot(),
@@ -841,7 +855,7 @@ class TestGenerateDocument:
         admin_token: str,
     ):
         """Custom and financial fields are accepted and passed through."""
-        carrier = await _make_client_with_membership(db, admin_user)
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
         t = await _make_template(
             db,
             name="Custom-Fields-Doc",

@@ -35,7 +35,9 @@ Workers live in `src/workers/` (app in `src/workers/celery_app.py`). Docker comp
 
 ### Multi-Tenant Design
 
-All resources are scoped to a `client_id` (carrier/company). `ClientDep` dependency enforces tenant isolation automatically — `super_admin` and `admin` system roles bypass all checks; carrier-role users must pass a carrier-tier permission check via `require_carrier_permission`. Nested routes follow `/api/v1/carriers/{client_id}/...` pattern (RBV2.7 removed the legacy `/clients` BC shim).
+All resources are scoped to a `client_id` (carrier/company). `ClientDep` dependency enforces tenant isolation — **all users, including `super_admin` and `admin`, must have explicit `user_carrier_roles` membership to access carrier-scoped resources; there is no automatic admin bypass**. Carrier-role users must also pass a carrier-tier permission check via `require_carrier_permission`. Nested routes follow `/api/v1/carriers/{client_id}/...` pattern (RBV2.7 removed the legacy `/clients` BC shim).
+
+The one exception is `get_uc_carrier_scope()` (used only by UnifiedChat list endpoints) which still returns `None` for `super_admin`/`admin` so they can see conversations across all carriers. All other carrier-scoped deps are membership-only.
 
 Resource-specific dependencies (`DriverDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s.
 
@@ -44,7 +46,7 @@ Resource-specific dependencies (`DriverDep`, `VehicleDep`, `DocumentDep`, `TaskD
 1. Middleware (execution order, outermost → innermost): `RBACCacheMiddleware` → `ProxyHeadersMiddleware` → `RequestIDMiddleware` → `AccessLogMiddleware` → `CORSMiddleware` → `SessionMiddleware`. `RBACCacheMiddleware` provides a per-request RBAC permission cache (see `docs/rbac-v2/policy.md`).
 2. Dependency injection: `AsyncSessionDep` (DB session), `CurrentUser` (JWT → active user), `ClientDep` (tenant validation)
 3. Permission check: `require_carrier_permission("key")` or `require_system_permission("system.key")` on route `dependencies=[]`
-4. Admin bypass: `super_admin` and `admin` system roles bypass all carrier-permission checks (read from denormalized `users.system_role`)
+4. No admin bypass: **all users including `super_admin`/`admin` must have explicit `user_carrier_roles` membership** for the carrier. There is no automatic bypass — admins get access by being assigned `carrier_owner` via `auto_assign_carrier_owner()` or equivalent.
 
 ### App Lifespan (src/main.py)
 
@@ -137,7 +139,7 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 
 ### RBAC v2
 
-**System tier:** System roles (`super_admin`, `admin`, `manager`, `user`) are stored denormalized on `users.system_role` (the `user.role` attribute). Only `super_admin` and `admin` bypass all carrier-permission checks. Use inline `user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)` checks — do NOT add new shim helpers like the dropped `has_admin_role`.
+**System tier:** System roles (`super_admin`, `admin`, `manager`, `user`) are stored denormalized on `users.system_role` (the `user.role` attribute). **These roles no longer bypass carrier-permission checks** — all users must have explicit `user_carrier_roles` membership. The only remaining admin bypass is in `get_uc_carrier_scope()` for UnifiedChat list scoping. Use inline `user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)` checks where needed — do NOT add new shim helpers like the dropped `has_admin_role`.
 
 **Carrier tier:** Carrier roles (`carrier_owner`, `carrier_admin`, `recruiter`, `driver_ops`, `fleet_manager`, `viewer`) are rows in `user_carrier_roles` and govern per-carrier access. There is no legacy `UserClientMembership` or `UserRoleAssignment` — those models are gone. Carrier role membership is enforced by `fleetmule_core.rbac.carrier_role_service.has_carrier_permission`.
 
@@ -162,6 +164,8 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 ## Testing Conventions
 
 - **Fixtures** (`tests/conftest.py`): `db` (auto-rollback), `client` (AsyncClient), `test_user`/`admin_user`/`super_admin_user`, `test_token`/`admin_token`/`super_admin_token`
+- **Carrier access in tests**: since there is no admin bypass, tests that use `admin_token` on carrier-scoped endpoints must give `admin_user` explicit carrier membership via `give_carrier_access(db, admin_user, carrier)` (from `tests/conftest.py`) or `auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)` (from `fleetmule_core.rbac.carrier_role_service`).
+- **Permission-denial tests**: tests that assert 403 should NOT give the requesting user a carrier role. Use a separate helper or create a fresh user without `auto_assign_carrier_owner`.
 - **Organization**: class-based by endpoint (`TestClientsListEndpoint`)
 - **Naming**: `test_<action>_<condition>_<expected_result>`
 - **Async**: all tests are async (asyncio_mode = "auto")

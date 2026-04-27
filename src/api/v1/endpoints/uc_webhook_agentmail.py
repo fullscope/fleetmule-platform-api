@@ -5,6 +5,7 @@ import json
 import structlog
 from fastapi import APIRouter, Header, HTTPException, Request
 
+from src.api.v1.endpoints.auth import limiter
 from src.settings.settings import get_settings
 from src.workers.celery_app import app as celery_app
 
@@ -27,6 +28,7 @@ def _verify_signature(raw_body: bytes, signature: str) -> bool:
 
 
 @router.post("")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def receive_email(
     request: Request,
     x_agentmail_signature: str | None = Header(default=None),

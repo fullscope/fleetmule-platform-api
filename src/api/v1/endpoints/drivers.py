@@ -27,6 +27,8 @@ logger = structlog.get_logger()
 
 router = APIRouter()
 
+MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
 
 @router.get("/", response_model=FleetPage[DriverRead])
 async def list_drivers(
@@ -258,6 +260,8 @@ async def scan_cdl(
     )
 
     front_bytes = await front.read()
+    if len(front_bytes) > MAX_CDL_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
     if not front_bytes:
         raise HTTPException(status_code=400, detail="Front image file is empty")
 
@@ -273,6 +277,8 @@ async def scan_cdl(
     # If back is provided, extract and merge supplemental data
     if back:
         back_bytes = await back.read()
+        if len(back_bytes) > MAX_CDL_FILE_SIZE:
+            raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
         if back_bytes:
             processed_back = preprocess_image(back_bytes)
             back_validation = await detect_document_type(processed_back)
