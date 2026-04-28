@@ -53,6 +53,36 @@ def process_call_recording(payload: dict):
     run_async(_process_call_recording_async(payload))
 
 
+@app.task(
+    name="src.workers.tasks.uc_calls.process_call_recording_url",
+    soft_time_limit=120,
+    time_limit=180,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def process_call_recording_url(payload: dict):
+    run_async(_process_call_recording_url_async(payload))
+
+
+@app.task(
+    name="src.workers.tasks.uc_calls.process_call_transcription",
+    soft_time_limit=600,
+    time_limit=900,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def process_call_transcription(payload: dict):
+    run_async(_process_call_transcription_async(payload))
+
+
 async def _process_incoming_call_async(payload: dict):
     to_number = payload.get("To")
     from_number = payload.get("From")
@@ -168,6 +198,113 @@ async def _process_call_recording_async(payload: dict):
             call_sid=call_sid,
             message_id=message.id,
         )
+
+
+async def _process_call_recording_url_async(payload: dict):
+    """Persist the dial-recording URL on the call's message and notify clients.
+
+    Mirrors ``_process_call_recording_async`` (which handles voicemail), but
+    writes to the ``call_recording_url`` / ``call_recording_duration`` fields
+    so the dial recording is kept distinct from voicemail audio. Transcription
+    is not triggered here — operators kick that off explicitly via the
+    ``POST /unifiedchat/voice/calls/{call_sid}/transcribe`` endpoint.
+    """
+    call_sid = payload.get("CallSid")
+    recording_url = payload.get("RecordingUrl")
+    recording_duration = payload.get("RecordingDuration")
+
+    if not call_sid or not recording_url:
+        return
+
+    from fleetmule_core.models.uc_message import UcMessage
+    from redis.asyncio import Redis
+    from sqlalchemy.orm.attributes import flag_modified
+    from sqlmodel import select
+
+    from src.events.dispatcher import UcEventDispatcher
+    from src.events.listeners import register_listeners
+    from src.events.types import UcEventType
+    from src.settings import settings
+
+    async with get_async_db_with_factory() as (db, session_factory):
+        result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+        message = result.first()
+        if not message:
+            logger.info("call_recording_url_no_message", call_sid=call_sid)
+            return
+
+        attrs = dict(message.content_attributes or {})
+        data = dict(attrs.get("data") or {})
+        data["call_recording_url"] = recording_url
+        try:
+            data["call_recording_duration"] = (
+                int(recording_duration) if recording_duration else None
+            )
+        except (TypeError, ValueError):
+            data["call_recording_duration"] = None
+        attrs["data"] = data
+        message.content_attributes = attrs
+        flag_modified(message, "content_attributes")
+        await message.save(db)
+
+        redis = Redis.from_url(settings.REDIS_URL)
+        try:
+            dispatcher = UcEventDispatcher(
+                redis=redis, db_session_factory=session_factory, celery=None
+            )
+            register_listeners(dispatcher)
+            await dispatcher.dispatch(
+                UcEventType.MESSAGE_UPDATED,
+                {
+                    "carrier_id": message.carrier_id,
+                    "conversation_id": message.conversation_id,
+                    "message_id": message.id,
+                    "status": message.status,
+                    "content_attributes": attrs,
+                    "event": UcEventType.MESSAGE_UPDATED.value,
+                },
+            )
+        finally:
+            await redis.aclose()
+
+        logger.info(
+            "call_recording_url_attached",
+            call_sid=call_sid,
+            message_id=message.id,
+        )
+
+
+async def _process_call_transcription_async(payload: dict):
+    call_sid = payload.get("CallSid")
+
+    logger.info("call_transcript_task_started", call_sid=call_sid)
+
+    if not call_sid:
+        logger.info("call_transcript_task_skipped", call_sid=call_sid)
+        return
+
+    from redis.asyncio import Redis
+
+    from src.events.dispatcher import UcEventDispatcher
+    from src.events.listeners import register_listeners
+    from src.services.unifiedchat_service.calls.transcription import (
+        CallTranscriptionService,
+    )
+    from src.settings import settings
+
+    async with get_async_db_with_factory() as (db, session_factory):
+        redis = Redis.from_url(settings.REDIS_URL)
+        dispatcher = UcEventDispatcher(
+            redis=redis, db_session_factory=session_factory, celery=None
+        )
+        register_listeners(dispatcher)
+
+        try:
+            service = CallTranscriptionService(db=db, dispatcher=dispatcher)
+            await service.process(payload)
+            logger.info("call_transcript_task_completed", call_sid=call_sid)
+        finally:
+            await redis.aclose()
 
 
 async def _find_inbox_for_number(db, to_number: str | None):
