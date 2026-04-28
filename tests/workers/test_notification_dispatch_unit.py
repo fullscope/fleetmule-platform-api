@@ -615,14 +615,12 @@ class TestDispatchNotificationAutomationsAsync:
             _dispatch_notification_automations_async,
         )
 
-        # Mock db.execute to return an empty result
-        mock_scalars = MagicMock()
-        mock_scalars.all.return_value = []
+        # Mock db.exec to return an empty result
         mock_result = MagicMock()
-        mock_result.scalars.return_value = mock_scalars
+        mock_result.all.return_value = []
 
         mock_db = MagicMock()
-        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.exec = AsyncMock(return_value=mock_result)
 
         mock_execute_rule = AsyncMock()
         payload = _make_payload()
@@ -654,13 +652,11 @@ class TestDispatchNotificationAutomationsAsync:
         rule_b.id = 11
         rule_b.name = "Rule B"
 
-        mock_scalars = MagicMock()
-        mock_scalars.all.return_value = [rule_a, rule_b]
         mock_result = MagicMock()
-        mock_result.scalars.return_value = mock_scalars
+        mock_result.all.return_value = [rule_a, rule_b]
 
         mock_db = MagicMock()
-        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.exec = AsyncMock(return_value=mock_result)
 
         mock_execute_rule = AsyncMock()
         payload = _make_payload()

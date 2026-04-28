@@ -18,7 +18,7 @@ from src.api.v1.endpoints import uc_attachments
 
 _MODULE = "src.api.v1.endpoints.uc_attachments"
 _SETTINGS_PATCH = f"{_MODULE}.get_settings"
-_REQUIRE_AUTH_PATCH = f"{_MODULE}._require_auth"
+_REQUIRE_AUTH_PATCH = f"{_MODULE}.authenticate_request_with_optional_token"
 _HTTPX_PATCH = f"{_MODULE}.httpx.AsyncClient"
 # get_agentmail_email_service is a lazy import inside the function body —
 # patch the canonical location in the providers package.
