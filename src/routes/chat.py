@@ -1,12 +1,12 @@
 """Chat endpoints for the web AI assistant.
 
 Routes:
-  POST   /api/v1/clients/{client_id}/chat/conversations
-  GET    /api/v1/clients/{client_id}/chat/conversations
-  GET    /api/v1/clients/{client_id}/chat/conversations/{conversation_id}
-  GET    /api/v1/clients/{client_id}/chat/conversations/{conversation_id}/messages
-  POST   /api/v1/clients/{client_id}/chat/conversations/{conversation_id}/stream
-  DELETE /api/v1/clients/{client_id}/chat/conversations/{conversation_id}
+  POST   /api/v1/carriers/{client_id}/chat/conversations
+  GET    /api/v1/carriers/{client_id}/chat/conversations
+  GET    /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}
+  GET    /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}/messages
+  POST   /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}/stream
+  DELETE /api/v1/carriers/{client_id}/chat/conversations/{conversation_id}
 
   GET    /api/v1/chat/models           (global — no client_id needed)
   GET    /api/v1/users/me/chat-preferences

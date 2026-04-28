@@ -66,6 +66,7 @@ from src.schemas.candidate import (
     MarkStepCompleteRequest,
     OrientationResultRequest,
     OrientationScheduleRequest,
+    RejectApplicationRequest,
     RoadTestResultRequest,
     RoadTestScheduleRequest,
     SendApplicationRequest,
@@ -75,6 +76,7 @@ from src.schemas.candidate import (
     SendSmsRequest,
     StageUpdate,
     VerificationResult,
+    WithdrawRequest,
 )
 from src.schemas.driver import (
     CDLScanResult,
@@ -455,6 +457,93 @@ async def send_consents(
 
     warnings = result.get("warnings", [])
     return SendConsentsResponse(candidate=candidate, warnings=warnings)
+
+
+@router.post(
+    "/{candidate_id}/withdraw-application",
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def withdraw_application(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    user: CurrentUser,
+    candidate: DriverDep,
+    body: WithdrawRequest | None = None,
+) -> Any:
+    """Withdraw/cancel the application link for a candidate."""
+    reason = body.reason if body else None
+
+    try:
+        await hiring_service.withdraw_application_link(
+            db,
+            actor=user,
+            candidate=candidate,
+            reason=reason,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    await db.commit()
+    return {"status": "withdrawn"}
+
+
+@router.post(
+    "/{candidate_id}/withdraw-consents",
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def withdraw_consents(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    user: CurrentUser,
+    candidate: DriverDep,
+    body: WithdrawRequest | None = None,
+) -> Any:
+    """Withdraw/cancel the consent link for a candidate."""
+    reason = body.reason if body else None
+
+    try:
+        await hiring_service.withdraw_consent_link(
+            db,
+            actor=user,
+            candidate=candidate,
+            reason=reason,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    await db.commit()
+    return {"status": "withdrawn"}
+
+
+@router.post(
+    "/{candidate_id}/reject-application",
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def reject_application(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    user: CurrentUser,
+    candidate: DriverDep,
+    body: RejectApplicationRequest | None = None,
+) -> Any:
+    """Reject a submitted application."""
+    reason = body.reason if body else None
+
+    try:
+        await hiring_service.reject_application(
+            db,
+            actor=user,
+            candidate=candidate,
+            reason=reason,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    await db.commit()
+    return {"status": "rejected"}
 
 
 @router.get(
