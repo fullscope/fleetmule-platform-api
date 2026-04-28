@@ -9,6 +9,17 @@ from src.settings import settings
 
 _worker_loop: asyncio.AbstractEventLoop | None = None
 
+# Pool options that must be stripped when using NullPool (no connection pooling).
+_POOL_ONLY_OPTIONS = frozenset(
+    {
+        "pool_size",
+        "max_overflow",
+        "pool_pre_ping",
+        "pool_recycle",
+        "pool_timeout",
+    }
+)
+
 
 def run_async(coro):
     """Run an async coroutine on a persistent worker event loop.
@@ -22,26 +33,28 @@ def run_async(coro):
     return _worker_loop.run_until_complete(coro)
 
 
-@asynccontextmanager
-async def get_async_db():
-    """Create a fresh engine + session per task to avoid stale event loop issues."""
+def _create_worker_engine():
+    """Create a NullPool async engine for Celery worker tasks.
+
+    Strips pool-specific options from ``DB_ENGINE_OPTIONS`` since
+    ``NullPool`` doesn't use them, then creates a fresh engine.
+    """
     opts = {
         k: v
         for k, v in settings.DB_ENGINE_OPTIONS.items()
-        if k
-        not in (
-            "pool_size",
-            "max_overflow",
-            "pool_pre_ping",
-            "pool_recycle",
-            "pool_timeout",
-        )
+        if k not in _POOL_ONLY_OPTIONS
     }
-    engine = create_async_engine(
+    return create_async_engine(
         settings.DATABASE_URL,
         **opts,
         poolclass=NullPool,
     )
+
+
+@asynccontextmanager
+async def get_async_db():
+    """Create a fresh engine + session per task to avoid stale event loop issues."""
+    engine = _create_worker_engine()
     async with AsyncSession(engine, expire_on_commit=False) as session:
         yield session
     await engine.dispose()
@@ -56,23 +69,7 @@ async def get_async_db_with_factory():
     """
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
-    opts = {
-        k: v
-        for k, v in settings.DB_ENGINE_OPTIONS.items()
-        if k
-        not in (
-            "pool_size",
-            "max_overflow",
-            "pool_pre_ping",
-            "pool_recycle",
-            "pool_timeout",
-        )
-    }
-    engine = create_async_engine(
-        settings.DATABASE_URL,
-        **opts,
-        poolclass=NullPool,
-    )
+    engine = _create_worker_engine()
     factory = async_sessionmaker(
         bind=engine, class_=AsyncSession, expire_on_commit=False
     )
