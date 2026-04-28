@@ -165,6 +165,7 @@ class EsignTemplateCreate(SQLModel):
     is_importable: bool = True
     renderer_type: RendererType = RendererType.html
     overlay_config: dict | None = None
+    attachments: list[dict] | None = None
 
 
 class EsignTemplateUpdate(SQLModel):
@@ -180,6 +181,7 @@ class EsignTemplateUpdate(SQLModel):
     is_importable: bool | None = None
     renderer_type: RendererType | None = None
     overlay_config: dict | None = None
+    attachments: list[dict] | None = None
 
 
 class EsignTemplateListRead(SQLModel):
@@ -200,6 +202,7 @@ class EsignTemplateListRead(SQLModel):
     locked_at: datetime | None = None
     created_at: datetime
     updated_at: datetime | None = None
+    attachments: list[dict] | None = None
 
 
 class EsignTemplateRead(SQLModel):
@@ -220,6 +223,7 @@ class EsignTemplateRead(SQLModel):
     locked_by_id: int | None = None
     created_at: datetime
     updated_at: datetime | None = None
+    attachments: list[dict] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +238,7 @@ class EsignAgreementCreate(SQLModel):
     entity_id: int = 0
     signers: list[dict]  # List of {name, email, role, order}
     field_values: dict[str, str] | None = None  # Sender-provided field values
+    attachments: list[dict] | None = None  # Additional attachments shown to signer
 
 
 class EsignAgreementUpdate(SQLModel):
@@ -284,6 +289,7 @@ class EsignAgreementRead(SQLModel):
     completed_at: datetime | None = None
     archived_at: datetime | None = None
     field_values: dict | None = None
+    attachments: list[dict] | None = None
     created_at: datetime
     updated_at: datetime | None = None
     signers: list[EsignSignerRead] = []
@@ -305,6 +311,7 @@ class EsignAgreementListRead(SQLModel):
     completed_at: datetime | None = None
     archived_at: datetime | None = None
     field_values: dict | None = None
+    attachments: list[dict] | None = None
     created_at: datetime
     updated_at: datetime | None = None
     signers: list[EsignSignerSummaryRead] = []
