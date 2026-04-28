@@ -1180,17 +1180,25 @@ async def sign_application(
     )
     await client_activity.save(db)
 
-    # In-app notifications for client users
-    from fleetmule_core.services.notification_service import (
-        notify_application_completed,
-    )
+    # In-app notifications for client users (fire-and-forget — must not fail the sign)
+    try:
+        from fleetmule_core.services.notification_service import (
+            notify_application_completed,
+        )
 
-    await notify_application_completed(
-        client_id=driver.client_id,
-        candidate_id=driver.id,
-        candidate_name=f"{driver.first_name} {driver.last_name}",
-        db=db,
-    )
+        await notify_application_completed(
+            client_id=driver.client_id,
+            candidate_id=driver.id,
+            candidate_name=f"{driver.first_name} {driver.last_name}",
+            db=db,
+        )
+    except Exception:
+        logger.warning(
+            "failed to send application-completed notification",
+            driver_id=driver.id,
+            client_id=driver.client_id,
+            exc_info=True,
+        )
 
     # TODO: skip pdf generation, we need to generate it when it's requested (like button "Export as PDF")
 
