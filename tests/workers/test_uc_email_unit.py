@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-
 # ---------------------------------------------------------------------------
 # TestExtractEmail
 # ---------------------------------------------------------------------------
@@ -301,9 +300,7 @@ class TestFetchBodyFromUrl:
     async def test_exception_returns_empty_strings(self):
         with patch("httpx.AsyncClient") as MockClient:
             mock_client_instance = AsyncMock()
-            mock_client_instance.get = AsyncMock(
-                side_effect=Exception("network error")
-            )
+            mock_client_instance.get = AsyncMock(side_effect=Exception("network error"))
             mock_client_instance.__aenter__ = AsyncMock(
                 return_value=mock_client_instance
             )
