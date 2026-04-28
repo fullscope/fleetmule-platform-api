@@ -35,7 +35,7 @@ logger = structlog.get_logger()
 # Top-level admin router: /document-templates
 template_router = APIRouter()
 
-# Client-scoped generation router — registered under /clients/{client_id}/documents
+# Client-scoped generation router — registered under /carriers/{client_id}/documents
 generate_router = APIRouter()
 
 

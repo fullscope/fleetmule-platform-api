@@ -1,6 +1,6 @@
 """PEV (Previous Employment Verification) endpoints.
 
-Nested under /clients/{client_id}/candidates/{driver_id}/pev.
+Nested under /carriers/{client_id}/candidates/{driver_id}/pev.
 """
 
 from collections import defaultdict

@@ -9,7 +9,7 @@ from sqlmodel import SQLModel
 
 
 class GenerateDocumentRequest(SQLModel):
-    """Request body for POST /clients/{client_id}/documents/generate."""
+    """Request body for POST /carriers/{client_id}/documents/generate."""
 
     template_id: int
     driver_id: int | None = None
