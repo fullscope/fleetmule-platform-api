@@ -59,6 +59,13 @@ async def receive_voice(request: Request):
         to=to_field,
     )
 
+    base = _webhook_base()
+    call_recording_action = (
+        f"{base}/api/v1/unifiedchat/webhooks/calls/voice/call-recorded"
+        if base
+        else None
+    )
+
     # Browser-SDK outbound: operator Device is placing a call out through
     # our TwiML App. Dial the PSTN number from ``To`` with our caller ID.
     if from_field.startswith("client:"):
@@ -68,7 +75,14 @@ async def receive_voice(request: Request):
             vr.say("Missing destination number.")
             vr.hangup()
         else:
-            dial = vr.dial(caller_id=caller_id, answer_on_bridge=True)
+            dial_kwargs = {"caller_id": caller_id, "answer_on_bridge": True}
+            if call_recording_action:
+                dial_kwargs.update(
+                    record="record-from-answer-dual",
+                    recording_status_callback=call_recording_action,
+                    recording_status_callback_event="completed",
+                )
+            dial = vr.dial(**dial_kwargs)
             dial.number(to_field)
         return Response(content=str(vr), media_type="application/xml")
 
@@ -91,7 +105,6 @@ async def receive_voice(request: Request):
             args=[payload],
         )
 
-    base = _webhook_base()
     voicemail_action = (
         f"{base}/api/v1/unifiedchat/webhooks/calls/voice/voicemail" if base else None
     )
@@ -133,11 +146,18 @@ async def receive_voice(request: Request):
         call_sid=payload.get("CallSid"),
         operator_count=len(online),
     )
-    dial = vr.dial(
-        timeout=25,
-        answer_on_bridge=True,
-        action=voicemail_action,
-    )
+    dial_kwargs = {
+        "timeout": 25,
+        "answer_on_bridge": True,
+        "action": voicemail_action,
+    }
+    if call_recording_action:
+        dial_kwargs.update(
+            record="record-from-answer-dual",
+            recording_status_callback=call_recording_action,
+            recording_status_callback_event="completed",
+        )
+    dial = vr.dial(**dial_kwargs)
     for identity in online:
         dial.client(identity)
     return Response(content=str(vr), media_type="application/xml")
@@ -219,6 +239,42 @@ async def voice_recorded(request: Request):
     vr = VoiceResponse()
     vr.hangup()
     return Response(content=str(vr), media_type="application/xml")
+
+
+@router.post("/voice/call-recorded")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+async def voice_call_recorded(request: Request):
+    """Twilio recordingStatusCallback for the dual-channel <Dial> recording.
+
+    Distinct from /voice/recorded (voicemail <Record>) so call audio and
+    voicemail audio are not conflated. Enqueues the transcription pipeline
+    that downloads the WAV, splits the stereo stream per leg, transcribes
+    each, and attaches the result to the call's UcMessage.
+    """
+    form = await request.form()
+    payload: dict[str, str] = {k: str(v) for k, v in form.items()}
+
+    signature = request.headers.get("X-Twilio-Signature")
+    url = str(request.url)
+    if not validate_twilio_signature(url, payload, signature):
+        logger.warning("twilio_call_recording_invalid_signature", url=url)
+        raise HTTPException(status_code=403, detail="Invalid webhook signature")
+
+    celery_app.send_task(
+        "src.workers.tasks.uc_calls.process_call_recording_url",
+        args=[payload],
+    )
+    logger.info(
+        "twilio_call_recording_received",
+        call_sid=payload.get("CallSid"),
+        recording_sid=payload.get("RecordingSid"),
+        recording_url=payload.get("RecordingUrl"),
+        recording_duration=payload.get("RecordingDuration"),
+        recording_channels=payload.get("RecordingChannels"),
+        recording_source=payload.get("RecordingSource"),
+        recording_status=payload.get("RecordingStatus"),
+    )
+    return {"ok": True}
 
 
 @router.post("/status")

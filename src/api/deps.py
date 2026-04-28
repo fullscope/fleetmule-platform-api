@@ -363,6 +363,48 @@ CurrentUser = Annotated[User, Depends(get_current_active_user)]
 CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 
 
+async def authenticate_request_with_optional_token(
+    request: Request, token: str | None
+) -> User:
+    """Authenticate a request whose JWT may live in the ``Authorization``
+    header *or* a ``token`` query parameter.
+
+    The query-param fallback is required for browser tags that cannot send
+    custom headers — ``<img src>``, ``<audio src>``, ``<video src>``.
+    Endpoints accept ``token: str | None = Query(default=None)`` and call
+    this helper directly rather than wiring it as a ``Depends``, since the
+    dual-source resolution doesn't fit the standard FastAPI security flow.
+    """
+    auth_header = request.headers.get("Authorization", "")
+    resolved_token = auth_header.removeprefix("Bearer ").strip() or token or None
+    if not resolved_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+
+    settings_obj = get_settings()
+    db_gen = get_db()
+    db = await db_gen.__anext__()
+    try:
+        user = await get_current_user(
+            db=db,
+            token=resolved_token,
+            settings=settings_obj,
+            x_fleetmule_user_id=None,
+            x_telegram_user_id=None,
+            x_bot_api_key=None,
+            x_fleetmule_surface=None,
+        )
+        return await get_current_active_user(current_user=user)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED) from exc
+    finally:
+        try:
+            await db_gen.__anext__()
+        except StopAsyncIteration:
+            pass
+
+
 # ──────────────────────────────────────────────
 # Permission enforcement dependencies
 # ──────────────────────────────────────────────
