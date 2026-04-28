@@ -60,7 +60,7 @@ class PersonalInfoUpdate(BaseModel):
         default=None, description="Emergency contact info"
     )
     emergency_contact_relationship: str | None = Field(
-        default=None, description="Relationship to emergency contact"
+        default=None, description="Relationship to emergency contact", max_length=50
     )
     ssn: str | None = Field(
         default=None, description="The driver's Social Security Number (SSN) or SIN"
@@ -859,7 +859,7 @@ class DriverApplicationUpdate(BaseModel):
     date_available: date | None = None
     legal_right_to_work: bool | None = None
     emergency_contact_info: str | None = None
-    emergency_contact_relationship: str | None = None
+    emergency_contact_relationship: str | None = Field(default=None, max_length=50)
 
     # Address
     street_address: str | None = None
