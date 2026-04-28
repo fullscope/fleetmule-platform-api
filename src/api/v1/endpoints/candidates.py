@@ -66,6 +66,7 @@ from src.schemas.candidate import (
     MarkStepCompleteRequest,
     OrientationResultRequest,
     OrientationScheduleRequest,
+    RejectApplicationRequest,
     RoadTestResultRequest,
     RoadTestScheduleRequest,
     SendApplicationRequest,
@@ -75,6 +76,7 @@ from src.schemas.candidate import (
     SendSmsRequest,
     StageUpdate,
     VerificationResult,
+    WithdrawRequest,
 )
 from src.schemas.driver import (
     CDLScanResult,
@@ -467,10 +469,10 @@ async def withdraw_application(
     client: ClientDep,
     user: CurrentUser,
     candidate: DriverDep,
-    body: dict | None = Body(default=None),
+    body: WithdrawRequest | None = None,
 ) -> Any:
     """Withdraw/cancel the application link for a candidate."""
-    reason = body.get("reason") if body else None
+    reason = body.reason if body else None
 
     try:
         await hiring_service.withdraw_application_link(
@@ -480,7 +482,7 @@ async def withdraw_application(
             reason=reason,
         )
     except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _raise_domain_error(exc)
 
     await db.commit()
     return {"status": "withdrawn"}
@@ -496,10 +498,10 @@ async def withdraw_consents(
     client: ClientDep,
     user: CurrentUser,
     candidate: DriverDep,
-    body: dict | None = Body(default=None),
+    body: WithdrawRequest | None = None,
 ) -> Any:
     """Withdraw/cancel the consent link for a candidate."""
-    reason = body.get("reason") if body else None
+    reason = body.reason if body else None
 
     try:
         await hiring_service.withdraw_consent_link(
@@ -509,7 +511,7 @@ async def withdraw_consents(
             reason=reason,
         )
     except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _raise_domain_error(exc)
 
     await db.commit()
     return {"status": "withdrawn"}
@@ -525,10 +527,10 @@ async def reject_application(
     client: ClientDep,
     user: CurrentUser,
     candidate: DriverDep,
-    body: dict | None = Body(default=None),
+    body: RejectApplicationRequest | None = None,
 ) -> Any:
     """Reject a submitted application."""
-    reason = body.get("reason") if body else None
+    reason = body.reason if body else None
 
     try:
         await hiring_service.reject_application(
@@ -538,7 +540,7 @@ async def reject_application(
             reason=reason,
         )
     except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _raise_domain_error(exc)
 
     await db.commit()
     return {"status": "rejected"}
