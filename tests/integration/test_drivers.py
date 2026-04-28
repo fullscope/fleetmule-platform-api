@@ -3,6 +3,7 @@ Integration tests for Driver CRUD endpoints under clients.
 """
 
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
@@ -399,6 +400,156 @@ class TestDriversUpdateEndpoint:
         assert data["first_name"] == "Updated"
         assert data["email"] == "updated@example.com"
         assert data["status"] == "inactive"
+
+    @pytest.mark.asyncio
+    async def test_update_compliance_field_dispatches_compliance_scan(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Updating a compliance-relevant field dispatches the background scan task."""
+        test_client = Client(
+            name="Dispatch Test Carrier",
+            usdot_number="7777777",
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+
+        membership = UserClientMembership(
+            user_id=admin_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="Jane",
+            last_name="Doe",
+            email="jane@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        with (
+            patch(
+                "src.workers.tasks.driver_post_save.run_compliance_scan"
+            ) as mock_scan,
+            patch(
+                "src.workers.tasks.driver_post_save.relink_fmcsa_inspections"
+            ) as mock_relink,
+        ):
+            response = await client.patch(
+                f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"license_expiry": "2030-06-01"},
+            )
+
+        assert response.status_code == 200
+        mock_scan.delay.assert_called_once_with(test_client.id)
+        mock_relink.delay.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_cdl_field_dispatches_both_tasks(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Updating license_number dispatches both compliance scan and inspection relink."""
+        test_client = Client(
+            name="CDL Dispatch Test",
+            usdot_number="6666666",
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+
+        membership = UserClientMembership(
+            user_id=admin_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="John",
+            last_name="Smith",
+            email="john@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        with (
+            patch(
+                "src.workers.tasks.driver_post_save.run_compliance_scan"
+            ) as mock_scan,
+            patch(
+                "src.workers.tasks.driver_post_save.relink_fmcsa_inspections"
+            ) as mock_relink,
+        ):
+            response = await client.patch(
+                f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"license_number": "CDL999999"},
+            )
+
+        assert response.status_code == 200
+        mock_scan.delay.assert_called_once_with(test_client.id)
+        mock_relink.delay.assert_called_once_with(test_client.id)
+
+    @pytest.mark.asyncio
+    async def test_update_non_compliance_field_skips_dispatch(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Updating only non-compliance fields does NOT dispatch background tasks."""
+        test_client = Client(
+            name="No Dispatch Test",
+            usdot_number="5555555",
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+
+        membership = UserClientMembership(
+            user_id=admin_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="Alice",
+            last_name="Brown",
+            email="alice@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        with (
+            patch(
+                "src.workers.tasks.driver_post_save.run_compliance_scan"
+            ) as mock_scan,
+            patch(
+                "src.workers.tasks.driver_post_save.relink_fmcsa_inspections"
+            ) as mock_relink,
+        ):
+            response = await client.patch(
+                f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"first_name": "Alicia", "email": "alicia@example.com"},
+            )
+
+        assert response.status_code == 200
+        mock_scan.delay.assert_not_called()
+        mock_relink.delay.assert_not_called()
 
 
 class TestDriversDeleteEndpoint:
