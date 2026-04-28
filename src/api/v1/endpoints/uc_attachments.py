@@ -8,7 +8,7 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import get_uc_db
+from src.api.deps import authenticate_request_with_optional_token, get_uc_db
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -16,46 +16,6 @@ logger = structlog.get_logger(__name__)
 _TELEGRAM_API_BASE = "https://api.telegram.org"
 
 router = APIRouter()
-
-
-async def _require_auth(request: Request, token: str | None):
-    """Authenticate via Authorization header or ``token`` query param.
-
-    The query-param path is required because ``<img src>`` cannot send
-    custom headers.
-
-    Returns the authenticated active ``User`` instance.
-    """
-    from fleetmule_core.db.session import get_db
-
-    from src.api.deps import get_current_active_user, get_current_user
-
-    app_settings = get_settings()
-    auth_header = request.headers.get("Authorization", "")
-    resolved_token = auth_header.removeprefix("Bearer ").strip() or token or None
-    if not resolved_token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
-
-    db_gen = get_db()
-    db = await db_gen.__anext__()
-    try:
-        user = await get_current_user(
-            db=db,
-            token=resolved_token,
-            settings=app_settings,
-            x_fleetmule_user_id=None,
-            x_telegram_user_id=None,
-            x_bot_api_key=None,
-            x_fleetmule_surface=None,
-        )
-        return await get_current_active_user(current_user=user)
-    except Exception:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED) from None
-    finally:
-        try:
-            await db_gen.__anext__()
-        except StopAsyncIteration:
-            pass
 
 
 async def _lookup_cached_file_info(
@@ -140,7 +100,7 @@ async def proxy_telegram_file(
     content_attributes when available, otherwise calls ``getFile``
     to resolve it and persists the result for future requests.
     """
-    await _require_auth(request, token)
+    await authenticate_request_with_optional_token(request, token)
 
     bot_token = get_settings().unifiedchat.telegram.bot_token.get_secret_value()
     if not bot_token:
@@ -239,7 +199,7 @@ async def proxy_email_attachment(
     AgentMail API to obtain a temporary download URL and streams the
     file content back to the client.
     """
-    current_user = await _require_auth(request, token)
+    current_user = await authenticate_request_with_optional_token(request, token)
 
     # Find the message containing this attachment via JSONB text search
     import sqlalchemy as sa

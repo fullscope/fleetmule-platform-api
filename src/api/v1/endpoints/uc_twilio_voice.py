@@ -24,15 +24,30 @@ import secrets
 import time
 from typing import Any
 
+import httpx
 import structlog
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import Response
+from fleetmule_core.db.session import get_db
+from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.user import SystemRoleEnum
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
-from src.api.deps import AsyncSessionDep, CurrentUser, get_uc_redis
+from src.api.deps import (
+    AsyncSessionDep,
+    CurrentUser,
+    authenticate_request_with_optional_token,
+    get_uc_db,
+    get_uc_redis,
+)
 from src.services.unifiedchat_service.inbox_resolver import resolve_inbox_for_user
 from src.settings import settings
+from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -225,3 +240,148 @@ async def voice_offline(
         raise HTTPException(status_code=403, detail="Identity mismatch")
     await _deregister_presence(redis, body.identity)
     return {"ok": True}
+
+
+@router.get("/recording/{call_sid}")
+async def get_call_recording(
+    call_sid: str,
+    request: Request,
+    token: str | None = Query(default=None, max_length=500),
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """Stream a Twilio dual-channel call recording to the browser.
+
+    Twilio's media URLs require HTTP Basic auth, which ``<audio src>`` can't
+    send, so this endpoint authenticates the caller (header *or* ``?token``
+    query param), verifies they can access the call's carrier, and proxies
+    the WAV bytes from Twilio using server-side API-key credentials.
+    """
+    user = await authenticate_request_with_optional_token(request, token)
+
+    result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+    message = result.first()
+    if not message:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    # Tenant isolation — match the membership-check pattern from
+    # uc_attachments.proxy_email_attachment.
+    if user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        if message.carrier_id is not None:
+            membership = await main_db.exec(
+                select(UserCarrierRole.carrier_id).where(
+                    UserCarrierRole.user_id == user.id,
+                    UserCarrierRole.carrier_id == message.carrier_id,
+                )
+            )
+            if membership.first() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    data = (message.content_attributes or {}).get("data") or {}
+    recording_url = data.get("call_recording_url")
+    if not recording_url:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    twilio = settings.unifiedchat.twilio
+    secret = twilio.api_key_secret
+    if hasattr(secret, "get_secret_value"):
+        secret = secret.get_secret_value()
+    url = recording_url if recording_url.endswith(".wav") else f"{recording_url}.wav"
+
+    async with httpx.AsyncClient(timeout=60.0) as http:
+        try:
+            resp = await http.get(
+                url, auth=(twilio.api_key_sid, secret), follow_redirects=True
+            )
+        except httpx.RequestError as exc:
+            logger.warning(
+                "twilio_recording_proxy_failed", call_sid=call_sid, error=str(exc)
+            )
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY) from None
+        if resp.status_code != 200:
+            logger.warning(
+                "twilio_recording_proxy_bad_status",
+                call_sid=call_sid,
+                status_code=resp.status_code,
+            )
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    return Response(
+        content=resp.content,
+        media_type="audio/wav",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@router.post("/calls/{call_sid}/transcribe", status_code=status.HTTP_202_ACCEPTED)
+async def trigger_call_transcription(
+    call_sid: str,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """Enqueue transcription for a saved call recording.
+
+    Operators kick this off explicitly from the call bubble; transcription is
+    no longer auto-fired when Twilio finishes the recording. Idempotent for
+    in-flight or completed transcripts — the task itself is a no-op when no
+    recording URL is attached.
+    """
+    result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+    message = result.first()
+    if not message:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        if message.carrier_id is not None:
+            membership = await main_db.exec(
+                select(UserCarrierRole.carrier_id).where(
+                    UserCarrierRole.user_id == current_user.id,
+                    UserCarrierRole.carrier_id == message.carrier_id,
+                )
+            )
+            if membership.first() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    data = (message.content_attributes or {}).get("data") or {}
+    if not data.get("call_recording_url"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No recording is attached to this call yet.",
+        )
+
+    # Short-circuit if we already have a usable transcript or one is in flight.
+    # The frontend's isReady check should keep us out of here in the happy path,
+    # but defending here prevents duplicate Gemini work on accidental re-POSTs
+    # or a race between click and the MESSAGE_UPDATED WebSocket event.
+    transcript = data.get("transcript") or {}
+    transcript_status = transcript.get("status")
+    if transcript_status == "ready" and transcript.get("dialogue") is not None:
+        logger.info(
+            "call_transcription_skipped_cached",
+            call_sid=call_sid,
+            user_id=current_user.id,
+        )
+        return {"ok": True, "call_sid": call_sid, "transcript_status": "ready"}
+    if transcript_status == "processing":
+        logger.info(
+            "call_transcription_skipped_in_flight",
+            call_sid=call_sid,
+            user_id=current_user.id,
+        )
+        return {
+            "ok": True,
+            "call_sid": call_sid,
+            "transcript_status": "processing",
+        }
+
+    celery_app.send_task(
+        "src.workers.tasks.uc_calls.process_call_transcription",
+        args=[{"CallSid": call_sid}],
+    )
+    logger.info(
+        "call_transcription_triggered",
+        call_sid=call_sid,
+        user_id=current_user.id,
+    )
+    return {"ok": True, "call_sid": call_sid, "transcript_status": "queued"}
