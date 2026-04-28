@@ -14,8 +14,8 @@ import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import ApplicationConsentStatus, ApplicationStatus, Driver, LifecycleStage
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import assign_carrier_role, auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,6 +65,44 @@ async def _make_candidate(
     )
     await driver.save(db)
     return driver
+
+
+async def _make_user_with_token(db: AsyncSession, email: str) -> tuple[User, str]:
+    """Create a regular user and return (user, jwt_token)."""
+    from datetime import timedelta
+
+    from src.core.security import create_access_token, get_password_hash
+
+    user = User(
+        email=email,
+        first_name="Unpermissioned",
+        last_name="User",
+        hashed_password=get_password_hash("test_password"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    return user, token
+
+
+async def _give_viewer_role(
+    db: AsyncSession, actor: User, user: User, carrier: Client
+) -> None:
+    """Give user a viewer role on the carrier (has membership but no hiring.manage)."""
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+    await assign_carrier_role(
+        db,
+        user=user,
+        carrier_id=carrier.id,
+        role_name="viewer",
+        actor=actor,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +241,30 @@ class TestWithdrawApplication:
 
         assert resp.status_code == 401
 
+    @pytest.mark.asyncio
+    async def test_withdraw_application_without_hiring_manage_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """A viewer (no hiring.manage) cannot withdraw applications."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="WA100006")
+        candidate = await _make_candidate(
+            db,
+            carrier.id,
+            application_status=ApplicationStatus.not_started,
+        )
+        viewer, viewer_token = await _make_user_with_token(db, "viewer.wa@example.com")
+        await _give_viewer_role(db, admin_user, viewer, carrier)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/withdraw-application",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+
+        assert resp.status_code == 403
+
 
 # ---------------------------------------------------------------------------
 # POST /{candidate_id}/withdraw-consents
@@ -308,6 +370,30 @@ class TestWithdrawConsents:
         )
 
         assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_withdraw_consents_without_hiring_manage_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """A viewer (no hiring.manage) cannot withdraw consents."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="WC100005")
+        candidate = await _make_candidate(
+            db,
+            carrier.id,
+            consent_status=ApplicationConsentStatus.link_sent,
+        )
+        viewer, viewer_token = await _make_user_with_token(db, "viewer.wc@example.com")
+        await _give_viewer_role(db, admin_user, viewer, carrier)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/withdraw-consents",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+
+        assert resp.status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +535,30 @@ class TestRejectApplication:
         )
 
         assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_reject_application_without_hiring_manage_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """A viewer (no hiring.manage) cannot reject applications."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="RA100006")
+        candidate = await _make_candidate(
+            db,
+            carrier.id,
+            application_status=ApplicationStatus.submitted,
+        )
+        viewer, viewer_token = await _make_user_with_token(db, "viewer.ra@example.com")
+        await _give_viewer_role(db, admin_user, viewer, carrier)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/reject-application",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+
+        assert resp.status_code == 403
 
 
 # ---------------------------------------------------------------------------
