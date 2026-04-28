@@ -146,6 +146,18 @@ async def get_application(
     if _token_is_expired(driver.application_token_expires_at):
         raise HTTPException(status_code=410, detail="Application link has expired")
 
+    # Rejected/withdrawn applications should surface a clear error to the candidate
+    if driver.application_status == ApplicationStatus.rejected:
+        raise HTTPException(
+            status_code=410,
+            detail="Application has been rejected. Please contact the carrier.",
+        )
+    if driver.application_status == ApplicationStatus.withdrawn:
+        raise HTTPException(
+            status_code=410,
+            detail="Application link has been withdrawn. Please contact the carrier.",
+        )
+
     # Gate: candidate can only access if at least one link was sent
     if (
         driver.application_link_last_sent_at is None
@@ -192,6 +204,16 @@ async def _get_driver_by_token(db: AsyncSessionDep, token: str) -> Driver:
 async def _get_app_by_token(db: AsyncSessionDep, token):
     driver = await _get_driver_by_token(db, token)
 
+    if driver.application_status == ApplicationStatus.rejected:
+        raise HTTPException(
+            status_code=410,
+            detail="Application has been rejected. Please contact the carrier.",
+        )
+    if driver.application_status == ApplicationStatus.withdrawn:
+        raise HTTPException(
+            status_code=410,
+            detail="Application link has been withdrawn. Please contact the carrier.",
+        )
     if driver.application_status in {
         ApplicationStatus.submitted,
         ApplicationStatus.approved,
