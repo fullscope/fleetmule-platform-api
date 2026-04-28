@@ -340,7 +340,10 @@ async def global_ai_detect_overlay_fields(
 
     from fleetmule_core.integrations.s3 import get_s3_service
 
-    from src.services.overlay_ai_service import detect_overlay_fields
+    from src.services.overlay_ai_service import (
+        MAX_AI_DETECT_PDF_BYTES,
+        detect_overlay_fields,
+    )
 
     _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
     if (
@@ -350,6 +353,12 @@ async def global_ai_detect_overlay_fields(
     ):
         raise HTTPException(status_code=400, detail="Invalid PDF reference.")
 
+    logger.info(
+        "global_ai_detect_overlay_access",
+        admin_user_id=current_user.id,
+        s3_key=request.s3_key,
+    )
+
     s3_service = get_s3_service()
 
     pdf_bytes = await asyncio.get_running_loop().run_in_executor(
@@ -357,6 +366,12 @@ async def global_ai_detect_overlay_fields(
     )
     if not pdf_bytes:
         raise HTTPException(status_code=404, detail="PDF file not found in storage")
+
+    if len(pdf_bytes) > MAX_AI_DETECT_PDF_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"PDF exceeds maximum allowed size of {MAX_AI_DETECT_PDF_BYTES // (1024 * 1024)} MB for AI detection.",
+        )
 
     try:
         overlay_config = await detect_overlay_fields(
@@ -2761,7 +2776,10 @@ async def ai_detect_overlay_fields(
 
     from fleetmule_core.integrations.s3 import get_s3_service
 
-    from src.services.overlay_ai_service import detect_overlay_fields
+    from src.services.overlay_ai_service import (
+        MAX_AI_DETECT_PDF_BYTES,
+        detect_overlay_fields,
+    )
 
     # Validate S3 key to prevent path traversal and cross-tenant access
     _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
@@ -2772,6 +2790,14 @@ async def ai_detect_overlay_fields(
     ):
         raise HTTPException(status_code=400, detail="Invalid PDF reference.")
 
+    # Enforce per-tenant S3 key ownership — the key must belong to this carrier.
+    _TENANT_PREFIXES = (f"clients/{client.id}/", f"esign/{client.id}/")
+    if not any(request.s3_key.startswith(p) for p in _TENANT_PREFIXES):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: S3 key does not belong to this carrier.",
+        )
+
     s3_service = get_s3_service()
 
     # Run blocking S3 download off the event loop
@@ -2780,6 +2806,12 @@ async def ai_detect_overlay_fields(
     )
     if not pdf_bytes:
         raise HTTPException(status_code=404, detail="PDF file not found in storage")
+
+    if len(pdf_bytes) > MAX_AI_DETECT_PDF_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"PDF exceeds maximum allowed size of {MAX_AI_DETECT_PDF_BYTES // (1024 * 1024)} MB for AI detection.",
+        )
 
     try:
         overlay_config = await detect_overlay_fields(
