@@ -636,6 +636,71 @@ async def preview_pdf(
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
+@router.post(
+    "/attachments/upload",
+    tags=["esign", "agent:docs_esign"],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def upload_esign_attachment(
+    client: ClientDep,
+    current_user: CurrentUser,
+    file: UploadFile = File(...),
+) -> dict:
+    """Upload a file to be used as an eSign template or agreement attachment."""
+    from uuid import uuid4
+
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    max_size = 10 * 1024 * 1024  # 10MB
+    content = await file.read()
+    if len(content) > max_size:
+        raise HTTPException(
+            status_code=413,
+            detail="File too large. Maximum size is 10MB.",
+        )
+
+    allowed_types = {
+        "application/pdf",
+        "image/png",
+        "image/jpeg",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+    content_type = file.content_type or "application/octet-stream"
+    if content_type not in allowed_types:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type: {content_type}. Allowed: PDF, PNG, JPEG, DOC, DOCX.",
+        )
+
+    s3_service = get_s3_service()
+    safe_name = sanitize_filename(file.filename or "attachment")
+    s3_key = f"esign/attachments/{client.id}/{uuid4()}/{safe_name}"
+
+    uploaded = s3_service.upload_file(
+        file_content=content,
+        object_name=s3_key,
+        content_type=content_type,
+    )
+    if not uploaded:
+        raise HTTPException(status_code=500, detail="Failed to upload file.")
+
+    logger.info(
+        "esign_attachment_uploaded",
+        client_id=client.id,
+        user_id=current_user.id,
+        s3_key=s3_key,
+        size_bytes=len(content),
+    )
+
+    return {
+        "s3_key": s3_key,
+        "filename": safe_name,
+        "content_type": content_type,
+        "size_bytes": len(content),
+    }
+
+
 @router.get("/templates", response_model=FleetPage[EsignTemplateListRead])
 async def list_templates(
     db: AsyncSessionDep,
@@ -1589,13 +1654,24 @@ async def create_agreement(
     pre_filled_values = {
         k: v for k, v in pre_filled_values.items() if v and str(v).strip()
     }
-    agreement_data = agreement_in.model_dump(exclude={"signers", "field_values"})
+    agreement_data = agreement_in.model_dump(
+        exclude={"signers", "field_values", "attachments"}
+    )
     # Default name to template name when not explicitly provided
     if not agreement_data.get("name") and template_for_autofill:
         agreement_data["name"] = template_for_autofill.name
+
+    # Inherit template attachments, then merge with request-level attachments
+    template_attachments = (
+        (template_for_autofill.attachments or []) if template_for_autofill else []
+    )
+    request_attachments = agreement_in.attachments or []
+    merged_attachments = template_attachments + request_attachments
+
     agreement = EsignAgreement(
         client_id=client.id,
         field_values=pre_filled_values if pre_filled_values else {},
+        attachments=merged_attachments if merged_attachments else None,
         **agreement_data,
     )
     await agreement.save(db)
@@ -2415,6 +2491,11 @@ async def create_package(
         pre_filled_values = {
             k: v for k, v in pre_filled_values.items() if v and str(v).strip()
         }
+
+        # Inherit template attachments for each agreement in the package
+        template_attachments = template_for_autofill.attachments or []
+        merged_attachments = template_attachments if template_attachments else None
+
         agreement = EsignAgreement(
             client_id=client.id,
             template_id=template_id,
@@ -2422,6 +2503,7 @@ async def create_package(
             entity_type=package_in.entity_type,
             entity_id=package_in.entity_id,
             field_values=pre_filled_values if pre_filled_values else {},
+            attachments=merged_attachments,
             package_id=package.id,
             package_order=order_idx,
         )
