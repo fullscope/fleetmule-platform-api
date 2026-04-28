@@ -86,10 +86,8 @@ async def carrier(db: AsyncSession) -> Client:
 @pytest_asyncio.fixture
 async def recruiter_role(db: AsyncSession) -> CarrierRole:
     """Re-use the seeded 'recruiter' role rather than creating a new one."""
-    result = await db.execute(
-        select(CarrierRole).where(CarrierRole.name == "recruiter")
-    )
-    role = result.scalar_one_or_none()
+    result = await db.exec(select(CarrierRole).where(CarrierRole.name == "recruiter"))
+    role = result.one_or_none()
     if role is None:
         role = CarrierRole(name="recruiter_dispatch_test", description="Recruiter")
         await role.save(db)
@@ -99,10 +97,10 @@ async def recruiter_role(db: AsyncSession) -> CarrierRole:
 @pytest_asyncio.fixture
 async def fleet_manager_role(db: AsyncSession) -> CarrierRole:
     """Return (or create) a 'fleet_manager' role — NOT in hiring relevant_roles."""
-    result = await db.execute(
+    result = await db.exec(
         select(CarrierRole).where(CarrierRole.name == "fleet_manager")
     )
-    role = result.scalar_one_or_none()
+    role = result.one_or_none()
     if role is None:
         role = CarrierRole(name="fleet_manager", description="Fleet Manager")
         await role.save(db)
