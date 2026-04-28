@@ -1846,6 +1846,26 @@ async def get_esign_document(
             expiration=3600,
         )
 
+    # Generate presigned URLs for agreement attachments (e.g., PEV consent docs)
+    attachment_urls = []
+    if agreement.attachments:
+        for att in agreement.attachments:
+            att_s3_key = att.get("s3_key")
+            if att_s3_key and s3_service.object_exists(att_s3_key):
+                att_url = s3_service.get_presigned_download_url(
+                    object_name=att_s3_key,
+                    expiration=3600,
+                )
+                if att_url:
+                    attachment_urls.append(
+                        {
+                            "url": att_url,
+                            "filename": att.get("filename", "attachment.pdf"),
+                            "label": att.get("label", "Attachment"),
+                            "content_type": att.get("content_type", "application/pdf"),
+                        }
+                    )
+
     # Compute new form-based fields
     existing_values = agreement.field_values or {}
     signer_role = _get_signer_role(signer, template.fields_definition)
@@ -1875,6 +1895,7 @@ async def get_esign_document(
         "existing_values": existing_values,
         "content_html": compiled_html_preview,
         "signer_role": signer_role,
+        "attachments": attachment_urls,
     }
 
 
