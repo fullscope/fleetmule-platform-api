@@ -70,7 +70,7 @@ jobs:
           uv run ruff format --check src/ tests/
       
       - name: Test
-        run: uv run pytest tests/ -v
+        run: uv run pytest tests/ -v --cov=src --cov-report=term-missing
         env:
           APP_ENV: test
           APP_SECRET_KEY: test-secret-key-minimum-32-bytes-long
