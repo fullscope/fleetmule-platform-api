@@ -20,9 +20,21 @@ from fleetmule_core.schemas.candidate import (  # noqa: F401
     StageUpdate,
     VerificationResult,
 )
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 from src.schemas.driver import DriverRead
+
+
+class WithdrawRequest(SQLModel):
+    """Request body for withdraw-application and withdraw-consents endpoints."""
+
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class RejectApplicationRequest(SQLModel):
+    """Request body for reject-application endpoint."""
+
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class SendApplicationResponse(SQLModel):
