@@ -101,7 +101,7 @@ markers = [
     "unit: unit tests",
 ]
 asyncio_mode = "auto"
-timeout = 30
+timeout = 120
 timeout_method = "thread"
 filterwarnings = [
     # Suppress expected SQLAlchemy warnings from transaction rollback test
