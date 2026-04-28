@@ -13,12 +13,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import ApplicationConsentStatus, ApplicationStatus, Driver, LifecycleStage
+from fleetmule_core.models.driver import (
+    ApplicationConsentStatus,
+    ApplicationStatus,
+    Driver,
+    LifecycleStage,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
-from fleetmule_core.rbac.carrier_role_service import assign_carrier_role, auto_assign_carrier_owner
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -131,7 +138,9 @@ class TestWithdrawApplication:
             application_status=ApplicationStatus.not_started,
         )
         # Mark link as sent so the candidate record is reachable
-        candidate.application_link_last_sent_at = __import__("datetime").datetime.now(__import__("datetime").UTC)
+        candidate.application_link_last_sent_at = __import__("datetime").datetime.now(
+            __import__("datetime").UTC
+        )
         await candidate.save(db)
 
         resp = await client.post(
@@ -301,7 +310,9 @@ class TestWithdrawConsents:
         assert resp.json()["status"] == "withdrawn"
 
         await db.refresh(candidate)
-        assert candidate.application_consent_status == ApplicationConsentStatus.withdrawn
+        assert (
+            candidate.application_consent_status == ApplicationConsentStatus.withdrawn
+        )
 
     @pytest.mark.asyncio
     async def test_withdraw_consent_when_none_succeeds(
@@ -589,13 +600,16 @@ class TestResendAfterRejection:
             application_status=ApplicationStatus.rejected,
         )
         candidate.application_rejected_reason = "Test rejection"
-        candidate.application_rejected_at = __import__("datetime").datetime.now(__import__("datetime").UTC)
+        candidate.application_rejected_at = __import__("datetime").datetime.now(
+            __import__("datetime").UTC
+        )
         await candidate.save(db)
 
         # Mock the service to avoid real email sending but verify the reset
-        original_fn = candidates_endpoint.hiring_service.send_application_link
 
-        async def fake_send_application_link(db_arg, *, actor, client_id, candidate, **kwargs):
+        async def fake_send_application_link(
+            db_arg, *, actor, client_id, candidate, **kwargs
+        ):
             # Simulate what the real function does: reset rejected status first
             if candidate.application_status == ApplicationStatus.rejected:
                 candidate.application_status = ApplicationStatus.not_started
@@ -639,7 +653,9 @@ class TestResendAfterRejection:
             application_status=ApplicationStatus.withdrawn,
         )
 
-        async def fake_send_application_link(db_arg, *, actor, client_id, candidate, **kwargs):
+        async def fake_send_application_link(
+            db_arg, *, actor, client_id, candidate, **kwargs
+        ):
             candidate.application_status = ApplicationStatus.not_started
             return {"channels": ["email"], "warnings": []}
 
