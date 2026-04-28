@@ -92,6 +92,19 @@ def test_settings():
     get_settings.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _mock_celery_send_task(monkeypatch):
+    """Prevent Celery tasks from trying to connect to Redis in tests.
+
+    Without this, any code path that calls celery.current_app.send_task()
+    (e.g. notification fan-out, scheduled task triggers) hangs for 100-300+
+    seconds retrying the Redis connection.
+    """
+    import celery
+
+    monkeypatch.setattr(celery.current_app, "send_task", lambda *a, **kw: None)
+
+
 @pytest.fixture(scope="function", autouse=True)
 def mock_get_settings(test_settings):
     """Patch get_settings() globally so all code uses test settings.
