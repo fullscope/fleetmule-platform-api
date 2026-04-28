@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -164,19 +164,42 @@ class TestPollDueTasksLock:
         mock_settings = MagicMock()
         mock_settings.REDIS_URL = "redis://localhost:6379/0"
 
+        # Use plain functions instead of AsyncMock to avoid orphan coroutines:
+        #
+        # - _poll_due_tasks_async is replaced with _noop_poll so its return value
+        #   is a plain coroutine object (not an AsyncMockMixin._execute_mock_call).
+        # - run_async is replaced with _run_async_noop which closes the coroutine
+        #   argument before returning.  A bare MagicMock() would accept the
+        #   coroutine but never close it, leaving it unawaited for the GC to flag.
+        async def _noop_poll():
+            pass
+
+        run_async_calls = []
+
+        def _run_async_noop(coro):
+            coro.close()  # Drain the coroutine so it is never GC'd unawaited.
+            run_async_calls.append(coro)
+
         with (
             patch("redis.from_url", return_value=mock_redis_conn),
             patch(
                 "src.settings.settings.get_settings",
                 return_value=mock_settings,
             ),
-            patch("src.workers.tasks.scheduler.run_async") as mock_run_async,
+            patch(
+                "src.workers.tasks.scheduler._poll_due_tasks_async",
+                new=_noop_poll,
+            ),
+            patch(
+                "src.workers.tasks.scheduler.run_async",
+                side_effect=_run_async_noop,
+            ),
         ):
             from src.workers.tasks.scheduler import poll_due_tasks
 
             poll_due_tasks()
 
-        mock_run_async.assert_called_once()
+        assert len(run_async_calls) == 1, "run_async must be called exactly once"
         # Lock should be released after the run
         mock_redis_conn.delete.assert_called_once_with("poll_due_tasks:lock")
 
@@ -218,6 +241,16 @@ class TestPollDueTasksLock:
         mock_settings = MagicMock()
         mock_settings.REDIS_URL = "redis://localhost:6379/0"
 
+        # Use a plain async def for _poll_due_tasks_async (see test_poll_due_tasks_runs_when_lock_acquired
+        # for the full explanation).  For run_async, use a side_effect that closes
+        # the coroutine argument before raising so the coroutine is never orphaned.
+        async def _noop_poll():
+            pass
+
+        def _run_async_raises(coro):
+            coro.close()  # Discard the coroutine cleanly before raising.
+            raise RuntimeError("boom")
+
         with (
             patch("redis.from_url", return_value=mock_redis_conn),
             patch(
@@ -225,8 +258,12 @@ class TestPollDueTasksLock:
                 return_value=mock_settings,
             ),
             patch(
+                "src.workers.tasks.scheduler._poll_due_tasks_async",
+                new=_noop_poll,
+            ),
+            patch(
                 "src.workers.tasks.scheduler.run_async",
-                side_effect=RuntimeError("boom"),
+                side_effect=_run_async_raises,
             ),
         ):
             from src.workers.tasks.scheduler import poll_due_tasks

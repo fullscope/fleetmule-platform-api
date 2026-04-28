@@ -7,7 +7,7 @@ How it works
 ------------
 On the very first request that carries both an ``Mcp-Session-Id`` header and a
 ``client_id`` (as an ``X-Fleetmule-Client-Id`` header OR as a URL path segment
-``/clients/{client_id}/...``), the middleware records the mapping:
+``/carriers/{client_id}/...``), the middleware records the mapping:
 
     session_id → client_id
 

@@ -417,12 +417,18 @@ class TestInboxWs:
         """
         app = _build_app()
 
+        # Use a plain async function instead of AsyncMock so that the
+        # websocket.receive_text() coroutine passed as the first argument is
+        # explicitly closed before the TimeoutError is raised.  AsyncMock would
+        # accept the argument but never close it, leaving the coroutine unawaited
+        # and triggering a RuntimeWarning during GC in a subsequent test.
+        async def _fake_wait_for_timeout(coro, **_kwargs):
+            coro.close()
+            raise TimeoutError
+
         with (
             self._settings_patch(),
-            patch(
-                f"{_MODULE}.asyncio.wait_for",
-                new=AsyncMock(side_effect=TimeoutError),
-            ),
+            patch(f"{_MODULE}.asyncio.wait_for", new=_fake_wait_for_timeout),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:
                 with pytest.raises(Exception):
@@ -433,18 +439,29 @@ class TestInboxWs:
         """Sending a token that fails JWT validation must close with code 4003."""
         app = _build_app()
 
-        # Patch _resolve_ws_user to simulate a bad-token outcome.
+        # Use plain async functions instead of AsyncMock so that no tracked
+        # coroutine objects are left behind when the WebSocket closes.
+        # asyncio.wait_for is also replaced so the real receive_text() coroutine
+        # is never created — without this, wait_for wraps the coroutine in a Task
+        # and if the TestClient teardown cancels the handler before the Task runs,
+        # the coroutine is GC'd unawaited, triggering a RuntimeWarning.
+        _auth_json = json.dumps({"token": "bad.token.value"})
+
+        async def _fake_wait_for(coro, **_kwargs):
+            coro.close()  # Discard the real coroutine immediately, no orphan.
+            return _auth_json
+
+        async def _fake_resolve_ws_user(_ws, _token):
+            return None, []
+
         with (
             self._settings_patch(),
-            patch(
-                f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(None, [])),
-            ),
+            patch(f"{_MODULE}.asyncio.wait_for", new=_fake_wait_for),
+            patch(f"{_MODULE}._resolve_ws_user", new=_fake_resolve_ws_user),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:
                 with pytest.raises(Exception):
                     with client.websocket_connect("/ws") as ws:
-                        ws.send_text(json.dumps({"token": "bad.token.value"}))
                         ws.receive_json()
 
     # ------------------------------------------------------------------

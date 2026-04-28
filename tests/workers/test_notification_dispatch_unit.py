@@ -1,0 +1,841 @@
+"""Unit tests for src/workers/tasks/notification_dispatch.py.
+
+Tests the async inner functions directly, mocking all external I/O
+(database, email service, Telegram service, settings) with unittest.mock.
+No real DB session or network calls are made — this is pure unit coverage.
+
+Strategy:
+- ``get_async_db`` is patched to yield a mock AsyncSession.
+- ``db.get(User, ...)`` and ``db.get(Client, ...)`` are mocked per-test.
+- ``db.execute(...)`` is mocked for the automation dispatch tests.
+- ``should_notify_user`` and ``user_has_role_for_event`` from
+  ``fleetmule_core.services.notification_preferences_service`` are mocked.
+- ``get_default_email_service`` and ``TelegramShareService`` are mocked.
+- ``settings.TELEGRAM_BOT_TOKEN`` and ``settings.FRONTEND_BASE_URL`` are
+  replaced with a lightweight MagicMock.
+
+asyncio_mode = "auto" — bare async def test_* functions work without decorator.
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_payload(
+    event_type: str = "candidate_application_submitted",
+    client_id: int = 1,
+    title: str = "Test Title",
+    message: str = "Test message.",
+    entity_id: int = 42,
+    action_url: str | None = "/carriers/1/hiring/42",
+) -> dict:
+    return {
+        "event_type": event_type,
+        "client_id": client_id,
+        "title": title,
+        "message": message,
+        "entity_id": entity_id,
+        "action_url": action_url,
+    }
+
+
+def _make_mock_user(
+    user_id: int = 1,
+    email: str | None = "user@example.com",
+    telegram_chat_id: str | None = None,
+) -> MagicMock:
+    user = MagicMock()
+    user.id = user_id
+    user.email = email
+    user.telegram_chat_id = telegram_chat_id
+    return user
+
+
+def _make_mock_carrier(carrier_id: int = 1, name: str = "Test Carrier") -> MagicMock:
+    carrier = MagicMock()
+    carrier.id = carrier_id
+    carrier.name = name
+    return carrier
+
+
+def _db_ctx(mock_db: MagicMock):
+    """Return an async context manager that yields the given mock DB session."""
+
+    @asynccontextmanager
+    async def _ctx():
+        yield mock_db
+
+    return _ctx()
+
+
+def _make_mock_settings(
+    bot_token: str = "fake-bot-token",
+    frontend_base_url: str = "https://app.fleetmule.com",
+) -> MagicMock:
+    mock_settings = MagicMock()
+    mock_settings.FRONTEND_BASE_URL = frontend_base_url
+    mock_settings.TELEGRAM_BOT_TOKEN.get_secret_value.return_value = bot_token
+    return mock_settings
+
+
+# ---------------------------------------------------------------------------
+# _send_notification_email_async tests
+# ---------------------------------------------------------------------------
+
+
+class TestSendNotificationEmailAsync:
+    async def test_email_skip_no_user(self):
+        """Returns early when db.get(User, user_id) returns None."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=None)
+
+        mock_email_service = MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+        ):
+            await _send_notification_email_async(999, _make_payload())
+
+        mock_email_service.send_notification_email.assert_not_called()
+
+    async def test_email_skip_no_email(self):
+        """Returns early when user.email is falsy (None or empty string)."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        mock_user = _make_mock_user(email=None)
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_email_service = MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+        ):
+            await _send_notification_email_async(1, _make_payload())
+
+        mock_email_service.send_notification_email.assert_not_called()
+
+    async def test_email_skip_invalid_event_type(self):
+        """Returns early with a warning when event_type is invalid."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        mock_user = _make_mock_user()
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_email_service = MagicMock()
+        payload = _make_payload(event_type="not_a_real_event_type")
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+        ):
+            await _send_notification_email_async(1, payload)
+
+        mock_email_service.send_notification_email.assert_not_called()
+
+    async def test_email_skip_role_revoked(self):
+        """Returns early when user_has_role_for_event returns False."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        mock_user = _make_mock_user()
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_email_service = MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".user_has_role_for_event",
+                new=AsyncMock(return_value=False),
+            ),
+        ):
+            await _send_notification_email_async(1, _make_payload())
+
+        mock_email_service.send_notification_email.assert_not_called()
+
+    async def test_email_skip_preference_off(self):
+        """Returns early when should_notify_user returns False."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        mock_user = _make_mock_user()
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_email_service = MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".user_has_role_for_event",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".should_notify_user",
+                new=AsyncMock(return_value=False),
+            ),
+        ):
+            await _send_notification_email_async(1, _make_payload())
+
+        mock_email_service.send_notification_email.assert_not_called()
+
+    async def test_email_sends_successfully(self):
+        """Happy path: email service is called with correct to/idempotency_key."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        user_id = 7
+        entity_id = 99
+        event_type = "candidate_application_submitted"
+        mock_user = _make_mock_user(user_id=user_id, email="happy@example.com")
+        mock_carrier = _make_mock_carrier(carrier_id=1, name="Happy Carrier")
+
+        mock_db = MagicMock()
+        # db.get is called twice: once for User, once for Client
+        mock_db.get = AsyncMock(side_effect=[mock_user, mock_carrier])
+
+        mock_email_service = MagicMock()
+        mock_email_service.send_notification_email = MagicMock()
+        mock_settings = _make_mock_settings()
+
+        payload = _make_payload(
+            event_type=event_type,
+            client_id=1,
+            entity_id=entity_id,
+        )
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".user_has_role_for_event",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".should_notify_user",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.settings",
+                mock_settings,
+            ),
+        ):
+            await _send_notification_email_async(user_id, payload)
+
+        mock_email_service.send_notification_email.assert_called_once()
+        call_kwargs = mock_email_service.send_notification_email.call_args.kwargs
+        assert call_kwargs["to"] == "happy@example.com"
+        expected_key = f"notif:{event_type}:{user_id}:{entity_id}"
+        assert call_kwargs["idempotency_key"] == expected_key
+
+
+# ---------------------------------------------------------------------------
+# _send_notification_telegram_async tests
+# ---------------------------------------------------------------------------
+
+
+class TestSendNotificationTelegramAsync:
+    async def test_telegram_skip_no_user(self):
+        """Returns early when db.get(User, user_id) returns None."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=None)
+
+        mock_tg = MagicMock()
+        mock_tg.send_message = AsyncMock()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                return_value=mock_tg,
+            ),
+        ):
+            await _send_notification_telegram_async(999, _make_payload())
+
+        mock_tg.send_message.assert_not_called()
+
+    async def test_telegram_skip_no_chat_id(self):
+        """Returns early when user.telegram_chat_id is None."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        mock_user = _make_mock_user(telegram_chat_id=None)
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_tg = MagicMock()
+        mock_tg.send_message = AsyncMock()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                return_value=mock_tg,
+            ),
+        ):
+            await _send_notification_telegram_async(1, _make_payload())
+
+        mock_tg.send_message.assert_not_called()
+
+    async def test_telegram_skip_invalid_event_type(self):
+        """Returns early with a warning when event_type is invalid."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        mock_user = _make_mock_user(telegram_chat_id="111222333")
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_tg = MagicMock()
+        mock_tg.send_message = AsyncMock()
+        payload = _make_payload(event_type="totally_invalid_event")
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                return_value=mock_tg,
+            ),
+        ):
+            await _send_notification_telegram_async(1, payload)
+
+        mock_tg.send_message.assert_not_called()
+
+    async def test_telegram_skip_role_revoked(self):
+        """Returns early when user_has_role_for_event returns False."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        mock_user = _make_mock_user(telegram_chat_id="111222333")
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_tg = MagicMock()
+        mock_tg.send_message = AsyncMock()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                return_value=mock_tg,
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".user_has_role_for_event",
+                new=AsyncMock(return_value=False),
+            ),
+        ):
+            await _send_notification_telegram_async(1, _make_payload())
+
+        mock_tg.send_message.assert_not_called()
+
+    async def test_telegram_skip_preference_off(self):
+        """Returns early when should_notify_user returns False."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        mock_user = _make_mock_user(telegram_chat_id="111222333")
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_tg = MagicMock()
+        mock_tg.send_message = AsyncMock()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                return_value=mock_tg,
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".user_has_role_for_event",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".should_notify_user",
+                new=AsyncMock(return_value=False),
+            ),
+        ):
+            await _send_notification_telegram_async(1, _make_payload())
+
+        mock_tg.send_message.assert_not_called()
+
+    async def test_telegram_skip_no_bot_token(self):
+        """Returns early with a warning when TELEGRAM_BOT_TOKEN is empty."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        mock_user = _make_mock_user(telegram_chat_id="111222333")
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_tg_cls = MagicMock()
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock()
+        mock_tg_cls.return_value = mock_tg_instance
+
+        # Empty bot token
+        mock_settings = _make_mock_settings(bot_token="")
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                mock_tg_cls,
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".user_has_role_for_event",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".should_notify_user",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.settings",
+                mock_settings,
+            ),
+        ):
+            await _send_notification_telegram_async(1, _make_payload())
+
+        mock_tg_instance.send_message.assert_not_called()
+
+    async def test_telegram_sends_successfully(self):
+        """Happy path: TelegramShareService.send_message is called with correct args."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_telegram_async,
+        )
+
+        chat_id = "999888777"
+        user_id = 5
+        mock_user = _make_mock_user(user_id=user_id, telegram_chat_id=chat_id)
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(return_value=mock_user)
+
+        mock_tg_cls = MagicMock()
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_cls.return_value = mock_tg_instance
+
+        mock_settings = _make_mock_settings(
+            bot_token="real-bot-token",
+            frontend_base_url="https://app.fleetmule.com",
+        )
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=1,
+            title="A Title",
+            message="A body message.",
+            action_url="/carriers/1/hiring/5",
+        )
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.TelegramShareService",
+                mock_tg_cls,
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".user_has_role_for_event",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".should_notify_user",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "src.workers.tasks.notification_dispatch.settings",
+                mock_settings,
+            ),
+        ):
+            await _send_notification_telegram_async(user_id, payload)
+
+        mock_tg_instance.send_message.assert_called_once()
+        call_kwargs = mock_tg_instance.send_message.call_args.kwargs
+        assert call_kwargs["chat_id"] == chat_id
+        assert "A Title" in call_kwargs["text"]
+        assert "A body message." in call_kwargs["text"]
+        # action_url should be appended with the base URL
+        assert "https://app.fleetmule.com" in call_kwargs["text"]
+
+
+# ---------------------------------------------------------------------------
+# _dispatch_notification_automations_async tests
+# ---------------------------------------------------------------------------
+
+
+class TestDispatchNotificationAutomationsAsync:
+    async def test_automations_skip_missing_fields(self):
+        """Returns early when event_type or client_id is missing from payload."""
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock()
+
+        with patch(
+            "src.workers.tasks.notification_dispatch.get_async_db",
+            return_value=_db_ctx(mock_db),
+        ):
+            # Missing event_type
+            await _dispatch_notification_automations_async({"client_id": 1})
+
+        # db.execute should never be called since we return early
+        mock_db.execute.assert_not_called()
+
+    async def test_automations_skip_missing_client_id(self):
+        """Returns early when client_id is None in payload."""
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock()
+
+        with patch(
+            "src.workers.tasks.notification_dispatch.get_async_db",
+            return_value=_db_ctx(mock_db),
+        ):
+            # Missing client_id (only event_type present)
+            await _dispatch_notification_automations_async(
+                {"event_type": "candidate_application_submitted"}
+            )
+
+        mock_db.execute.assert_not_called()
+
+    async def test_automations_no_matching_rules(self):
+        """Returns early without calling _execute_automation_rule when no rules match."""
+        from src.workers.tasks import notification_dispatch as nd_mod
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        # Mock db.execute to return an empty result
+        mock_scalars = MagicMock()
+        mock_scalars.all.return_value = []
+        mock_result = MagicMock()
+        mock_result.scalars.return_value = mock_scalars
+
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock(return_value=mock_result)
+
+        mock_execute_rule = AsyncMock()
+        payload = _make_payload()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch.object(nd_mod, "_execute_automation_rule", mock_execute_rule),
+        ):
+            await _dispatch_notification_automations_async(payload)
+
+        mock_execute_rule.assert_not_called()
+
+    async def test_automations_dispatches_matching_rules(self):
+        """_execute_automation_rule is called once for each matching rule."""
+        from src.workers.tasks import notification_dispatch as nd_mod
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        # Build two fake rule objects
+        rule_a = MagicMock()
+        rule_a.id = 10
+        rule_a.name = "Rule A"
+
+        rule_b = MagicMock()
+        rule_b.id = 11
+        rule_b.name = "Rule B"
+
+        mock_scalars = MagicMock()
+        mock_scalars.all.return_value = [rule_a, rule_b]
+        mock_result = MagicMock()
+        mock_result.scalars.return_value = mock_scalars
+
+        mock_db = MagicMock()
+        mock_db.execute = AsyncMock(return_value=mock_result)
+
+        mock_execute_rule = AsyncMock()
+        payload = _make_payload()
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch.object(nd_mod, "_execute_automation_rule", mock_execute_rule),
+        ):
+            await _dispatch_notification_automations_async(payload)
+
+        assert mock_execute_rule.call_count == 2
+        called_rule_ids = {call.args[0].id for call in mock_execute_rule.call_args_list}
+        assert called_rule_ids == {10, 11}
+
+
+# ---------------------------------------------------------------------------
+# _execute_automation_rule tests
+# ---------------------------------------------------------------------------
+
+
+class TestExecuteAutomationRule:
+    def _make_rule(
+        self,
+        rule_id: int = 1,
+        name: str = "Test Rule",
+        conditions: dict | None = None,
+        actions: dict | None = None,
+    ) -> MagicMock:
+        rule = MagicMock()
+        rule.id = rule_id
+        rule.name = name
+        rule.conditions = conditions if conditions is not None else {}
+        rule.actions = actions if actions is not None else {}
+        return rule
+
+    async def test_rule_condition_not_met(self):
+        """Rule does not fire when a condition key value does not match payload."""
+        from src.workers.tasks.notification_dispatch import _execute_automation_rule
+
+        rule = self._make_rule(
+            conditions={"status": "approved"},  # payload will have status=pending
+            actions={"type": "log", "message": "should not fire"},
+        )
+        payload = _make_payload()
+        payload["status"] = "pending"
+
+        mock_logger = MagicMock()
+
+        with patch("src.workers.tasks.notification_dispatch.logger", mock_logger):
+            await _execute_automation_rule(rule, payload)
+
+        # Only the debug "condition_not_met" log should fire — info log should NOT
+        debug_calls = [
+            str(call)
+            for call in mock_logger.debug.call_args_list
+            if "condition_not_met" in str(call)
+        ]
+        assert debug_calls, "Expected 'condition_not_met' debug log"
+        mock_logger.info.assert_not_called()
+
+    async def test_rule_log_action(self):
+        """Action type 'log' emits an info log with the configured message."""
+        from src.workers.tasks.notification_dispatch import _execute_automation_rule
+
+        rule = self._make_rule(
+            conditions={},
+            actions={"type": "log", "message": "hello from log action"},
+        )
+        payload = _make_payload()
+
+        mock_logger = MagicMock()
+
+        with patch("src.workers.tasks.notification_dispatch.logger", mock_logger):
+            await _execute_automation_rule(rule, payload)
+
+        mock_logger.info.assert_called_once()
+        info_event = mock_logger.info.call_args.args[0]
+        assert info_event == "notification_automations_rule_log_action"
+
+    async def test_rule_unknown_action_type(self):
+        """Unknown action type logs a stub info message and does not raise."""
+        from src.workers.tasks.notification_dispatch import _execute_automation_rule
+
+        rule = self._make_rule(
+            conditions={},
+            actions={"type": "send_sms"},
+        )
+        payload = _make_payload()
+
+        mock_logger = MagicMock()
+
+        with patch("src.workers.tasks.notification_dispatch.logger", mock_logger):
+            await _execute_automation_rule(rule, payload)
+
+        mock_logger.info.assert_called_once()
+        info_event = mock_logger.info.call_args.args[0]
+        assert info_event == "notification_automations_rule_action_stub"
+
+    async def test_rule_no_action_type(self):
+        """Missing 'type' key in actions dict emits a debug log and does not raise."""
+        from src.workers.tasks.notification_dispatch import _execute_automation_rule
+
+        rule = self._make_rule(
+            conditions={},
+            actions={"message": "no type key here"},
+        )
+        payload = _make_payload()
+
+        mock_logger = MagicMock()
+
+        with patch("src.workers.tasks.notification_dispatch.logger", mock_logger):
+            await _execute_automation_rule(rule, payload)
+
+        mock_logger.debug.assert_called_once()
+        debug_event = mock_logger.debug.call_args.args[0]
+        assert debug_event == "notification_automations_rule_no_action_type"
+        mock_logger.info.assert_not_called()
+
+    async def test_rule_empty_conditions_fires(self):
+        """Empty conditions dict means all payloads match and the action executes."""
+        from src.workers.tasks.notification_dispatch import _execute_automation_rule
+
+        rule = self._make_rule(
+            conditions={},
+            actions={"type": "log", "message": "fired"},
+        )
+        payload = _make_payload()
+
+        mock_logger = MagicMock()
+
+        with patch("src.workers.tasks.notification_dispatch.logger", mock_logger):
+            await _execute_automation_rule(rule, payload)
+
+        # Action must have executed — info log proves it
+        mock_logger.info.assert_called_once()
+        info_event = mock_logger.info.call_args.args[0]
+        assert info_event == "notification_automations_rule_log_action"
+
+    @pytest.mark.parametrize(
+        "conditions,payload_extra,should_fire",
+        [
+            # All conditions match → rule fires
+            (
+                {"status": "new", "priority": "high"},
+                {"status": "new", "priority": "high"},
+                True,
+            ),
+            # One condition mismatches → rule does NOT fire
+            ({"status": "new"}, {"status": "old"}, False),
+            # Key absent from payload → actual=None, expected="x" → no fire
+            ({"missing_key": "x"}, {}, False),
+        ],
+    )
+    async def test_rule_condition_matching_parametrized(
+        self, conditions, payload_extra, should_fire
+    ):
+        """Parametrized check of condition match-all semantics."""
+        from src.workers.tasks.notification_dispatch import _execute_automation_rule
+
+        rule = self._make_rule(
+            conditions=conditions,
+            actions={"type": "log", "message": "parametrized"},
+        )
+        payload = _make_payload()
+        payload.update(payload_extra)
+
+        mock_logger = MagicMock()
+
+        with patch("src.workers.tasks.notification_dispatch.logger", mock_logger):
+            await _execute_automation_rule(rule, payload)
+
+        if should_fire:
+            mock_logger.info.assert_called_once()
+        else:
+            mock_logger.info.assert_not_called()

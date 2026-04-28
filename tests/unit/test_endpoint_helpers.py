@@ -1,0 +1,486 @@
+"""Pure function unit tests for endpoint + webhook helper functions.
+
+No database, no async, no framework — plain synchronous assertions only.
+
+Covers:
+- _token_is_expired  (src.api.v1.endpoints.public)
+- _as_aware_utc      (src.api.v1.endpoints.pev)
+- _ssn_last_four     (src.api.v1.endpoints.candidates)
+- _identity_for      (src.api.v1.endpoints.uc_twilio_voice)
+- _identity_belongs_to (src.api.v1.endpoints.uc_twilio_voice)
+- _extract_user_id   (src.mcp.session_binding)
+- _verify_checkr_signature (src.api.v1.endpoints.webhooks)
+- _verify_svix_signature   (src.api.v1.endpoints.webhooks)
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import time
+from datetime import UTC, datetime, timedelta, timezone
+
+from src.api.v1.endpoints.candidates import _ssn_last_four
+from src.api.v1.endpoints.pev import _as_aware_utc
+from src.api.v1.endpoints.public import _token_is_expired
+from src.api.v1.endpoints.uc_twilio_voice import _identity_belongs_to, _identity_for
+from src.api.v1.endpoints.webhooks import (
+    _verify_checkr_signature,
+    _verify_svix_signature,
+)
+from src.mcp.session_binding import _extract_user_id
+
+# ---------------------------------------------------------------------------
+# TestTokenIsExpired
+# ---------------------------------------------------------------------------
+
+
+class TestTokenIsExpired:
+    def test_none_returns_false(self):
+        assert _token_is_expired(None) is False
+
+    def test_past_naive_datetime_returns_true(self):
+        past = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=10)
+        assert _token_is_expired(past) is True
+
+    def test_future_naive_datetime_returns_false(self):
+        future = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)
+        assert _token_is_expired(future) is False
+
+    def test_past_aware_utc_datetime_returns_true(self):
+        past = datetime.now(UTC) - timedelta(minutes=5)
+        assert _token_is_expired(past) is True
+
+    def test_future_aware_utc_datetime_returns_false(self):
+        future = datetime.now(UTC) + timedelta(hours=2)
+        assert _token_is_expired(future) is False
+
+    def test_past_aware_non_utc_datetime_returns_true(self):
+        # Eastern time (UTC-5); set it to 10 minutes ago in UTC
+        eastern = timezone(timedelta(hours=-5))
+        past_utc = datetime.now(UTC) - timedelta(minutes=10)
+        past_eastern = past_utc.astimezone(eastern)
+        assert _token_is_expired(past_eastern) is True
+
+    def test_boundary_just_barely_past_returns_true(self):
+        # One microsecond ago — barely expired
+        just_past = datetime.now(UTC).replace(tzinfo=None) - timedelta(microseconds=1)
+        assert _token_is_expired(just_past) is True
+
+    def test_boundary_just_barely_future_returns_false(self):
+        # One hour in the future — clearly not expired
+        just_future = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)
+        assert _token_is_expired(just_future) is False
+
+
+# ---------------------------------------------------------------------------
+# TestAsAwareUtc
+# ---------------------------------------------------------------------------
+
+
+class TestAsAwareUtc:
+    def test_naive_datetime_gets_utc_tzinfo(self):
+        naive = datetime(2024, 6, 15, 12, 0, 0)
+        result = _as_aware_utc(naive)
+        assert result.tzinfo is UTC
+
+    def test_already_utc_datetime_passes_through(self):
+        aware_utc = datetime(2024, 6, 15, 12, 0, 0, tzinfo=UTC)
+        result = _as_aware_utc(aware_utc)
+        assert result == aware_utc
+        assert result.tzinfo is UTC
+
+    def test_non_utc_aware_datetime_is_converted_to_utc(self):
+        eastern = timezone(timedelta(hours=-5))
+        # 12:00 Eastern = 17:00 UTC
+        aware_eastern = datetime(2024, 6, 15, 12, 0, 0, tzinfo=eastern)
+        result = _as_aware_utc(aware_eastern)
+        assert result.tzinfo is UTC
+        assert result.hour == 17
+        assert result.minute == 0
+
+    def test_result_always_has_utc_tzinfo(self):
+        for tz_offset in (-12, -5, 0, 5, 9):
+            tz = timezone(timedelta(hours=tz_offset))
+            dt = datetime(2024, 1, 1, 0, 0, 0, tzinfo=tz)
+            result = _as_aware_utc(dt)
+            assert result.tzinfo is UTC
+
+    def test_timestamp_preserved_correctly_for_naive(self):
+        naive = datetime(2024, 3, 20, 8, 30, 45)
+        result = _as_aware_utc(naive)
+        # For naive input, hour/minute/second are preserved (tzinfo is simply attached)
+        assert result.year == 2024
+        assert result.month == 3
+        assert result.day == 20
+        assert result.hour == 8
+        assert result.minute == 30
+        assert result.second == 45
+
+
+# ---------------------------------------------------------------------------
+# TestSsnLastFour
+# ---------------------------------------------------------------------------
+
+
+class TestSsnLastFour:
+    def test_none_returns_none(self):
+        assert _ssn_last_four(None) is None
+
+    def test_empty_string_returns_none(self):
+        assert _ssn_last_four("") is None
+
+    def test_standard_ssn_with_dashes(self):
+        assert _ssn_last_four("123-45-6789") == "6789"
+
+    def test_ssn_without_dashes(self):
+        assert _ssn_last_four("123456789") == "6789"
+
+    def test_ssn_with_spaces(self):
+        assert _ssn_last_four("123 45 6789") == "6789"
+
+    def test_only_three_digits_returns_none(self):
+        assert _ssn_last_four("123") is None
+
+    def test_exactly_four_digits_returns_all_four(self):
+        assert _ssn_last_four("6789") == "6789"
+
+    def test_non_digit_only_string_returns_none(self):
+        assert _ssn_last_four("---") is None
+
+    def test_mixed_formats(self):
+        # Dots, parens, letters are stripped; only digits matter
+        assert _ssn_last_four("(123).45.6789") == "6789"
+
+
+# ---------------------------------------------------------------------------
+# TestIdentityFor
+# ---------------------------------------------------------------------------
+
+
+class TestIdentityFor:
+    def test_returns_string_starting_with_operator_prefix(self):
+        result = _identity_for(42)
+        assert result.startswith("operator-42-")
+
+    def test_suffix_is_8_hex_chars(self):
+        # secrets.token_hex(4) produces 8 hex chars (4 bytes * 2 hex per byte)
+        result = _identity_for(7)
+        prefix = "operator-7-"
+        suffix = result[len(prefix) :]
+        assert len(suffix) == 8
+        assert all(c in "0123456789abcdef" for c in suffix)
+
+    def test_different_calls_produce_different_suffixes(self):
+        # Non-deterministic: repeated calls must not return identical identities
+        results = {_identity_for(1) for _ in range(20)}
+        # With 2^32 possible suffixes, a collision in 20 tries is astronomically rare
+        assert len(results) > 1
+
+    def test_different_user_ids_produce_different_prefixes(self):
+        id_1 = _identity_for(1)
+        id_10 = _identity_for(10)
+        assert id_1.startswith("operator-1-")
+        assert id_10.startswith("operator-10-")
+        # Ensure the prefixes are different strings
+        assert "operator-1-" != "operator-10-"
+
+
+# ---------------------------------------------------------------------------
+# TestIdentityBelongsTo
+# ---------------------------------------------------------------------------
+
+
+class TestIdentityBelongsTo:
+    def test_matching_identity_returns_true(self):
+        assert _identity_belongs_to("operator-42-deadbeef", 42) is True
+
+    def test_different_user_id_returns_false(self):
+        assert _identity_belongs_to("operator-42-deadbeef", 99) is False
+
+    def test_empty_string_returns_false(self):
+        assert _identity_belongs_to("", 42) is False
+
+    def test_prefix_collision_guard_user1_vs_user10(self):
+        # "operator-1-" must NOT match user_id=10
+        identity_for_user_1 = "operator-1-abcd1234"
+        assert _identity_belongs_to(identity_for_user_1, 1) is True
+        assert _identity_belongs_to(identity_for_user_1, 10) is False
+
+    def test_identity_missing_suffix_returns_false(self):
+        # "operator-42" has no trailing dash+suffix, so startswith("operator-42-") is False
+        assert _identity_belongs_to("operator-42", 42) is False
+
+    def test_works_with_identity_for_output(self):
+        identity = _identity_for(7)
+        assert _identity_belongs_to(identity, 7) is True
+        assert _identity_belongs_to(identity, 8) is False
+
+    def test_wrong_prefix_format_returns_false(self):
+        assert _identity_belongs_to("user-42-deadbeef", 42) is False
+
+
+# ---------------------------------------------------------------------------
+# TestExtractUserId
+# ---------------------------------------------------------------------------
+
+
+class TestExtractUserId:
+    def test_present_header_returns_decoded_value(self):
+        headers = [(b"x-fleetmule-user-id", b"99")]
+        assert _extract_user_id(headers) == "99"
+
+    def test_missing_header_returns_none(self):
+        headers = [(b"authorization", b"Bearer token123")]
+        assert _extract_user_id(headers) is None
+
+    def test_empty_headers_list_returns_none(self):
+        assert _extract_user_id([]) is None
+
+    def test_case_insensitive_header_name_matching(self):
+        # Header name in uppercase should still be found
+        headers = [(b"X-Fleetmule-User-Id", b"77")]
+        assert _extract_user_id(headers) == "77"
+
+    def test_invalid_utf8_returns_none(self):
+        headers = [(b"x-fleetmule-user-id", b"\xff\xfe")]
+        assert _extract_user_id(headers) is None
+
+    def test_returns_first_matching_header(self):
+        headers = [
+            (b"x-fleetmule-user-id", b"111"),
+            (b"x-fleetmule-user-id", b"222"),
+        ]
+        assert _extract_user_id(headers) == "111"
+
+
+# ---------------------------------------------------------------------------
+# TestVerifyCheckrSignature
+# ---------------------------------------------------------------------------
+
+
+def _make_checkr_header(body: bytes, secret: str) -> str:
+    """Construct a valid Checkr-style sha256= signature header."""
+    digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+class TestVerifyCheckrSignature:
+    def test_valid_signature_returns_true(self):
+        body = b'{"event":"background_check.completed"}'
+        secret = "my-secret"
+        header = _make_checkr_header(body, secret)
+        assert _verify_checkr_signature(body, header, secret) is True
+
+    def test_wrong_signature_returns_false(self):
+        body = b'{"event":"background_check.completed"}'
+        secret = "my-secret"
+        header = "sha256=" + "0" * 64
+        assert _verify_checkr_signature(body, header, secret) is False
+
+    def test_missing_sha256_prefix_returns_false(self):
+        body = b"payload"
+        secret = "secret"
+        # Raw hex without the "sha256=" prefix
+        raw_hex = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        assert _verify_checkr_signature(body, raw_hex, secret) is False
+
+    def test_empty_body_with_valid_signature_works(self):
+        body = b""
+        secret = "empty-body-secret"
+        header = _make_checkr_header(body, secret)
+        assert _verify_checkr_signature(body, header, secret) is True
+
+    def test_different_secret_produces_different_signature(self):
+        body = b"some payload"
+        header = _make_checkr_header(body, "secret-A")
+        assert _verify_checkr_signature(body, header, "secret-A") is True
+        assert _verify_checkr_signature(body, header, "secret-B") is False
+
+    def test_bare_hex_digest_no_prefix_returns_false(self):
+        body = b"data"
+        secret = "key"
+        bare = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        # No "sha256=" prefix — must be rejected
+        assert _verify_checkr_signature(body, bare, secret) is False
+
+    def test_tampered_body_returns_false(self):
+        body = b"original body"
+        secret = "my-secret"
+        header = _make_checkr_header(body, secret)
+        tampered = b"tampered body"
+        assert _verify_checkr_signature(tampered, header, secret) is False
+
+
+# ---------------------------------------------------------------------------
+# TestVerifySvixSignature
+# ---------------------------------------------------------------------------
+
+
+def _make_svix_signature(
+    body: bytes,
+    svix_id: str,
+    svix_timestamp: str,
+    secret: str,
+) -> str:
+    """Construct a valid Svix v1 signature header value.
+
+    Mirrors exactly how _verify_svix_signature computes the expected digest:
+        signed_content = "{svix_id}.{svix_timestamp}.".encode() + body
+        key = base64.b64decode(secret.removeprefix("whsec_"))
+        expected = base64.b64encode(hmac.new(key, signed_content, sha256).digest())
+    """
+    raw_secret = secret.removeprefix("whsec_")
+    key = base64.b64decode(raw_secret)
+    signed_content = f"{svix_id}.{svix_timestamp}.".encode() + body
+    digest = base64.b64encode(
+        hmac.new(key, signed_content, hashlib.sha256).digest()
+    ).decode()
+    return f"v1,{digest}"
+
+
+# A valid base64-encoded 32-byte signing key (without prefix)
+_SVIX_RAW_KEY = base64.b64encode(b"a" * 32).decode()
+_SVIX_SECRET = f"whsec_{_SVIX_RAW_KEY}"
+_SVIX_SECRET_NO_PREFIX = _SVIX_RAW_KEY
+
+
+class TestVerifySvixSignature:
+    def _fresh_ts(self) -> str:
+        """Return a Unix timestamp that is within the 5-minute tolerance window."""
+        return str(int(time.time()))
+
+    def test_valid_signature_with_fresh_timestamp_returns_true(self):
+        body = b'{"type":"email.sent"}'
+        svix_id = "msg_abc123"
+        ts = self._fresh_ts()
+        sig = _make_svix_signature(body, svix_id, ts, _SVIX_SECRET)
+        assert (
+            _verify_svix_signature(
+                body,
+                svix_id=svix_id,
+                svix_timestamp=ts,
+                svix_signature=sig,
+                secret=_SVIX_SECRET,
+            )
+            is True
+        )
+
+    def test_stale_timestamp_returns_false(self):
+        body = b"payload"
+        svix_id = "msg_old"
+        stale_ts = str(int(time.time()) - 400)  # 400 seconds ago — beyond 5 min
+        sig = _make_svix_signature(body, svix_id, stale_ts, _SVIX_SECRET)
+        assert (
+            _verify_svix_signature(
+                body,
+                svix_id=svix_id,
+                svix_timestamp=stale_ts,
+                svix_signature=sig,
+                secret=_SVIX_SECRET,
+            )
+            is False
+        )
+
+    def test_invalid_timestamp_non_numeric_returns_false(self):
+        body = b"payload"
+        assert (
+            _verify_svix_signature(
+                body,
+                svix_id="msg_x",
+                svix_timestamp="not-a-number",
+                svix_signature="v1,abc",
+                secret=_SVIX_SECRET,
+            )
+            is False
+        )
+
+    def test_wrong_signature_returns_false(self):
+        body = b"payload"
+        svix_id = "msg_z"
+        ts = self._fresh_ts()
+        wrong_sig = "v1," + base64.b64encode(b"wrong" * 8).decode()
+        assert (
+            _verify_svix_signature(
+                body,
+                svix_id=svix_id,
+                svix_timestamp=ts,
+                svix_signature=wrong_sig,
+                secret=_SVIX_SECRET,
+            )
+            is False
+        )
+
+    def test_secret_with_whsec_prefix_is_stripped_correctly(self):
+        body = b"test body"
+        svix_id = "msg_prefix"
+        ts = self._fresh_ts()
+        # Build signature using the prefixed secret — should still verify
+        sig_with_prefix = _make_svix_signature(body, svix_id, ts, _SVIX_SECRET)
+        # Build signature using the raw key — should produce the same result
+        sig_without_prefix = _make_svix_signature(
+            body, svix_id, ts, _SVIX_SECRET_NO_PREFIX
+        )
+        assert sig_with_prefix == sig_without_prefix
+
+        assert (
+            _verify_svix_signature(
+                body,
+                svix_id=svix_id,
+                svix_timestamp=ts,
+                svix_signature=sig_with_prefix,
+                secret=_SVIX_SECRET,
+            )
+            is True
+        )
+
+    def test_multiple_v1_signatures_at_least_one_valid_returns_true(self):
+        body = b"multi-sig payload"
+        svix_id = "msg_multi"
+        ts = self._fresh_ts()
+        valid_sig = _make_svix_signature(body, svix_id, ts, _SVIX_SECRET)
+        # Space-separated entries per Svix spec
+        combined = f"v1,invalidsignaturevalue {valid_sig}"
+        assert (
+            _verify_svix_signature(
+                body,
+                svix_id=svix_id,
+                svix_timestamp=ts,
+                svix_signature=combined,
+                secret=_SVIX_SECRET,
+            )
+            is True
+        )
+
+    def test_no_v1_signatures_returns_false(self):
+        body = b"payload"
+        ts = self._fresh_ts()
+        # Only a v2 entry — no "v1," prefix
+        assert (
+            _verify_svix_signature(
+                body,
+                svix_id="msg_nov1",
+                svix_timestamp=ts,
+                svix_signature="v2,somesignature",
+                secret=_SVIX_SECRET,
+            )
+            is False
+        )
+
+    def test_future_timestamp_within_tolerance_returns_true(self):
+        # Slightly in the future (30 seconds) — within 5-minute window
+        body = b"future payload"
+        svix_id = "msg_future"
+        future_ts = str(int(time.time()) + 30)
+        sig = _make_svix_signature(body, svix_id, future_ts, _SVIX_SECRET)
+        assert (
+            _verify_svix_signature(
+                body,
+                svix_id=svix_id,
+                svix_timestamp=future_ts,
+                svix_signature=sig,
+                secret=_SVIX_SECRET,
+            )
+            is True
+        )
