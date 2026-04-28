@@ -22,7 +22,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -56,9 +55,7 @@ class TestRunComplianceScanTask:
 
     def test_calls_run_async_with_coroutine(self):
         """Entry point must call run_async with a coroutine for the given client_id."""
-        with patch(
-            "src.workers.tasks.driver_post_save.run_async"
-        ) as mock_run_async:
+        with patch("src.workers.tasks.driver_post_save.run_async") as mock_run_async:
             from src.workers.tasks.driver_post_save import run_compliance_scan
 
             run_compliance_scan(client_id=42)
@@ -97,9 +94,7 @@ class TestRelinkFmcsaInspectionsTask:
 
     def test_calls_run_async_with_coroutine(self):
         """Entry point must call run_async with a coroutine for the given client_id."""
-        with patch(
-            "src.workers.tasks.driver_post_save.run_async"
-        ) as mock_run_async:
+        with patch("src.workers.tasks.driver_post_save.run_async") as mock_run_async:
             from src.workers.tasks.driver_post_save import relink_fmcsa_inspections
 
             relink_fmcsa_inspections(client_id=7)
@@ -168,9 +163,7 @@ class TestRunComplianceScanAsync:
             new=_async_db_ctx(mock_db),
         ):
             with patch.object(cs_mod, "generate_client_alerts", mock_generate):
-                with patch(
-                    "src.workers.tasks.driver_post_save.logger"
-                ) as mock_logger:
+                with patch("src.workers.tasks.driver_post_save.logger") as mock_logger:
                     from src.workers.tasks.driver_post_save import _run_compliance_scan
 
                     await _run_compliance_scan(client_id=10)
@@ -220,9 +213,7 @@ class TestRelinkFmcsaInspectionsAsync:
             new=_async_db_ctx(mock_db),
         ):
             with patch.object(fs_mod, "link_inspections_for_client", mock_link):
-                with patch(
-                    "src.workers.tasks.driver_post_save.logger"
-                ) as mock_logger:
+                with patch("src.workers.tasks.driver_post_save.logger") as mock_logger:
                     from src.workers.tasks.driver_post_save import (
                         _relink_fmcsa_inspections,
                     )
