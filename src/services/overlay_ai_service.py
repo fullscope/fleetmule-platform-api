@@ -6,8 +6,12 @@ import structlog
 from pydantic import BaseModel
 from pydantic_ai import Agent
 from pydantic_ai.messages import BinaryContent
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.providers.google import GoogleProvider
 
 logger = structlog.get_logger(__name__)
+
+MAX_AI_DETECT_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
 
 
 class DetectedOverlayConfig(BaseModel):
@@ -59,18 +63,26 @@ If field names/IDs are provided as context, try to match detected fields to thos
 
 
 _cached_agent: Agent[None, DetectedOverlayConfig] | None = None
+_cached_agent_api_key: str | None = None
 
 
-def _get_agent() -> Agent[None, DetectedOverlayConfig]:
-    """Return a cached Agent instance (avoids re-construction per call)."""
-    global _cached_agent  # noqa: PLW0603
-    if _cached_agent is None:
+def _get_agent(api_key: str) -> Agent[None, DetectedOverlayConfig]:
+    """Return a cached Agent instance (avoids re-construction per call).
+
+    The agent is rebuilt only when the API key changes, which in practice
+    never happens since settings are loaded once at startup.
+    """
+    global _cached_agent, _cached_agent_api_key  # noqa: PLW0603
+    if _cached_agent is None or _cached_agent_api_key != api_key:
+        provider = GoogleProvider(api_key=api_key)
+        model = GoogleModel("gemini-2.5-flash", provider=provider)
         _cached_agent = Agent(
-            "google-gla:gemini-2.5-flash",
+            model,
             output_type=DetectedOverlayConfig,
             system_prompt=OVERLAY_DETECTION_SYSTEM_PROMPT,
             retries=2,
         )
+        _cached_agent_api_key = api_key
     return _cached_agent
 
 
@@ -104,13 +116,7 @@ async def detect_overlay_fields(
             "Set APP_GOOGLE_API_KEY or include google_api_key in APP_AGENTS_CONFIG."
         )
 
-    import os
-
-    # Ensure the key is available for pydantic-ai's Google provider.
-    # setdefault is safe under the GIL and won't overwrite an existing value.
-    os.environ.setdefault("GOOGLE_API_KEY", google_api_key)
-
-    agent = _get_agent()
+    agent = _get_agent(google_api_key)
 
     user_parts: list = [
         BinaryContent(data=pdf_bytes, media_type="application/pdf"),
