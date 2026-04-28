@@ -148,12 +148,43 @@ async def update_driver(
     driver: DriverDep,
 ) -> Any:
     """Update a driver."""
-    return await driver_service.update_driver(
+    from fleetmule_core.services.driver_service import CDL_FIELDS, COMPLIANCE_FIELDS
+
+    from src.workers.tasks.driver_post_save import (
+        relink_fmcsa_inspections,
+        run_compliance_scan,
+    )
+
+    data = driver_in.model_dump(exclude_unset=True)
+    compliance_changed = bool(COMPLIANCE_FIELDS & data.keys())
+    cdl_changed = bool(CDL_FIELDS & data.keys())
+
+    result = await driver_service.update_driver(
         db,
         actor=current_user,
         driver=driver,
-        data=driver_in.model_dump(exclude_unset=True),
+        data=data,
+        defer_side_effects=True,
     )
+
+    # Dispatch heavy post-save work to Celery background tasks.
+    # Wrapped in try/except so a Redis outage doesn't turn a successful
+    # driver save into a 500 — the scheduled compliance beat task will
+    # catch up on the next run.
+    try:
+        if compliance_changed:
+            run_compliance_scan.delay(driver.client_id)
+        if cdl_changed:
+            relink_fmcsa_inspections.delay(driver.client_id)
+    except Exception:
+        logger.warning(
+            "driver_post_save_dispatch_failed",
+            driver_id=driver.id,
+            client_id=driver.client_id,
+            exc_info=True,
+        )
+
+    return result
 
 
 @router.post(

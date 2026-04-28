@@ -1320,7 +1320,7 @@ wheels = [
 [[package]]
 name = "fleetmule-agents"
 version = "0.3.17"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.3.17#dbc22cde5ef2f59f7ef38f34e7576a914ce58425" }
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.3.18#bce95c90948017f5f085b6fe0e836122a72e403a" }
 dependencies = [
     { name = "fleetmule-core" },
     { name = "pydantic" },
@@ -1414,8 +1414,8 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.129.0" },
     { name = "fastapi-pagination", extras = ["sqlmodel"], specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=2.0" },
-    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.3.17" },
-    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.4.21" },
+    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.3.18" },
+    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.4.22" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
     { name = "mammoth", specifier = ">=1.8.0" },
@@ -1456,7 +1456,7 @@ dev = [
 [[package]]
 name = "fleetmule-core"
 version = "0.4.17"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.4.21#fb7755a4ea600537430e429efce56013e7ca39f7" }
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.4.22#bfbda49857b059309e2824340a09dad6921c263e" }
 dependencies = [
     { name = "agentmail" },
     { name = "agentphone" },

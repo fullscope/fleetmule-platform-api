@@ -57,6 +57,8 @@ app.conf.include = [
     "src.workers.tasks.uc_telegram",
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
+    # Deferred post-save work triggered by driver updates
+    "src.workers.tasks.driver_post_save",
 ]
 
 app.conf.task_routes = {
