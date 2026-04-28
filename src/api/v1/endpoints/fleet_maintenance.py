@@ -67,10 +67,10 @@ from src.schemas.fleet_maintenance import (
 
 logger = structlog.get_logger()
 
-# Routes nested under /clients/{client_id}/vehicles
+# Routes nested under /carriers/{client_id}/vehicles
 vehicle_router = APIRouter()
 
-# Routes nested under /clients/{client_id}
+# Routes nested under /carriers/{client_id}
 client_router = APIRouter()
 
 # Top-level routes (no client nesting)
