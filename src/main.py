@@ -1,3 +1,4 @@
+import logging
 import tomllib
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -177,6 +178,24 @@ async def _configure_unifiedchat(app: FastAPI) -> None:
     app.state.unifiedchat_db_session = _uc_session_factory
     app.state.unifiedchat_dispatcher = _uc_dispatcher
 
+
+# PERF-004: Suppress /health noise from uvicorn's built-in access logger.
+# AccessLogMiddleware (structlog) already skips /health requests, but uvicorn's
+# default "uvicorn.access" logger fires independently and produced ~26k noisy
+# CloudWatch entries/day from ALB + ECS container health probes.
+
+
+class _HealthCheckLogFilter(logging.Filter):
+    """Suppress /health access logs from uvicorn — these are handled by AccessLogMiddleware
+    which already skips them. Without this filter, uvicorn's default access logger produces
+    ~26k noisy entries/day from ALB + ECS container health probes (PERF-004)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return "/health" not in msg
+
+
+logging.getLogger("uvicorn.access").addFilter(_HealthCheckLogFilter())
 
 settings = get_settings()
 
@@ -649,4 +668,5 @@ if __name__ == "__main__":
         host=settings.API_HOST,
         port=settings.API_PORT,
         reload=settings.DEBUG,
+        access_log=False,  # structlog AccessLogMiddleware handles request logging
     )
