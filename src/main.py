@@ -13,6 +13,7 @@ from fleetmule_core.services.docs.system_templates import sync_system_templates
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -344,6 +345,12 @@ app.add_middleware(AccessLogMiddleware)
 app.add_middleware(RequestIDMiddleware)
 
 app.add_middleware(SecurityHeadersMiddleware)
+
+# PERF: Compress responses ≥500 bytes when the client sends Accept-Encoding: gzip.
+# JSON responses compress ~60-80%, reducing bandwidth between app and ALB/client.
+# Starlette's GZipMiddleware automatically skips responses with an existing
+# Content-Encoding header and handles streaming responses correctly.
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # Parse PROXY_TRUSTED_HOSTS into the format ProxyHeadersMiddleware expects:
 # a single "*" string, or a list of IP/CIDR strings.
