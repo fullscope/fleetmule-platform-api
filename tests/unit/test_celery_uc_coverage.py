@@ -7,17 +7,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from pydantic import SecretStr
-
 from fleetmule_core.models.uc_channel_phone import ChannelPhone
 from fleetmule_core.models.uc_message import ContentType
+from pydantic import SecretStr
 
 from src.services.unifiedchat_service.sms.incoming import SmsIncomingMessageService
 from src.services.unifiedchat_service.telegram.incoming import (
     TelegramIncomingMessageService,
 )
 from src.workers.celery_app import init_worker_logging
-
 
 # ---------------------------------------------------------------------------
 # celery_app – init_worker_logging
