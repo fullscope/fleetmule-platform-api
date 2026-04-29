@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.mcp.bot_auth_middleware import mint_mcp_jwt
 
-TEST_BOT_API_KEY = "test-admin-bot-api-key-secret"
+TEST_BOT_API_KEY = "test-admin-bot-api-key-secret-32"  # ≥32 bytes for HS256
 
 
 # ---------------------------------------------------------------------------
