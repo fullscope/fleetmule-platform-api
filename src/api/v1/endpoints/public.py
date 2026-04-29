@@ -52,6 +52,9 @@ from fleetmule_core.models.esign import (
 from fleetmule_core.services.docs.esign import (
     expand_repeat_blocks as _expand_repeat_blocks,
 )
+from fleetmule_core.services.docs.esign import (
+    preprocess_overlay_field_values as _core_preprocess_overlay,
+)
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1548,11 +1551,12 @@ _W9_LLC_CODE_MAP: dict[str, str] = {
 def _preprocess_overlay_field_values(field_values: dict, overlay_config: dict) -> dict:
     """Preprocess field values for overlay rendering.
 
-    Maps select dropdown values to checkbox field IDs for pdf_overlay templates.
-    For example, translates a tax_classification select value to the appropriate
-    checkbox field that the overlay renderer can stamp onto the base PDF.
+    Delegates to the core ``preprocess_overlay_field_values`` first (handles
+    radio group expansion, signature stripping, checkbox normalization), then
+    applies W-9-specific transforms (tax classification → checkbox mapping,
+    SSN/EIN splitting).
     """
-    result = dict(field_values)
+    result = _core_preprocess_overlay(field_values, overlay_config)
     tax_class = result.get("tax_classification", "")
     checkbox_id = _W9_TAX_CLASS_MAP.get(tax_class)
     if checkbox_id:

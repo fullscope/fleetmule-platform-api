@@ -98,7 +98,7 @@ class EsignFieldDef(SQLModel):
 
     id: str
     label: str
-    type: str = "text"  # text, date, select, checkbox, textarea, signature
+    type: str = "text"  # text, date, select, radio, checkbox, textarea, signature
     required: bool = False
     placeholder: str | None = None
     signer_role: str | None = None  # which signer role fills this field
