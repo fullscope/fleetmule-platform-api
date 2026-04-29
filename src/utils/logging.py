@@ -13,12 +13,18 @@ def setup_global_logging():
     log_level_str = settings.LOG_LEVEL.upper()
     numeric_level = getattr(logging, log_level_str, logging.INFO)
 
-    # ── Shared processors (applied to ALL log entries) ──
-    shared_processors: list = [
+    # ── Base processors (applied to ALL log entries, regardless of renderer) ──
+    # ExceptionRenderer is intentionally excluded here: ConsoleRenderer handles
+    # exc_info natively with rich/better-exceptions formatting.  Adding
+    # ExceptionRenderer before ConsoleRenderer pre-formats the exception as a
+    # plain string, which triggers a structlog UserWarning ("Remove
+    # format_exc_info from your processor chain if you want pretty
+    # exceptions.").  ExceptionRenderer is added only to JSON formatter chains
+    # where plain-text exception serialisation is required.
+    base_processors: list = [
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
         structlog.processors.StackInfoRenderer(),
-        structlog.processors.ExceptionRenderer(),
         structlog.processors.CallsiteParameterAdder(
             {
                 structlog.processors.CallsiteParameter.FILENAME,
@@ -30,11 +36,17 @@ def setup_global_logging():
         ),
     ]
 
+    # ── JSON processors (base + exception serialisation for JSON renderers) ──
+    json_pre_chain: list = base_processors + [structlog.processors.ExceptionRenderer()]
+
     # ── Configure structlog ──
     # Chain ends with wrap_for_formatter so each stdlib handler
     # can apply its own final renderer via ProcessorFormatter.
+    # Use base_processors (no ExceptionRenderer) so native structlog logs also
+    # arrive at ConsoleRenderer with a raw exc_info tuple, not a pre-formatted
+    # string.  JSON formatters re-add ExceptionRenderer in their own chains.
     structlog.configure(
-        processors=shared_processors
+        processors=base_processors
         + [structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
         logger_factory=structlog.stdlib.LoggerFactory(),
         wrapper_class=structlog.stdlib.BoundLogger,
@@ -42,20 +54,25 @@ def setup_global_logging():
     )
 
     # ── Formatters ──
-    stdout_renderer = (
-        structlog.dev.ConsoleRenderer()
-        if settings.DEBUG
-        else structlog.processors.JSONRenderer()
-    )
-    stdout_formatter = structlog.stdlib.ProcessorFormatter(
-        foreign_pre_chain=shared_processors,
-        processors=[
-            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-            stdout_renderer,
-        ],
-    )
+    if settings.DEBUG:
+        # ConsoleRenderer handles exc_info natively — no ExceptionRenderer needed.
+        stdout_formatter = structlog.stdlib.ProcessorFormatter(
+            foreign_pre_chain=base_processors,
+            processors=[
+                structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                structlog.dev.ConsoleRenderer(),
+            ],
+        )
+    else:
+        stdout_formatter = structlog.stdlib.ProcessorFormatter(
+            foreign_pre_chain=json_pre_chain,
+            processors=[
+                structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                structlog.processors.JSONRenderer(),
+            ],
+        )
     json_formatter = structlog.stdlib.ProcessorFormatter(
-        foreign_pre_chain=shared_processors,
+        foreign_pre_chain=json_pre_chain,
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             structlog.processors.JSONRenderer(),
