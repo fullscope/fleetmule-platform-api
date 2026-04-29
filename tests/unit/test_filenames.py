@@ -4,6 +4,7 @@ import pytest
 
 from src.utils.filenames import (
     detect_content_type,
+    resolve_content_type,
     sanitize_filename,
     sanitize_s3_segment,
 )
@@ -121,3 +122,39 @@ class TestDetectContentType:
 
     def test_empty_content_returns_none(self):
         assert detect_content_type(b"") is None
+
+
+class TestResolveContentType:
+    def test_uses_detected_pdf_over_header(self):
+        """resolve_content_type prefers magic-byte detection over header."""
+        result = resolve_content_type(b"%PDF-1.7 ...", "application/octet-stream")
+        assert result == "application/pdf"
+
+    def test_falls_back_to_header_for_unknown(self):
+        """resolve_content_type falls back to header when bytes unrecognized."""
+        result = resolve_content_type(b"\x00\x01\x02\x03", "text/plain")
+        assert result == "text/plain"
+
+    def test_trusts_header_for_docx_zip_magic(self):
+        """resolve_content_type trusts header for DOCX (ZIP container)."""
+        docx_mime = (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+        result = resolve_content_type(b"PK\x03\x04 ...", docx_mime)
+        assert result == docx_mime
+
+    def test_trusts_header_for_xlsx_zip_magic(self):
+        """resolve_content_type trusts header for XLSX (ZIP container)."""
+        xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        result = resolve_content_type(b"PK\x03\x04 ...", xlsx_mime)
+        assert result == xlsx_mime
+
+    def test_zip_detected_when_header_not_office(self):
+        """resolve_content_type returns zip when header is not an Office format."""
+        result = resolve_content_type(b"PK\x03\x04 ...", "application/octet-stream")
+        assert result == "application/zip"
+
+    def test_detected_jpeg_overrides_wrong_header(self):
+        """resolve_content_type corrects a wrong header using magic bytes."""
+        result = resolve_content_type(b"\xff\xd8\xff\xe0 ...", "text/html")
+        assert result == "image/jpeg"

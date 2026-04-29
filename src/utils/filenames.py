@@ -4,27 +4,62 @@ import os
 import re
 import unicodedata
 
-# Magic byte signatures for common upload types
-_MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
-    (b"%PDF", "application/pdf"),
-    (b"\x89PNG\r\n\x1a\n", "image/png"),
-    (b"\xff\xd8\xff", "image/jpeg"),
-    (b"GIF87a", "image/gif"),
-    (b"GIF89a", "image/gif"),
-    (b"\xd0\xcf\x11\xe0", "application/msword"),  # OLE2 compound doc (.doc)
-    (b"PK\x03\x04", "application/zip"),  # DOCX/XLSX are ZIP archives
+# Magic byte signatures for common MIME types
+_MAGIC_BYTES: list[tuple[bytes, int, str]] = [
+    (b"%PDF", 0, "application/pdf"),
+    (b"\xff\xd8\xff", 0, "image/jpeg"),
+    (b"\x89PNG\r\n\x1a\n", 0, "image/png"),
+    (b"GIF87a", 0, "image/gif"),
+    (b"GIF89a", 0, "image/gif"),
+    (b"RIFF", 0, "image/webp"),  # further verified by offset 8
+    (b"\xd0\xcf\x11\xe0", 0, "application/msword"),  # OLE2 compound doc (.doc)
+    (b"PK\x03\x04", 0, "application/zip"),
+    (b"\x1f\x8b", 0, "application/gzip"),
+    (b"BM", 0, "image/bmp"),
+    (b"\x00\x00\x01\x00", 0, "image/x-icon"),
 ]
 
 
 def detect_content_type(content: bytes) -> str | None:
-    """Detect MIME type from file content magic bytes.
+    """Detect MIME type from file magic bytes.
 
-    Returns the detected MIME type or None if unrecognized.
+    Returns the detected MIME type string, or None if unrecognized.
+    Note: DOCX/XLSX files are ZIP containers and will return
+    ``application/zip`` — callers must handle that case if they need
+    the more specific Office MIME type.
     """
-    for signature, mime_type in _MAGIC_SIGNATURES:
-        if content[: len(signature)] == signature:
-            return mime_type
+    for magic, offset, mime in _MAGIC_BYTES:
+        end = offset + len(magic)
+        if len(content) >= end and content[offset:end] == magic:
+            if mime == "image/webp":
+                # Confirm WEBP signature at offset 8
+                if len(content) >= 12 and content[8:12] == b"WEBP":
+                    return mime
+                # RIFF but not WEBP — skip
+                continue
+            return mime
     return None
+
+
+# Office formats use ZIP container — trust header when it claims Office
+_OFFICE_MIMES: set[str] = {
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel",
+}
+
+
+def resolve_content_type(content: bytes, header_content_type: str) -> str:
+    """Resolve actual content type using magic bytes, falling back to header.
+
+    Handles the DOCX/XLSX edge case where ZIP magic bytes should trust the
+    header when it claims an Office format.
+    """
+    detected = detect_content_type(content)
+    if detected == "application/zip" and header_content_type in _OFFICE_MIMES:
+        return header_content_type
+    return detected or header_content_type
 
 
 def sanitize_s3_segment(value: str, *, fallback: str = "general") -> str:
