@@ -30,7 +30,7 @@ async def register_agentmail_webhook(settings: Settings, base_url: str) -> None:
     url = _build_url(base_url, _AGENTMAIL_WEBHOOK_PATH)
 
     try:
-        from agentmail import AgentMail  # noqa: PLC0415
+        from agentmail import AgentMail
     except ImportError:
         logger.warning("agentmail_sdk_not_installed")
         return

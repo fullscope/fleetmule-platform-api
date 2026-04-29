@@ -353,7 +353,7 @@ class BotTokenVerifier(TokenVerifier):
         if self._leeway_seconds is not None:
             return self._leeway_seconds
         try:
-            from src.settings import get_settings  # noqa: PLC0415
+            from src.settings import get_settings
 
             return get_settings().MCP_JWT_LEEWAY_SECONDS
         except Exception:
@@ -363,7 +363,7 @@ class BotTokenVerifier(TokenVerifier):
         if self._strict_jti is not None:
             return self._strict_jti
         try:
-            from src.settings import get_settings  # noqa: PLC0415
+            from src.settings import get_settings
 
             return get_settings().MCP_STRICT_JTI
         except Exception:
@@ -372,7 +372,7 @@ class BotTokenVerifier(TokenVerifier):
     def _get_jti_cache(self) -> JtiCache:
         if self._jti_cache is not None:
             return self._jti_cache
-        from src.mcp.jti_cache import make_default_jti_cache  # noqa: PLC0415
+        from src.mcp.jti_cache import make_default_jti_cache
 
         cache = make_default_jti_cache()
         self._jti_cache = cache

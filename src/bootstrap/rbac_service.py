@@ -21,7 +21,7 @@ logger = structlog.get_logger()
 
 
 async def sync_user_role(
-    db: AsyncSession,  # noqa: ARG001  — kept for signature compat
+    db: AsyncSession,
     user_id: str | int,
     role_key: str,
 ) -> None:

@@ -1,7 +1,7 @@
 import ssl
 
 from celery import Celery
-from celery.signals import worker_process_init  # noqa: F401 — used by decorator
+from celery.signals import worker_process_init
 
 from src.settings import settings
 

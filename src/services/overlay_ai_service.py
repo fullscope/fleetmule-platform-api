@@ -72,7 +72,7 @@ def _get_agent(api_key: str) -> Agent[None, DetectedOverlayConfig]:
     The agent is rebuilt only when the API key changes, which in practice
     never happens since settings are loaded once at startup.
     """
-    global _cached_agent, _cached_agent_api_key  # noqa: PLW0603
+    global _cached_agent, _cached_agent_api_key
     if _cached_agent is None or _cached_agent_api_key != api_key:
         provider = GoogleProvider(api_key=api_key)
         model = GoogleModel("gemini-2.5-flash", provider=provider)

@@ -163,7 +163,7 @@ class RedisSessionClientStore:
     async def _get_client(self) -> Any:
         if self._client is None:
             try:
-                import redis.asyncio as aioredis  # noqa: PLC0415
+                import redis.asyncio as aioredis
             except ImportError as exc:
                 raise RuntimeError(
                     "redis package is required for RedisSessionClientStore. "
@@ -217,7 +217,7 @@ class RedisSessionClientStore:
 
 def make_default_session_client_store() -> RedisSessionClientStore:
     """Build a ``RedisSessionClientStore`` from application settings."""
-    from src.settings import get_settings  # noqa: PLC0415
+    from src.settings import get_settings
 
     s = get_settings()
     redis_url = s.REDIS_URL or "redis://localhost:6379/0"
@@ -310,7 +310,7 @@ class MCPSessionClientBindingMiddleware:
         if self._session_ttl_seconds is not None:
             return self._session_ttl_seconds
         try:
-            from src.settings import get_settings  # noqa: PLC0415
+            from src.settings import get_settings
 
             s = get_settings()
             # Use ACCESS_TOKEN_EXPIRE_MINUTES converted to seconds as TTL

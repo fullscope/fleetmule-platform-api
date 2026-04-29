@@ -111,7 +111,7 @@ async def select_conversation_client(
 
         # ── 4. Persist the binding ─────────────────────────────────────────
         if conversation_id_str:
-            from uuid import UUID  # noqa: PLC0415
+            from uuid import UUID
 
             try:
                 conv_uuid = UUID(conversation_id_str)

@@ -119,7 +119,7 @@ class RedisJtiCache:
         dependency when Redis is not available in unit tests)."""
         if self._client is None:
             try:
-                import redis.asyncio as aioredis  # noqa: PLC0415
+                import redis.asyncio as aioredis
             except ImportError as exc:
                 raise RuntimeError(
                     "redis package is required for RedisJtiCache. "
@@ -165,7 +165,7 @@ def make_default_jti_cache() -> RedisJtiCache:
     Import is deferred so this file remains importable even when settings
     are not yet loaded (e.g. in unit-test imports).
     """
-    from src.settings import get_settings  # noqa: PLC0415
+    from src.settings import get_settings
 
     s = get_settings()
     redis_url = s.REDIS_URL or "redis://localhost:6379/0"

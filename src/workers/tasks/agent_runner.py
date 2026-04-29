@@ -223,10 +223,10 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             )
 
             # Create pydantic_ai agent
-            from pydantic_ai.models.google import GoogleModel  # noqa: PLC0415
-            from pydantic_ai.providers.google import GoogleProvider  # noqa: PLC0415
+            from pydantic_ai.models.google import GoogleModel
+            from pydantic_ai.providers.google import GoogleProvider
 
-            from src.settings import get_settings  # noqa: PLC0415
+            from src.settings import get_settings
 
             s = get_settings()
             if not s.GOOGLE_API_KEY:

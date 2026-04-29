@@ -17,7 +17,7 @@ class _LazySettings:
     monkeypatch settings *before* the singleton is first created (P0-5 fix).
     """
 
-    def __getattr__(self, name: str):  # noqa: ANN001, ANN201
+    def __getattr__(self, name: str):
         return getattr(get_settings(), name)
 
     def __repr__(self) -> str:  # pragma: no cover

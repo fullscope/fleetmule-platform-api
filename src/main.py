@@ -86,7 +86,7 @@ def _configure_agents() -> None:
         return
 
     try:
-        from fleetmule_agents import AgentsConfig, configure  # noqa: PLC0415
+        from fleetmule_agents import AgentsConfig, configure
 
         config_dict: dict[str, Any] = dict(s.AGENTS_CONFIG) if s.AGENTS_CONFIG else {}
 
@@ -154,15 +154,15 @@ async def _configure_unifiedchat(app: FastAPI) -> None:
         logger.info("unifiedchat_disabled", reason="APP_UNIFIEDCHAT_ENABLED=false")
         return
 
-    from src.bootstrap.uc_initialize import uc_initialize  # noqa: PLC0415
+    from src.bootstrap.uc_initialize import uc_initialize
 
     await uc_initialize()
 
-    from redis.asyncio import Redis as AsyncRedis  # noqa: PLC0415
+    from redis.asyncio import Redis as AsyncRedis
 
-    from src.events.dispatcher import UcEventDispatcher  # noqa: PLC0415
-    from src.events.listeners import register_listeners  # noqa: PLC0415
-    from src.workers.celery_app import app as celery_app  # noqa: PLC0415
+    from src.events.dispatcher import UcEventDispatcher
+    from src.events.listeners import register_listeners
+    from src.workers.celery_app import app as celery_app
 
     _uc_session_factory = AsyncSessionPool
     _uc_redis = AsyncRedis.from_url(s.REDIS_URL or "redis://localhost:6379")
@@ -216,10 +216,10 @@ async def lifespan(app: FastAPI):
         # unhealthy providers last in fallback chains (same pattern as tgbot).
         if _agents_configured:
             try:
-                from fleetmule_agents.core.config import (  # noqa: PLC0415
+                from fleetmule_agents.core.config import (
                     _current_config,
                 )
-                from fleetmule_agents.core.model_factory import (  # noqa: PLC0415
+                from fleetmule_agents.core.model_factory import (
                     ModelFactoryError,
                     probe_providers,
                 )
@@ -273,7 +273,7 @@ async def lifespan(app: FastAPI):
 
         await _configure_unifiedchat(app)
 
-        global _ready  # noqa: PLW0603
+        global _ready
         _ready = True
         logger.info("application_ready")
 
@@ -285,7 +285,7 @@ async def lifespan(app: FastAPI):
         if hasattr(app.state, "unifiedchat_redis"):
             await app.state.unifiedchat_redis.aclose()
 
-        from fleetmule_core.services.chat.chat_service import (  # noqa: PLC0415
+        from fleetmule_core.services.chat.chat_service import (
             reset_web_orchestrator,
         )
 
@@ -424,8 +424,8 @@ from src.mcp.bot_auth_middleware import (  # noqa: E402
 
 _mcp_auth = None
 if settings.MCP_BASE_URL:
-    from fastmcp.server.auth.auth import MultiAuth  # noqa: E402
-    from fastmcp.server.auth.providers.google import GoogleProvider  # noqa: E402
+    from fastmcp.server.auth.auth import MultiAuth
+    from fastmcp.server.auth.providers.google import GoogleProvider
 
     _google_provider = GoogleProvider(
         client_id=settings.GOOGLE_CLIENT_ID,
@@ -567,7 +567,7 @@ app.mount(settings.MCP_PATH, _mcp_http_app_with_rate_limit)
 # in their environment.
 if settings.MCP_DEPRECATED_PATH and settings.MCP_DEPRECATED_PATH != settings.MCP_PATH:
     from src.mcp.deprecated_path_middleware import (
-        DeprecatedPathMiddleware,  # noqa: E402
+        DeprecatedPathMiddleware,
     )
 
     _deprecated_mcp_app = DeprecatedPathMiddleware(

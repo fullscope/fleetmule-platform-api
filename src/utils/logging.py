@@ -182,4 +182,4 @@ def get_debug_logger():
     return structlog.get_logger(settings.LOG_DEBUG_LOGGER_NAME)
 
 
-__all__ = ["setup_global_logging", "get_debug_logger"]
+__all__ = ["get_debug_logger", "setup_global_logging"]

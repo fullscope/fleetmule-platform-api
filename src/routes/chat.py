@@ -84,7 +84,7 @@ def _require_agents_configured() -> None:
     is pure CRUD against local tables and does not need the agents package.
     """
     # Lazy import to avoid a circular dependency between routes and main.
-    from src.main import is_agents_configured  # noqa: PLC0415
+    from src.main import is_agents_configured
 
     if not is_agents_configured():
         raise HTTPException(
@@ -144,7 +144,7 @@ class FilePartInput(BaseModel):
     HTTP(S) URLs pointing to hosted assets.
     """
 
-    mediaType: str  # noqa: N815  — camelCase to match Vercel AI SDK convention
+    mediaType: str
     filename: str | None = None
     url: str  # data URL or HTTP URL
 
@@ -694,9 +694,9 @@ def _build_streaming_response(
         service: The ``ChatService`` instance for result persistence.
         run: A ``PreparedRun`` dataclass from ``ChatService.prepare_run()``.
     """
-    from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
-    from pydantic_ai.ui.vercel_ai import VercelAIAdapter  # noqa: PLC0415
-    from pydantic_ai.ui.vercel_ai.request_types import (  # noqa: PLC0415
+    from pydantic_ai.exceptions import UsageLimitExceeded
+    from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+    from pydantic_ai.ui.vercel_ai.request_types import (
         FileUIPart,
         SubmitMessage,
         TextUIPart,
@@ -715,7 +715,7 @@ def _build_streaming_response(
             # The adapter's load_messages() will convert this into a
             # UserPromptPart that gets appended AFTER our DB message_history
             # inside run_stream_native().
-            import uuid as _uuid  # noqa: PLC0415
+            import uuid as _uuid
 
             # Build the parts list: text (if non-empty) + file attachments.
             parts: list = []

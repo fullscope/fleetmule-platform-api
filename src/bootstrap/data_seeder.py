@@ -116,7 +116,7 @@ def _upload_seed_placeholder(
     Returns True on success, False otherwise (caller ignores the result).
     """
     try:
-        from fleetmule_core.integrations.s3 import get_s3_service  # noqa: PLC0415
+        from fleetmule_core.integrations.s3 import get_s3_service
 
         s3 = get_s3_service()
         return s3.upload_file(_SEED_PLACEHOLDER_PDF, s3_key, content_type)
@@ -300,7 +300,7 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
     # Print to stdout only — structured log aggregators (CloudWatch, Datadog) must
     # NOT receive plaintext credentials. ECS log drivers forward stderr/stdout
     # separately from structured JSON, giving ops one-time visibility at deploy time.
-    print(f"[INITIAL ADMIN] Created super_admin for {email} — password: {raw_password}")  # noqa: T201
+    print(f"[INITIAL ADMIN] Created super_admin for {email} — password: {raw_password}")
 
 
 async def seed_dev_data(db: AsyncSession) -> None:
@@ -413,7 +413,7 @@ async def seed_dev_data(db: AsyncSession) -> None:
         logger.info("seed_user_created", email=user.email, role=role_key)
         print(
             f"[DEV SEED] Created user {user.email} ({role_key}) — password: {password}"
-        )  # noqa: T201
+        )
 
     # 2. Create Clients (4 total)
     clients_data = [

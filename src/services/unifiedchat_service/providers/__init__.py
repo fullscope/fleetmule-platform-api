@@ -25,4 +25,4 @@ def get_agentmail_email_service() -> AgentMailEmailService:
     return _agentmail_instance
 
 
-__all__ = ["get_twilio_service", "get_agentmail_email_service"]
+__all__ = ["get_agentmail_email_service", "get_twilio_service"]

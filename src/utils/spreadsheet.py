@@ -79,7 +79,7 @@ def extract_csv(data: bytes) -> str:
 
 def extract_xlsx(data: bytes, filename: str = "workbook.xlsx") -> str:
     """Extract text from an Excel workbook, capped at MAX_ROWS_PER_SHEET per sheet."""
-    import openpyxl  # noqa: PLC0415 — lazy import to avoid load-time cost
+    import openpyxl
 
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     parts: list[str] = []

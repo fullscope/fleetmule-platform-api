@@ -3,8 +3,8 @@ from .rbac_cache import RBACCacheMiddleware
 from .security_headers import SecurityHeadersMiddleware
 
 __all__ = [
-    "RequestIDMiddleware",
     "AccessLogMiddleware",
     "RBACCacheMiddleware",
+    "RequestIDMiddleware",
     "SecurityHeadersMiddleware",
 ]

@@ -89,10 +89,10 @@ async def _process_telegram_event_async(payload: dict):
         register_listeners(dispatcher)
 
         try:
-            if "edited_message" in payload and payload["edited_message"]:
+            if payload.get("edited_message"):
                 service = TelegramUpdateMessageService(db=db)
                 await service.process(payload["edited_message"])
-            elif "message" in payload and payload["message"]:
+            elif payload.get("message"):
                 service = TelegramIncomingMessageService(
                     db=db,
                     chat_id=chat_id,
