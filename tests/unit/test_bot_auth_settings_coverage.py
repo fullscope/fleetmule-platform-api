@@ -490,7 +490,9 @@ class TestSendForbiddenShim:
 
         await _send_forbidden(mock_send)
 
-        start_events = [e for e in response_events if e.get("type") == "http.response.start"]
+        start_events = [
+            e for e in response_events if e.get("type") == "http.response.start"
+        ]
         assert len(start_events) == 1
         assert start_events[0]["status"] == 403
 
@@ -502,7 +504,9 @@ class TestSendForbiddenShim:
 
         await _send_forbidden(mock_send)
 
-        body_events = [e for e in response_events if e.get("type") == "http.response.body"]
+        body_events = [
+            e for e in response_events if e.get("type") == "http.response.body"
+        ]
         assert len(body_events) == 1
         assert b"forbidden" in body_events[0]["body"].lower()
 
@@ -514,7 +518,9 @@ class TestSendForbiddenShim:
 
         await _send_forbidden(mock_send)
 
-        start_events = [e for e in response_events if e.get("type") == "http.response.start"]
+        start_events = [
+            e for e in response_events if e.get("type") == "http.response.start"
+        ]
         header_dict = dict(start_events[0]["headers"])
         assert header_dict[b"content-type"] == b"application/json"
 
