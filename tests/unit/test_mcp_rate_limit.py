@@ -19,10 +19,12 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from limits.aio.storage import MemoryStorage
+from limits.aio.strategies import MovingWindowRateLimiter
 
 from src.mcp.rate_limit_middleware import (
     MCPRateLimitMiddleware,
     _build_rate_limit_key,
+    _build_storage_async,
     _extract_bearer_sub,
     _get_client_ip,
 )
@@ -459,3 +461,129 @@ class TestMCPRateLimitMiddlewareEnforceMode:
             assert received_calls[0]["type"] == "websocket"
         finally:
             mw._app = original
+
+
+# ---------------------------------------------------------------------------
+# Lines 96-97: exception path in _extract_bearer_sub
+# ---------------------------------------------------------------------------
+
+
+class TestExtractBearerSubInvalidPayload:
+    def test_returns_none_for_invalid_base64_payload(self):
+        """Payload that is not valid base64 triggers the except clause (lines 96-97)."""
+        # The middle segment contains characters that cannot be base64-decoded
+        # even after padding is applied ("!!!" is not valid urlsafe-base64).
+        scope = _build_scope(auth_header="Bearer header.!!!invalid!!!.sig")
+        result = _extract_bearer_sub(scope)
+        assert result is None
+
+    def test_returns_none_for_valid_base64_but_non_json_payload(self):
+        """Valid base64 that decodes to non-JSON also triggers the except clause."""
+        import base64 as _b64
+
+        # Encode raw bytes that are not valid JSON
+        raw = _b64.urlsafe_b64encode(b"not-json-at-all").rstrip(b"=").decode()
+        scope = _build_scope(auth_header=f"Bearer header.{raw}.sig")
+        result = _extract_bearer_sub(scope)
+        assert result is None
+
+
+# ---------------------------------------------------------------------------
+# Lines 146-161: _build_storage_async
+# ---------------------------------------------------------------------------
+
+
+class TestBuildStorageAsync:
+    @pytest.mark.asyncio
+    async def test_returns_memory_storage_when_no_redis_url(self):
+        """Passing redis_url=None skips Redis and returns MemoryStorage directly."""
+        result = await _build_storage_async(redis_url=None)
+        assert isinstance(result, MemoryStorage)
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_memory_on_redis_error(self):
+        """When RedisStorage.check() raises, the function falls back to MemoryStorage."""
+        mock_storage_instance = AsyncMock()
+        mock_storage_instance.check = AsyncMock(
+            side_effect=Exception("Redis connection refused")
+        )
+
+        with patch(
+            "src.mcp.rate_limit_middleware.RedisStorage",
+            return_value=mock_storage_instance,
+        ):
+            result = await _build_storage_async(redis_url="redis://localhost:6379/0")
+
+        assert isinstance(result, MemoryStorage)
+
+    @pytest.mark.asyncio
+    async def test_returns_redis_storage_on_success(self):
+        """When RedisStorage.check() succeeds, the function returns the RedisStorage instance."""
+        mock_storage_instance = AsyncMock(spec=MemoryStorage)
+        mock_storage_instance.check = AsyncMock(return_value=True)
+
+        with patch(
+            "src.mcp.rate_limit_middleware.RedisStorage",
+            return_value=mock_storage_instance,
+        ) as mock_cls:
+            result = await _build_storage_async(redis_url="redis://localhost:6379/0")
+
+        assert result is mock_storage_instance
+        mock_cls.assert_called_once_with("redis://localhost:6379/0")
+
+
+# ---------------------------------------------------------------------------
+# Lines 235-241: lazy limiter initialisation in _get_limiter()
+# ---------------------------------------------------------------------------
+
+
+class TestLazyLimiterInit:
+    @pytest.mark.asyncio
+    async def test_lazy_init_creates_limiter_on_first_call(self):
+        """Middleware created without storage= uses lazy init on first _get_limiter() call."""
+        # redis_url=None ensures _build_storage_async falls back to MemoryStorage
+        # without attempting a real Redis connection.
+        mw = MCPRateLimitMiddleware(
+            app=None,
+            mode="log_only",
+            limit_string="10/minute",
+            redis_url=None,
+            # storage is intentionally NOT passed — triggers lazy path
+        )
+        # Before first call the limiter must be None.
+        assert mw._limiter is None
+
+        limiter = await mw._get_limiter()
+
+        assert isinstance(limiter, MovingWindowRateLimiter)
+        # After init the cached value must be set.
+        assert mw._limiter is limiter
+
+    @pytest.mark.asyncio
+    async def test_lazy_init_only_runs_once(self):
+        """Calling _get_limiter() twice returns the same limiter object (double-checked locking)."""
+        mw = MCPRateLimitMiddleware(
+            app=None,
+            mode="log_only",
+            limit_string="10/minute",
+            redis_url=None,
+        )
+
+        limiter_first = await mw._get_limiter()
+        limiter_second = await mw._get_limiter()
+
+        assert limiter_first is limiter_second
+
+    @pytest.mark.asyncio
+    async def test_middleware_works_without_prebuilt_storage(self):
+        """End-to-end: middleware with storage=None, redis_url=None still handles requests."""
+        mw = MCPRateLimitMiddleware(
+            app=None,
+            mode="enforce",
+            limit_string="5/minute",
+            redis_url=None,
+            # storage intentionally omitted
+        )
+        scope = _build_scope(auth_header=_make_jwt_header("lazy-user"))
+        status, _ = await _run_middleware(mw, scope)
+        assert status == 200
