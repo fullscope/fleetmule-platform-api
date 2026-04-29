@@ -106,15 +106,16 @@ timeout = 120
 timeout_method = "thread"
 filterwarnings = [
     # Suppress expected SQLAlchemy warnings from transaction rollback test
-    "ignore::sqlalchemy.exc.SAWarning:sqlalchemy.util._concurrency_py3k",
+    "ignore::sqlalchemy.exc.SAWarning",
     # Suppress InsecureKeyLengthWarning from create_access_token which uses production settings
     "ignore:.*The HMAC key.*",
-    "ignore::sqlalchemy.exc.SAWarning",
     # SQLModel emits false-positive DeprecationWarning on every session.execute()
-    # even for column selects, aggregates, DML, FOR UPDATE.  All real model selects
-    # have already been migrated to session.exec(); remaining execute() calls are
-    # legitimate.  Suppress all DeprecationWarning to eliminate the noise.
-    "ignore::DeprecationWarning",
+    # even for column selects, aggregates, DML, FOR UPDATE.  Real model selects
+    # have been migrated to session.exec(); remaining execute() calls are legitimate.
+    # Target this specific message instead of blanket-ignoring all DeprecationWarning.
+    "ignore:[\\s\\S]*probably want to use:DeprecationWarning",
+    # structlog format_exc_info warning (harmless — will be resolved when PR#221 merges)
+    "ignore:.*format_exc_info.*:UserWarning:structlog",
 ]
 
 [tool.pyright]
