@@ -56,6 +56,8 @@ from src.schemas.esign import (
     EsignAgreementListRead,
     EsignAgreementRead,
     EsignAgreementUpdate,
+    EsignAttachmentItem,
+    EsignAttachmentUploadResponse,
     EsignBulkLinkToEntityResponse,
     EsignLinkToEntityRequest,
     EsignLinkToEntityResponse,
@@ -636,16 +638,27 @@ async def preview_pdf(
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
+_MAGIC_SIGNATURES: dict[bytes, str] = {
+    b"%PDF": "application/pdf",
+    b"\x89PNG": "image/png",
+    b"\xff\xd8\xff": "image/jpeg",
+    b"PK": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    b"\xd0\xcf\x11\xe0": "application/msword",
+}
+
+
 @router.post(
     "/attachments/upload",
     tags=["esign", "agent:docs_esign"],
+    response_model=EsignAttachmentUploadResponse,
+    status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def upload_esign_attachment(
     client: ClientDep,
     current_user: CurrentUser,
     file: UploadFile = File(...),
-) -> dict:
+) -> EsignAttachmentUploadResponse:
     """Upload a file to be used as an eSign template or agreement attachment."""
     from uuid import uuid4
 
@@ -659,19 +672,21 @@ async def upload_esign_attachment(
             detail="File too large. Maximum size is 10MB.",
         )
 
-    allowed_types = {
-        "application/pdf",
-        "image/png",
-        "image/jpeg",
-        "application/msword",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    }
-    content_type = file.content_type or "application/octet-stream"
-    if content_type not in allowed_types:
+    # Validate file magic bytes — Content-Type header is client-controlled and
+    # cannot be trusted for security enforcement.
+    detected_type: str | None = None
+    for magic, mime in _MAGIC_SIGNATURES.items():
+        if content[: len(magic)] == magic:
+            detected_type = mime
+            break
+
+    if detected_type is None:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file type: {content_type}. Allowed: PDF, PNG, JPEG, DOC, DOCX.",
+            detail="File content does not match any allowed file type. Allowed: PDF, PNG, JPEG, DOC, DOCX.",
         )
+    # Use the server-detected type, not the client-supplied Content-Type header.
+    content_type = detected_type
 
     s3_service = get_s3_service()
     safe_name = sanitize_filename(file.filename or "attachment")
@@ -693,12 +708,12 @@ async def upload_esign_attachment(
         size_bytes=len(content),
     )
 
-    return {
-        "s3_key": s3_key,
-        "filename": safe_name,
-        "content_type": content_type,
-        "size_bytes": len(content),
-    }
+    return EsignAttachmentUploadResponse(
+        s3_key=s3_key,
+        filename=safe_name,
+        content_type=content_type,
+        size_bytes=len(content),
+    )
 
 
 @router.get("/templates", response_model=FleetPage[EsignTemplateListRead])
@@ -1661,12 +1676,26 @@ async def create_agreement(
     if not agreement_data.get("name") and template_for_autofill:
         agreement_data["name"] = template_for_autofill.name
 
-    # Inherit template attachments, then merge with request-level attachments
-    template_attachments = (
+    # Inherit template attachments, then merge with request-level attachments.
+    # template_attachments come from the DB (trusted); only request_attachments
+    # need tenant validation.
+    template_attachments: list[dict] = (
         (template_for_autofill.attachments or []) if template_for_autofill else []
     )
-    request_attachments = agreement_in.attachments or []
-    merged_attachments = template_attachments + request_attachments
+    request_attachments: list[EsignAttachmentItem] = agreement_in.attachments or []
+
+    # Validate that every request attachment s3_key belongs to this carrier.
+    expected_prefix = f"esign/attachments/{client.id}/"
+    for att in request_attachments:
+        if not att.s3_key.startswith(expected_prefix):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Attachment s3_key does not belong to this carrier: {att.s3_key}",
+            )
+
+    # Convert typed attachment items to plain dicts for JSON column storage.
+    request_attachment_dicts = [att.model_dump() for att in request_attachments]
+    merged_attachments = template_attachments + request_attachment_dicts
 
     agreement = EsignAgreement(
         client_id=client.id,
