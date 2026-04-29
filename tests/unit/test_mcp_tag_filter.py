@@ -59,9 +59,7 @@ def _build_server(name: str = "test") -> FastMCP:
 
 def _tool_names(server: FastMCP) -> set[str]:
     """Synchronously fetch the set of visible tool names from *server*."""
-    return {
-        t.name for t in asyncio.get_event_loop().run_until_complete(server.list_tools())
-    }
+    return {t.name for t in asyncio.run(server.list_tools())}
 
 
 # ---------------------------------------------------------------------------
