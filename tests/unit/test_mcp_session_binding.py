@@ -16,15 +16,19 @@ Covers:
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from src.mcp.session_binding import (
     InMemorySessionClientStore,
     MCPSessionClientBindingMiddleware,
+    RedisSessionClientStore,
     SessionClientStore,
     _extract_client_id_from_headers,
     _extract_client_id_from_path,
     _extract_session_id,
+    make_default_session_client_store,
 )
 
 # ---------------------------------------------------------------------------
@@ -531,4 +535,277 @@ class TestMiddlewareStoreErrorBehavior:
         scope = _make_scope(session_id="sess-err-off", client_id_header=5)
         # off mode short-circuits before calling store.get() → no 503.
         collector = await _drive(mw, scope)
+        assert collector.status == 200
+
+
+# ---------------------------------------------------------------------------
+# Helpers for Redis store tests
+# ---------------------------------------------------------------------------
+
+
+def _make_redis_store() -> RedisSessionClientStore:
+    """Return a RedisSessionClientStore with a pre-injected AsyncMock client."""
+    store = RedisSessionClientStore("redis://fake")
+    store._client = AsyncMock()
+    return store
+
+
+# ---------------------------------------------------------------------------
+# Tests: RedisSessionClientStore — get()
+# ---------------------------------------------------------------------------
+
+
+class TestRedisSessionClientStoreGet:
+    async def test_get_returns_stored_client_id(self):
+        """client.get() returns a JSON-encoded int → get() returns that int."""
+        store = _make_redis_store()
+        store._client.get = AsyncMock(return_value='"42"')
+        result = await store.get("sess-redis-1")
+        assert result == 42
+
+    async def test_get_returns_none_when_key_missing(self):
+        """client.get() returns None (key absent) → get() returns None."""
+        store = _make_redis_store()
+        store._client.get = AsyncMock(return_value=None)
+        result = await store.get("sess-missing")
+        assert result is None
+
+    async def test_get_returns_none_on_connection_error(self):
+        """client.get() raises → get() returns None (fail-open on reads)."""
+        store = _make_redis_store()
+        store._client.get = AsyncMock(side_effect=ConnectionError("Redis down"))
+        result = await store.get("sess-err")
+        assert result is None
+
+    async def test_get_returns_none_on_invalid_json(self):
+        """client.get() returns a non-JSON string → get() returns None."""
+        store = _make_redis_store()
+        store._client.get = AsyncMock(return_value="not-json")
+        result = await store.get("sess-bad-json")
+        assert result is None
+
+    async def test_get_uses_correct_key_format(self):
+        """get() constructs the Redis key as mcp:session:client:{session_id}."""
+        store = _make_redis_store()
+        store._client.get = AsyncMock(return_value=None)
+        await store.get("my-session-id")
+        store._client.get.assert_called_once_with("mcp:session:client:my-session-id")
+
+
+# ---------------------------------------------------------------------------
+# Tests: RedisSessionClientStore — set()
+# ---------------------------------------------------------------------------
+
+
+class TestRedisSessionClientStoreSet:
+    async def test_set_calls_redis_set_with_json_and_ttl(self):
+        """set() calls client.set() with the JSON-encoded client_id and the given TTL."""
+        store = _make_redis_store()
+        store._client.set = AsyncMock(return_value=True)
+        await store.set("sess-set", 7, ttl_seconds=300)
+        store._client.set.assert_called_once_with(
+            "mcp:session:client:sess-set",
+            json.dumps(7),
+            ex=300,
+        )
+
+    async def test_set_min_ttl_is_one(self):
+        """set() enforces a minimum TTL of 1 even when ttl_seconds=0."""
+        store = _make_redis_store()
+        store._client.set = AsyncMock(return_value=True)
+        await store.set("sess-ttl0", 5, ttl_seconds=0)
+        store._client.set.assert_called_once_with(
+            "mcp:session:client:sess-ttl0",
+            json.dumps(5),
+            ex=1,
+        )
+
+    async def test_set_swallows_connection_error(self):
+        """set() swallows Redis exceptions — no exception propagated (fail-open)."""
+        store = _make_redis_store()
+        store._client.set = AsyncMock(side_effect=ConnectionError("Redis down"))
+        # Must not raise.
+        await store.set("sess-set-err", 3, ttl_seconds=60)
+
+
+# ---------------------------------------------------------------------------
+# Tests: RedisSessionClientStore — _get_client() lazy initialisation
+# ---------------------------------------------------------------------------
+
+
+class TestRedisSessionClientStoreGetClient:
+    async def test_get_client_lazy_init(self):
+        """_get_client() initialises _client lazily on first call and reuses it.
+
+        The key behaviours verified:
+        - _client starts as None before any call.
+        - After the first call, _client is set to the object returned by from_url.
+        - A second call returns the same object without calling from_url again.
+        """
+        import redis.asyncio as real_aioredis
+
+        store = RedisSessionClientStore("redis://fake-lazy")
+        assert store._client is None
+
+        mock_redis_client = MagicMock()
+
+        # Patch from_url on the real redis.asyncio module so the local import
+        # inside _get_client picks up our mock regardless of the import cache.
+        with patch.object(
+            real_aioredis, "from_url", return_value=mock_redis_client
+        ) as mock_from_url:
+            client_first = await store._get_client()
+            client_second = await store._get_client()
+
+        # from_url called exactly once — second call reuses the cached client.
+        mock_from_url.assert_called_once()
+        assert client_first is mock_redis_client
+        assert client_second is mock_redis_client
+
+    async def test_get_client_redis_import_error(self):
+        """_get_client() raises RuntimeError when redis is not installed."""
+        import builtins
+
+        import pytest
+
+        store = RedisSessionClientStore("redis://fake-no-redis")
+        assert store._client is None
+
+        real_import = builtins.__import__
+
+        def _fake_import(name, *args, **kwargs):
+            if name in ("redis", "redis.asyncio"):
+                raise ImportError("No module named 'redis'")
+            return real_import(name, *args, **kwargs)
+
+        # Also remove redis from sys.modules cache so the import is re-evaluated.
+        saved_redis = sys.modules.pop("redis", None)
+        saved_redis_asyncio = sys.modules.pop("redis.asyncio", None)
+        try:
+            with patch("builtins.__import__", side_effect=_fake_import):
+                with pytest.raises(RuntimeError, match="redis package is required"):
+                    await store._get_client()
+        finally:
+            if saved_redis is not None:
+                sys.modules["redis"] = saved_redis
+            if saved_redis_asyncio is not None:
+                sys.modules["redis.asyncio"] = saved_redis_asyncio
+
+
+# ---------------------------------------------------------------------------
+# Tests: make_default_session_client_store factory
+# ---------------------------------------------------------------------------
+
+
+class TestMakeDefaultSessionClientStore:
+    def test_factory_uses_settings_redis_url(self):
+        """Factory returns a RedisSessionClientStore using REDIS_URL from settings."""
+        mock_settings = MagicMock()
+        mock_settings.REDIS_URL = "redis://myhost:6380/1"
+
+        # get_settings is imported locally inside make_default_session_client_store,
+        # so we patch it at the source module rather than on session_binding.
+        with patch("src.settings.get_settings", return_value=mock_settings):
+            store = make_default_session_client_store()
+
+        assert isinstance(store, RedisSessionClientStore)
+        assert store._redis_url == "redis://myhost:6380/1"
+
+    def test_factory_falls_back_when_no_redis_url(self):
+        """Factory falls back to redis://localhost:6379/0 when REDIS_URL is None."""
+        mock_settings = MagicMock()
+        mock_settings.REDIS_URL = None
+
+        with patch("src.settings.get_settings", return_value=mock_settings):
+            store = make_default_session_client_store()
+
+        assert isinstance(store, RedisSessionClientStore)
+        assert store._redis_url == "redis://localhost:6379/0"
+
+
+# ---------------------------------------------------------------------------
+# Tests: helper edge cases
+# ---------------------------------------------------------------------------
+
+
+class TestExtractSessionIdEdgeCases:
+    def test_unicode_error_returns_none(self):
+        """_extract_session_id() returns None when the header value can't be decoded."""
+        # Construct a raw bytes header value that is not valid UTF-8.
+        invalid_utf8 = b"\xff\xfe"
+        headers = [(b"mcp-session-id", invalid_utf8)]
+        result = _extract_session_id(headers)
+        assert result is None
+
+
+class TestGetTtl:
+    def test_get_ttl_from_settings(self):
+        """_get_ttl() returns ACCESS_TOKEN_EXPIRE_MINUTES * 60 from settings."""
+        mock_settings = MagicMock()
+        mock_settings.ACCESS_TOKEN_EXPIRE_MINUTES = 30
+
+        mw = MCPSessionClientBindingMiddleware(_passthrough_app, mode="log_only")
+
+        # get_settings is imported locally inside _get_ttl.
+        with patch("src.settings.get_settings", return_value=mock_settings):
+            ttl = mw._get_ttl()
+
+        assert ttl == 1800  # 30 * 60
+
+    def test_get_ttl_settings_error_falls_back_to_3600(self):
+        """_get_ttl() returns 3600 (safe fallback) when settings cannot be loaded."""
+        mw = MCPSessionClientBindingMiddleware(_passthrough_app, mode="log_only")
+
+        with patch(
+            "src.settings.get_settings",
+            side_effect=RuntimeError("settings unavailable"),
+        ):
+            ttl = mw._get_ttl()
+
+        assert ttl == 3600
+
+    def test_get_ttl_returns_cached_value_on_second_call(self):
+        """_get_ttl() caches the computed TTL so settings is only called once."""
+        mock_settings = MagicMock()
+        mock_settings.ACCESS_TOKEN_EXPIRE_MINUTES = 60
+
+        mw = MCPSessionClientBindingMiddleware(_passthrough_app, mode="log_only")
+
+        with patch("src.settings.get_settings", return_value=mock_settings) as mock_get:
+            mw._get_ttl()
+            mw._get_ttl()
+
+        # Settings should only be queried once; second call hits the cache.
+        mock_get.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Tests: middleware — store.set() error during initial binding
+# ---------------------------------------------------------------------------
+
+
+class TestMiddlewareBindingStoreSetError:
+    """When store.set() raises during the first bind, the request still passes through."""
+
+    class _SetErrorStore:
+        """Store where set() raises but get() returns None (unbound session)."""
+
+        async def get(self, session_id: str) -> int | None:
+            return None  # session is unbound
+
+        async def set(self, session_id: str, client_id: int, ttl_seconds: int) -> None:
+            raise RuntimeError("Redis write failed")
+
+    async def test_binding_store_set_error_still_passes_through(self):
+        """store.set() raising during initial binding does not block the request."""
+        store = self._SetErrorStore()
+        mw = MCPSessionClientBindingMiddleware(
+            _passthrough_app,
+            mode="enforce",
+            store=store,
+            session_ttl_seconds=300,
+        )
+        scope = _make_scope(session_id="sess-set-fail", client_id_header=5)
+        collector = await _drive(mw, scope)
+        # Despite the set() error, the request must complete normally.
         assert collector.status == 200
