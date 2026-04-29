@@ -2,7 +2,11 @@
 
 import pytest
 
-from src.utils.filenames import sanitize_filename, sanitize_s3_segment
+from src.utils.filenames import (
+    detect_content_type,
+    sanitize_filename,
+    sanitize_s3_segment,
+)
 
 
 class TestSanitizeFilename:
@@ -94,3 +98,26 @@ class TestSanitizeS3Segment:
         result = sanitize_s3_segment("Drug and Alcohol Testing")
         assert "_" not in result
         assert " " in result
+
+
+class TestDetectContentType:
+    def test_detects_pdf(self):
+        assert detect_content_type(b"%PDF-1.4 fake content") == "application/pdf"
+
+    def test_detects_png(self):
+        assert detect_content_type(b"\x89PNG\r\n\x1a\n fake") == "image/png"
+
+    def test_detects_jpeg(self):
+        assert detect_content_type(b"\xff\xd8\xff\xe0 fake") == "image/jpeg"
+
+    def test_detects_ole2_doc(self):
+        assert detect_content_type(b"\xd0\xcf\x11\xe0 fake") == "application/msword"
+
+    def test_detects_zip_docx(self):
+        assert detect_content_type(b"PK\x03\x04 fake") == "application/zip"
+
+    def test_returns_none_for_unknown(self):
+        assert detect_content_type(b"random bytes here") is None
+
+    def test_empty_content_returns_none(self):
+        assert detect_content_type(b"") is None

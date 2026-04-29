@@ -4,6 +4,28 @@ import os
 import re
 import unicodedata
 
+# Magic byte signatures for common upload types
+_MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
+    (b"%PDF", "application/pdf"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"\xd0\xcf\x11\xe0", "application/msword"),  # OLE2 compound doc (.doc)
+    (b"PK\x03\x04", "application/zip"),  # DOCX/XLSX are ZIP archives
+]
+
+
+def detect_content_type(content: bytes) -> str | None:
+    """Detect MIME type from file content magic bytes.
+
+    Returns the detected MIME type or None if unrecognized.
+    """
+    for signature, mime_type in _MAGIC_SIGNATURES:
+        if content[: len(signature)] == signature:
+            return mime_type
+    return None
+
 
 def sanitize_s3_segment(value: str, *, fallback: str = "general") -> str:
     """Sanitize a string for use as an S3 key path segment.

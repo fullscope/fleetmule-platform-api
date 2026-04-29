@@ -85,7 +85,7 @@ from src.schemas.esign import (
     OverlayAIDetectResponse,
 )
 from src.settings import settings
-from src.utils.filenames import sanitize_filename
+from src.utils.filenames import detect_content_type, sanitize_filename
 
 logger = structlog.get_logger()
 
@@ -638,15 +638,6 @@ async def preview_pdf(
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
-_MAGIC_SIGNATURES: dict[bytes, str] = {
-    b"%PDF": "application/pdf",
-    b"\x89PNG": "image/png",
-    b"\xff\xd8\xff": "image/jpeg",
-    b"PK": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    b"\xd0\xcf\x11\xe0": "application/msword",
-}
-
-
 @router.post(
     "/attachments/upload",
     tags=["esign", "agent:docs_esign"],
@@ -674,11 +665,14 @@ async def upload_esign_attachment(
 
     # Validate file magic bytes — Content-Type header is client-controlled and
     # cannot be trusted for security enforcement.
-    detected_type: str | None = None
-    for magic, mime in _MAGIC_SIGNATURES.items():
-        if content[: len(magic)] == magic:
-            detected_type = mime
-            break
+    detected_type = detect_content_type(content)
+    # DOCX files have ZIP magic bytes — trust header only for known Office types
+    header_content_type = file.content_type or "application/octet-stream"
+    if detected_type == "application/zip" and header_content_type in {
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }:
+        detected_type = header_content_type  # trust header for zip-based office formats
 
     if detected_type is None:
         raise HTTPException(
@@ -695,7 +689,7 @@ async def upload_esign_attachment(
     uploaded = s3_service.upload_file(
         file_content=content,
         object_name=s3_key,
-        content_type=content_type,
+        content_type=detected_type,
     )
     if not uploaded:
         raise HTTPException(status_code=500, detail="Failed to upload file.")
