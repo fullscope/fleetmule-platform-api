@@ -17,19 +17,21 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
-from src.services.unifiedchat_service.providers import get_twilio_service
-from src.services.unifiedchat_service.providers.twilio_provider import (
-    TwilioAuthenticationError,
-    TwilioDeliveryError,
-    TwilioInvalidNumberError,
-    TwilioNotConfiguredError,
-)
 
 logger = structlog.get_logger(__name__)
 
 
 class InitiateCallService:
-    """Place an outbound voice call via Twilio and persist the outgoing message."""
+    """Persist an outgoing voice_call message that the browser SDK will place.
+
+    The actual Twilio call is initiated by the operator's browser via
+    ``device.connect({params: {To, MessageId}})`` so the browser leg is
+    already live by the time the PSTN side picks up — bridging is then
+    instantaneous and the callee doesn't sit through a second ringback while
+    Twilio dials the operator's <Client>. This service only owns the DB
+    side of that flow; the ``CallSid`` is stamped onto the message later
+    when the /voice TwiML webhook fires for the placed call.
+    """
 
     def __init__(
         self,
@@ -46,18 +48,19 @@ class InitiateCallService:
         sender_id: int,
         sender_name: str | None = None,
         sender_email: str | None = None,
-    ) -> tuple[UcConversation, UcMessage, str]:
+    ) -> tuple[UcConversation, UcMessage]:
         if not self.contact.phone_number:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST,
                 "Contact has no phone number",
             )
 
-        provider = get_twilio_service()
-        if not provider.is_configured():
+        application_sid = (self.inbox.twiml_app_sid or "").strip()
+        if not application_sid:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
-                "Twilio voice is not configured",
+                f"Inbox {self.inbox.id} has no TwiML App SID — "
+                "voice is not provisioned for this inbox yet",
             )
 
         builder = ConversationBuilder(
@@ -72,56 +75,30 @@ class InitiateCallService:
         to_phone = BaseSmsService.format_phone_number(self.contact.phone_number)
         from_phone = self.inbox.phone_number or ""
 
-        application_sid = (self.inbox.twiml_app_sid or "").strip()
-        if not application_sid:
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                f"Inbox {self.inbox.id} has no TwiML App SID — "
-                "voice is not provisioned for this inbox yet",
-            )
-
-        try:
-            call_sid = await provider.initiate_call(
-                to_phone=to_phone,
-                from_phone=from_phone,
-                application_sid=application_sid,
-            )
-        except TwilioNotConfiguredError as exc:
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-        except TwilioAuthenticationError as exc:
-            raise HTTPException(
-                status.HTTP_502_BAD_GATEWAY, "Twilio authentication failed"
-            ) from exc
-        except TwilioInvalidNumberError as exc:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                f"Invalid or unreachable phone number '{to_phone}'",
-            ) from exc
-        except TwilioDeliveryError as exc:
-            raise HTTPException(
-                status.HTTP_502_BAD_GATEWAY, f"Twilio call error: {exc}"
-            ) from exc
-
         msg_builder = MessageBuilder(
             db=self.db,
             carrier_id=conversation.carrier_id,
             conversation_id=conversation.id,
             inbox_id=self.inbox.id,
         )
+        # source_id is left null until /voice fires for this call and stamps
+        # the real CallSid (matched by MessageId param). Status callbacks
+        # look up by source_id, so any status fired before /voice runs
+        # (only "initiated" in practice) won't find this message — that's
+        # acceptable; the modal is already showing locally from
+        # onCallInitiated and "ringing" is the first state we care about.
         message = await msg_builder.create(
             content=f"Outgoing call to {to_phone}",
             content_type=ContentType.voice_call,
             message_type=MessageType.outgoing,
             sender_id=sender_id,
             contact_id=self.contact.id,
-            source_id=call_sid,
             channel_type=ChannelType.phone_call,
             status=MessageStatus.pending,
             sender_name=sender_name,
             sender_email=sender_email,
             content_attributes={
                 "data": {
-                    "call_sid": call_sid,
                     "status": "initiated",
                     "call_direction": "outbound",
                     "from": from_phone,
@@ -130,10 +107,4 @@ class InitiateCallService:
             },
         )
 
-        # Persist call_sid on the conversation identifier to group per-call
-        # status updates — mirrors telegram group identifier usage.
-        if not conversation.identifier:
-            conversation.identifier = call_sid
-            await conversation.save(self.db)
-
-        return conversation, message, call_sid
+        return conversation, message

@@ -294,7 +294,26 @@ async def list_conversations(
                     UcContact.is_guest.is_(True), UcContact.is_blocked.is_(False)
                 )
 
-    stmt = stmt.order_by(UcConversation.created_at.desc()).offset(offset).limit(limit)
+    # Order by latest message activity, falling back to the conversation's
+    # created_at when no messages exist yet.
+    last_msg_sub = (
+        select(
+            UcMessage.conversation_id,
+            sa.func.max(UcMessage.created_at).label("last_at"),
+        )
+        .group_by(UcMessage.conversation_id)
+        .subquery()
+    )
+    stmt = (
+        stmt.outerjoin(
+            last_msg_sub, UcConversation.id == last_msg_sub.c.conversation_id
+        )
+        .order_by(
+            sa.func.coalesce(last_msg_sub.c.last_at, UcConversation.created_at).desc()
+        )
+        .offset(offset)
+        .limit(limit)
+    )
     result = await db.exec(stmt)
     conversations = list(result.all())
 

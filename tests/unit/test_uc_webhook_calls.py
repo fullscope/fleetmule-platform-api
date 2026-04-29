@@ -44,6 +44,8 @@ def fake_redis() -> AsyncMock:
 
 @pytest.fixture
 def client(fake_redis: AsyncMock) -> TestClient:
+    from src.api.deps import get_uc_db, get_uc_dispatcher
+
     app = FastAPI()
     app.include_router(uc_webhook_calls.router, prefix="/webhooks/calls")
     # The inbound-voice handler reads app.state.unifiedchat_redis to build the
@@ -52,6 +54,12 @@ def client(fake_redis: AsyncMock) -> TestClient:
     # — which exercises the voicemail-direct branch unless an individual test
     # overrides the return value.
     app.state.unifiedchat_redis = fake_redis
+    # /voice client: branch needs DB + dispatcher to stamp the CallSid onto
+    # the pre-created outgoing message. Tests don't drive a real DB; override
+    # the deps with no-ops so the message lookup short-circuits to "not found"
+    # (MessageId is omitted from the test forms anyway).
+    app.dependency_overrides[get_uc_db] = lambda: AsyncMock()
+    app.dependency_overrides[get_uc_dispatcher] = lambda: AsyncMock()
     return TestClient(app)
 
 
@@ -323,25 +331,6 @@ class TestInboundVoiceCall:
 
         assert resp.status_code == 200
         celery_mock.send_task.assert_not_called()
-
-    def test_outbound_in_progress_enqueues_process_call_status(
-        self, client: TestClient
-    ):
-        """REST-API outbound, CallStatus=in-progress → process_call_status task."""
-        celery_mock = MagicMock()
-        form = {
-            "CallSid": "CAout",
-            "From": "+15550000001",
-            "To": "+15551234567",
-            "CallStatus": "in-progress",
-            "Direction": "outbound-api",
-        }
-        resp = self._post(client, form, celery_mock)
-
-        assert resp.status_code == 200
-        celery_mock.send_task.assert_called_once()
-        task_name = celery_mock.send_task.call_args.args[0]
-        assert task_name == "src.workers.tasks.uc_calls.process_call_status"
 
     def test_voicemail_action_url_uses_api_base_url(
         self, client: TestClient, fake_redis: AsyncMock

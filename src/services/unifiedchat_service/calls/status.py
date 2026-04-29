@@ -59,7 +59,14 @@ class CallStatusService:
         data["status"] = call_status
         if duration_int is not None:
             data["call_duration"] = duration_int
-        if direction:
+        # Don't overwrite call_direction once set — InitiateCallService /
+        # IncomingCallService stamp it authoritatively at message creation.
+        # Twilio's ``Direction`` on the status callback reflects the leg's
+        # perspective, not the user-facing direction: a browser-SDK
+        # outbound call has Direction="inbound" on its parent leg (the
+        # SDK is "calling into" Twilio), which would mis-flip the bubble
+        # to "Incoming call".
+        if direction and not data.get("call_direction"):
             data["call_direction"] = (
                 "outbound" if direction.startswith("outbound") else "inbound"
             )

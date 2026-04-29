@@ -688,7 +688,6 @@ class CallCreate(BaseModel):
 class CallCreated(BaseModel):
     conversation_id: int
     message_id: int
-    call_sid: str
 
 
 @router.post(
@@ -704,7 +703,13 @@ async def initiate_contact_call(
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Initiate an outbound voice call to a contact via Twilio."""
+    """Persist an outgoing voice_call message; the browser SDK places the call.
+
+    Returns the message_id so the frontend can pass it to ``device.connect``
+    as the ``MessageId`` param — the /voice TwiML webhook stamps the
+    resulting CallSid onto this message and dispatches the first
+    CALL_STATUS_UPDATED with the real SID.
+    """
     from src.events.types import UcEventType as _Evt
     from src.services.unifiedchat_service.calls.send import InitiateCallService
 
@@ -727,7 +732,7 @@ async def initiate_contact_call(
     sender_name = " ".join(p for p in parts if p) or None
     sender_email = getattr(current_user, "email", None)
 
-    conversation, message, call_sid = await service.initiate(
+    conversation, message = await service.initiate(
         sender_id=body.sender_id or current_user.id,
         sender_name=sender_name,
         sender_email=sender_email,
@@ -744,21 +749,6 @@ async def initiate_contact_call(
         {**base_event, "event": _Evt.MESSAGE_CREATED.value},
     )
     await dispatcher.dispatch(
-        _Evt.CALL_STATUS_UPDATED,
-        {
-            **base_event,
-            "event": _Evt.CALL_STATUS_UPDATED.value,
-            "call_sid": call_sid,
-            "call_status": "initiated",
-            "call_direction": "outbound",
-            "from": inbox.phone_number,
-            "to": contact.phone_number,
-            "contact_name": contact.name,
-            "contact_phone": contact.phone_number,
-            "call_duration": None,
-        },
-    )
-    await dispatcher.dispatch(
         _Evt.INBOX_UPDATED,
         {
             "carrier_id": conversation.carrier_id,
@@ -768,15 +758,13 @@ async def initiate_contact_call(
     )
 
     logger.info(
-        "uc_call_initiated",
+        "uc_call_message_created",
         contact_id=contact.id,
         inbox_id=inbox.id,
-        call_sid=call_sid,
         conversation_id=conversation.id,
         message_id=message.id,
     )
     return CallCreated(
         conversation_id=conversation.id,
         message_id=message.id,
-        call_sid=call_sid,
     )
