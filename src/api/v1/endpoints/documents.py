@@ -200,19 +200,23 @@ async def create_document(
     document = EntityDocument(client_id=client.id, **document_in.model_dump())
     await document.save(db)
 
-    # In-app notification for document upload
-    from fleetmule_core.services.notification_service import notify_document_uploaded
+    # In-app notification for document upload (skip for eSign template docs)
+    _doc_type_lower = (document_in.document_type or "").lower()
+    if not _doc_type_lower.startswith("esign"):
+        from fleetmule_core.services.notification_service import (
+            notify_document_uploaded,
+        )
 
-    await notify_document_uploaded(
-        client_id=client.id,
-        entity_type=document_in.entity_type.value
-        if hasattr(document_in.entity_type, "value")
-        else str(document_in.entity_type),
-        entity_id=document_in.entity_id,
-        entity_name=f"{document_in.entity_type} #{document_in.entity_id}",
-        doc_name=document_in.document_type or "Document",
-        db=db,
-    )
+        await notify_document_uploaded(
+            client_id=client.id,
+            entity_type=document_in.entity_type.value
+            if hasattr(document_in.entity_type, "value")
+            else str(document_in.entity_type),
+            entity_id=document_in.entity_id,
+            entity_name=f"{document_in.entity_type} #{document_in.entity_id}",
+            doc_name=document_in.document_type or "Document",
+            db=db,
+        )
 
     # Trigger OCR (async)
     # ocr_service.process_document.delay(document.id)
@@ -320,17 +324,20 @@ async def upload_document(
     )
     await file_record.save(db)
 
-    # In-app notification for document upload
-    from fleetmule_core.services.notification_service import notify_document_uploaded
+    # In-app notification for document upload (skip for eSign template docs)
+    if not document_type.lower().startswith("esign"):
+        from fleetmule_core.services.notification_service import (
+            notify_document_uploaded,
+        )
 
-    await notify_document_uploaded(
-        client_id=client.id,
-        entity_type=et.value,
-        entity_id=entity_id,
-        entity_name=f"{et.value} #{entity_id}",
-        doc_name=filename,
-        db=db,
-    )
+        await notify_document_uploaded(
+            client_id=client.id,
+            entity_type=et.value,
+            entity_id=entity_id,
+            entity_name=f"{et.value} #{entity_id}",
+            doc_name=filename,
+            db=db,
+        )
 
     # Auto-extract with AI when requested (best-effort, never fails the upload)
     if use_ai:
