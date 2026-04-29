@@ -1,11 +1,18 @@
 """Twilio voice webhooks — inbound voice + call status callbacks."""
 
 import structlog
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import UcMessage
+from sqlalchemy.orm.attributes import flag_modified
+from sqlmodel.ext.asyncio.session import AsyncSession
 from twilio.twiml.voice_response import VoiceResponse
 
+from src.api.deps import get_uc_db, get_uc_dispatcher
 from src.api.v1.endpoints.auth import limiter
 from src.api.v1.endpoints.uc_twilio_voice import get_online_operators
+from src.events.types import UcEventType
 from src.settings import get_settings, settings
 from src.utils.twilio_sig import validate_twilio_signature
 from src.workers.celery_app import app as celery_app
@@ -18,9 +25,85 @@ def _webhook_base() -> str:
     return (settings.API_BASE_URL or "").rstrip("/")
 
 
+async def _stamp_outbound_call_sid(
+    db: AsyncSession,
+    dispatcher,
+    message_id_raw: str | None,
+    call_sid: str | None,
+    to_phone: str,
+) -> None:
+    """Bind the freshly-created Twilio CallSid to the pre-created outgoing
+    voice_call message and dispatch the first CALL_STATUS_UPDATED with a
+    real SID so the operator's modal can flip from "initiated" → "ringing".
+
+    The message was created earlier by ``InitiateCallService`` (no SID at
+    that point — the browser SDK is what actually places the call).
+    Subsequent /status callbacks look up by ``source_id == call_sid``, so
+    stamping it here is what hooks the message into the lifecycle.
+    """
+    if not message_id_raw or not call_sid:
+        return
+    try:
+        message_id = int(message_id_raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "twilio_voice_bad_message_id",
+            message_id_raw=message_id_raw,
+            call_sid=call_sid,
+        )
+        return
+
+    message = await UcMessage.find(db, message_id)
+    if not message:
+        logger.warning(
+            "twilio_voice_message_not_found",
+            message_id=message_id,
+            call_sid=call_sid,
+        )
+        return
+
+    message.source_id = call_sid
+    attrs = dict(message.content_attributes or {})
+    data = dict(attrs.get("data") or {})
+    data["call_sid"] = call_sid
+    data["status"] = "ringing"
+    attrs["data"] = data
+    message.content_attributes = attrs
+    flag_modified(message, "content_attributes")
+    await message.save(db)
+
+    inbox = await UcInbox.find(db, message.inbox_id) if message.inbox_id else None
+    contact = (
+        await UcContact.find(db, message.contact_id) if message.contact_id else None
+    )
+
+    await dispatcher.dispatch(
+        UcEventType.CALL_STATUS_UPDATED,
+        {
+            "carrier_id": message.carrier_id,
+            "inbox_id": message.inbox_id,
+            "conversation_id": message.conversation_id,
+            "message_id": message.id,
+            "event": UcEventType.CALL_STATUS_UPDATED.value,
+            "call_sid": call_sid,
+            "call_status": "ringing",
+            "call_direction": "outbound",
+            "from": (inbox.phone_number if inbox else None),
+            "to": to_phone,
+            "contact_name": contact.name if contact else None,
+            "contact_phone": contact.phone_number if contact else None,
+            "call_duration": None,
+        },
+    )
+
+
 @router.post("/voice")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
-async def receive_voice(request: Request):
+async def receive_voice(
+    request: Request,
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+):
     """Unified Twilio voice URL — configured on the platform TwiML App, so
     both legs of the call flow hit this endpoint:
 
@@ -68,13 +151,40 @@ async def receive_voice(request: Request):
 
     # Browser-SDK outbound: operator Device is placing a call out through
     # our TwiML App. Dial the PSTN number from ``To`` with our caller ID.
+    # The MessageId param is set by the frontend's ``device.connect`` call —
+    # we use it to bind the Twilio-assigned CallSid back to the pre-created
+    # outgoing message so /status callbacks can find it.
     if from_field.startswith("client:"):
+        message_id_raw = payload.get("MessageId")
+        call_sid = payload.get("CallSid")
+        await _stamp_outbound_call_sid(
+            db, dispatcher, message_id_raw, call_sid, to_field
+        )
+
+        # Prefer the inbox's own phone number as caller ID (multi-inbox
+        # carriers can each own a different number); fall back to the global
+        # if we can't resolve the inbox.
         caller_id = settings.unifiedchat.twilio.phone_number or None
+        if message_id_raw:
+            try:
+                message = await UcMessage.find(db, int(message_id_raw))
+                if message and message.inbox_id:
+                    inbox = await UcInbox.find(db, message.inbox_id)
+                    if inbox and inbox.phone_number:
+                        caller_id = inbox.phone_number
+            except (TypeError, ValueError):
+                pass
+
         vr = VoiceResponse()
         if not to_field.strip():
             vr.say("Missing destination number.")
             vr.hangup()
         else:
+            # answer_on_bridge keeps the parent (browser) leg in early-media
+            # state until the PSTN child leg actually answers, so the SDK's
+            # Call.on("accept") fires on real pickup rather than at TwiML
+            # start — that's the signal the modal uses to flip Ringing → In
+            # Progress.
             dial_kwargs = {"caller_id": caller_id, "answer_on_bridge": True}
             if call_recording_action:
                 dial_kwargs.update(
@@ -86,22 +196,11 @@ async def receive_voice(request: Request):
             dial.number(to_field)
         return Response(content=str(vr), media_type="application/xml")
 
-    # Otherwise: inbound PSTN (or REST-API outbound where the callee just
-    # answered). Enqueue the right background task to update inbox state,
-    # then ring the operator browsers.
-    #
-    # For REST-API outbound calls, Twilio hits /voice once the callee has
-    # answered (CallStatus=in-progress). Piggyback the status-update task
-    # so the operator modal flips from "ringing" → "in-progress" immediately,
-    # without waiting for the /status callback (which may lag or fail).
+    # Otherwise: inbound PSTN call. Enqueue the inbound-call task to record
+    # the message, then ring the operator browsers.
     if call_status_in == "ringing":
         celery_app.send_task(
             "src.workers.tasks.uc_calls.process_incoming_call",
-            args=[payload],
-        )
-    elif call_status_in == "in-progress" and direction.startswith("outbound"):
-        celery_app.send_task(
-            "src.workers.tasks.uc_calls.process_call_status",
             args=[payload],
         )
 
