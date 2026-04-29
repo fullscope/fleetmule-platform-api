@@ -2,6 +2,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Never
+from uuid import uuid4
 
 import structlog
 from fastapi import (
@@ -1305,11 +1306,17 @@ async def query_clearinghouse_check(
             raise HTTPException(status_code=404, detail="Employer carrier not found")
         employer_usdot = employer.usdot_number
 
-    task = run_clearinghouse_check.delay(
-        driver_id=candidate.id,
-        query_type=str(query_type),
-        user_id=str(current_user.id),
-        employer_usdot=employer_usdot,
+    # Prefix the task_id with the candidate id so the status endpoint can
+    # verify ownership without a DB lookup, preventing cross-tenant probing.
+    custom_task_id = f"ch-{candidate.id}-{uuid4().hex}"
+    task = run_clearinghouse_check.apply_async(
+        kwargs={
+            "driver_id": candidate.id,
+            "query_type": str(query_type),
+            "user_id": str(current_user.id),
+            "employer_usdot": employer_usdot,
+        },
+        task_id=custom_task_id,
     )
 
     # Mark as in-progress immediately so the UI updates
@@ -1347,6 +1354,13 @@ async def get_clearinghouse_check_status(
     task_id: str,
 ) -> Any:
     """Poll the status of a dispatched Clearinghouse browser check task."""
+    # Security: verify task ownership by checking the candidate-scoped prefix.
+    # This prevents a user from probing task metadata from other carriers'
+    # clearinghouse checks by supplying an arbitrary Celery task_id.
+    expected_prefix = f"ch-{candidate.id}-"
+    if not task_id.startswith(expected_prefix):
+        raise HTTPException(status_code=404, detail="Task not found")
+
     from celery.result import AsyncResult
 
     result = AsyncResult(task_id)
@@ -1357,7 +1371,13 @@ async def get_clearinghouse_check_status(
     if result.state == "SUCCESS":
         return {"task_id": task_id, "status": "completed"}
     if result.state == "FAILURE":
-        return {"task_id": task_id, "status": "failed", "error": str(result.result)}
+        # Never expose raw result.result — it may contain PII from the
+        # Clearinghouse scrape (driver name, DOB, license data, etc.)
+        return {
+            "task_id": task_id,
+            "status": "failed",
+            "error": "Clearinghouse check failed. Check driver details and retry.",
+        }
     if result.state == "RETRY":
         return {"task_id": task_id, "status": "retrying"}
     return {"task_id": task_id, "status": result.state.lower()}
@@ -1471,10 +1491,16 @@ async def retry_clearinghouse_check(
     candidate.clearinghouse_queried_at = now
     await candidate.save(db)
 
-    task = run_clearinghouse_check.delay(
-        driver_id=candidate.id,
-        query_type=str(query_type),
-        user_id=str(current_user.id),
+    # Prefix the task_id with the candidate id so the status endpoint can
+    # verify ownership without a DB lookup, preventing cross-tenant probing.
+    custom_task_id = f"ch-{candidate.id}-{uuid4().hex}"
+    task = run_clearinghouse_check.apply_async(
+        kwargs={
+            "driver_id": candidate.id,
+            "query_type": str(query_type),
+            "user_id": str(current_user.id),
+        },
+        task_id=custom_task_id,
     )
 
     activity = CandidateActivity(

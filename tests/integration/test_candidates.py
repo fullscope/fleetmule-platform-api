@@ -1052,8 +1052,8 @@ class TestClearinghouseCheckEndpoints:
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
 
             mock_result = MagicMock()
-            mock_result.id = "test-task-uuid-123"
-            mock_task.delay.return_value = mock_result
+            mock_result.id = f"ch-{candidate.id}-abc123"
+            mock_task.apply_async.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
@@ -1062,7 +1062,7 @@ class TestClearinghouseCheckEndpoints:
 
         assert resp.status_code == 202
         data = resp.json()
-        assert data["task_id"] == "test-task-uuid-123"
+        assert data["task_id"].startswith(f"ch-{candidate.id}-")
         assert data["status"] == "dispatched"
 
     # -----------------------------------------------------------------------
@@ -1099,7 +1099,8 @@ class TestClearinghouseCheckEndpoints:
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100007")
         candidate = await _make_clearinghouse_candidate(db, c.id)
-        task_id = "pending-task-uuid-456"
+        # task_id must carry the candidate-scoped prefix (ownership check)
+        task_id = f"ch-{candidate.id}-pendinguuid456"
 
         with patch("celery.result.AsyncResult") as mock_async_result:
             mock_result = MagicMock()
@@ -1115,6 +1116,59 @@ class TestClearinghouseCheckEndpoints:
         data = resp.json()
         assert data["task_id"] == task_id
         assert data["status"] == "pending"
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_status_wrong_candidate_prefix_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A task_id that doesn't carry the correct candidate prefix returns 404.
+
+        This prevents cross-tenant probing: a user who knows another carrier's
+        Celery task_id cannot retrieve its state via their own candidate URL.
+        """
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100008")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+
+        # task_id belongs to a different candidate (different id in prefix)
+        other_candidate_id = candidate.id + 9999
+        foreign_task_id = f"ch-{other_candidate_id}-somehex123"
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{foreign_task_id}/status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_status_unscoped_task_id_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A bare UUID task_id (no candidate prefix) is rejected with 404.
+
+        Legacy or externally-forged task_ids without the 'ch-<id>-' prefix
+        must not reach AsyncResult and must not expose Celery task metadata.
+        """
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100009")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+
+        # Plain UUID — the format returned by .delay() before this security fix
+        unscoped_task_id = "550e8400-e29b-41d4-a716-446655440000"
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{unscoped_task_id}/status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
 
     @pytest.mark.asyncio
     async def test_clearinghouse_check_cross_tenant_returns_404(
@@ -1170,17 +1224,23 @@ class TestClearinghouseCheckEndpoints:
         admin_user: User,
         admin_token: str,
     ):
-        """FAILURE Celery task state maps to status='failed' with error detail."""
+        """FAILURE Celery task state maps to status='failed' with a sanitized error.
+
+        Raw exception details (which may contain PII) must NOT be exposed.
+        """
         from unittest.mock import MagicMock
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200003")
         candidate = await _make_clearinghouse_candidate(db, c.id)
-        task_id = "failed-task-uuid-789"
+        # task_id must carry the candidate-scoped prefix (ownership check)
+        task_id = f"ch-{candidate.id}-faileduuid789"
 
         with patch("celery.result.AsyncResult") as mock_async_result:
             mock_result = MagicMock()
             mock_result.state = "FAILURE"
-            mock_result.result = Exception("Playwright crashed")
+            mock_result.result = Exception(
+                "Playwright crashed — PII: John Doe DOB 1985-06-15"
+            )
             mock_async_result.return_value = mock_result
 
             resp = await client.get(
@@ -1193,7 +1253,10 @@ class TestClearinghouseCheckEndpoints:
         assert data["task_id"] == task_id
         assert data["status"] == "failed"
         assert data["error"] is not None
-        assert "Playwright crashed" in data["error"]
+        # Raw exception text must NOT leak through — only the sanitized message
+        assert "Playwright" not in data["error"]
+        assert "PII" not in data["error"]
+        assert "Clearinghouse check failed" in data["error"]
 
     @pytest.mark.asyncio
     async def test_clearinghouse_check_status_success(
@@ -1208,7 +1271,8 @@ class TestClearinghouseCheckEndpoints:
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200004")
         candidate = await _make_clearinghouse_candidate(db, c.id)
-        task_id = "success-task-uuid-101"
+        # task_id must carry the candidate-scoped prefix (ownership check)
+        task_id = f"ch-{candidate.id}-successuuid101"
 
         with patch("celery.result.AsyncResult") as mock_async_result:
             mock_result = MagicMock()
@@ -1339,8 +1403,8 @@ class TestClearinghouseCheckEndpoints:
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
 
             mock_result = MagicMock()
-            mock_result.id = "retry-task-uuid-001"
-            mock_task.delay.return_value = mock_result
+            mock_result.id = f"ch-{candidate.id}-retryuuid001"
+            mock_task.apply_async.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
@@ -1349,7 +1413,7 @@ class TestClearinghouseCheckEndpoints:
 
         assert resp.status_code == 202
         data = resp.json()
-        assert data["task_id"] == "retry-task-uuid-001"
+        assert data["task_id"].startswith(f"ch-{candidate.id}-")
         assert data["status"] == "dispatched"
 
     @pytest.mark.asyncio
@@ -1391,8 +1455,8 @@ class TestClearinghouseCheckEndpoints:
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
 
             mock_result = MagicMock()
-            mock_result.id = "retry-stale-uuid-002"
-            mock_task.delay.return_value = mock_result
+            mock_result.id = f"ch-{candidate.id}-staleuuid002"
+            mock_task.apply_async.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
@@ -1401,7 +1465,7 @@ class TestClearinghouseCheckEndpoints:
 
         assert resp.status_code == 202
         data = resp.json()
-        assert data["task_id"] == "retry-stale-uuid-002"
+        assert data["task_id"].startswith(f"ch-{candidate.id}-")
 
     @pytest.mark.asyncio
     async def test_clearinghouse_retry_unauthenticated(
