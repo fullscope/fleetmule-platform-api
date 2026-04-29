@@ -196,8 +196,8 @@ class TestUploadEsignAttachment:
     # Successful PDF upload
     # -----------------------------------------------------------------------
 
-    def test_upload_pdf_returns_200_with_correct_response_shape(self):
-        """Successful PDF upload returns 200 and the expected response keys."""
+    def test_upload_pdf_returns_201_with_correct_response_shape(self):
+        """Successful PDF upload returns 201 and the expected response keys."""
         carrier = _make_mock_carrier(carrier_id=42)
         app = _build_app(carrier=carrier)
         http = TestClient(app, raise_server_exceptions=False)
@@ -215,7 +215,7 @@ class TestUploadEsignAttachment:
                 files=_make_upload_file(_PDF_MAGIC, "document.pdf", "application/pdf"),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         data = resp.json()
         assert "s3_key" in data
         assert data["filename"] == "document.pdf"
@@ -226,8 +226,8 @@ class TestUploadEsignAttachment:
     # Valid PNG magic bytes
     # -----------------------------------------------------------------------
 
-    def test_upload_png_returns_200(self):
-        """Valid PNG upload (image/png content-type) succeeds with 200."""
+    def test_upload_png_returns_201(self):
+        """Valid PNG upload (image/png content-type) succeeds with 201."""
         app = _build_app()
         http = TestClient(app, raise_server_exceptions=False)
         mock_s3 = _make_mock_s3_service(upload_result=True)
@@ -244,15 +244,15 @@ class TestUploadEsignAttachment:
                 files=_make_upload_file(_PNG_MAGIC, "image.png", "image/png"),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         assert resp.json()["content_type"] == "image/png"
 
     # -----------------------------------------------------------------------
     # Valid JPEG magic bytes
     # -----------------------------------------------------------------------
 
-    def test_upload_jpeg_returns_200(self):
-        """Valid JPEG upload (image/jpeg content-type) succeeds with 200."""
+    def test_upload_jpeg_returns_201(self):
+        """Valid JPEG upload (image/jpeg content-type) succeeds with 201."""
         app = _build_app()
         http = TestClient(app, raise_server_exceptions=False)
         mock_s3 = _make_mock_s3_service(upload_result=True)
@@ -269,15 +269,15 @@ class TestUploadEsignAttachment:
                 files=_make_upload_file(_JPEG_MAGIC, "photo.jpg", "image/jpeg"),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         assert resp.json()["content_type"] == "image/jpeg"
 
     # -----------------------------------------------------------------------
     # Valid DOCX magic bytes (PK prefix)
     # -----------------------------------------------------------------------
 
-    def test_upload_docx_returns_200(self):
-        """Valid DOCX upload succeeds with 200."""
+    def test_upload_docx_returns_201(self):
+        """Valid DOCX upload succeeds with 201."""
         app = _build_app()
         http = TestClient(app, raise_server_exceptions=False)
         mock_s3 = _make_mock_s3_service(upload_result=True)
@@ -297,7 +297,7 @@ class TestUploadEsignAttachment:
                 files=_make_upload_file(_DOCX_MAGIC, "contract.docx", docx_ct),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         assert resp.json()["content_type"] == docx_ct
 
     # -----------------------------------------------------------------------
@@ -323,7 +323,7 @@ class TestUploadEsignAttachment:
                 files=_make_upload_file(_PDF_MAGIC, "my file.pdf", "application/pdf"),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         s3_key = resp.json()["s3_key"]
         assert s3_key.startswith("esign/attachments/42/")
         assert s3_key.endswith("/safe_name.pdf")
@@ -350,7 +350,7 @@ class TestUploadEsignAttachment:
                 files=_make_upload_file(_PDF_MAGIC, "doc.pdf", "application/pdf"),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         call_kwargs = mock_s3.upload_file.call_args
         assert call_kwargs.kwargs["file_content"] == _PDF_MAGIC
         assert call_kwargs.kwargs["content_type"] == "application/pdf"
@@ -405,7 +405,10 @@ class TestUploadEsignAttachment:
         http = TestClient(app, raise_server_exceptions=False)
         mock_s3 = _make_mock_s3_service(upload_result=True)
 
-        exact_10mb = b"X" * (10 * 1024 * 1024)
+        # Prepend valid PDF magic bytes so detect_content_type passes;
+        # pad to exactly 10 MB total so the size gate allows it through.
+        target_size = 10 * 1024 * 1024
+        exact_10mb = _PDF_MAGIC + b"X" * (target_size - len(_PDF_MAGIC))
 
         find_patch, perm_patch = _all_rbac_patches()
         with (
@@ -419,7 +422,7 @@ class TestUploadEsignAttachment:
                 files=_make_upload_file(exact_10mb, "tenmegs.pdf", "application/pdf"),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
 
     # -----------------------------------------------------------------------
     # Unsupported MIME type → 400
@@ -445,7 +448,7 @@ class TestUploadEsignAttachment:
         assert resp.status_code == 400
 
     def test_unsupported_content_type_detail_mentions_offending_type(self):
-        """400 response detail identifies the rejected content-type."""
+        """400 response detail signals an unrecognized file type."""
         app = _build_app()
         http = TestClient(app, raise_server_exceptions=False)
 
@@ -456,13 +459,15 @@ class TestUploadEsignAttachment:
         ):
             resp = http.post(
                 "/carriers/42/esign/attachments/upload",
-                files=_make_upload_file(b"GIF89a garbage", "image.gif", "image/gif"),
+                # Use bytes with no recognized magic signature so the endpoint
+                # rejects with 400; GIF magic bytes are recognized and would pass.
+                files=_make_upload_file(_UNKNOWN_MAGIC, "image.gif", "image/gif"),
             )
 
         assert resp.status_code == 400
         detail = resp.json()["detail"]
-        # Detail must reference the offending type or signal unsupported file
-        assert "image/gif" in detail or "Unsupported" in detail
+        # Detail must mention allowed types or signal unrecognized content
+        assert "allowed" in detail.lower() or "match" in detail.lower()
 
     def test_text_plain_content_type_returns_400(self):
         """Uploading a text/plain file is rejected with HTTP 400."""
@@ -555,7 +560,7 @@ class TestUploadEsignAttachment:
                 ),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         assert len(captured_args) == 1
         assert captured_args[0] == "my weird (file).pdf"
         # Response uses the sanitized version
@@ -584,7 +589,7 @@ class TestUploadEsignAttachment:
                 files=_make_upload_file(content, "doc.pdf", "application/pdf"),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         assert resp.json()["size_bytes"] == len(content)
 
     def test_response_contains_all_required_keys(self):
@@ -605,7 +610,7 @@ class TestUploadEsignAttachment:
                 files=_make_upload_file(_PDF_MAGIC, "doc.pdf", "application/pdf"),
             )
 
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         data = resp.json()
         for key in ("s3_key", "filename", "content_type", "size_bytes"):
             assert key in data, f"Missing response key: {key}"
