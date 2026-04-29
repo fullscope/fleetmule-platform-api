@@ -19,10 +19,10 @@ import jwt
 import pytest
 
 from src.mcp.bot_auth_middleware import (
+    _MCP_JWT_AUDIENCE,
     ALLOWED_SURFACES,
     BotApiKeyAuthMiddleware,
     BotTokenVerifier,
-    _MCP_JWT_AUDIENCE,
     _send_forbidden,
     mint_mcp_jwt,
 )
@@ -650,11 +650,11 @@ class TestExtractFieldHints:
 
     def test_fallback_returns_empty_string_when_json_raises(self):
         """When json.dumps raises (non-serialisable input), returns empty string."""
-        from src.services.overlay_ai_service import _extract_field_hints
-
         # Pass a dict with a non-JSON-serialisable value and no structured keys.
         # We must patch json.dumps to raise so the except branch is exercised.
         import json as json_mod
+
+        from src.services.overlay_ai_service import _extract_field_hints
 
         fd = {"not_sections": "value"}
 
