@@ -15,10 +15,17 @@ import src.workers.async_bridge as bridge
 
 @pytest.fixture(autouse=True)
 def _reset_worker_loop():
-    """Restore _worker_loop to its original value after each test."""
+    """Restore _worker_loop to its original value after each test.
+
+    Also closes any loop created during the test to avoid ResourceWarning
+    about unclosed event loops.
+    """
     old = bridge._worker_loop
     yield
+    created = bridge._worker_loop
     bridge._worker_loop = old
+    if created is not None and created is not old and not created.is_closed():
+        created.close()
 
 
 class TestRunAsync:

@@ -278,7 +278,7 @@ class TestAsyncDatabaseDeleteOperations:
 
         # Delete user
         stmt = delete(User).where(User.id == user_id)
-        await db.execute(stmt)
+        await db.exec(stmt)
 
         # Verify deletion
         deleted_user = await db.get(User, user_id)

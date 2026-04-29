@@ -9,33 +9,6 @@ import structlog
 from src.settings import settings
 
 
-# TODO: add this to shared_processors
-def emoji_processor(logger, method_name, event_dict):
-    """
-    Optional: Automatically adds an icon key based on the log level
-    """
-    icons = {
-        "debug": "🔍",
-        "info": "ℹ️",
-        "warning": "⚠️",
-        "error": "🚨",
-        "critical": "💀",
-    }
-    event_dict["icon"] = icons.get(method_name, "📝")
-    return event_dict
-
-
-def strip_leading_icon(logger, log_method, event_dict):
-    event = event_dict.get("event")
-    # If the first character is non-ASCII (high byte), chop the first word
-    if isinstance(event, str) and event and ord(event[0]) > 127:
-        # Split on the first space, take the second part
-        parts = event.split(" ", 1)
-        if len(parts) > 1:
-            event_dict["event"] = parts[1]
-    return event_dict
-
-
 def setup_global_logging():
     log_level_str = settings.LOG_LEVEL.upper()
     numeric_level = getattr(logging, log_level_str, logging.INFO)
