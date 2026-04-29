@@ -3333,7 +3333,11 @@ async def upload_application_document(
         f"clients/{driver.client_id}/candidate/{driver.id}"
         f"/{safe_doc_type}/{safe_filename}"
     )
-    content_type = file.content_type or "application/octet-stream"
+    from src.utils.filenames import resolve_content_type
+
+    content_type = resolve_content_type(
+        file_content, file.content_type or "application/octet-stream"
+    )
 
     s3 = get_s3_service()
     if not s3.upload_file(

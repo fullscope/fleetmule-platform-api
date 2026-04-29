@@ -282,7 +282,11 @@ async def upload_document(
 
     filename = sanitize_filename(file.filename or "")
     safe_doc_type_segment = sanitize_s3_segment(document_type, fallback="Other")
-    content_type = file.content_type or "application/octet-stream"
+    from src.utils.filenames import resolve_content_type
+
+    content_type = resolve_content_type(
+        file_content, file.content_type or "application/octet-stream"
+    )
 
     # Build S3 key
     s3_key = (
