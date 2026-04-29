@@ -254,7 +254,10 @@ class TestPollDueTasksRedisLock:
                 "src.settings.settings.get_settings",
                 return_value=mock_settings,
             ),
-            patch("src.workers.tasks.scheduler.run_async") as mock_run_async,
+            patch(
+                "src.workers.tasks.scheduler.run_async",
+                side_effect=lambda coro: coro.close(),
+            ) as mock_run_async,
         ):
             from src.workers.tasks.scheduler import poll_due_tasks
 
@@ -279,7 +282,10 @@ class TestPollDueTasksRedisLock:
                 "src.settings.settings.get_settings",
                 return_value=mock_settings,
             ),
-            patch("src.workers.tasks.scheduler.run_async"),
+            patch(
+                "src.workers.tasks.scheduler.run_async",
+                side_effect=lambda coro: coro.close(),
+            ),
         ):
             from src.workers.tasks.scheduler import poll_due_tasks
 
@@ -297,6 +303,10 @@ class TestPollDueTasksRedisLock:
         mock_settings = MagicMock()
         mock_settings.REDIS_URL = "redis://localhost:6379/0"
 
+        def _raise_and_close(coro):
+            coro.close()  # prevent unawaited-coroutine RuntimeWarning
+            raise RuntimeError("worker exploded")
+
         with (
             patch("redis.from_url", return_value=mock_redis_conn),
             patch(
@@ -305,7 +315,7 @@ class TestPollDueTasksRedisLock:
             ),
             patch(
                 "src.workers.tasks.scheduler.run_async",
-                side_effect=RuntimeError("worker exploded"),
+                side_effect=_raise_and_close,
             ),
         ):
             from src.workers.tasks.scheduler import poll_due_tasks
@@ -374,6 +384,7 @@ class TestPollDueTasksAsync:
         mock_result.all.return_value = [task]
 
         mock_db = AsyncMock()
+        mock_db.add = MagicMock()  # .add() is synchronous in SQLAlchemy
         mock_db.exec = AsyncMock(return_value=mock_result)
         mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
 
@@ -428,6 +439,7 @@ class TestPollDueTasksAsync:
         mock_result.all.return_value = [task]
 
         mock_db = AsyncMock()
+        mock_db.add = MagicMock()  # .add() is synchronous in SQLAlchemy
         mock_db.exec = AsyncMock(return_value=mock_result)
         mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
 
@@ -488,6 +500,7 @@ class TestPollDueTasksAsync:
         mock_result.all.return_value = [task1, task2]
 
         mock_db = AsyncMock()
+        mock_db.add = MagicMock()  # .add() is synchronous in SQLAlchemy
         mock_db.exec = AsyncMock(return_value=mock_result)
 
         refresh_call_count = 0
@@ -552,6 +565,7 @@ class TestPollDueTasksAsync:
         mock_result.all.return_value = [task1, task2]
 
         mock_db = AsyncMock()
+        mock_db.add = MagicMock()  # .add() is synchronous in SQLAlchemy
         mock_db.exec = AsyncMock(return_value=mock_result)
         mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
 
@@ -612,6 +626,7 @@ class TestPollDueTasksAsync:
         mock_result.all.return_value = tasks
 
         mock_db = AsyncMock()
+        mock_db.add = MagicMock()  # .add() is synchronous in SQLAlchemy
         mock_db.exec = AsyncMock(return_value=mock_result)
         mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
 
