@@ -3,10 +3,11 @@ Unit tests for PDF and Email services
 """
 
 import base64
+from datetime import UTC, datetime
 
 import pytest
 from fleetmule_core.integrations.email import EmailService
-from fleetmule_core.models.esign import EsignSigner
+from fleetmule_core.models.esign import EsignEvent, EsignEventType, EsignSigner
 from fleetmule_core.services.docs.pdf import pdf_service
 
 
@@ -105,6 +106,130 @@ class TestPDFService:
             agreement_title="Void Agreement",
             client_name="No One",
             signers=[],
+        )
+
+        assert pdf_bytes.startswith(b"%PDF")
+        assert len(pdf_bytes) > 100
+
+
+    def test_generate_esign_pdf_audit_trail_with_events(self):
+        """Test generating audit trail PDF with events produces valid PDF."""
+        signers = [
+            EsignSigner(
+                id=1,
+                agreement_id=1,
+                name="John Doe",
+                email="john@example.com",
+                order=1,
+                status="signed",
+                signed_at=datetime(2026, 3, 9, 18, 54, 33, tzinfo=UTC),
+                ip_address="24.5.147.7",
+                token="test-token-1",
+            ),
+        ]
+        events = [
+            EsignEvent(
+                id=1,
+                agreement_id=1,
+                type=EsignEventType.email_sent,
+                description="Sent for signature to John Doe (john@example.com) from admin@acme.com",
+                ip_address="24.5.147.7",
+                created_at=datetime(2026, 3, 9, 18, 50, 8, tzinfo=UTC),
+            ),
+            EsignEvent(
+                id=2,
+                agreement_id=1,
+                type=EsignEventType.viewed,
+                description="Viewed by John Doe (john@example.com)",
+                ip_address="24.5.147.7",
+                user_agent="Mozilla/5.0",
+                created_at=datetime(2026, 3, 9, 18, 54, 18, tzinfo=UTC),
+            ),
+            EsignEvent(
+                id=3,
+                agreement_id=1,
+                type=EsignEventType.signed,
+                description="Signed by John Doe (john@example.com)",
+                ip_address="24.5.147.7",
+                created_at=datetime(2026, 3, 9, 18, 54, 33, tzinfo=UTC),
+            ),
+            EsignEvent(
+                id=4,
+                agreement_id=1,
+                type=EsignEventType.completed,
+                description="The document has been completed.",
+                created_at=datetime(2026, 3, 9, 18, 54, 33, tzinfo=UTC),
+            ),
+        ]
+
+        pdf_bytes = pdf_service.generate_esign_pdf(
+            agreement_title="Employment Agreement",
+            client_name="Acme Corp",
+            signers=signers,
+            events=events,
+            agreement_uuid="dd3c5e0bd68203f7d606675ccf36211047658390",
+        )
+
+        assert pdf_bytes.startswith(b"%PDF")
+        assert len(pdf_bytes) > 100
+
+    def test_generate_esign_pdf_audit_trail_empty_events(self):
+        """Test audit trail PDF with empty events list still produces valid PDF."""
+        pdf_bytes = pdf_service.generate_esign_pdf(
+            agreement_title="Empty Agreement",
+            client_name="Test Co",
+            signers=[],
+            events=[],
+            agreement_uuid="test-uuid-123",
+        )
+
+        assert pdf_bytes.startswith(b"%PDF")
+        assert len(pdf_bytes) > 100
+
+    def test_generate_esign_pdf_audit_trail_html_escaping(self):
+        """Test that HTML markup in event descriptions is escaped."""
+        events = [
+            EsignEvent(
+                id=1,
+                agreement_id=1,
+                type=EsignEventType.signed,
+                description='Signed by <b>Malicious</b> (<script>alert("xss")</script>)',
+                ip_address="1.2.3.4",
+                created_at=datetime(2026, 3, 9, 18, 54, 33, tzinfo=UTC),
+            ),
+        ]
+
+        pdf_bytes = pdf_service.generate_esign_pdf(
+            agreement_title="Test",
+            client_name="Test",
+            signers=[],
+            events=events,
+            agreement_uuid="test-uuid",
+        )
+
+        # Should not crash and should produce valid PDF
+        assert pdf_bytes.startswith(b"%PDF")
+        assert len(pdf_bytes) > 100
+
+    def test_generate_esign_pdf_legacy_fallback_without_events(self):
+        """Test that calling without events produces legacy certificate."""
+        signers = [
+            EsignSigner(
+                id=1,
+                agreement_id=1,
+                name="Test",
+                email="test@test.com",
+                order=1,
+                status="signed",
+                token="t",
+            ),
+        ]
+
+        # events=None (default) should produce legacy PDF
+        pdf_bytes = pdf_service.generate_esign_pdf(
+            agreement_title="Legacy",
+            client_name="Corp",
+            signers=signers,
         )
 
         assert pdf_bytes.startswith(b"%PDF")

@@ -9,6 +9,7 @@ from fastapi import (
     File,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
@@ -1565,6 +1566,7 @@ async def list_agreements(
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_agreement(
+    request: Request,
     db: AsyncSessionDep,
     current_user: CurrentUser,
     agreement_in: EsignAgreementCreate,
@@ -1751,7 +1753,8 @@ async def create_agreement(
         email_event = EsignEvent(
             agreement_id=agreement.id,
             type=EsignEventType.email_sent,
-            description=f"Signing request emailed to {first_signer.email}",
+            description=f"Sent for signature to {first_signer.name} ({first_signer.email}) from {current_user.email}",
+            ip_address=request.client.host if request.client else None,
         )
         await email_event.save(db)
 
