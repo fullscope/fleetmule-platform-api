@@ -1257,7 +1257,7 @@ class TestTasksAssignmentNotifications:
         admin_token: str,
     ):
         """Creating a task with assignee_id sends notification to the assignee."""
-        carrier = await _make_carrier(db, "9996001")
+        carrier = await _make_carrier(db, "9999001")
         await _add_membership(db, admin_user, carrier)
         recruiter, _ = await _make_non_admin_member(
             db, carrier, admin_user, "recruiter_notif1@example.com"
@@ -1292,7 +1292,7 @@ class TestTasksAssignmentNotifications:
         admin_token: str,
     ):
         """Self-assigning a task does NOT send a notification."""
-        carrier = await _make_carrier(db, "9996002")
+        carrier = await _make_carrier(db, "9999002")
         await _add_membership(db, admin_user, carrier)
 
         response = await client.post(
@@ -1321,7 +1321,7 @@ class TestTasksAssignmentNotifications:
         admin_token: str,
     ):
         """Changing assignee_id on update sends notification to the new assignee."""
-        carrier = await _make_carrier(db, "9996003")
+        carrier = await _make_carrier(db, "9999003")
         await _add_membership(db, admin_user, carrier)
         recruiter, _ = await _make_non_admin_member(
             db, carrier, admin_user, "recruiter_notif3@example.com"
@@ -1358,7 +1358,7 @@ class TestTasksAssignmentNotifications:
         admin_token: str,
     ):
         """Setting assignee_id to the same value does NOT send a notification."""
-        carrier = await _make_carrier(db, "9996004")
+        carrier = await _make_carrier(db, "9999004")
         await _add_membership(db, admin_user, carrier)
         recruiter, _ = await _make_non_admin_member(
             db, carrier, admin_user, "recruiter_notif4@example.com"
