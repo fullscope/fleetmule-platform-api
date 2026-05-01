@@ -42,7 +42,7 @@ async def _process_telegram_event_async(payload: dict):
         logger.error("telegram_task_no_chat_id")
         return
 
-    from fleetmule_core.models.uc_inbox import UcInbox
+    from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
     from redis.asyncio import Redis
     from sqlmodel import select
 
@@ -70,10 +70,25 @@ async def _process_telegram_event_async(payload: dict):
         return
 
     async with get_async_db_with_factory() as (db, session_factory):
-        # Look up inbox by matching telegram_id
+        # Route the incoming Telegram message to the carrier-owned custom inbox
+        # whose ``telegram_id`` matches the chat_id from the webhook payload.
+        # If no custom inbox matches, fall back to the platform-level primary
+        # inbox so messages from unconfigured chats still land somewhere.
         inbox = (
-            await db.exec(select(UcInbox))
-        ).first()  # TODO: check later when work at custom inbox
+            await db.exec(
+                select(UcInbox).where(
+                    UcInbox.telegram_id == chat_id,
+                    UcInbox.type == UcInboxType.custom,
+                )
+            )
+        ).first()
+
+        if not inbox:
+            inbox = (
+                await db.exec(
+                    select(UcInbox).where(UcInbox.type == UcInboxType.primary)
+                )
+            ).first()
 
         if not inbox:
             logger.info(

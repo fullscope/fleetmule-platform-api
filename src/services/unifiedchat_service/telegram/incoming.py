@@ -157,6 +157,7 @@ class TelegramIncomingMessageService:
             db=self.db,
             conversation_id=conversation.id,
             inbox_id=self.inbox.id,
+            carrier_id=self.inbox.carrier_id,
         )
         message = await builder.create(
             content=content,
@@ -202,6 +203,7 @@ class TelegramIncomingMessageService:
             db=self.db,
             inbox_id=self.inbox.id,
             source_id=source_id,
+            carrier_id=self.inbox.carrier_id,
         )
         return await builder.find_or_create(
             name=name,
@@ -215,6 +217,7 @@ class TelegramIncomingMessageService:
             db=self.db,
             inbox_id=self.inbox.id,
             contact_id=contact_id,
+            carrier_id=self.inbox.carrier_id,
             lock_to_single=self.inbox.lock_to_single_conversation,
         )
         additional_attributes = None

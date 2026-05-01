@@ -1,10 +1,11 @@
 import base64
+from typing import Any
 
 import structlog
 from fastapi import HTTPException, UploadFile, status
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
-from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import (
     ChannelType,
     ContentType,
@@ -15,7 +16,11 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
-from src.services.unifiedchat_service.providers import get_agentmail_email_service
+from src.services.unifiedchat_service.providers import (
+    get_agentmail_email_service,
+    get_smtp_email_service,
+    has_smtp_config,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -32,7 +37,12 @@ def _resolve_content_type(mime_type: str) -> str:
 
 
 class SendEmailService:
-    """Send outbound messages via AgentMail and record the message."""
+    """Send outbound email messages and record them.
+
+    Custom carrier inboxes with full SMTP config send through their own
+    SMTP server; the platform's primary inbox (and custom inboxes without
+    SMTP config) fall back to AgentMail.
+    """
 
     def __init__(
         self,
@@ -56,7 +66,6 @@ class SendEmailService:
         sender_email: str | None = None,
     ) -> UcMessage:
         """Send an email and persist the outgoing message."""
-        mailbox_id = self._require_mailbox_id()
         to_email = await self._resolve_to_email()
 
         request_attrs = content_attributes or {}
@@ -76,8 +85,7 @@ class SendEmailService:
         )
 
         try:
-            result, _ = await get_agentmail_email_service().send_unifiedchat_email(
-                mailbox_id=mailbox_id,
+            result, _, transport_attrs = await self._dispatch_send(
                 to=to_email,
                 subject=subject,
                 body_html=body_html,
@@ -87,6 +95,8 @@ class SendEmailService:
             source_id = getattr(result, "message_id", None) or getattr(
                 result, "id", None
             )
+        except HTTPException:
+            raise
         except Exception:
             logger.exception(
                 "email_send_failed",
@@ -102,8 +112,7 @@ class SendEmailService:
             **request_attrs,
             "subject": subject,
             "body_html": body_html,
-            "agentmail_inbox_id": mailbox_id,
-            "agentmail_message_id": str(source_id) if source_id else "",
+            **transport_attrs,
         }
 
         builder = MessageBuilder(
@@ -142,7 +151,6 @@ class SendEmailService:
         sender_email: str | None = None,
     ) -> UcMessage:
         """Send one or more files as attachments in a single email."""
-        mailbox_id = self._require_mailbox_id()
         to_email = await self._resolve_to_email()
 
         file_infos: list[dict] = []
@@ -181,11 +189,7 @@ class SendEmailService:
         )
 
         try:
-            (
-                result,
-                sent_attachments,
-            ) = await get_agentmail_email_service().send_unifiedchat_email(
-                mailbox_id=mailbox_id,
+            result, sent_attachments, transport_attrs = await self._dispatch_send(
                 to=to_email,
                 subject=subject,
                 body_html=caption or "",
@@ -195,6 +199,8 @@ class SendEmailService:
             source_id = getattr(result, "message_id", None) or getattr(
                 result, "id", None
             )
+        except HTTPException:
+            raise
         except Exception:
             logger.exception(
                 "email_file_send_failed",
@@ -226,8 +232,7 @@ class SendEmailService:
             "subject": subject,
             "body_html": caption or "",
             "attachments": attachments_meta,
-            "agentmail_inbox_id": mailbox_id,
-            "agentmail_message_id": str(source_id) if source_id else "",
+            **transport_attrs,
         }
 
         builder = MessageBuilder(
@@ -257,6 +262,65 @@ class SendEmailService:
             file_count=len(files),
         )
         return message
+
+    def _use_smtp(self) -> bool:
+        """Return True when this inbox should send via its own SMTP server."""
+        return self.inbox.type == UcInboxType.custom and has_smtp_config(self.inbox)
+
+    async def _dispatch_send(
+        self,
+        to: str,
+        subject: str,
+        body_html: str,
+        attachments: list[dict] | None,
+        in_reply_to: str | None,
+    ) -> tuple[Any, list[dict] | None, dict[str, str]]:
+        """Send via the inbox's SMTP server when configured, else AgentMail.
+
+        Returns ``(provider_result, sent_attachments, transport_attrs)``.
+        ``transport_attrs`` are merged into the persisted message's
+        ``content_attributes`` so the attachment proxy and downstream
+        consumers can identify which transport carried the message.
+        """
+        if self._use_smtp():
+            result, sent = await get_smtp_email_service().send_unifiedchat_email(
+                inbox=self.inbox,
+                to=to,
+                subject=subject,
+                body_html=body_html,
+                attachments=attachments,
+                in_reply_to=in_reply_to,
+            )
+            return (
+                result,
+                sent,
+                {
+                    "transport": "smtp",
+                    "smtp_message_id": result.message_id or "",
+                    "agentmail_inbox_id": "",
+                    "agentmail_message_id": "",
+                },
+            )
+
+        mailbox_id = self._require_mailbox_id()
+        result, sent = await get_agentmail_email_service().send_unifiedchat_email(
+            mailbox_id=mailbox_id,
+            to=to,
+            subject=subject,
+            body_html=body_html,
+            attachments=attachments,
+            in_reply_to=in_reply_to,
+        )
+        source_id = getattr(result, "message_id", None) or getattr(result, "id", None)
+        return (
+            result,
+            sent,
+            {
+                "transport": "agentmail",
+                "agentmail_inbox_id": mailbox_id,
+                "agentmail_message_id": str(source_id) if source_id else "",
+            },
+        )
 
     def _require_mailbox_id(self) -> str:
         """Return the configured AgentMail mailbox ID or raise 503."""
