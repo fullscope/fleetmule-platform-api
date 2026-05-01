@@ -111,7 +111,6 @@ class TestPDFService:
         assert pdf_bytes.startswith(b"%PDF")
         assert len(pdf_bytes) > 100
 
-
     def test_generate_esign_pdf_audit_trail_with_events(self):
         """Test generating audit trail PDF with events produces valid PDF."""
         signers = [
@@ -142,7 +141,7 @@ class TestPDFService:
                 type=EsignEventType.viewed,
                 description="Viewed by John Doe (john@example.com)",
                 ip_address="24.5.147.7",
-                user_agent="Mozilla/5.0",
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
                 created_at=datetime(2026, 3, 9, 18, 54, 18, tzinfo=UTC),
             ),
             EsignEvent(
@@ -151,6 +150,7 @@ class TestPDFService:
                 type=EsignEventType.signed,
                 description="Signed by John Doe (john@example.com)",
                 ip_address="24.5.147.7",
+                user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
                 created_at=datetime(2026, 3, 9, 18, 54, 33, tzinfo=UTC),
             ),
             EsignEvent(

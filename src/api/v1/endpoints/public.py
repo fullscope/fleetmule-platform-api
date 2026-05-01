@@ -2653,8 +2653,10 @@ async def sign_esign_document(
             from io import BytesIO
 
             from pypdf import PdfReader, PdfWriter
+            from reportlab.pdfgen import canvas as rl_canvas
 
             combined_writer = PdfWriter()
+            document_id = str(agreement.uuid)
 
             # Add all pages from the signed document
             doc_reader = PdfReader(BytesIO(signed_pdf_bytes))
@@ -2665,6 +2667,20 @@ async def sign_esign_document(
             audit_reader = PdfReader(BytesIO(audit_pdf_bytes))
             for page in audit_reader.pages:
                 combined_writer.add_page(page)
+
+            # Stamp Document ID on every page (center bottom)
+            for page in combined_writer.pages:
+                pw = float(page.mediabox.width)
+                ph = float(page.mediabox.height)
+                stamp_buf = BytesIO()
+                stamp_canvas = rl_canvas.Canvas(stamp_buf, pagesize=(pw, ph))
+                stamp_canvas.setFont("Helvetica", 7)
+                stamp_canvas.setFillColorRGB(0.42, 0.45, 0.50)
+                stamp_canvas.drawCentredString(pw / 2, 12, f"ID: {document_id}")
+                stamp_canvas.save()
+                stamp_buf.seek(0)
+                stamp_page = PdfReader(stamp_buf).pages[0]
+                page.merge_page(stamp_page)
 
             combined_output = BytesIO()
             combined_writer.write(combined_output)
