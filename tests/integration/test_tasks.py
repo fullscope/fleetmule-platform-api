@@ -3,6 +3,7 @@
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.notification import UserNotification
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -11,6 +12,7 @@ from fleetmule_core.rbac.carrier_role_service import (
 )
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 # Base URL pattern: /api/v1/carriers/{client_id}/tasks
 
@@ -1236,3 +1238,151 @@ class TestTasksReassignOwnership:
 
         assert response.status_code == 200
         assert response.json()["title"] == "Updated by B"
+
+
+# ---------------------------------------------------------------------------
+# Notifications on assignment
+# ---------------------------------------------------------------------------
+
+
+class TestTasksAssignmentNotifications:
+    """Test that task assignment triggers in-app notifications."""
+
+    @pytest.mark.asyncio
+    async def test_create_task_with_assignee_sends_notification(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Creating a task with assignee_id sends notification to the assignee."""
+        carrier = await _make_carrier(db, "9996001")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_notif1@example.com"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Notified task", "assignee_id": recruiter.id},
+        )
+
+        assert response.status_code == 201
+
+        # Check that a notification was created for the assignee.
+        result = await db.exec(
+            select(UserNotification).where(
+                UserNotification.user_id == recruiter.id,
+                UserNotification.entity_type == "task",
+            )
+        )
+        notification = result.first()
+        assert notification is not None
+        assert "Notified task" in notification.message
+        assert notification.entity_id == response.json()["id"]
+
+    @pytest.mark.asyncio
+    async def test_create_task_self_assign_no_notification(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Self-assigning a task does NOT send a notification."""
+        carrier = await _make_carrier(db, "9996002")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Self-assigned", "assignee_id": admin_user.id},
+        )
+
+        assert response.status_code == 201
+
+        # No notification for the creator (self-assign).
+        result = await db.exec(
+            select(UserNotification).where(
+                UserNotification.user_id == admin_user.id,
+                UserNotification.entity_type == "task",
+            )
+        )
+        assert result.first() is None
+
+    @pytest.mark.asyncio
+    async def test_update_task_assign_new_user_sends_notification(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Changing assignee_id on update sends notification to the new assignee."""
+        carrier = await _make_carrier(db, "9996003")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_notif3@example.com"
+        )
+
+        # Create task with no assignee.
+        task = await _make_task(db, carrier.id, title="Reassign me")
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assignee_id": recruiter.id},
+        )
+
+        assert response.status_code == 200
+
+        # Notification created for the new assignee.
+        result = await db.exec(
+            select(UserNotification).where(
+                UserNotification.user_id == recruiter.id,
+                UserNotification.entity_type == "task",
+            )
+        )
+        notification = result.first()
+        assert notification is not None
+        assert "Reassign me" in notification.message
+
+    @pytest.mark.asyncio
+    async def test_update_task_same_assignee_no_notification(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Setting assignee_id to the same value does NOT send a notification."""
+        carrier = await _make_carrier(db, "9996004")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_notif4@example.com"
+        )
+
+        # Create task already assigned to recruiter.
+        task = await _make_task(
+            db, carrier.id, title="No double notif", assignee_id=recruiter.id
+        )
+
+        # Update with same assignee — no actual change.
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assignee_id": recruiter.id},
+        )
+
+        assert response.status_code == 200
+
+        # No notification since assignee didn't change.
+        result = await db.exec(
+            select(UserNotification).where(
+                UserNotification.user_id == recruiter.id,
+                UserNotification.entity_type == "task",
+            )
+        )
+        assert result.first() is None
