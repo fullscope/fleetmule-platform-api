@@ -140,16 +140,20 @@ async def create_task(
     )
 
     # Notify the assignee (if set and not self-assigning).
+    # Wrapped in try/except: notification is a side-effect and must not abort task creation.
     if task.assignee_id and task.assignee_id != current_user.id:
         assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
-        await notification_service.notify_task_assigned(
-            client_id=client.id,
-            task_id=task.id,
-            task_title=task.title,
-            assignee_id=task.assignee_id,
-            assigner_name=assigner_name or current_user.email,
-            db=db,
-        )
+        try:
+            await notification_service.notify_task_assigned(
+                client_id=client.id,
+                task_id=task.id,
+                task_title=task.title,
+                assignee_id=task.assignee_id,
+                assigner_name=assigner_name or current_user.email,
+                db=db,
+            )
+        except Exception:
+            logger.exception("notify_task_assigned_failed", task_id=task.id)
 
     await db.commit()
 
@@ -248,16 +252,20 @@ async def update_task(
         )
 
     # Notify the new assignee if assignee_id changed to a different user.
+    # Wrapped in try/except: notification is a side-effect and must not abort task update.
     if "assignee_id" in changes and task.assignee_id and task.assignee_id != current_user.id:
         assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
-        await notification_service.notify_task_assigned(
-            client_id=client.id,
-            task_id=task.id,
-            task_title=task.title,
-            assignee_id=task.assignee_id,
-            assigner_name=assigner_name or current_user.email,
-            db=db,
-        )
+        try:
+            await notification_service.notify_task_assigned(
+                client_id=client.id,
+                task_id=task.id,
+                task_title=task.title,
+                assignee_id=task.assignee_id,
+                assigner_name=assigner_name or current_user.email,
+                db=db,
+            )
+        except Exception:
+            logger.exception("notify_task_assigned_failed", task_id=task.id)
 
     if changes:
         await db.commit()
