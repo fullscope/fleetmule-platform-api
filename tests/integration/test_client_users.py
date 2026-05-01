@@ -117,19 +117,21 @@ class TestListClientUsersEndpoint:
             db, admin_user, "8100001", carrier_role="carrier_admin"
         )
 
-        # Add a regular member
+        # Add a regular member with carrier role
         recruiter = await _make_user(db, email="rec@carrier.com")
         await UserClientMembership(
             user_id=recruiter.id, client_id=carrier.id, access_scope="full"
         ).save(db)
+        await _assign_carrier_role(db, recruiter, carrier, "recruiter")
 
-        # Add a manager-system-role member (still a non-admin)
+        # Add a manager-system-role member (still a non-admin) with carrier role
         manager = await _make_user(
             db, email="mgr@carrier.com", system_role=SystemRoleEnum.manager
         )
         await UserClientMembership(
             user_id=manager.id, client_id=carrier.id, access_scope="full"
         ).save(db)
+        await _assign_carrier_role(db, manager, carrier, "fleet_manager")
 
         # admin_user is also a member but should be excluded.
         response = await client.get(
@@ -167,6 +169,7 @@ class TestListClientUsersEndpoint:
             await UserClientMembership(
                 user_id=u.id, client_id=carrier.id, access_scope="full"
             ).save(db)
+            await _assign_carrier_role(db, u, carrier, "recruiter")
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/users/",

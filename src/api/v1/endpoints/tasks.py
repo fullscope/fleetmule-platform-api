@@ -9,7 +9,7 @@ from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.task_attachment import TaskAttachment
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
-from fleetmule_core.services import audit_service
+from fleetmule_core.services import audit_service, notification_service
 from sqlalchemy import or_
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
@@ -138,6 +138,19 @@ async def create_task(
             "module": task.module,
         },
     )
+
+    # Notify the assignee (if set and not self-assigning).
+    if task.assignee_id and task.assignee_id != current_user.id:
+        assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
+        await notification_service.notify_task_assigned(
+            client_id=client.id,
+            task_id=task.id,
+            task_title=task.title,
+            assignee_id=task.assignee_id,
+            assigner_name=assigner_name or current_user.email,
+            db=db,
+        )
+
     await db.commit()
 
     return task
@@ -233,6 +246,20 @@ async def update_task(
             target_id=task.id,
             metadata={"changes": changes},
         )
+
+    # Notify the new assignee if assignee_id changed to a different user.
+    if "assignee_id" in changes and task.assignee_id and task.assignee_id != current_user.id:
+        assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
+        await notification_service.notify_task_assigned(
+            client_id=client.id,
+            task_id=task.id,
+            task_title=task.title,
+            assignee_id=task.assignee_id,
+            assigner_name=assigner_name or current_user.email,
+            db=db,
+        )
+
+    if changes:
         await db.commit()
 
     return task
