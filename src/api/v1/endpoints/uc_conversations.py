@@ -247,10 +247,6 @@ async def list_conversations(
     blocked_only: when True, returns only conversations with blocked contacts.
     By default, blocked contacts' conversations are excluded.
     """
-    # TODO: SystemRoleEnum.user is disabled from unifiedchat access — revisit
-    # once per-user chat permissions are defined.
-    if current_user.role == SystemRoleEnum.user:
-        return []
 
     stmt = select(UcConversation)
 
