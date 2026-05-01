@@ -17,6 +17,7 @@ from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.task import Task
+from fleetmule_core.models.task_attachment import TaskAttachment
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services import client_service, user_service
 from sqlalchemy import distinct
@@ -616,6 +617,23 @@ async def get_task(
 
 
 TaskDep = Annotated[Task, Depends(get_task)]
+
+
+async def get_task_attachment(
+    task: TaskDep,
+    db: AsyncSessionDep,
+    attachment_id: int,
+) -> TaskAttachment:
+    """Dependency for ensuring task attachment exists and belongs to the task."""
+    attachment = await TaskAttachment.find(db, attachment_id)
+    if attachment is None or attachment.task_id != task.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+        )
+    return attachment
+
+
+TaskAttachmentDep = Annotated[TaskAttachment, Depends(get_task_attachment)]
 
 
 async def get_credential(
