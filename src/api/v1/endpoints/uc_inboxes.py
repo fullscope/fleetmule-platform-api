@@ -9,8 +9,20 @@ from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db
-from src.schemas.uc_inbox import InboxRead
+from src.schemas.uc_inbox import (
+    ChannelUpdateBody,
+    InboxChannelsRead,
+    InboxRead,
+)
 from src.services.unifiedchat_service.calls.initialize import provision_voice_for_inbox
+from src.services.unifiedchat_service.inbox_channels import (
+    CHANNEL_EMAIL,
+    CHANNEL_PHONE,
+    CHANNEL_TELEGRAM,
+    ensure_email_carrier_uid,
+    get_channels_view,
+    set_channel_config,
+)
 from src.settings import get_settings
 
 _MANAGE_PERMISSION = "inboxes.manage"
@@ -98,6 +110,16 @@ async def create_inbox(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No inbox management permission for this carrier",
+        )
+
+    # One-inbox-per-carrier: reject if the carrier already has a custom inbox.
+    existing = await db.exec(
+        select(UcInbox).where(UcInbox.carrier_id == body.carrier_id)
+    )
+    if existing.first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Carrier already has an inbox",
         )
 
     inbox = UcInbox(type=UcInboxType.custom, **body.model_dump())
@@ -193,6 +215,127 @@ async def update_inbox(
     if needs_provisioning:
         await _provision_if_applicable(db, inbox)
     return inbox
+
+
+_VALID_CHANNELS = {CHANNEL_EMAIL, CHANNEL_TELEGRAM, CHANNEL_PHONE}
+
+
+async def _load_inbox_for_manage(
+    inbox_id: int,
+    current_user: Any,
+    db: AsyncSession,
+) -> UcInbox:
+    """Load an inbox and assert the caller can manage its channels.
+
+    Mirrors the gating in :func:`update_inbox` so channel mutation goes
+    through the same ``inboxes.manage`` permission check.
+    """
+    inbox = await UcInbox.find(db, inbox_id)
+    if not inbox:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
+        )
+
+    is_admin = current_user.role in (SystemRoleEnum.super_admin)
+    if is_admin:
+        return inbox
+
+    if inbox.carrier_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
+        )
+    allowed = await has_carrier_permission(
+        db, current_user, inbox.carrier_id, _MANAGE_PERMISSION
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No inbox management permission for this carrier",
+        )
+    return inbox
+
+
+@router.get("/{inbox_id}/channels", response_model=InboxChannelsRead)
+async def get_inbox_channels(
+    inbox_id: int,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """Return per-channel configuration with sensitive fields masked.
+
+    Lazily provisions a stable forwarding address for the email channel so
+    the modal can render it the first time the operator opens the dialog.
+    """
+    inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
+    ensure_email_carrier_uid(inbox)
+    await inbox.save(db)
+    view = get_channels_view(inbox)
+    return InboxChannelsRead(
+        email=view.get(CHANNEL_EMAIL),
+        telegram=view.get(CHANNEL_TELEGRAM),
+        phone=view.get(CHANNEL_PHONE),
+    )
+
+
+@router.put("/{inbox_id}/channels/{channel}", response_model=InboxChannelsRead)
+async def update_inbox_channel(
+    inbox_id: int,
+    channel: str,
+    body: ChannelUpdateBody,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """Update a single channel's configuration.
+
+    The body may either be a flat object of fields *or* an envelope with a
+    ``config`` key — both shapes are accepted to keep the front-end side
+    flexible.  Sensitive fields are encrypted server-side; the response
+    re-renders the masked view for all three channels.
+    """
+    if channel not in _VALID_CHANNELS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown channel '{channel}'",
+        )
+
+    inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
+
+    # Accept ``{ ...fields }`` or ``{ "config": {...} }`` for ergonomics.
+    payload: dict[str, Any] = body.model_dump(exclude_unset=True)
+    if "config" in payload and isinstance(payload["config"], dict):
+        incoming = payload["config"]
+    else:
+        incoming = {k: v for k, v in payload.items() if k != "config"}
+
+    previous_phone = inbox.phone_number
+    set_channel_config(inbox, channel, incoming)
+
+    # Email channel mutation can change ``inbox.email`` (forwarding address)
+    # and may need voice provisioning if the operator updates phone metadata.
+    if channel == CHANNEL_PHONE:
+        # Mirror the Twilio number into the canonical column so existing
+        # voice provisioning continues to work without a schema change.
+        new_phone = incoming.get("twilio_phone_number")
+        if isinstance(new_phone, str) and new_phone:
+            inbox.phone_number = new_phone
+
+    await inbox.save(db)
+    logger.info(
+        "inbox_channel_updated",
+        inbox_id=inbox.id,
+        channel=channel,
+        carrier_id=inbox.carrier_id,
+    )
+
+    if channel == CHANNEL_PHONE and inbox.phone_number != previous_phone:
+        await _provision_if_applicable(db, inbox)
+
+    view = get_channels_view(inbox)
+    return InboxChannelsRead(
+        email=view.get(CHANNEL_EMAIL),
+        telegram=view.get(CHANNEL_TELEGRAM),
+        phone=view.get(CHANNEL_PHONE),
+    )
 
 
 async def _provision_if_applicable(db: AsyncSession, inbox: UcInbox) -> None:
