@@ -64,9 +64,14 @@ class TelegramIncomingMessageService:
         )  # sender_id_str if self.is_group else self.chat_id
 
         # Step 1: identify contact
-        contact, contact_inbox = await self._set_contact(
-            sender, contact_telegram_id, contact_source_id
-        )
+        if self.is_group is True:
+            contact, contact_inbox = await self._set_group_contact(
+                self.chat_title, contact_telegram_id, contact_source_id
+            )
+        else:
+            contact, contact_inbox = await self._set_contact(
+                sender, contact_telegram_id, contact_source_id
+            )
 
         # Step 2: find or create conversation
         # For groups, key the conversation by the group chat_id so all
@@ -210,6 +215,20 @@ class TelegramIncomingMessageService:
             telegram_id=telegram_id,
             avatar_url=None,
             telegram_username=sender.get("username"),
+        )
+
+    async def _set_group_contact(self, name: str, telegram_id: str, source_id: str):
+        builder = ContactInboxBuilder(
+            db=self.db,
+            inbox_id=self.inbox.id,
+            source_id=source_id,
+            carrier_id=self.inbox.carrier_id,
+        )
+        return await builder.find_or_create(
+            name=name,
+            telegram_id=telegram_id,
+            avatar_url=None,
+            telegram_username=None,
         )
 
     async def _set_conversation(self, contact_id: int, identifier: str | None = None):
