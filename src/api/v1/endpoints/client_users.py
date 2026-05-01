@@ -67,11 +67,12 @@ async def list_client_users(
     """
     stmt = (
         select(User)
-        .join(UserClientMembership, UserClientMembership.user_id == User.id)
+        .join(UserCarrierRole, UserCarrierRole.user_id == User.id)
         .where(
-            UserClientMembership.client_id == client.id,
+            UserCarrierRole.carrier_id == client.id,
             User.is_active == True,  # noqa: E712
         )
+        .distinct()
     )
     if not include_admins:
         stmt = stmt.where(User.role.notin_(_ADMIN_SYSTEM_ROLES))
