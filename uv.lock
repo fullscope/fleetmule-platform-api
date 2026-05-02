@@ -1319,8 +1319,8 @@ wheels = [
 
 [[package]]
 name = "fleetmule-agents"
-version = "0.3.21"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.3.26#13747c54324b572e6700d32fa7639c9d3afe8f0e" }
+version = "0.3.26"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.3.26#22412f037a34dc179c5a83b23d4b3fdc8e0ca31b" }
 dependencies = [
     { name = "fleetmule-core" },
     { name = "pydantic" },
@@ -1455,8 +1455,8 @@ dev = [
 
 [[package]]
 name = "fleetmule-core"
-version = "0.4.17"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.4.30#d0c8ccfc40ed7b18bcf0472968073f7b64b4086b" }
+version = "0.4.30"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.4.30#28ab3683f6ce8293ab8b466602cf200d8cfdab81" }
 dependencies = [
     { name = "agentmail" },
     { name = "agentphone" },
