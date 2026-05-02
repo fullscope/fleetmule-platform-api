@@ -1386,3 +1386,261 @@ class TestTasksAssignmentNotifications:
             )
         )
         assert result.first() is None
+
+
+# ---------------------------------------------------------------------------
+# Attachment visibility
+# ---------------------------------------------------------------------------
+
+
+class TestTaskAttachmentVisibility:
+    """Attachment and history endpoints enforce the same creator/assignee visibility as get_task."""
+
+    @pytest.mark.asyncio
+    async def test_download_attachment_hidden_from_unrelated_non_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-admin who is neither creator nor assignee gets 404 on download."""
+        carrier = await _make_carrier(db, "8881001")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_att_dl1@example.com"
+        )
+        # Task created by admin, not assigned to recruiter.
+        task = await _make_task(
+            db, carrier.id, title="Invisible task", created_by=admin_user.id
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/999999/download",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        # 404 from visibility check (before attachment lookup).
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_download_attachment_visible_to_assignee(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Assignee can reach the download endpoint (may still 404 on non-existent attachment)."""
+        carrier = await _make_carrier(db, "8881002")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_att_dl2@example.com"
+        )
+        # Task created by admin, assigned to recruiter.
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Assigned task",
+            created_by=admin_user.id,
+            assignee_id=recruiter.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/999999/download",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        # Visibility check passes; 404 comes from the missing attachment record.
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Attachment not found"
+
+    @pytest.mark.asyncio
+    async def test_download_attachment_visible_to_creator(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Creator can reach the download endpoint."""
+        carrier = await _make_carrier(db, "8881003")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_att_dl3@example.com"
+        )
+        # Task created by recruiter, not assigned to anyone.
+        task = await _make_task(
+            db, carrier.id, title="Creator task", created_by=recruiter.id
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/999999/download",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        # Visibility check passes; 404 from missing attachment.
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Attachment not found"
+
+    @pytest.mark.asyncio
+    async def test_delete_attachment_hidden_from_unrelated_non_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-admin unrelated to task gets 404 when deleting attachment."""
+        carrier = await _make_carrier(db, "8882001")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_att_del1@example.com"
+        )
+        task = await _make_task(
+            db, carrier.id, title="Hidden delete task", created_by=admin_user.id
+        )
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/999999",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_task_history_hidden_from_unrelated_non_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-admin unrelated to task gets 404 on task history."""
+        carrier = await _make_carrier(db, "8883001")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_hist1@example.com"
+        )
+        task = await _make_task(
+            db, carrier.id, title="Hidden history task", created_by=admin_user.id
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/history",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_task_history_visible_to_assignee(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Assignee can access task history."""
+        carrier = await _make_carrier(db, "8883002")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_hist2@example.com"
+        )
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Assigned history task",
+            created_by=admin_user.id,
+            assignee_id=recruiter.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/history",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        assert response.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_get_task_history_admin_sees_any_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Task-admin (carrier_owner) can access history for any task."""
+        carrier = await _make_carrier(db, "8883003")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_hist3@example.com"
+        )
+        # Task created by recruiter — admin has no direct relationship.
+        task = await _make_task(
+            db, carrier.id, title="Admin history task", created_by=recruiter.id
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/history",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_presign_attachment_hidden_from_unrelated_non_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-admin unrelated to task gets 404 on presign endpoint."""
+        carrier = await _make_carrier(db, "8884001")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_presign1@example.com"
+        )
+        task = await _make_task(
+            db, carrier.id, title="Hidden presign task", created_by=admin_user.id
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/presign",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+            json={"filename": "test.pdf", "content_type": "application/pdf"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_record_attachment_hidden_from_unrelated_non_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-admin unrelated to task gets 404 on record-attachment endpoint."""
+        carrier = await _make_carrier(db, "8885001")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_record1@example.com"
+        )
+        task = await _make_task(
+            db, carrier.id, title="Hidden record task", created_by=admin_user.id
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+            json={
+                "s3_key": f"clients/{carrier.id}/tasks/{task.id}/attachments/abc123def456/file.pdf",
+                "filename": "file.pdf",
+                "mime_type": "application/pdf",
+                "size_bytes": 1024,
+            },
+        )
+
+        assert response.status_code == 404
