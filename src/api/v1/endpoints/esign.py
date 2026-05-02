@@ -16,6 +16,8 @@ from fastapi import (
 )
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models import Driver
+from fleetmule_core.models.driver import AssignmentStatus, Vehicle, VehicleAssignment
+from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementEntityType,
@@ -41,7 +43,7 @@ from fleetmule_core.services.docs.esign import (
 )
 from fleetmule_core.services.docs.pdf.utils import format_field_label
 from sqlalchemy import delete as sa_delete
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
 
 from src.api.deps import (
@@ -1055,12 +1057,49 @@ async def send_preview(
         )
         driver = result.one_or_none()
 
+    # Load driver application for address/extra fields
+    driver_application: DriverApplication | None = None
+    vehicle: Vehicle | None = None
+    if driver is not None:
+        app_result = await db.exec(
+            select(DriverApplication)
+            .where(DriverApplication.driver_id == driver.id)
+            .options(
+                lazyload(DriverApplication.employment_history),
+                lazyload(DriverApplication.address_history),
+                lazyload(DriverApplication.violations),
+                lazyload(DriverApplication.accidents),
+                lazyload(DriverApplication.unemployment_periods),
+                lazyload(DriverApplication.driving_experience),
+            )
+        )
+        driver_application = app_result.one_or_none()
+
+        # Load actively-assigned vehicle
+        assignment_result = await db.exec(
+            select(VehicleAssignment)
+            .where(
+                VehicleAssignment.driver_id == driver.id,
+                VehicleAssignment.client_id == client.id,
+                VehicleAssignment.status == AssignmentStatus.active,
+            )
+            .limit(1)
+        )
+        assignment = assignment_result.one_or_none()
+        if assignment:
+            vehicle_result = await db.exec(
+                select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
+            )
+            vehicle = vehicle_result.one_or_none()
+
     auto_fill_context: dict = {}
     from fleetmule_core.services.docs.templates import template_service
 
     auto_fill_context = template_service.build_context(
         client=client,
         driver=driver,
+        driver_application=driver_application,
+        vehicle=vehicle,
     )
 
     # 3. Resolve auto-fill values
@@ -1614,6 +1653,40 @@ async def create_agreement(
                 client_id=client.id,
             )
 
+    # Load driver application + vehicle for auto-fill
+    driver_application: DriverApplication | None = None
+    vehicle: Vehicle | None = None
+    if driver is not None:
+        app_result = await db.exec(
+            select(DriverApplication)
+            .where(DriverApplication.driver_id == driver.id)
+            .options(
+                lazyload(DriverApplication.employment_history),
+                lazyload(DriverApplication.address_history),
+                lazyload(DriverApplication.violations),
+                lazyload(DriverApplication.accidents),
+                lazyload(DriverApplication.unemployment_periods),
+                lazyload(DriverApplication.driving_experience),
+            )
+        )
+        driver_application = app_result.one_or_none()
+
+        assignment_result = await db.exec(
+            select(VehicleAssignment)
+            .where(
+                VehicleAssignment.driver_id == driver.id,
+                VehicleAssignment.client_id == client.id,
+                VehicleAssignment.status == AssignmentStatus.active,
+            )
+            .limit(1)
+        )
+        assignment = assignment_result.one_or_none()
+        if assignment:
+            vehicle_result = await db.exec(
+                select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
+            )
+            vehicle = vehicle_result.one_or_none()
+
     # 2. Build auto-fill context from entity data when available
     auto_fill_context: dict = {}
     if driver is not None or client is not None:
@@ -1622,6 +1695,8 @@ async def create_agreement(
         auto_fill_context = template_service.build_context(
             client=client,
             driver=driver,
+            driver_application=driver_application,
+            vehicle=vehicle,
         )
 
     # 3. Resolve auto-fill field values from the template's fields_definition
@@ -2446,6 +2521,40 @@ async def create_package(
                 client_id=client.id,
             )
 
+    # Load driver application + vehicle for auto-fill
+    driver_application: DriverApplication | None = None
+    vehicle: Vehicle | None = None
+    if driver is not None:
+        app_result = await db.exec(
+            select(DriverApplication)
+            .where(DriverApplication.driver_id == driver.id)
+            .options(
+                lazyload(DriverApplication.employment_history),
+                lazyload(DriverApplication.address_history),
+                lazyload(DriverApplication.violations),
+                lazyload(DriverApplication.accidents),
+                lazyload(DriverApplication.unemployment_periods),
+                lazyload(DriverApplication.driving_experience),
+            )
+        )
+        driver_application = app_result.one_or_none()
+
+        assignment_result = await db.exec(
+            select(VehicleAssignment)
+            .where(
+                VehicleAssignment.driver_id == driver.id,
+                VehicleAssignment.client_id == client.id,
+                VehicleAssignment.status == AssignmentStatus.active,
+            )
+            .limit(1)
+        )
+        assignment = assignment_result.one_or_none()
+        if assignment:
+            vehicle_result = await db.exec(
+                select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
+            )
+            vehicle = vehicle_result.one_or_none()
+
     # 3. Build auto-fill context once
     auto_fill_context: dict = {}
     if driver is not None or client is not None:
@@ -2454,6 +2563,8 @@ async def create_package(
         auto_fill_context = template_service.build_context(
             client=client,
             driver=driver,
+            driver_application=driver_application,
+            vehicle=vehicle,
         )
 
     # 4. Determine signer info (primary signer — first signer entry)
