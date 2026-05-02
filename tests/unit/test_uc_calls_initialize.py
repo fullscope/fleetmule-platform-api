@@ -660,9 +660,7 @@ class TestProvisionVoiceForInbox:
         # not from settings — patch the inbox-scoped builder instead of
         # build_twilio_client (which only fires for primary inboxes now).
         with (
-            patch(
-                f"{_MODULE}._build_inbox_twilio_client", return_value=mock_client
-            ),
+            patch(f"{_MODULE}._build_inbox_twilio_client", return_value=mock_client),
             patch(f"{_MODULE}.register_call_webhook", side_effect=fake_register),
             patch(f"{_MODULE}.register_sms_webhook", new_callable=AsyncMock),
         ):
