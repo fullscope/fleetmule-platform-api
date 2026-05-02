@@ -20,6 +20,17 @@ from fleetmule_core.models.uc_message import (  # noqa: F401
     UcMessage,
 )
 
+# Usage tracking models — available once fleetmule-core feat/usage-limits is merged.
+try:
+    from fleetmule_core.models.carrier_usage_limit import (
+        CarrierUsageLimit,  # noqa: F401
+    )
+    from fleetmule_core.models.usage_record import UsageRecord  # noqa: F401
+
+    _USAGE_MODELS_AVAILABLE = True
+except ImportError:
+    _USAGE_MODELS_AVAILABLE = False
+
 __all__ = [
     "UcAutomationRule",
     "ChannelPhone",

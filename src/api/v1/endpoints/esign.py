@@ -379,7 +379,7 @@ async def global_ai_detect_overlay_fields(
         )
 
     try:
-        overlay_config = await detect_overlay_fields(
+        overlay_config, _input_tokens, _output_tokens = await detect_overlay_fields(
             pdf_bytes=pdf_bytes,
             fields_definition=request.fields_definition,
         )
@@ -3003,6 +3003,24 @@ async def ai_detect_overlay_fields(
         detect_overlay_fields,
     )
 
+    # Usage service imports — guarded because the module lands with the
+    # feat/usage-limits core branch; before that branch is merged the
+    # enforcement and recording are silently skipped.
+    try:
+        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+            CATEGORY_DOCUMENT_AI,
+            SOURCE_DOC_EXTRACTION,
+        )
+        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+            check_count_limit,
+            check_credit_limit,
+            record_usage,
+        )
+
+        _usage_available = True
+    except ImportError:
+        _usage_available = False
+
     # Validate S3 key to prevent path traversal and cross-tenant access
     _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
     if (
@@ -3020,6 +3038,26 @@ async def ai_detect_overlay_fields(
             detail="Access denied: S3 key does not belong to this carrier.",
         )
 
+    # Enforce usage limits before running the AI extraction.
+    if _usage_available:
+        _credit_allowed, _, _ = await check_credit_limit(
+            db, client.id, CATEGORY_DOCUMENT_AI
+        )
+        if not _credit_allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Monthly Document AI credit limit reached.",
+            )
+
+        _count_allowed, _, _ = await check_count_limit(
+            db, client.id, SOURCE_DOC_EXTRACTION
+        )
+        if not _count_allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Monthly document extraction limit reached.",
+            )
+
     s3_service = get_s3_service()
 
     # Run blocking S3 download off the event loop
@@ -3036,7 +3074,7 @@ async def ai_detect_overlay_fields(
         )
 
     try:
-        overlay_config = await detect_overlay_fields(
+        overlay_config, input_tokens, output_tokens = await detect_overlay_fields(
             pdf_bytes=pdf_bytes,
             fields_definition=request.fields_definition,
         )
@@ -3046,6 +3084,27 @@ async def ai_detect_overlay_fields(
             status_code=503,
             detail="AI overlay detection is temporarily unavailable",
         ) from exc
+
+    # Record usage after a successful extraction (best-effort).
+    if _usage_available:
+        try:
+            await record_usage(
+                db=db,
+                carrier_id=client.id,
+                user_id=current_user.id,
+                category=CATEGORY_DOCUMENT_AI,
+                source=SOURCE_DOC_EXTRACTION,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                model_spec="gemini-2.5-flash",
+            )
+            await db.commit()
+        except Exception:
+            logger.warning(
+                "esign_overlay_usage_record_failed",
+                carrier_id=client.id,
+                exc_info=True,
+            )
 
     fields_count = (
         len(overlay_config.get("fields", {}))
