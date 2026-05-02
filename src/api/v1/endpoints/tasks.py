@@ -41,6 +41,26 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 
+async def _ensure_task_visible(
+    db: AsyncSessionDep,
+    task: Task,
+    current_user: CurrentUser,
+    client_id: int,
+) -> None:
+    """Raise 404 if non-admin user is neither creator nor assignee of the task."""
+    is_task_admin = await has_carrier_permission(
+        db, current_user, client_id, "tasks.delete"
+    )
+    if (
+        not is_task_admin
+        and task.created_by != current_user.id
+        and task.assignee_id != current_user.id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
+        )
+
+
 @router.get(
     "/",
     response_model=FleetPage[TaskRead],
@@ -173,17 +193,7 @@ async def get_task(
 ) -> Any:
     """Get task detail with attachments."""
     # Enforce ownership visibility: non-admins can only see tasks they created or are assigned to.
-    is_task_admin = await has_carrier_permission(
-        db, current_user, client.id, "tasks.delete"
-    )
-    if (
-        not is_task_admin
-        and task.created_by != current_user.id
-        and task.assignee_id != current_user.id
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
-        )
+    await _ensure_task_visible(db, task, current_user, client.id)
 
     stmt = (
         select(Task).where(Task.id == task.id).options(selectinload(Task.attachments))
@@ -360,6 +370,7 @@ async def upload_task_attachment(
     file: UploadFile,
 ) -> Any:
     """Upload a file attachment to a task (server-side, max 25MB)."""
+    await _ensure_task_visible(db, task, current_user, client.id)
     if file.size and file.size > 25 * 1024 * 1024:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -440,6 +451,7 @@ async def presign_task_attachment(
     body: TaskAttachmentPresignRequest,
 ) -> Any:
     """Generate a presigned S3 URL for browser-direct upload."""
+    await _ensure_task_visible(db, task, current_user, client.id)
     if body.content_type not in _ALLOWED_CONTENT_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -486,6 +498,7 @@ async def record_task_attachment(
     body: TaskAttachmentRecordRequest,
 ) -> Any:
     """Record an attachment after a presigned upload completes."""
+    await _ensure_task_visible(db, task, current_user, client.id)
     expected_prefix = f"clients/{client.id}/tasks/{task.id}/attachments/"
     if not body.s3_key.startswith(expected_prefix):
         raise HTTPException(
@@ -558,10 +571,13 @@ async def record_task_attachment(
 async def download_task_attachment(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
+    task: TaskDep,
     attachment: TaskAttachmentDep,
     disposition: str = "attachment",
 ) -> Any:
     """Get a presigned download URL for a task attachment."""
+    await _ensure_task_visible(db, task, current_user, client.id)
     s3 = get_s3_service()
     url = s3.get_presigned_download_url(
         attachment.s3_key,
@@ -590,10 +606,12 @@ async def download_task_attachment(
 async def delete_task_attachment(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     task: TaskDep,
     attachment: TaskAttachmentDep,
 ) -> None:
     """Delete a task attachment (DB record only; S3 object retained)."""
+    await _ensure_task_visible(db, task, current_user, client.id)
     filename = attachment.filename
     await audit_service.record(
         db,
@@ -622,7 +640,9 @@ async def delete_task_attachment(
 async def get_task_history(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    client: ClientDep,
     task: TaskDep,
 ) -> Any:
     """Get audit trail for a task."""
+    await _ensure_task_visible(db, task, current_user, client.id)
     return await audit_service.list_for_target(db, "task", task.id)
