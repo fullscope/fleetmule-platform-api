@@ -29,7 +29,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
 from fleetmule_core.db.session import get_db
-from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
+from fleetmule_core.models.uc_inbox import UcInboxType
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
@@ -49,6 +49,9 @@ from src.api.deps import (
 from src.services.unifiedchat_service.calls.operator_identity import (
     inbox_id_from_identity,
     user_id_from_identity,
+)
+from src.services.unifiedchat_service.calls.recording_auth import (
+    resolve_recording_auth,
 )
 from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
 from src.services.unifiedchat_service.inbox_resolver import (
@@ -146,36 +149,6 @@ class VoicePresenceRequest(BaseModel):
     # outbound calls the same user tries to start. Defaults to False so
     # /offline / clean-unmount paths don't accidentally mark a user busy.
     is_busy: bool = False
-
-
-async def _resolve_recording_auth(
-    db: AsyncSession, message: UcMessage
-) -> tuple[str, str]:
-    """Return ``(sid, secret)`` for HTTP Basic auth against Twilio's media URL.
-
-    Recordings live on the Twilio account that placed/received the call,
-    so a custom inbox's recording must be fetched with the carrier's
-    credentials. Falls back to platform settings creds for messages
-    whose inbox is the primary one (or whose inbox can't be resolved,
-    which only happens for legacy data).
-
-    Prefers API Key auth (SID + Secret) when configured because the
-    REST media endpoint accepts either, and API keys are revocable per
-    integration without rotating the account auth token.
-    """
-    inbox = await UcInbox.find(db, message.inbox_id) if message.inbox_id else None
-    if inbox is not None and inbox.type != UcInboxType.primary:
-        creds = get_phone_credentials(inbox)
-        if creds["twilio_api_key_sid"] and creds["twilio_api_key_secret"]:
-            return creds["twilio_api_key_sid"], creds["twilio_api_key_secret"]
-        if creds["twilio_account_sid"] and creds["twilio_auth_token"]:
-            return creds["twilio_account_sid"], creds["twilio_auth_token"]
-
-    twilio = settings.unifiedchat.twilio
-    secret = twilio.api_key_secret
-    if hasattr(secret, "get_secret_value"):
-        secret = secret.get_secret_value()
-    return twilio.api_key_sid, secret
 
 
 def _identity_for(user_id: int, inbox_id: int) -> str:
@@ -493,7 +466,7 @@ async def get_call_recording(
     if not recording_url:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    auth_sid, auth_secret = await _resolve_recording_auth(db, message)
+    auth_sid, auth_secret = await resolve_recording_auth(db, message)
     url = recording_url if recording_url.endswith(".wav") else f"{recording_url}.wav"
 
     async with httpx.AsyncClient(timeout=60.0) as http:
