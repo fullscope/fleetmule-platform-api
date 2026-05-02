@@ -159,9 +159,7 @@ async def _resolve_recording_auth(
     REST media endpoint accepts either, and API keys are revocable per
     integration without rotating the account auth token.
     """
-    inbox = (
-        await UcInbox.find(db, message.inbox_id) if message.inbox_id else None
-    )
+    inbox = await UcInbox.find(db, message.inbox_id) if message.inbox_id else None
     if inbox is not None and inbox.type != UcInboxType.primary:
         creds = get_phone_credentials(inbox)
         if creds["twilio_api_key_sid"] and creds["twilio_api_key_secret"]:

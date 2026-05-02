@@ -73,9 +73,7 @@ async def resolve_inbox_auth_token(
         if number in seen:
             continue
         seen.add(number)
-        result = await db.exec(
-            select(UcInbox).where(UcInbox.phone_number == number)
-        )
+        result = await db.exec(select(UcInbox).where(UcInbox.phone_number == number))
         inbox = result.first()
         if not inbox or inbox.type == UcInboxType.primary:
             continue
