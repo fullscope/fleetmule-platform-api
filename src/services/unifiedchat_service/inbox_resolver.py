@@ -32,7 +32,6 @@ PRIMARY_INBOX_NAME = "Fleetmule Platform"
 _SYSTEM_ROLES = (
     SystemRoleEnum.super_admin,
     SystemRoleEnum.admin,
-    SystemRoleEnum.manager,
 )
 
 

@@ -173,9 +173,12 @@ async def update_inbox(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
 
-    is_admin = current_user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
+    is_system_admin = current_user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
 
-    if not is_admin:
+    if not is_system_admin:
         if inbox.carrier_id is None:
             # Primary inbox — not accessible without carrier membership.
             raise HTTPException(
@@ -236,8 +239,11 @@ async def _load_inbox_for_manage(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
 
-    is_admin = current_user.role in (SystemRoleEnum.super_admin)
-    if is_admin:
+    is_system_admin = current_user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
+    if is_system_admin:
         return inbox
 
     if inbox.carrier_id is None:
