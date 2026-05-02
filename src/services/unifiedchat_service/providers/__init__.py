@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fleetmule_core.models.uc_inbox import UcInbox
+
 from src.services.unifiedchat_service.providers.agentmail_provider import (
     AgentMailEmailService,
 )
@@ -17,10 +19,26 @@ _smtp_instance: SmtpEmailService | None = None
 
 
 def get_twilio_service() -> TwilioService:
+    """Return the platform-default Twilio service (no inbox binding).
+
+    Used by primary-inbox / system flows that send under the platform's
+    Twilio account. Custom inboxes should use ``get_twilio_service_for_inbox``
+    so traffic flows through the carrier's own sub-account.
+    """
     global _twilio_instance
     if _twilio_instance is None:
         _twilio_instance = TwilioService()
     return _twilio_instance
+
+
+def get_twilio_service_for_inbox(inbox: UcInbox) -> TwilioService:
+    """Return a Twilio service bound to ``inbox``'s owning Twilio account.
+
+    Not cached — the credentials live on the inbox row, so a stale
+    instance would silently keep using old creds after the operator
+    edits them in the settings modal.
+    """
+    return TwilioService(inbox=inbox)
 
 
 def get_agentmail_email_service() -> AgentMailEmailService:
@@ -41,5 +59,6 @@ __all__ = [
     "get_agentmail_email_service",
     "get_smtp_email_service",
     "get_twilio_service",
+    "get_twilio_service_for_inbox",
     "has_smtp_config",
 ]

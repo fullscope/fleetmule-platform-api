@@ -13,7 +13,7 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
-from src.services.unifiedchat_service.providers import get_twilio_service
+from src.services.unifiedchat_service.providers import get_twilio_service_for_inbox
 from src.services.unifiedchat_service.providers.twilio_provider import (
     TwilioAuthenticationError,
     TwilioDeliveryError,
@@ -49,7 +49,7 @@ class SendSmsService:
         to_phone = await self._resolve_to_phone()
 
         try:
-            twilio_msg = await get_twilio_service().send_sms(
+            twilio_msg = await get_twilio_service_for_inbox(self.inbox).send_sms(
                 to_phone=to_phone,
                 body=content,
                 from_phone=self.inbox.phone_number,
