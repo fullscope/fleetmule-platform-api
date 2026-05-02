@@ -213,9 +213,7 @@ class TestMintVoiceTokens:
 
         settings = _mock_settings()
         primary = _mock_inbox(twiml_app_sid=None, inbox_id=1)
-        custom = _mock_custom_inbox(
-            inbox_id=2, carrier_id=99, twiml_app_sid="AP_ok"
-        )
+        custom = _mock_custom_inbox(inbox_id=2, carrier_id=99, twiml_app_sid="AP_ok")
 
         mock_token = MagicMock()
         mock_token.to_jwt.return_value = "jwt"
@@ -257,9 +255,7 @@ class TestMintVoiceTokens:
 
         settings = _mock_settings()
         primary = _mock_inbox(twiml_app_sid="AP_primary", inbox_id=1)
-        custom = _mock_custom_inbox(
-            inbox_id=2, carrier_id=99, twiml_app_sid="AP_ok"
-        )
+        custom = _mock_custom_inbox(inbox_id=2, carrier_id=99, twiml_app_sid="AP_ok")
 
         mock_token = MagicMock()
         mock_token.to_jwt.return_value = "jwt"
@@ -374,9 +370,7 @@ class TestMintVoiceTokens:
             patch(f"{_MODULE}.VoiceGrant"),
         ):
             client = TestClient(app)
-            resp = client.post(
-                "/voice/tokens", json={"identities": [foreign_identity]}
-            )
+            resp = client.post("/voice/tokens", json={"identities": [foreign_identity]})
 
         assert resp.status_code == 200
         identity = resp.json()["tokens"][0]["identity"]

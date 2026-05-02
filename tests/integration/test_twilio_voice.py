@@ -29,9 +29,7 @@ HEARTBEAT_URL = "/api/v1/unifiedchat/voice/heartbeat"
 OFFLINE_URL = "/api/v1/unifiedchat/voice/offline"
 
 _PATCH_SETTINGS = "src.api.v1.endpoints.uc_twilio_voice.settings"
-_PATCH_RESOLVER = (
-    "src.api.v1.endpoints.uc_twilio_voice.list_voice_inboxes_for_user"
-)
+_PATCH_RESOLVER = "src.api.v1.endpoints.uc_twilio_voice.list_voice_inboxes_for_user"
 
 
 @pytest.fixture
