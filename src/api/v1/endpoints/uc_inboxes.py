@@ -307,7 +307,6 @@ async def update_inbox_channel(
     else:
         incoming = {k: v for k, v in payload.items() if k != "config"}
 
-    previous_phone = inbox.phone_number
     set_channel_config(inbox, channel, incoming)
 
     # Email channel mutation can change ``inbox.email`` (forwarding address)
@@ -327,7 +326,11 @@ async def update_inbox_channel(
         carrier_id=inbox.carrier_id,
     )
 
-    if channel == CHANNEL_PHONE and inbox.phone_number != previous_phone:
+    # Re-provision Twilio whenever the phone channel is touched — the
+    # operator may have edited credentials, the phone number, or both.
+    # ``provision_voice_for_inbox`` is idempotent so repeated saves
+    # without changes are no-ops on Twilio.
+    if channel == CHANNEL_PHONE:
         await _provision_if_applicable(db, inbox)
 
     view = get_channels_view(inbox)

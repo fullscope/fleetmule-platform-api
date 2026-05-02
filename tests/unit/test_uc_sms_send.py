@@ -81,7 +81,7 @@ class TestSendSmsPreflightChecks:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
+            patch.object(send_module, "get_twilio_service_for_inbox", return_value=twilio_svc),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
@@ -123,7 +123,7 @@ class TestSendSmsHappyPath:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
+            patch.object(send_module, "get_twilio_service_for_inbox", return_value=twilio_svc),
             patch.object(MessageBuilder, "create", create_mock),
         ):
             await svc.send_text(
@@ -167,7 +167,7 @@ class TestSendSmsHappyPath:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
+            patch.object(send_module, "get_twilio_service_for_inbox", return_value=twilio_svc),
             patch.object(
                 MessageBuilder,
                 "create",
@@ -195,7 +195,7 @@ class TestSendSmsTwilioErrors:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
+            patch.object(send_module, "get_twilio_service_for_inbox", return_value=twilio_svc),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
@@ -214,7 +214,7 @@ class TestSendSmsTwilioErrors:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
+            patch.object(send_module, "get_twilio_service_for_inbox", return_value=twilio_svc),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)
@@ -233,7 +233,7 @@ class TestSendSmsTwilioErrors:
             patch.object(
                 UcContact, "find", new_callable=AsyncMock, return_value=contact
             ),
-            patch.object(send_module, "get_twilio_service", return_value=twilio_svc),
+            patch.object(send_module, "get_twilio_service_for_inbox", return_value=twilio_svc),
         ):
             with pytest.raises(HTTPException) as exc:
                 await svc.send_text(content="hi", sender_id=1)

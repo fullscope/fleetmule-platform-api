@@ -1,12 +1,13 @@
 """Integration tests for the Twilio Voice SDK token + presence endpoints.
 
 Covers:
-  1. Admin user with valid Twilio creds + inbox with TwiML App SID → 200 with token.
-  2. Missing Twilio credentials → 503.
-  3. Inbox with no TwiML App SID → 503.
+  1. Admin user with valid Twilio creds + inbox with TwiML App SID → 200 with
+     a token entry per accessible inbox.
+  2. No accessible inboxes → empty list.
+  3. Inbox without provisioned TwiML App SID is silently skipped.
   4. Unauthenticated request → 401.
-  5. carrier_id passed in body → resolve_inbox_for_user called with that carrier_id.
-  6. Identity reuse when caller passes their own identity.
+  5. Identity reuse when caller passes their own identity.
+  6. Foreign identity is ignored (fresh one issued).
   7. Heartbeat / offline identity-ownership enforcement.
 """
 
@@ -23,12 +24,14 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.api.deps import get_uc_redis
 from src.main import app
 
-URL = "/api/v1/unifiedchat/voice/token"
+URL = "/api/v1/unifiedchat/voice/tokens"
 HEARTBEAT_URL = "/api/v1/unifiedchat/voice/heartbeat"
 OFFLINE_URL = "/api/v1/unifiedchat/voice/offline"
 
 _PATCH_SETTINGS = "src.api.v1.endpoints.uc_twilio_voice.settings"
-_PATCH_RESOLVER = "src.api.v1.endpoints.uc_twilio_voice.resolve_inbox_for_user"
+_PATCH_RESOLVER = (
+    "src.api.v1.endpoints.uc_twilio_voice.list_voice_inboxes_for_user"
+)
 
 
 @pytest.fixture
@@ -63,19 +66,23 @@ def _mock_settings(
     return mock
 
 
-def _mock_inbox(twiml_app_sid: str | None = "AP123") -> MagicMock:
-    """Return a minimal inbox mock."""
+def _mock_inbox(twiml_app_sid: str | None = "AP123", inbox_id: int = 1) -> MagicMock:
+    """Return a minimal primary-inbox mock — primary inboxes pull creds
+    from the patched ``settings`` mock, so most tests can stick with this."""
+    from fleetmule_core.models.uc_inbox import UcInboxType
+
     inbox = MagicMock()
-    inbox.id = 1
-    inbox.type = "primary"
+    inbox.id = inbox_id
+    inbox.carrier_id = None
+    inbox.type = UcInboxType.primary
     inbox.twiml_app_sid = twiml_app_sid
     return inbox
 
 
-class TestMintVoiceToken:
-    """POST /api/v1/twilio/voice-token"""
+class TestMintVoiceTokens:
+    """POST /api/v1/unifiedchat/voice/tokens"""
 
-    async def test_mint_voice_token_success_for_admin(
+    async def test_mint_voice_tokens_success_for_admin(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -83,28 +90,31 @@ class TestMintVoiceToken:
         admin_token: str,
         fake_redis,
     ):
-        """Admin user with valid Twilio creds and provisioned inbox → 200 with
-        a per-session identity + presence registered in Redis."""
+        """Admin user with valid Twilio creds and a provisioned primary inbox
+        → 200 with one token entry, identity scoped to user+inbox, presence
+        registered in Redis."""
         with (
             patch(_PATCH_SETTINGS, _mock_settings()),
-            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=_mock_inbox("AP123"))),
+            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=[_mock_inbox("AP123")])),
         ):
             resp = await client.post(
                 URL,
                 headers={"Authorization": f"Bearer {admin_token}"},
+                json={"identities": []},
             )
 
         assert resp.status_code == 200
-        data = resp.json()
-        assert "token" in data
-        assert isinstance(data["token"], str)
-        assert len(data["token"]) > 0
-        assert data["identity"].startswith(f"operator-{admin_user.id}-")
-        assert data["ttl"] == 3600
+        tokens = resp.json()["tokens"]
+        assert len(tokens) == 1
+        entry = tokens[0]
+        assert isinstance(entry["token"], str) and entry["token"]
+        assert entry["identity"].startswith(f"operator-{admin_user.id}-1-")
+        assert entry["ttl"] == 3600
+        assert entry["inbox_id"] == 1
         # Presence was registered on mint.
         fake_redis.zadd.assert_called_once()
 
-    async def test_mint_voice_token_twilio_not_configured_returns_503(
+    async def test_mint_voice_tokens_skips_inbox_without_twiml_app(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -112,57 +122,56 @@ class TestMintVoiceToken:
         admin_token: str,
         fake_redis,
     ):
-        """Empty Twilio credentials → 503 Service Unavailable."""
-        with patch(
-            _PATCH_SETTINGS,
-            _mock_settings(account_sid="", api_key_sid="", api_key_secret=""),
-        ):
-            resp = await client.post(
-                URL,
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-
-        assert resp.status_code == 503
-        assert "not configured" in resp.json()["detail"].lower()
-
-    async def test_mint_voice_token_inbox_no_twiml_app_returns_503(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-        fake_redis,
-    ):
-        """Inbox with twiml_app_sid=None → 503 Service Unavailable."""
+        """An inbox missing twiml_app_sid is silently skipped — no 503; the
+        user just doesn't get a token for that inbox."""
         with (
             patch(_PATCH_SETTINGS, _mock_settings()),
             patch(
                 _PATCH_RESOLVER,
-                new=AsyncMock(return_value=_mock_inbox(twiml_app_sid=None)),
+                new=AsyncMock(return_value=[_mock_inbox(twiml_app_sid=None)]),
             ),
         ):
             resp = await client.post(
                 URL,
                 headers={"Authorization": f"Bearer {admin_token}"},
+                json={"identities": []},
             )
 
-        assert resp.status_code == 503
-        detail = resp.json()["detail"]
-        assert (
-            "no twiml app sid" in detail.lower() or "not provisioned" in detail.lower()
-        )
+        assert resp.status_code == 200
+        assert resp.json()["tokens"] == []
 
-    async def test_mint_voice_token_requires_auth(
+    async def test_mint_voice_tokens_no_inboxes_returns_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        """No accessible inboxes → empty list, not a 503."""
+        with (
+            patch(_PATCH_SETTINGS, _mock_settings()),
+            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=[])),
+        ):
+            resp = await client.post(
+                URL,
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"identities": []},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["tokens"] == []
+
+    async def test_mint_voice_tokens_requires_auth(
         self,
         client: AsyncClient,
         db: AsyncSession,
     ):
         """No Authorization header → 401 Unauthorized."""
         resp = await client.post(URL)
-
         assert resp.status_code == 401
 
-    async def test_mint_voice_token_with_carrier_id(
+    async def test_mint_voice_tokens_reuses_identity_on_refresh(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -170,27 +179,24 @@ class TestMintVoiceToken:
         admin_token: str,
         fake_redis,
     ):
-        """carrier_id in request body is forwarded to resolve_inbox_for_user."""
-        mock_resolver = AsyncMock(return_value=_mock_inbox("AP456"))
-
+        """When the caller passes an identity that matches an accessible
+        inbox, the server reuses it so hourly token refreshes don't rotate
+        the presence entry."""
         with (
             patch(_PATCH_SETTINGS, _mock_settings()),
-            patch(_PATCH_RESOLVER, new=mock_resolver),
+            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=[_mock_inbox("AP123")])),
         ):
+            existing = f"operator-{admin_user.id}-1-deadbeef"
             resp = await client.post(
                 URL,
-                json={"carrier_id": 123},
+                json={"identities": [existing]},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
         assert resp.status_code == 200
+        assert resp.json()["tokens"][0]["identity"] == existing
 
-        # Verify resolve_inbox_for_user was called with the supplied carrier_id.
-        mock_resolver.assert_called_once()
-        _db_arg, _user_arg = mock_resolver.call_args.args
-        assert mock_resolver.call_args.kwargs.get("carrier_id") == 123
-
-    async def test_mint_voice_token_reuses_identity_on_refresh(
+    async def test_mint_voice_tokens_rejects_foreign_identity(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -198,46 +204,23 @@ class TestMintVoiceToken:
         admin_token: str,
         fake_redis,
     ):
-        """When the caller passes an identity belonging to them, the server
-        reuses it so hourly token refreshes don't rotate the presence entry."""
+        """An identity belonging to a different user is ignored — a fresh
+        identity prefixed for the caller is issued instead."""
         with (
             patch(_PATCH_SETTINGS, _mock_settings()),
-            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=_mock_inbox("AP123"))),
+            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=[_mock_inbox("AP123")])),
         ):
-            existing = f"operator-{admin_user.id}-deadbeef"
+            foreign = f"operator-{admin_user.id + 999}-1-feedface"
             resp = await client.post(
                 URL,
-                json={"identity": existing},
+                json={"identities": [foreign]},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
         assert resp.status_code == 200
-        assert resp.json()["identity"] == existing
-
-    async def test_mint_voice_token_rejects_foreign_identity(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-        fake_redis,
-    ):
-        """An identity belonging to a different user is ignored (new one issued)."""
-        with (
-            patch(_PATCH_SETTINGS, _mock_settings()),
-            patch(_PATCH_RESOLVER, new=AsyncMock(return_value=_mock_inbox("AP123"))),
-        ):
-            foreign = f"operator-{admin_user.id + 999}-feedface"
-            resp = await client.post(
-                URL,
-                json={"identity": foreign},
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-
-        assert resp.status_code == 200
-        # Server generated a fresh identity prefixed for the caller, not the foreign one.
-        assert resp.json()["identity"] != foreign
-        assert resp.json()["identity"].startswith(f"operator-{admin_user.id}-")
+        identity = resp.json()["tokens"][0]["identity"]
+        assert identity != foreign
+        assert identity.startswith(f"operator-{admin_user.id}-1-")
 
 
 class TestVoicePresence:
@@ -305,4 +288,8 @@ class TestVoicePresence:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert resp.status_code == 200
-        fake_redis.zrem.assert_called_once()
+        # /offline removes the identity from both the presence and busy
+        # sorted sets so a hard-closed tab can't leave the user marked
+        # engaged for the full TTL window.
+        keys_called = {call.args[0] for call in fake_redis.zrem.call_args_list}
+        assert keys_called == {"uc:voice:online", "uc:voice:busy"}

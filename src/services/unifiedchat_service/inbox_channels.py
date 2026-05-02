@@ -263,6 +263,31 @@ def set_channel_config(
     return _mask_secrets(channel, new_cfg)
 
 
+def get_phone_credentials(inbox: UcInbox) -> dict[str, str]:
+    """Return the inbox's decrypted Twilio credentials.
+
+    Reads the phone channel config off ``additional_attributes`` and
+    decrypts the two sensitive fields (``twilio_api_key_secret``,
+    ``twilio_auth_token``) so a Twilio REST client can be built against
+    the carrier's own sub-account.
+
+    Returns a dict with these keys (each may be empty if not configured):
+      - ``twilio_account_sid``
+      - ``twilio_phone_number``
+      - ``twilio_api_key_sid``
+      - ``twilio_api_key_secret``  (decrypted)
+      - ``twilio_auth_token``      (decrypted)
+    """
+    cfg = get_channel_config(inbox, CHANNEL_PHONE)
+    return {
+        "twilio_account_sid": cfg.get("twilio_account_sid") or "",
+        "twilio_phone_number": cfg.get("twilio_phone_number") or "",
+        "twilio_api_key_sid": cfg.get("twilio_api_key_sid") or "",
+        "twilio_api_key_secret": decrypt_secret(cfg.get("twilio_api_key_secret_encrypted")),
+        "twilio_auth_token": decrypt_secret(cfg.get("twilio_auth_token_encrypted")),
+    }
+
+
 def ensure_email_carrier_uid(inbox: UcInbox) -> str:
     """Ensure the inbox has an email carrier UID and return it.
 
@@ -303,6 +328,7 @@ __all__ = [
     "generate_carrier_uid",
     "get_channel_config",
     "get_channels_view",
+    "get_phone_credentials",
     "parse_carrier_uid_from_address",
     "set_channel_config",
 ]
