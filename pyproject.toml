@@ -1,6 +1,6 @@
 [project]
 name = "fleetmule-api"
-version = "2.7.0"
+version = "2.7.10"
 description = "FastAPI backend for the Fleetmule trucking safety and compliance platform"
 readme = "README.md"
 requires-python = ">=3.12"
