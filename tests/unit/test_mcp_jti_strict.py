@@ -24,7 +24,7 @@ from src.mcp.bot_auth_middleware import (
 # Shared test constants
 # ---------------------------------------------------------------------------
 
-TEST_BOT_API_KEY = "test-bot-api-key-secret"
+TEST_BOT_API_KEY = "test-bot-api-key-secret-pad-to-32b"  # ≥32 bytes for HS256
 TEST_USER_ID = "987654321"
 TEST_SURFACE = "tgbot"
 

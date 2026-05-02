@@ -9,12 +9,15 @@ from fastapi import (
     File,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
 )
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models import Driver
+from fleetmule_core.models.driver import AssignmentStatus, Vehicle, VehicleAssignment
+from fleetmule_core.models.driver_application import DriverApplication
 from fleetmule_core.models.esign import (
     EsignAgreement,
     EsignAgreementEntityType,
@@ -40,7 +43,7 @@ from fleetmule_core.services.docs.esign import (
 )
 from fleetmule_core.services.docs.pdf.utils import format_field_label
 from sqlalchemy import delete as sa_delete
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
 
 from src.api.deps import (
@@ -376,7 +379,7 @@ async def global_ai_detect_overlay_fields(
         )
 
     try:
-        overlay_config = await detect_overlay_fields(
+        overlay_config, _input_tokens, _output_tokens = await detect_overlay_fields(
             pdf_bytes=pdf_bytes,
             fields_definition=request.fields_definition,
         )
@@ -1054,12 +1057,49 @@ async def send_preview(
         )
         driver = result.one_or_none()
 
+    # Load driver application for address/extra fields
+    driver_application: DriverApplication | None = None
+    vehicle: Vehicle | None = None
+    if driver is not None:
+        app_result = await db.exec(
+            select(DriverApplication)
+            .where(DriverApplication.driver_id == driver.id)
+            .options(
+                lazyload(DriverApplication.employment_history),
+                lazyload(DriverApplication.address_history),
+                lazyload(DriverApplication.violations),
+                lazyload(DriverApplication.accidents),
+                lazyload(DriverApplication.unemployment_periods),
+                lazyload(DriverApplication.driving_experience),
+            )
+        )
+        driver_application = app_result.one_or_none()
+
+        # Load actively-assigned vehicle
+        assignment_result = await db.exec(
+            select(VehicleAssignment)
+            .where(
+                VehicleAssignment.driver_id == driver.id,
+                VehicleAssignment.client_id == client.id,
+                VehicleAssignment.status == AssignmentStatus.active,
+            )
+            .limit(1)
+        )
+        assignment = assignment_result.one_or_none()
+        if assignment:
+            vehicle_result = await db.exec(
+                select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
+            )
+            vehicle = vehicle_result.one_or_none()
+
     auto_fill_context: dict = {}
     from fleetmule_core.services.docs.templates import template_service
 
     auto_fill_context = template_service.build_context(
         client=client,
         driver=driver,
+        driver_application=driver_application,
+        vehicle=vehicle,
     )
 
     # 3. Resolve auto-fill values
@@ -1485,6 +1525,7 @@ async def list_agreements(
     sort: SortParams = Depends(),
     archived: bool = False,
     standalone: bool = False,
+    status: EsignAgreementStatus | None = None,
     search: str | None = Query(None, max_length=256),
 ) -> Any:
     """List eSign agreements for the client."""
@@ -1502,6 +1543,8 @@ async def list_agreements(
         stmt = stmt.where(EsignAgreement.archived_at.is_(None))
     if standalone:
         stmt = stmt.where(EsignAgreement.package_id.is_(None))
+    if status:
+        stmt = stmt.where(EsignAgreement.status == status)
     if search:
         pattern = f"%{escape_ilike(search)}%"
         matching_ids = (
@@ -1562,6 +1605,7 @@ async def list_agreements(
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_agreement(
+    request: Request,
     db: AsyncSessionDep,
     current_user: CurrentUser,
     agreement_in: EsignAgreementCreate,
@@ -1609,6 +1653,40 @@ async def create_agreement(
                 client_id=client.id,
             )
 
+    # Load driver application + vehicle for auto-fill
+    driver_application: DriverApplication | None = None
+    vehicle: Vehicle | None = None
+    if driver is not None:
+        app_result = await db.exec(
+            select(DriverApplication)
+            .where(DriverApplication.driver_id == driver.id)
+            .options(
+                lazyload(DriverApplication.employment_history),
+                lazyload(DriverApplication.address_history),
+                lazyload(DriverApplication.violations),
+                lazyload(DriverApplication.accidents),
+                lazyload(DriverApplication.unemployment_periods),
+                lazyload(DriverApplication.driving_experience),
+            )
+        )
+        driver_application = app_result.one_or_none()
+
+        assignment_result = await db.exec(
+            select(VehicleAssignment)
+            .where(
+                VehicleAssignment.driver_id == driver.id,
+                VehicleAssignment.client_id == client.id,
+                VehicleAssignment.status == AssignmentStatus.active,
+            )
+            .limit(1)
+        )
+        assignment = assignment_result.one_or_none()
+        if assignment:
+            vehicle_result = await db.exec(
+                select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
+            )
+            vehicle = vehicle_result.one_or_none()
+
     # 2. Build auto-fill context from entity data when available
     auto_fill_context: dict = {}
     if driver is not None or client is not None:
@@ -1617,6 +1695,8 @@ async def create_agreement(
         auto_fill_context = template_service.build_context(
             client=client,
             driver=driver,
+            driver_application=driver_application,
+            vehicle=vehicle,
         )
 
     # 3. Resolve auto-fill field values from the template's fields_definition
@@ -1748,7 +1828,8 @@ async def create_agreement(
         email_event = EsignEvent(
             agreement_id=agreement.id,
             type=EsignEventType.email_sent,
-            description=f"Signing request emailed to {first_signer.email}",
+            description=f"Sent for signature to {first_signer.name} ({first_signer.email}) from {current_user.email}",
+            ip_address=request.client.host if request.client else None,
         )
         await email_event.save(db)
 
@@ -2440,6 +2521,40 @@ async def create_package(
                 client_id=client.id,
             )
 
+    # Load driver application + vehicle for auto-fill
+    driver_application: DriverApplication | None = None
+    vehicle: Vehicle | None = None
+    if driver is not None:
+        app_result = await db.exec(
+            select(DriverApplication)
+            .where(DriverApplication.driver_id == driver.id)
+            .options(
+                lazyload(DriverApplication.employment_history),
+                lazyload(DriverApplication.address_history),
+                lazyload(DriverApplication.violations),
+                lazyload(DriverApplication.accidents),
+                lazyload(DriverApplication.unemployment_periods),
+                lazyload(DriverApplication.driving_experience),
+            )
+        )
+        driver_application = app_result.one_or_none()
+
+        assignment_result = await db.exec(
+            select(VehicleAssignment)
+            .where(
+                VehicleAssignment.driver_id == driver.id,
+                VehicleAssignment.client_id == client.id,
+                VehicleAssignment.status == AssignmentStatus.active,
+            )
+            .limit(1)
+        )
+        assignment = assignment_result.one_or_none()
+        if assignment:
+            vehicle_result = await db.exec(
+                select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
+            )
+            vehicle = vehicle_result.one_or_none()
+
     # 3. Build auto-fill context once
     auto_fill_context: dict = {}
     if driver is not None or client is not None:
@@ -2448,6 +2563,8 @@ async def create_package(
         auto_fill_context = template_service.build_context(
             client=client,
             driver=driver,
+            driver_application=driver_application,
+            vehicle=vehicle,
         )
 
     # 4. Determine signer info (primary signer — first signer entry)
@@ -2886,6 +3003,24 @@ async def ai_detect_overlay_fields(
         detect_overlay_fields,
     )
 
+    # Usage service imports — guarded because the module lands with the
+    # feat/usage-limits core branch; before that branch is merged the
+    # enforcement and recording are silently skipped.
+    try:
+        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+            CATEGORY_DOCUMENT_AI,
+            SOURCE_DOC_EXTRACTION,
+        )
+        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+            check_count_limit,
+            check_credit_limit,
+            record_usage,
+        )
+
+        _usage_available = True
+    except ImportError:
+        _usage_available = False
+
     # Validate S3 key to prevent path traversal and cross-tenant access
     _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
     if (
@@ -2903,6 +3038,26 @@ async def ai_detect_overlay_fields(
             detail="Access denied: S3 key does not belong to this carrier.",
         )
 
+    # Enforce usage limits before running the AI extraction.
+    if _usage_available:
+        _credit_allowed, _, _ = await check_credit_limit(
+            db, client.id, CATEGORY_DOCUMENT_AI
+        )
+        if not _credit_allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Monthly Document AI credit limit reached.",
+            )
+
+        _count_allowed, _, _ = await check_count_limit(
+            db, client.id, SOURCE_DOC_EXTRACTION
+        )
+        if not _count_allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Monthly document extraction limit reached.",
+            )
+
     s3_service = get_s3_service()
 
     # Run blocking S3 download off the event loop
@@ -2919,7 +3074,7 @@ async def ai_detect_overlay_fields(
         )
 
     try:
-        overlay_config = await detect_overlay_fields(
+        overlay_config, input_tokens, output_tokens = await detect_overlay_fields(
             pdf_bytes=pdf_bytes,
             fields_definition=request.fields_definition,
         )
@@ -2929,6 +3084,27 @@ async def ai_detect_overlay_fields(
             status_code=503,
             detail="AI overlay detection is temporarily unavailable",
         ) from exc
+
+    # Record usage after a successful extraction (best-effort).
+    if _usage_available:
+        try:
+            await record_usage(
+                db=db,
+                carrier_id=client.id,
+                user_id=current_user.id,
+                category=CATEGORY_DOCUMENT_AI,
+                source=SOURCE_DOC_EXTRACTION,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                model_spec="gemini-2.5-flash",
+            )
+            await db.commit()
+        except Exception:
+            logger.warning(
+                "esign_overlay_usage_record_failed",
+                carrier_id=client.id,
+                exc_info=True,
+            )
 
     fields_count = (
         len(overlay_config.get("fields", {}))

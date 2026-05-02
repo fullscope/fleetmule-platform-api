@@ -27,7 +27,7 @@ from src.mcp.bot_auth_middleware import (
 # Shared constants
 # ---------------------------------------------------------------------------
 
-TEST_BOT_API_KEY = "test-bot-api-key-secret"
+TEST_BOT_API_KEY = "test-bot-api-key-secret-pad-to-32b"  # ≥32 bytes for HS256
 TEST_TELEGRAM_USER_ID = "123456789"
 TEST_SURFACE = "tgbot"
 
@@ -258,7 +258,7 @@ class TestVerifyMcpJwt:
         token = mint_mcp_jwt(
             sub=TEST_TELEGRAM_USER_ID,
             surface=TEST_SURFACE,
-            signing_key="different-signing-key",
+            signing_key="different-signing-key-padded-32b",
         )
         result = _verify_mcp_jwt(token, TEST_BOT_API_KEY)
         assert result is None
@@ -929,7 +929,7 @@ class TestGetCurrentUserPath2NoIsdigitFallback:
         mock_settings = MagicMock()
         mock_settings.BOT_API_KEY = SecretStr(TEST_BOT_API_KEY)
         mock_settings.MCP_LEGACY_BOT_TOKEN_ACCEPTED = True
-        mock_settings.SECRET_KEY = SecretStr("secret")
+        mock_settings.SECRET_KEY = SecretStr("test-secret-key-for-hmac-sha256!")
         mock_settings.ALGORITHM = "HS256"
 
         with patch(

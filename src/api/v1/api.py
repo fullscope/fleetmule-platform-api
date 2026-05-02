@@ -36,6 +36,7 @@ from src.api.v1.endpoints import (
     uc_webhook_sms,
     uc_webhook_telegram,
     uc_ws,
+    usage,
     users,
     vehicles,
     webhooks,
@@ -201,6 +202,12 @@ api_router.include_router(
     search_global_router,
     prefix="/search",
     tags=["search", "mcp_exclude"],
+)
+# usage: per-carrier AI credit and count usage reporting (settings UI)
+api_router.include_router(
+    usage.router,
+    prefix="/carriers/{client_id}/usage",
+    tags=["usage", "mcp_exclude"],
 )
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)

@@ -368,6 +368,28 @@ async def stream_conversation(
 
     await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
 
+    # Enforce monthly AI chat credit limit before starting the agent run.
+    # Usage service is guarded: enforcement activates once the
+    # feat/usage-limits core branch is merged and the module is installed.
+    try:
+        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+            CATEGORY_MOLLY_AGENT,
+        )
+        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+            check_credit_limit,
+        )
+
+        allowed, _used, _limit = await check_credit_limit(
+            db, client.id, CATEGORY_MOLLY_AGENT
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Monthly AI chat credit limit reached. Please contact your administrator.",
+            )
+    except ImportError:
+        pass  # Usage service not yet installed — skip enforcement.
+
     service = ChatService()
     run = await service.prepare_run(
         db=db,
@@ -382,7 +404,14 @@ async def stream_conversation(
         else None,
     )
 
-    return _build_streaming_response(db, service, run, file_parts=body.files)
+    return _build_streaming_response(
+        db,
+        service,
+        run,
+        file_parts=body.files,
+        client_id=client.id,
+        user_id=current_user.id,
+    )
 
 
 @conversation_router.delete("/{conversation_id}", status_code=204)
@@ -680,6 +709,8 @@ def _build_streaming_response(
     service: ChatService,
     run: Any,
     file_parts: list[FilePartInput] | None = None,
+    client_id: int | None = None,
+    user_id: int | None = None,
 ) -> StreamingResponse:
     """Build a ``StreamingResponse`` that streams Vercel AI SSE frames.
 
@@ -792,6 +823,8 @@ def _build_streaming_response(
                         db=db,
                         conversation_id=conversation_id,
                         result=result,
+                        client_id=client_id,
+                        user_id=user_id,
                     )
                 except Exception:
                     logger.warning(
