@@ -29,7 +29,7 @@ from src.schemas.usage import (
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(
-    dependencies=[Depends(require_carrier_permission("settings.view"))],
+    dependencies=[Depends(require_carrier_permission("usage.view"))],
 )
 
 _CATEGORY_MOLLY_AGENT = "molly_agent"
