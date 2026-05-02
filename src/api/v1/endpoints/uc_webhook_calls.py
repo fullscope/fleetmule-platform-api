@@ -12,10 +12,12 @@ from twilio.twiml.voice_response import VoiceResponse
 from src.api.deps import get_uc_db, get_uc_dispatcher
 from src.api.v1.endpoints.auth import limiter
 from src.api.v1.endpoints.uc_twilio_voice import (
-    _inbox_id_from_identity,
-    _user_id_from_identity,
     get_busy_user_ids,
     get_online_operators,
+)
+from src.services.unifiedchat_service.calls.operator_identity import (
+    inbox_id_from_identity,
+    user_id_from_identity,
 )
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.inbox_resolver import (
@@ -254,8 +256,8 @@ async def receive_voice(
     available = [
         ident
         for ident in online
-        if (inbox is not None and _inbox_id_from_identity(ident) == inbox.id)
-        and _user_id_from_identity(ident) not in busy_user_ids
+        if (inbox is not None and inbox_id_from_identity(ident) == inbox.id)
+        and user_id_from_identity(ident) not in busy_user_ids
     ]
     # Anyone-busy detection still operates on the inbox-scoped pool: if every
     # Device that *could* take this call is locked, decline the call rather
@@ -263,7 +265,7 @@ async def receive_voice(
     inbox_scoped_online = [
         ident
         for ident in online
-        if inbox is not None and _inbox_id_from_identity(ident) == inbox.id
+        if inbox is not None and inbox_id_from_identity(ident) == inbox.id
     ]
     all_busy = bool(inbox_scoped_online) and not available
 

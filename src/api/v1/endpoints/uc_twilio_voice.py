@@ -46,6 +46,10 @@ from src.api.deps import (
     get_uc_db,
     get_uc_redis,
 )
+from src.services.unifiedchat_service.calls.operator_identity import (
+    inbox_id_from_identity,
+    user_id_from_identity,
+)
 from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
 from src.services.unifiedchat_service.inbox_resolver import (
     list_voice_inboxes_for_user,
@@ -223,39 +227,6 @@ async def _deregister_busy(redis: Any, identity: str) -> None:
     await redis.zrem(VOICE_BUSY_KEY, identity)
 
 
-def _user_id_from_identity(identity: str) -> int | None:
-    """Extract the user id from an operator identity.
-
-    Supports both the current ``operator-{user}-{inbox}-{hex}`` format and
-    the legacy ``operator-{user}-{hex}`` format so a token minted just
-    before this change still resolves correctly until it expires.
-    """
-    parts = identity.split("-")
-    if len(parts) >= 3 and parts[0] == "operator":
-        try:
-            return int(parts[1])
-        except ValueError:
-            return None
-    return None
-
-
-def _inbox_id_from_identity(identity: str) -> int | None:
-    """Extract the inbox id from a current-format operator identity.
-
-    Returns ``None`` for legacy ``operator-{user}-{hex}`` identities or
-    anything malformed. Callers that scope fan-out by inbox should treat
-    a ``None`` here as "doesn't belong to this inbox" — better to skip
-    a stale-format Device than to invite it on the wrong account.
-    """
-    parts = identity.split("-")
-    if len(parts) >= 4 and parts[0] == "operator":
-        try:
-            return int(parts[2])
-        except ValueError:
-            return None
-    return None
-
-
 async def get_online_operators(redis: Any) -> list[str]:
     """Return the live operator identities, pruning expired entries in-place.
 
@@ -286,7 +257,7 @@ async def get_busy_user_ids(redis: Any) -> set[int]:
     await redis.zremrangebyscore(VOICE_BUSY_KEY, "-inf", now - 1)
     members = await redis.zrangebyscore(VOICE_BUSY_KEY, now, "+inf")
     decoded = [m.decode() if isinstance(m, bytes) else m for m in members]
-    user_ids = {_user_id_from_identity(m) for m in decoded}
+    user_ids = {user_id_from_identity(m) for m in decoded}
     user_ids.discard(None)
     return user_ids  # type: ignore[return-value]
 
@@ -388,7 +359,7 @@ async def mint_voice_tokens(
         for req_id in requested:
             if (
                 _identity_belongs_to(req_id, current_user.id)
-                and _inbox_id_from_identity(req_id) == inbox.id
+                and inbox_id_from_identity(req_id) == inbox.id
             ):
                 identity = req_id
                 break
