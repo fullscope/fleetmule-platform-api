@@ -10,7 +10,6 @@ from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversa
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
-from fleetmule_core.models.user import SystemRoleEnum
 from pydantic import BaseModel, model_validator
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession

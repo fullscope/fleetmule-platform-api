@@ -246,7 +246,9 @@ def set_channel_config(
         if inbox.carrier_id is not None:
             carrier_uid = generate_carrier_uid(inbox.carrier_id)
         else:
-            carrier_uid = existing.get("carrier_uid") or new_cfg.get("carrier_uid") or ""
+            carrier_uid = (
+                existing.get("carrier_uid") or new_cfg.get("carrier_uid") or ""
+            )
         if carrier_uid:
             new_cfg["carrier_uid"] = carrier_uid
             new_cfg["forwarding_address"] = build_forwarding_address(carrier_uid)
@@ -283,7 +285,9 @@ def get_phone_credentials(inbox: UcInbox) -> dict[str, str]:
         "twilio_account_sid": cfg.get("twilio_account_sid") or "",
         "twilio_phone_number": cfg.get("twilio_phone_number") or "",
         "twilio_api_key_sid": cfg.get("twilio_api_key_sid") or "",
-        "twilio_api_key_secret": decrypt_secret(cfg.get("twilio_api_key_secret_encrypted")),
+        "twilio_api_key_secret": decrypt_secret(
+            cfg.get("twilio_api_key_secret_encrypted")
+        ),
         "twilio_auth_token": decrypt_secret(cfg.get("twilio_auth_token_encrypted")),
     }
 
