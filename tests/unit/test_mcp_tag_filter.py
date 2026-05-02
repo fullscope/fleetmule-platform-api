@@ -8,6 +8,8 @@ Covers:
   - Unknown-tag non-strict mode: logs warning, does not raise.
   - Before/after parity: same deny_tags as legacy .disable(tags=...) yields
     identical exposed tool set.
+  - AttributeError fallback in _collect_all_tool_tags (lines 123-125).
+  - _validate_tags early-return when tool tags are empty.
 """
 
 from __future__ import annotations
@@ -356,3 +358,38 @@ class TestTagFilterProductionWiring:
         TagFilter(deny_tags={"mcp_exclude"}).apply_to_server(server)
 
         assert _tool_names(server) == {"list_drivers", "ping"}
+
+
+# ---------------------------------------------------------------------------
+# AttributeError fallback in _collect_all_tool_tags (lines 123-125)
+# ---------------------------------------------------------------------------
+
+
+class _ServerWithBrokenProvider:
+    """Stand-in server whose local_provider raises AttributeError on access."""
+
+    @property
+    def local_provider(self):
+        raise AttributeError("FastMCP internals changed — no local_provider")
+
+
+class TestTagFilterProviderIntrospectionFallback:
+    def test_collect_tags_provider_introspection_fails_returns_empty_set(self):
+        """When local_provider raises AttributeError, returns empty set without raising."""
+        tag_filter = TagFilter(deny_tags={"mcp_exclude"})
+        result = tag_filter._collect_all_tool_tags(_ServerWithBrokenProvider())
+
+        assert result == set(), "Expected empty set when introspection fails"
+
+    def test_validate_tags_empty_tool_tags_skips_validation(self):
+        """When _collect_all_tool_tags returns empty set, _validate_tags returns early.
+
+        Even in strict mode, no UnknownTagError should be raised because an empty
+        all_tool_tags indicates no tools registered yet or introspection failed —
+        the guard returns before checking configured tags.
+        """
+        # Use strict=True with a tag that would normally trigger UnknownTagError.
+        tag_filter = TagFilter(deny_tags={"definitely_nonexistent_tag"}, strict=True)
+
+        # Must not raise even in strict mode when tool tags are empty.
+        tag_filter._validate_tags(_ServerWithBrokenProvider())

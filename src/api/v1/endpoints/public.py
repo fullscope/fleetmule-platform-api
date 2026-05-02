@@ -1810,6 +1810,7 @@ async def _generate_pdf_type_signed_document(
 
 @router.get("/sign/{agreement_uuid}/{signer_token}")
 async def get_esign_document(
+    request: Request,
     db: AsyncSessionDep,
     agreement_uuid: UUID,
     signer_token: UUID,
@@ -1859,7 +1860,9 @@ async def get_esign_document(
         event = EsignEvent(
             agreement_id=agreement.id,
             type=EsignEventType.viewed,
-            description=f"Document viewed by {signer.name}",
+            description=f"Viewed by {signer.name} ({signer.email})",
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
         )
         await event.save(db)
 
@@ -2392,7 +2395,7 @@ async def sign_esign_document(
     event = EsignEvent(
         agreement_id=agreement.id,
         type=EsignEventType.signed,
-        description=f"Document signed by {signer.name}",
+        description=f"Signed by {signer.name} ({signer.email})",
         ip_address=request.client.host if request.client else None,
         user_agent=signature_in.user_agent,
     )
@@ -2415,6 +2418,14 @@ async def sign_esign_document(
         agreement.status = EsignAgreementStatus.completed
         agreement.completed_at = datetime.now(UTC)
         db.add(agreement)
+        await db.flush()
+
+        completed_event = EsignEvent(
+            agreement_id=agreement.id,
+            type=EsignEventType.completed,
+            description="The document has been completed.",
+        )
+        db.add(completed_event)
         await db.flush()
 
         # Check if this agreement is linked to a PEV request and mark it completed.
@@ -2587,11 +2598,21 @@ async def sign_esign_document(
             await db.flush()
             signed_pdf_bytes = pdf_bytes
 
+        # Fetch all events for audit trail
+        events_result = await db.exec(
+            select(EsignEvent)
+            .where(EsignEvent.agreement_id == agreement.id)
+            .order_by(EsignEvent.created_at, EsignEvent.id)
+        )
+        all_events = events_result.all()
+
         # Always generate audit certificate (for both flows)
         audit_pdf_bytes = pdf_service.generate_esign_pdf(
             agreement_title=agreement_title,
             client_name=client_name,
             signers=all_signers,
+            events=all_events,
+            agreement_uuid=str(agreement.uuid),
         )
         audit_s3_key = f"esign/agreements/{agreement.uuid}/audit_certificate.pdf"
         audit_upload_ok = s3_service.upload_file(
@@ -2617,6 +2638,87 @@ async def sign_esign_document(
         )
         db.add(audit_artifact)
         await db.flush()
+
+        # Append audit trail to the final document PDF (non-legacy flows only)
+        if (
+            signed_pdf_bytes
+            and audit_pdf_bytes
+            and template
+            and (
+                template.content_html
+                or template.s3_key
+                or template.renderer_type == RendererType.pdf_overlay
+            )
+        ):
+            from io import BytesIO
+
+            from pypdf import PdfReader, PdfWriter
+            from reportlab.pdfgen import canvas as rl_canvas
+
+            combined_writer = PdfWriter()
+            document_id = str(agreement.uuid)
+
+            # Add all pages from the signed document
+            doc_reader = PdfReader(BytesIO(signed_pdf_bytes))
+            for page in doc_reader.pages:
+                combined_writer.add_page(page)
+
+            # Append audit trail pages
+            audit_reader = PdfReader(BytesIO(audit_pdf_bytes))
+            for page in audit_reader.pages:
+                combined_writer.add_page(page)
+
+            # Stamp Document ID on every page (center bottom)
+            for page in combined_writer.pages:
+                pw = float(page.mediabox.width)
+                ph = float(page.mediabox.height)
+                stamp_buf = BytesIO()
+                stamp_canvas = rl_canvas.Canvas(stamp_buf, pagesize=(pw, ph))
+                stamp_canvas.setFont("Helvetica", 7)
+                stamp_canvas.setFillColorRGB(0.42, 0.45, 0.50)
+                stamp_canvas.drawCentredString(pw / 2, 12, f"ID: {document_id}")
+                stamp_canvas.save()
+                stamp_buf.seek(0)
+                stamp_page = PdfReader(stamp_buf).pages[0]
+                page.merge_page(stamp_page)
+
+            combined_output = BytesIO()
+            combined_writer.write(combined_output)
+            combined_pdf_bytes = combined_output.getvalue()
+
+            # Re-upload the combined PDF to the same S3 key
+            final_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            combined_upload_ok = s3_service.upload_file(
+                file_content=combined_pdf_bytes,
+                object_name=final_s3_key,
+                content_type="application/pdf",
+            )
+            if not combined_upload_ok:
+                logger.error(
+                    "s3_audit_merge_upload_failed",
+                    agreement_id=agreement.id,
+                    s3_key=final_s3_key,
+                )
+                # Non-fatal: the original document PDF (without audit trail)
+                # is still available, so we skip the merge gracefully.
+                combined_pdf_bytes = None
+
+            # Update final_pdf artifact size and use combined PDF downstream
+            if combined_pdf_bytes:
+                final_artifact_result = await db.exec(
+                    select(EsignArtifact).where(
+                        EsignArtifact.agreement_id == agreement.id,
+                        EsignArtifact.type == EsignArtifactType.final_pdf,
+                    )
+                )
+                final_artifact = final_artifact_result.one_or_none()
+                if final_artifact:
+                    final_artifact.size_bytes = len(combined_pdf_bytes)
+                    db.add(final_artifact)
+                    await db.flush()
+
+                # Use combined PDF for downstream (PEV auto-upload, email copies)
+                signed_pdf_bytes = combined_pdf_bytes
 
         # Auto-upload PEV document to driver's documents tab.
         # Use a savepoint so that an upload failure rolls back only its own
@@ -2720,6 +2822,15 @@ async def sign_esign_document(
         signing_url = (
             f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{next_signer.token}"
         )
+
+        next_signer_email_event = EsignEvent(
+            agreement_id=agreement.id,
+            type=EsignEventType.email_sent,
+            description=f"Sent for signature to {next_signer.name} ({next_signer.email})",
+            ip_address=request.client.host if request.client else None,
+        )
+        db.add(next_signer_email_event)
+        await db.flush()
 
         # === ATOMIC COMMIT ===
         await db.commit()

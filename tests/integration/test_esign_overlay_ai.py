@@ -85,7 +85,7 @@ class TestAIDetectOverlayEndpoint:
             patch(_PATCH_S3, return_value=mock_s3),
             patch(
                 _PATCH_DETECT,
-                new=AsyncMock(return_value=_SAMPLE_OVERLAY_CONFIG),
+                new=AsyncMock(return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50)),
             ),
         ):
             response = await client.post(
@@ -144,10 +144,10 @@ class TestAIDetectOverlayEndpoint:
 
         async def _mock_detect(
             pdf_bytes: bytes, fields_definition: dict | None = None
-        ) -> dict:
+        ) -> tuple[dict, int, int]:
             captured_args["pdf_bytes"] = pdf_bytes
             captured_args["fields_definition"] = fields_definition
-            return _SAMPLE_OVERLAY_CONFIG
+            return _SAMPLE_OVERLAY_CONFIG, 100, 50
 
         with (
             patch(_PATCH_S3, return_value=mock_s3),
@@ -220,7 +220,7 @@ class TestAIDetectOverlayEndpoint:
 
         async def _failing_detect(
             pdf_bytes: bytes, fields_definition: dict | None = None
-        ) -> dict:
+        ) -> tuple[dict, int, int]:
             raise RuntimeError("Gemini API is unreachable")
 
         with (
@@ -431,7 +431,7 @@ class TestAIDetectOverlayEndpoint:
             patch(_PATCH_S3, return_value=mock_s3),
             patch(
                 _PATCH_DETECT,
-                new=AsyncMock(return_value=_SAMPLE_OVERLAY_CONFIG),
+                new=AsyncMock(return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50)),
             ),
         ):
             response = await client.post(

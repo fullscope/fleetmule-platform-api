@@ -1,0 +1,244 @@
+"""Unit tests for schema validators in client, user, and uc_message modules."""
+
+from datetime import UTC, datetime
+
+import pytest
+from pydantic import ValidationError
+
+from src.schemas.client import HiringPipelineSettings, RequiredDocumentsSettings
+from src.schemas.uc_message import MessageRead
+from src.schemas.user import UserUpdate
+
+# ---------------------------------------------------------------------------
+# RequiredDocumentsSettings.deduplicate_and_strip validator
+# ---------------------------------------------------------------------------
+
+
+class TestRequiredDocumentsSettingsDeduplicate:
+    def test_none_returns_none(self):
+        s = RequiredDocumentsSettings(driver=None)
+        assert s.driver is None
+
+    def test_strips_whitespace(self):
+        s = RequiredDocumentsSettings(driver=["  first_name  ", "last_name  "])
+        assert s.driver == ["first_name", "last_name"]
+
+    def test_deduplicates(self):
+        s = RequiredDocumentsSettings(driver=["a", "b", "a", "c"])
+        assert s.driver == ["a", "b", "c"]
+
+    def test_removes_empty_strings(self):
+        s = RequiredDocumentsSettings(driver=["a", "", "  ", "b"])
+        assert s.driver == ["a", "b"]
+
+    def test_preserves_order_after_dedup(self):
+        s = RequiredDocumentsSettings(driver=["c", "a", "b", "a", "c"])
+        assert s.driver == ["c", "a", "b"]
+
+    def test_works_on_candidate_field(self):
+        s = RequiredDocumentsSettings(candidate=["x", "x"])
+        assert s.candidate == ["x"]
+
+    def test_works_on_vehicle_field(self):
+        s = RequiredDocumentsSettings(vehicle=["y ", " y"])
+        assert s.vehicle == ["y"]
+
+    def test_works_on_carrier_field(self):
+        s = RequiredDocumentsSettings(carrier=["z"])
+        assert s.carrier == ["z"]
+
+    def test_all_fields_at_once(self):
+        s = RequiredDocumentsSettings(
+            candidate=["x", "x"],
+            vehicle=["y ", " y"],
+            carrier=["z"],
+        )
+        assert s.candidate == ["x"]
+        assert s.vehicle == ["y"]
+        assert s.carrier == ["z"]
+
+    def test_empty_list_returns_empty_list(self):
+        s = RequiredDocumentsSettings(driver=[])
+        assert s.driver == []
+
+    def test_all_whitespace_only_items_removed(self):
+        s = RequiredDocumentsSettings(driver=["   ", "\t", "  "])
+        assert s.driver == []
+
+
+# ---------------------------------------------------------------------------
+# HiringPipelineSettings.validate_steps validator
+# ---------------------------------------------------------------------------
+
+
+class TestHiringPipelineStepsValidator:
+    def test_none_steps_ok(self):
+        settings = HiringPipelineSettings(steps=None)
+        assert settings.steps is None
+
+    def test_valid_single_step(self):
+        from fleetmule_core.schemas.pipeline import HiringPipelineStepConfig
+
+        settings = HiringPipelineSettings(
+            steps=[HiringPipelineStepConfig(id="cdl_review", position=0)]
+        )
+        assert len(settings.steps) == 1
+        assert settings.steps[0].id == "cdl_review"
+
+    def test_valid_multiple_steps(self):
+        from fleetmule_core.schemas.pipeline import HiringPipelineStepConfig
+
+        settings = HiringPipelineSettings(
+            steps=[
+                HiringPipelineStepConfig(id="cdl_review", position=0),
+                HiringPipelineStepConfig(id="mvr", position=1),
+                HiringPipelineStepConfig(id="drug_test", position=2),
+            ]
+        )
+        assert len(settings.steps) == 3
+
+    def test_unknown_step_id_raises(self):
+        from fleetmule_core.schemas.pipeline import HiringPipelineStepConfig
+
+        with pytest.raises(ValidationError, match="Unknown pipeline step"):
+            HiringPipelineSettings(
+                steps=[HiringPipelineStepConfig(id="bogus_step", position=1)]
+            )
+
+    def test_duplicate_step_ids_raises(self):
+        from fleetmule_core.schemas.pipeline import HiringPipelineStepConfig
+
+        with pytest.raises(ValidationError, match="Duplicate step"):
+            HiringPipelineSettings(
+                steps=[
+                    HiringPipelineStepConfig(id="cdl_review", position=0),
+                    HiringPipelineStepConfig(id="cdl_review", position=1),
+                ]
+            )
+
+    def test_duplicate_positions_raises(self):
+        from fleetmule_core.schemas.pipeline import HiringPipelineStepConfig
+
+        with pytest.raises(ValidationError, match="Duplicate step"):
+            HiringPipelineSettings(
+                steps=[
+                    HiringPipelineStepConfig(id="cdl_review", position=0),
+                    HiringPipelineStepConfig(id="mvr", position=0),
+                ]
+            )
+
+    def test_enforce_order_defaults_to_true(self):
+        settings = HiringPipelineSettings(steps=None)
+        assert settings.enforce_order is True
+
+    def test_enforce_order_can_be_set_false(self):
+        settings = HiringPipelineSettings(steps=None, enforce_order=False)
+        assert settings.enforce_order is False
+
+
+# ---------------------------------------------------------------------------
+# UserUpdate.normalize_whatsapp_phone validator
+# ---------------------------------------------------------------------------
+
+
+class TestUserUpdateWhatsappValidator:
+    def test_none_returns_none(self):
+        u = UserUpdate(whatsapp_phone=None)
+        assert u.whatsapp_phone is None
+
+    def test_valid_e164_number(self):
+        u = UserUpdate(whatsapp_phone="+12025551234")
+        assert u.whatsapp_phone == "+12025551234"
+
+    def test_invalid_phone_raises(self):
+        with pytest.raises(ValidationError):
+            UserUpdate(whatsapp_phone="not-a-phone")
+
+    def test_normalizes_digits_only_to_e164(self):
+        # digits-only (no leading +) is accepted and canonicalized
+        u = UserUpdate(whatsapp_phone="12025551234")
+        assert u.whatsapp_phone == "+12025551234"
+
+    def test_strips_separators_and_normalizes(self):
+        u = UserUpdate(whatsapp_phone="+1-202-555-1234")
+        assert u.whatsapp_phone == "+12025551234"
+
+    def test_empty_string_raises(self):
+        with pytest.raises(ValidationError):
+            UserUpdate(whatsapp_phone="")
+
+    def test_too_short_number_raises(self):
+        # fewer than 8 digits — outside E.164 range
+        with pytest.raises(ValidationError):
+            UserUpdate(whatsapp_phone="+1234567")
+
+    def test_unrelated_fields_unaffected(self):
+        u = UserUpdate(email="test@example.com", whatsapp_phone=None)
+        assert u.email == "test@example.com"
+        assert u.whatsapp_phone is None
+
+
+# ---------------------------------------------------------------------------
+# MessageRead._populate_unified_fields model_validator
+# ---------------------------------------------------------------------------
+
+
+def _make_msg(**overrides):
+    defaults = {
+        "id": 1,
+        "carrier_id": 1,
+        "conversation_id": 1,
+        "inbox_id": 1,
+        "sender_id": 1,
+        "contact_id": 1,
+        "message_type": "outgoing",
+        "content": "hello",
+        "content_type": "text",
+        "channel_type": "email",
+        "content_attributes": {},
+        "status": "sent",
+        "source_id": None,
+        "private": False,
+        "created_at": datetime.now(UTC),
+        "updated_at": None,
+    }
+    defaults.update(overrides)
+    return MessageRead(**defaults)
+
+
+class TestMessageReadUnifiedFields:
+    def test_subject_from_content_attributes(self):
+        msg = _make_msg(content_attributes={"subject": "RE: stuff"})
+        assert msg.subject == "RE: stuff"
+
+    def test_subject_not_overwritten_if_already_set(self):
+        msg = _make_msg(
+            subject="explicit", content_attributes={"subject": "from attrs"}
+        )
+        assert msg.subject == "explicit"
+
+    def test_body_from_body_html(self):
+        msg = _make_msg(content_attributes={"body_html": "<p>html</p>"})
+        assert msg.body == "<p>html</p>"
+
+    def test_body_falls_back_to_content(self):
+        msg = _make_msg(content="plain text", content_attributes={})
+        assert msg.body == "plain text"
+
+    def test_body_not_overwritten_if_already_set(self):
+        msg = _make_msg(body="explicit body", content_attributes={"body_html": "nope"})
+        assert msg.body == "explicit body"
+
+    def test_subject_none_when_not_in_attrs(self):
+        msg = _make_msg(content_attributes={})
+        assert msg.subject is None
+
+    def test_body_html_takes_priority_over_content(self):
+        msg = _make_msg(
+            content="text fallback", content_attributes={"body_html": "<b>rich</b>"}
+        )
+        assert msg.body == "<b>rich</b>"
+
+    def test_content_none_body_falls_back_to_none(self):
+        msg = _make_msg(content=None, content_attributes={})
+        assert msg.body is None

@@ -3,11 +3,16 @@
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.notification import UserNotification
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 # Base URL pattern: /api/v1/carriers/{client_id}/tasks
 
@@ -51,6 +56,52 @@ async def _make_task(
     task = Task(client_id=client_id, title=title, **kwargs)
     await task.save(db)
     return task
+
+
+async def _make_non_admin_member(
+    db: AsyncSession,
+    carrier: Client,
+    owner: User,
+    email: str,
+    role_name: str = "recruiter",
+) -> tuple[User, str]:
+    """Create a regular (non-admin) carrier member with the given role.
+
+    Returns ``(user, token)`` where token is a JWT for that user.
+    """
+    from datetime import timedelta
+
+    from src.core.security import create_access_token, get_password_hash
+
+    user = User(
+        email=email,
+        first_name="Regular",
+        last_name="User",
+        hashed_password=get_password_hash("password123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+
+    # Give membership row (required for ClientDep to resolve the user's carrier).
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+
+    # Assign the requested carrier role (owner acts as the assigning actor).
+    await assign_carrier_role(
+        db,
+        user=user,
+        carrier_id=carrier.id,
+        role_name=role_name,
+        actor=owner,
+    )
+
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+    return user, token
 
 
 # ---------------------------------------------------------------------------
@@ -456,6 +507,90 @@ class TestTasksGetEndpoint:
 
         assert response.status_code == 404
 
+    @pytest.mark.asyncio
+    async def test_get_task_hidden_from_non_creator_non_assignee(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-admin who is neither creator nor assignee gets 404 on task detail."""
+        carrier = await _make_carrier(db, "9992005")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_get1@example.com"
+        )
+        # Task created by admin, not assigned to recruiter
+        task = await _make_task(
+            db, carrier.id, title="Invisible", created_by=admin_user.id
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_task_visible_to_assignee(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Assignee can fetch task detail even if they didn't create it."""
+        carrier = await _make_carrier(db, "9992006")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_get2@example.com"
+        )
+        # Task created by admin, assigned to recruiter
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Assigned",
+            created_by=admin_user.id,
+            assignee_id=recruiter.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["title"] == "Assigned"
+
+    @pytest.mark.asyncio
+    async def test_get_task_visible_to_creator(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Creator can always fetch their own task detail."""
+        carrier = await _make_carrier(db, "9992007")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_get3@example.com"
+        )
+        # Task created by recruiter, not assigned to anyone
+        task = await _make_task(
+            db, carrier.id, title="My task", created_by=recruiter.id
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["title"] == "My task"
+
 
 # ---------------------------------------------------------------------------
 # Update
@@ -760,3 +895,494 @@ class TestTasksCompleteEndpoint:
         )
 
         assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Ownership — visibility (list)
+# ---------------------------------------------------------------------------
+
+
+class TestTasksVisibilityOwnership:
+    """Non-admin users only see tasks they created or are assigned to."""
+
+    @pytest.mark.asyncio
+    async def test_list_tasks_non_admin_sees_own_created_tasks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A recruiter only sees tasks they created, not unrelated ones."""
+        carrier = await _make_carrier(db, "9996001")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_vis1@example.com"
+        )
+
+        # Recruiter creates one task; admin creates another.
+        recruiter_task = await _make_task(
+            db, carrier.id, title="My task", created_by=recruiter.id
+        )
+        await _make_task(db, carrier.id, title="Admin task", created_by=admin_user.id)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        ids = [t["id"] for t in data["items"]]
+        assert recruiter_task.id in ids
+        # Admin's unrelated task is NOT visible to the recruiter.
+        assert len(ids) == 1
+
+    @pytest.mark.asyncio
+    async def test_list_tasks_non_admin_sees_assigned_tasks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A recruiter sees a task assigned to them even if someone else created it."""
+        carrier = await _make_carrier(db, "9996002")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_vis2@example.com"
+        )
+
+        # Admin creates a task and assigns it to the recruiter.
+        assigned_task = await _make_task(
+            db,
+            carrier.id,
+            title="Assigned to me",
+            created_by=admin_user.id,
+            assignee_id=recruiter.id,
+        )
+        # Another task not related to the recruiter.
+        await _make_task(db, carrier.id, title="Not mine", created_by=admin_user.id)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        ids = [t["id"] for t in data["items"]]
+        assert assigned_task.id in ids
+        assert len(ids) == 1
+
+    @pytest.mark.asyncio
+    async def test_list_tasks_admin_sees_all_tasks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A carrier_owner (task admin) sees all tasks regardless of creator."""
+        carrier = await _make_carrier(db, "9996003")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_vis3@example.com"
+        )
+
+        # Two tasks created by different users, neither assigned to admin.
+        await _make_task(db, carrier.id, title="Task A", created_by=recruiter.id)
+        await _make_task(db, carrier.id, title="Task B", created_by=recruiter.id)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["items"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Ownership — delete
+# ---------------------------------------------------------------------------
+
+
+class TestTasksDeleteOwnership:
+    """Only the task creator or a task-admin can delete a task."""
+
+    @pytest.mark.asyncio
+    async def test_delete_task_by_creator_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The creator of a task can delete it even without tasks.delete permission."""
+        carrier = await _make_carrier(db, "9997001")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_del1@example.com"
+        )
+
+        task = await _make_task(
+            db, carrier.id, title="Creator deletes this", created_by=recruiter.id
+        )
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+        )
+
+        assert response.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_delete_task_by_non_creator_non_admin_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A non-creator without tasks.delete returns 403."""
+        carrier = await _make_carrier(db, "9997002")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter_a, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_del2a@example.com"
+        )
+        recruiter_b, recruiter_b_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_del2b@example.com"
+        )
+
+        # Task created by recruiter_a; recruiter_b tries to delete it.
+        task = await _make_task(
+            db, carrier.id, title="Not yours to delete", created_by=recruiter_a.id
+        )
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {recruiter_b_token}"},
+        )
+
+        assert response.status_code == 403
+        assert "creator" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_delete_task_by_task_admin_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A carrier_owner (task admin) can delete any task regardless of creator."""
+        carrier = await _make_carrier(db, "9997003")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_del3@example.com"
+        )
+
+        # Task created by recruiter; admin deletes it.
+        task = await _make_task(
+            db, carrier.id, title="Admin can delete this", created_by=recruiter.id
+        )
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 204
+
+
+# ---------------------------------------------------------------------------
+# Ownership — reassign
+# ---------------------------------------------------------------------------
+
+
+class TestTasksReassignOwnership:
+    """Only the task creator or a task-admin can change assignee_id."""
+
+    @pytest.mark.asyncio
+    async def test_reassign_task_by_creator_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The creator can change assignee_id."""
+        carrier = await _make_carrier(db, "9998001")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea1@example.com"
+        )
+        other, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea1b@example.com"
+        )
+
+        task = await _make_task(
+            db, carrier.id, title="Reassignable", created_by=recruiter.id
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+            json={"assignee_id": other.id},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["assignee_id"] == other.id
+
+    @pytest.mark.asyncio
+    async def test_reassign_task_by_non_creator_non_admin_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A non-creator without tasks.delete cannot change assignee_id."""
+        carrier = await _make_carrier(db, "9998002")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter_a, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea2a@example.com"
+        )
+        recruiter_b, recruiter_b_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea2b@example.com"
+        )
+
+        task = await _make_task(
+            db, carrier.id, title="Created by A", created_by=recruiter_a.id
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {recruiter_b_token}"},
+            json={"assignee_id": recruiter_b.id},
+        )
+
+        assert response.status_code == 403
+        assert "creator" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_reassign_task_by_task_admin_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A carrier_owner can reassign any task."""
+        carrier = await _make_carrier(db, "9998003")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea3@example.com"
+        )
+
+        task = await _make_task(
+            db, carrier.id, title="Admin reassigns", created_by=recruiter.id
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assignee_id": admin_user.id},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["assignee_id"] == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_non_creator_non_admin_can_edit_other_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A non-creator can still edit non-assignee fields (e.g. title, status)."""
+        carrier = await _make_carrier(db, "9998004")
+        await _add_membership(db, admin_user, carrier)
+
+        recruiter_a, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea4a@example.com"
+        )
+        recruiter_b, recruiter_b_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_rea4b@example.com"
+        )
+
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Editable by others",
+            created_by=recruiter_a.id,
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {recruiter_b_token}"},
+            json={"title": "Updated by B"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["title"] == "Updated by B"
+
+
+# ---------------------------------------------------------------------------
+# Notifications on assignment
+# ---------------------------------------------------------------------------
+
+
+class TestTasksAssignmentNotifications:
+    """Test that task assignment triggers in-app notifications."""
+
+    @pytest.mark.asyncio
+    async def test_create_task_with_assignee_sends_notification(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Creating a task with assignee_id sends notification to the assignee."""
+        carrier = await _make_carrier(db, "9999001")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_notif1@example.com"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Notified task", "assignee_id": recruiter.id},
+        )
+
+        assert response.status_code == 201
+
+        # Check that a notification was created for the assignee.
+        result = await db.exec(
+            select(UserNotification).where(
+                UserNotification.user_id == recruiter.id,
+                UserNotification.entity_type == "task",
+            )
+        )
+        notification = result.first()
+        assert notification is not None
+        assert "Notified task" in notification.message
+        assert notification.entity_id == response.json()["id"]
+
+    @pytest.mark.asyncio
+    async def test_create_task_self_assign_no_notification(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Self-assigning a task does NOT send a notification."""
+        carrier = await _make_carrier(db, "9999002")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Self-assigned", "assignee_id": admin_user.id},
+        )
+
+        assert response.status_code == 201
+
+        # No notification for the creator (self-assign).
+        result = await db.exec(
+            select(UserNotification).where(
+                UserNotification.user_id == admin_user.id,
+                UserNotification.entity_type == "task",
+            )
+        )
+        assert result.first() is None
+
+    @pytest.mark.asyncio
+    async def test_update_task_assign_new_user_sends_notification(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Changing assignee_id on update sends notification to the new assignee."""
+        carrier = await _make_carrier(db, "9999003")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_notif3@example.com"
+        )
+
+        # Create task with no assignee.
+        task = await _make_task(db, carrier.id, title="Reassign me")
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assignee_id": recruiter.id},
+        )
+
+        assert response.status_code == 200
+
+        # Notification created for the new assignee.
+        result = await db.exec(
+            select(UserNotification).where(
+                UserNotification.user_id == recruiter.id,
+                UserNotification.entity_type == "task",
+            )
+        )
+        notification = result.first()
+        assert notification is not None
+        assert "Reassign me" in notification.message
+
+    @pytest.mark.asyncio
+    async def test_update_task_same_assignee_no_notification(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Setting assignee_id to the same value does NOT send a notification."""
+        carrier = await _make_carrier(db, "9999004")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, _ = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter_notif4@example.com"
+        )
+
+        # Create task already assigned to recruiter.
+        task = await _make_task(
+            db, carrier.id, title="No double notif", assignee_id=recruiter.id
+        )
+
+        # Update with same assignee — no actual change.
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assignee_id": recruiter.id},
+        )
+
+        assert response.status_code == 200
+
+        # No notification since assignee didn't change.
+        result = await db.exec(
+            select(UserNotification).where(
+                UserNotification.user_id == recruiter.id,
+                UserNotification.entity_type == "task",
+            )
+        )
+        assert result.first() is None

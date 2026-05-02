@@ -89,7 +89,7 @@ def _get_agent(api_key: str) -> Agent[None, DetectedOverlayConfig]:
 async def detect_overlay_fields(
     pdf_bytes: bytes,
     fields_definition: dict | None = None,
-) -> dict:
+) -> tuple[dict, int, int]:
     """Analyze a PDF and detect form fields using AI.
 
     Args:
@@ -97,7 +97,10 @@ async def detect_overlay_fields(
         fields_definition: Optional fields_definition with field IDs/labels as context
 
     Returns:
-        overlay_config dict matching the standard format
+        A 3-tuple of:
+        - overlay_config dict matching the standard format
+        - input_tokens consumed by the model run
+        - output_tokens produced by the model run
     """
     from src.settings import get_settings
 
@@ -147,20 +150,36 @@ async def detect_overlay_fields(
     result = await agent.run(user_parts)
     detected: DetectedOverlayConfig = result.output
 
+    # Extract token usage from the run result.
+    input_tokens: int = 0
+    output_tokens: int = 0
+    try:
+        usage = result.usage()
+        input_tokens = getattr(usage, "input_tokens", 0) or 0
+        output_tokens = getattr(usage, "output_tokens", 0) or 0
+    except Exception:
+        logger.warning("overlay_ai_usage_extract_failed", exc_info=True)
+
     logger.info(
         "overlay_ai_detect_complete",
         page_count=detected.page_count,
         fields_count=len(detected.fields),
         checkboxes_count=len(detected.checkboxes),
         signatures_count=len(detected.signatures),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
     )
 
-    return {
-        "page_count": detected.page_count,
-        "fields": detected.fields,
-        "checkboxes": detected.checkboxes,
-        "signatures": detected.signatures,
-    }
+    return (
+        {
+            "page_count": detected.page_count,
+            "fields": detected.fields,
+            "checkboxes": detected.checkboxes,
+            "signatures": detected.signatures,
+        },
+        input_tokens,
+        output_tokens,
+    )
 
 
 def _extract_field_hints(fields_definition: dict) -> str:
