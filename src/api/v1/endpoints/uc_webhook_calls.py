@@ -15,11 +15,11 @@ from src.api.v1.endpoints.uc_twilio_voice import (
     get_busy_user_ids,
     get_online_operators,
 )
+from src.events.types import UcEventType
 from src.services.unifiedchat_service.calls.operator_identity import (
     inbox_id_from_identity,
     user_id_from_identity,
 )
-from src.events.types import UcEventType
 from src.services.unifiedchat_service.inbox_resolver import (
     find_inbox_by_phone_number,
 )
