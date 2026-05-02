@@ -1097,6 +1097,42 @@ async def bulk_document_intake(
             detail="At least one file is required",
         )
 
+    # Enforce usage limits before processing files.
+    # Usage service is guarded: enforcement activates once the
+    # feat/usage-limits core branch is merged and the module is installed.
+    try:
+        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+            CATEGORY_DOCUMENT_AI,
+            SOURCE_BULK_INTAKE,
+        )
+        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+            check_count_limit,
+            check_credit_limit,
+        )
+
+        _usage_available = True
+    except ImportError:
+        _usage_available = False
+
+    if _usage_available:
+        _credit_allowed, _, _ = await check_credit_limit(
+            db, client.id, CATEGORY_DOCUMENT_AI
+        )
+        if not _credit_allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Monthly Document AI credit limit reached.",
+            )
+
+        _count_allowed, _used, _limit = await check_count_limit(
+            db, client.id, SOURCE_BULK_INTAKE
+        )
+        if not _count_allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Monthly bulk intake upload limit reached ({_limit} uploads).",
+            )
+
     MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
     file_data: list[tuple[str, bytes, str]] = []
     for f in files:
