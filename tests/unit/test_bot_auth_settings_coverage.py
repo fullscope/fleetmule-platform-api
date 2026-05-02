@@ -587,7 +587,9 @@ class TestDetectOverlayFieldsWithFieldHints:
                 fields_definition=fields_definition,
             )
 
-        assert result["page_count"] == 1
+        # detect_overlay_fields returns (overlay_dict, input_tokens, output_tokens)
+        overlay_dict, _input_tokens, _output_tokens = result
+        assert overlay_dict["page_count"] == 1
         assert len(captured_call_args) == 1
         # The second element in user_parts should be the prompt text string
         parts_passed = captured_call_args[0]
