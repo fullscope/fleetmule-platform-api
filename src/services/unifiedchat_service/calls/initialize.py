@@ -17,6 +17,14 @@ Twilio TwiML App even if the SID was lost:
 - Primary inbox → ``Fleetmule Platform Voice``
 - Custom inbox  → ``Fleetmule Carrier <carrier_id> Voice``
 
+For custom inboxes, provisioning runs against the **carrier's** Twilio
+sub-account using the credentials stored encrypted on the inbox's phone
+channel config. The platform's settings-level Twilio credentials are
+only used for the primary inbox.
+
+Both voice and SMS webhooks are registered in the same call so the
+operator only needs to save the inbox once to wire up both surfaces.
+
 All operations are idempotent. Failures are caught and logged.
 """
 
@@ -29,10 +37,16 @@ from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from sqlmodel.ext.asyncio.session import AsyncSession
 from twilio.rest import Client as TwilioClient
 
+from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
 from src.services.unifiedchat_service.providers.twilio_provider import (
     build_twilio_client,
 )
+from src.services.unifiedchat_service.sms.initialize import register_sms_webhook
 from src.settings import Settings
+
+# Mirrors twilio_provider._PLACEHOLDER_VALUES — kept local to avoid an
+# underscore-private import; semantically the same set.
+_PLACEHOLDER_VALUES = {"", "PLACEHOLDER", "placeholder", "your_value_here"}
 
 logger = structlog.get_logger(__name__)
 
@@ -95,17 +109,70 @@ async def register_call_webhook(
         return None
 
 
+def _build_inbox_twilio_client(
+    inbox: UcInbox, settings: Settings
+) -> TwilioClient | None:
+    """Build a Twilio REST client scoped to the inbox's owning account.
+
+    - Primary inbox: uses platform settings credentials.
+    - Custom inbox: uses the carrier's own credentials decrypted from
+      the inbox's phone channel config. Falls back to ``None`` (skip
+      provisioning) if the carrier hasn't entered credentials yet —
+      we never silently fall back to platform creds for a custom
+      inbox because that would wire the carrier's number into the
+      platform's Twilio account.
+    """
+    if inbox.type == UcInboxType.primary:
+        return build_twilio_client(settings)
+
+    creds = get_phone_credentials(inbox)
+    account_sid = creds["twilio_account_sid"]
+    api_key_sid = creds["twilio_api_key_sid"]
+    api_key_secret = creds["twilio_api_key_secret"]
+    auth_token = creds["twilio_auth_token"]
+
+    has_account_sid = bool(account_sid) and account_sid not in _PLACEHOLDER_VALUES
+    has_api_key = (
+        bool(api_key_sid)
+        and api_key_sid not in _PLACEHOLDER_VALUES
+        and bool(api_key_secret)
+        and api_key_secret not in _PLACEHOLDER_VALUES
+    )
+    has_auth_token = bool(auth_token) and auth_token not in _PLACEHOLDER_VALUES
+
+    if not has_account_sid or not (has_api_key or has_auth_token):
+        return None
+    if has_api_key:
+        return TwilioClient(api_key_sid, api_key_secret, account_sid)
+    return TwilioClient(account_sid, auth_token)
+
+
 async def provision_voice_for_inbox(
     db: AsyncSession,
     inbox: UcInbox,
     settings: Settings,
     base_url: str,
 ) -> None:
-    """Provision a TwiML App for ``inbox`` and persist the resolved SID.
+    """Provision Twilio voice + SMS webhooks for ``inbox`` against the
+    owning Twilio account, and persist the resolved TwiML App SID.
+
+    For custom inboxes the Twilio client is built from the carrier's
+    own decrypted credentials (stored on the phone channel config).
+    For the primary inbox it uses the platform settings credentials.
+
+    Wiring done in one pass:
+      1. Find-or-create a TwiML App with a deterministic friendly name
+         and sync its voice + status callback URLs to ``base_url``.
+      2. Assign that TwiML App to ``inbox.phone_number`` (clears any
+         stale per-number ``voice_url`` / ``status_callback``).
+      3. Point the same number's ``sms_url`` at the platform inbound
+         SMS webhook so messages route into the correct inbox via the
+         To-number lookup in the webhook handler.
 
     Skips (with a log) when the inbox is not voice-capable:
-      - no phone_number, or
-      - type=custom without a carrier_id (can't derive a friendly name).
+      - no phone_number,
+      - custom inbox without a ``carrier_id``,
+      - custom inbox without operator-supplied Twilio credentials.
 
     Idempotent: re-running with the same inbox state is a no-op on Twilio.
     """
@@ -129,7 +196,7 @@ async def provision_voice_for_inbox(
         )
         return
 
-    client = build_twilio_client(settings)
+    client = _build_inbox_twilio_client(inbox, settings)
     if client is None:
         logger.info(
             "inbox_voice_provision_skipped",
@@ -153,6 +220,15 @@ async def provision_voice_for_inbox(
             inbox_id=inbox.id,
             twiml_app_sid=sid,
         )
+
+    # Point the same number's sms_url at the platform SMS webhook so
+    # inbound messages reach process_sms_event and are routed to this
+    # inbox by To-number lookup.
+    await register_sms_webhook(
+        client=client,
+        phone_number=inbox.phone_number,
+        base_url=base_url,
+    )
 
 
 def _ensure_twiml_app(

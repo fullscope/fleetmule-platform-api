@@ -1,9 +1,11 @@
 import structlog
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.api.deps import get_uc_db
 from src.api.v1.endpoints.auth import limiter
 from src.settings import get_settings
-from src.utils.twilio_sig import validate_twilio_signature
+from src.utils.twilio_sig import resolve_inbox_auth_token, validate_twilio_signature
 from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
@@ -12,7 +14,7 @@ router = APIRouter()
 
 @router.post("")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT_SMS)
-async def receive_sms(request: Request):
+async def receive_sms(request: Request, db: AsyncSession = Depends(get_uc_db)):
     """Receive an inbound SMS/MMS from Twilio's messaging webhook.
 
     Twilio posts application/x-www-form-urlencoded fields: MessageSid, From,
@@ -23,7 +25,8 @@ async def receive_sms(request: Request):
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not validate_twilio_signature(url, payload, signature):
+    inbox_token = await resolve_inbox_auth_token(db, payload)
+    if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_webhook_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 

@@ -6,6 +6,7 @@ import asyncio
 
 import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
+from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from twilio.base.exceptions import TwilioRestException
 from twilio.rest import Client as TwilioClient
 
@@ -49,7 +50,39 @@ def build_twilio_client(settings: Settings) -> TwilioClient | None:
     auth_token = settings.unifiedchat.twilio.auth_token.get_secret_value()
     api_key_sid = settings.unifiedchat.twilio.api_key_sid
     api_key_secret = settings.unifiedchat.twilio.api_key_secret.get_secret_value()
+    return _build_client(account_sid, auth_token, api_key_sid, api_key_secret)
 
+
+def build_twilio_client_for_inbox(inbox: UcInbox) -> TwilioClient | None:
+    """Build a REST client for the inbox's owning Twilio account.
+
+    Custom inboxes use the carrier's encrypted credentials stored on the
+    phone channel config. The primary inbox falls back to settings.
+    Returns ``None`` if credentials aren't configured.
+    """
+    if inbox.type == UcInboxType.primary:
+        return build_twilio_client(get_settings())
+
+    # Local import — `inbox_channels` imports from this module's package
+    # in the other direction at module-init time only via the calls/
+    # initialize entrypoint, but importing here defers any risk.
+    from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
+
+    creds = get_phone_credentials(inbox)
+    return _build_client(
+        account_sid=creds["twilio_account_sid"],
+        auth_token=creds["twilio_auth_token"],
+        api_key_sid=creds["twilio_api_key_sid"],
+        api_key_secret=creds["twilio_api_key_secret"],
+    )
+
+
+def _build_client(
+    account_sid: str,
+    auth_token: str,
+    api_key_sid: str,
+    api_key_secret: str,
+) -> TwilioClient | None:
     has_account_sid = bool(account_sid) and account_sid not in _PLACEHOLDER_VALUES
     has_api_key = (
         bool(api_key_sid)
@@ -67,12 +100,21 @@ def build_twilio_client(settings: Settings) -> TwilioClient | None:
 
 
 class TwilioService:
-    """Outbound voice calls and SMS via Twilio."""
+    """Outbound voice calls and SMS via Twilio.
 
-    def __init__(self) -> None:
-        settings = get_settings()
-        self._settings: Settings = settings
-        self._from_number: str = settings.unifiedchat.twilio.phone_number
+    Can be bound to a specific ``UcInbox`` so calls/SMS are issued under
+    the carrier's own Twilio sub-account. The unbound form (constructed
+    with no inbox) uses the platform settings credentials and is reserved
+    for the primary inbox / system-level flows like hiring SMS.
+    """
+
+    def __init__(self, inbox: UcInbox | None = None) -> None:
+        self._inbox: UcInbox | None = inbox
+        self._settings: Settings = get_settings()
+        if inbox is not None and inbox.type != UcInboxType.primary:
+            self._from_number: str = inbox.phone_number or ""
+        else:
+            self._from_number = self._settings.unifiedchat.twilio.phone_number
         self._client: TwilioClient | None = None
 
     def is_configured(self) -> bool:
@@ -80,11 +122,16 @@ class TwilioService:
             bool(self._from_number) and self._from_number not in _PLACEHOLDER_VALUES
         ):
             return False
-        return build_twilio_client(self._settings) is not None
+        return self._build_client() is not None
+
+    def _build_client(self) -> TwilioClient | None:
+        if self._inbox is not None:
+            return build_twilio_client_for_inbox(self._inbox)
+        return build_twilio_client(self._settings)
 
     def _get_client(self) -> TwilioClient:
         if self._client is None:
-            client = build_twilio_client(self._settings)
+            client = self._build_client()
             if client is None:
                 raise TwilioNotConfiguredError("Twilio credentials are not configured.")
             self._client = client

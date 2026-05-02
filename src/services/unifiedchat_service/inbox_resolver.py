@@ -32,7 +32,6 @@ PRIMARY_INBOX_NAME = "Fleetmule Platform"
 _SYSTEM_ROLES = (
     SystemRoleEnum.super_admin,
     SystemRoleEnum.admin,
-    SystemRoleEnum.manager,
 )
 
 
@@ -134,6 +133,93 @@ async def upsert_primary_inbox(
         changed_fields=list(changed.keys()),
     )
     return inbox
+
+
+async def find_inbox_by_phone_number(
+    db: AsyncSession,
+    phone_number: str | None,
+) -> UcInbox | None:
+    """Resolve the inbox whose ``phone_number`` matches the Twilio To-field.
+
+    Tries the value as-supplied first, then re-tries with the canonical
+    E.164 format so an inbox saved without the leading ``+`` still
+    resolves when Twilio normalizes the To-field. Returns ``None`` when
+    no row matches — callers must decide whether to fall back to a
+    platform-wide default or refuse the call.
+    """
+    if not phone_number:
+        return None
+
+    from fleetmule_core.integrations.sms.base import BaseSmsService
+
+    candidates: list[str] = [phone_number]
+    try:
+        normalized = BaseSmsService.format_phone_number(phone_number)
+        if normalized != phone_number:
+            candidates.append(normalized)
+    except Exception:  # noqa: BLE001 — defensive against non-E.164 input
+        pass
+
+    for candidate in candidates:
+        result = await db.exec(
+            select(UcInbox).where(UcInbox.phone_number == candidate).limit(1)
+        )
+        inbox = result.first()
+        if inbox is not None:
+            return inbox
+    return None
+
+
+async def list_voice_inboxes_for_user(
+    db: AsyncSession,
+    user: User,
+) -> list[UcInbox]:
+    """Return every inbox the user can transact voice on, in stable order.
+
+    Voice tokens are minted **per inbox** because each inbox's calls flow
+    through its owning Twilio account (primary → platform; custom →
+    carrier sub-account). A user with several inboxes registers a Voice
+    SDK Device per account so inbound calls arriving on any of those
+    accounts can resolve their ``<Client>`` identity.
+
+    Access rules:
+      - super_admin / admin: primary inbox + every custom inbox.
+      - manager: every custom inbox for carriers they hold a role in.
+        (No primary — managers don't operate the platform's own number.)
+      - user: every custom inbox for carriers they hold a role in.
+
+    Inboxes are returned with the primary inbox (if any) first, then
+    custom inboxes sorted by id — gives the frontend a deterministic
+    fan-out order that's stable across mints.
+    """
+    is_super_or_admin = user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
+
+    if is_super_or_admin:
+        result = await db.exec(select(UcInbox).order_by(UcInbox.type, UcInbox.id))
+        return list(result.all())
+
+    # Carrier-tier users (manager / user / regular roles) see only
+    # carriers they're a member of — same model as the rest of the
+    # carrier-scoped endpoints.
+    role_result = await db.exec(
+        select(UserCarrierRole.carrier_id).where(UserCarrierRole.user_id == user.id)
+    )
+    carrier_ids = [c for c in role_result.all() if c is not None]
+    if not carrier_ids:
+        return []
+
+    inbox_result = await db.exec(
+        select(UcInbox)
+        .where(
+            UcInbox.type == UcInboxType.custom,
+            UcInbox.carrier_id.in_(carrier_ids),
+        )
+        .order_by(UcInbox.id)
+    )
+    return list(inbox_result.all())
 
 
 async def _resolve_carrier_inbox(

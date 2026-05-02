@@ -818,21 +818,16 @@ async def get_uc_carrier_scope(
 
     Why: rest of the API treats carrier access as membership-only (see
     get_carrier_ids), but UC endpoints need system-role users (super_admin,
-    admin, manager) to see conversations across all carriers — this is also
-    how they reach the platform's primary inbox (carrier_id IS NULL).
-    Keeping this wrapper scoped to UC avoids reopening the admin-bypass
-    elsewhere.
+    admin) to see conversations across all carriers — this is also how they
+    reach the platform's primary inbox (carrier_id IS NULL).  Keeping this
+    wrapper scoped to UC avoids reopening the admin-bypass elsewhere.
     """
     # TODO: Remove admin bypass — the admin-sees-all-carriers policy was removed.
     #  All users should go through get_carrier_ids (membership-only). This is the
     #  last remaining admin bypass and it leaks cross-tenant UC data to any admin.
-    if (
-        current_user.role
-        in (
-            SystemRoleEnum.super_admin,
-            SystemRoleEnum.admin,
-            SystemRoleEnum.manager,  # TODO: Remove manager because this is temporary solution
-        )
+    if current_user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
     ):
         return None
     return await get_carrier_ids(current_user, db)

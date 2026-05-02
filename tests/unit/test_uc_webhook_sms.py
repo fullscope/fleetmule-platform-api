@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -10,6 +10,23 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from src.api.v1.endpoints import uc_webhook_sms
+
+
+@pytest.fixture(autouse=True)
+def _no_inbox_token_lookup():
+    """Default to "no custom inbox" so signature checks use the platform token.
+
+    Inbox lookup hits the DB; with the bare-bones test app there's no real
+    session, so we short-circuit the resolver. Individual tests can patch
+    over this with their own return value to exercise the carrier-token
+    path.
+    """
+    with patch.object(
+        uc_webhook_sms,
+        "resolve_inbox_auth_token",
+        new=AsyncMock(return_value=None),
+    ):
+        yield
 
 
 def _make_mock_settings(twilio_auth_token: str = "") -> MagicMock:
@@ -27,8 +44,14 @@ _SETTINGS_PATCH_TARGET = "src.utils.twilio_sig.get_settings"
 
 @pytest.fixture
 def client() -> TestClient:
+    from src.api.deps import get_uc_db
+
     app = FastAPI()
     app.include_router(uc_webhook_sms.router, prefix="/webhooks/sms")
+    # Inbox-token resolution does a db lookup; tests don't drive a real DB,
+    # so stub the dep and patch the resolver to behave as "no custom inbox
+    # found" (returns None → falls back to the platform auth token).
+    app.dependency_overrides[get_uc_db] = lambda: MagicMock()
     return TestClient(app)
 
 
