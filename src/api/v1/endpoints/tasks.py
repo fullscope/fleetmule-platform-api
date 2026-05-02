@@ -253,7 +253,11 @@ async def update_task(
 
     # Notify the new assignee if assignee_id changed to a different user.
     # Wrapped in try/except: notification is a side-effect and must not abort task update.
-    if "assignee_id" in changes and task.assignee_id and task.assignee_id != current_user.id:
+    if (
+        "assignee_id" in changes
+        and task.assignee_id
+        and task.assignee_id != current_user.id
+    ):
         assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
         try:
             await notification_service.notify_task_assigned(
