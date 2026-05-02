@@ -176,9 +176,7 @@ async def get_usage_summary(
         )
         member_count = result.one() or 0
         team_members_limit = limits["team_members_limit"]
-        team_members = TeamMembersUsage(
-            used=member_count, limit=team_members_limit
-        )
+        team_members = TeamMembersUsage(used=member_count, limit=team_members_limit)
 
     logger.info(
         "usage_summary_fetched",

@@ -117,18 +117,16 @@ class TestResolveInboxForUser:
 
         assert result is inbox
 
-    async def test_manager_routes_to_primary_inbox(self):
-        """manager must receive the primary inbox regardless of carrier_id."""
+    async def test_manager_is_treated_as_carrier_tier(self):
+        """manager is NOT a system role for inbox routing — managers operate
+        on carrier inboxes, not the platform's primary inbox. Calling without
+        carrier_id must therefore raise 400 (the carrier-tier guard)."""
         user = _mock_user(SystemRoleEnum.manager)
-        inbox = _make_primary_inbox()
 
-        with patch(
-            "src.services.unifiedchat_service.inbox_resolver.load_primary_inbox",
-            new=AsyncMock(return_value=inbox),
-        ):
-            result = await resolve_inbox_for_user(db=AsyncMock(), user=user)
+        with pytest.raises(HTTPException) as exc_info:
+            await resolve_inbox_for_user(db=AsyncMock(), user=user, carrier_id=None)
 
-        assert result is inbox
+        assert exc_info.value.status_code == 400
 
     async def test_system_user_ignores_carrier_id_param(self):
         """System users must use the primary inbox even when carrier_id is supplied."""

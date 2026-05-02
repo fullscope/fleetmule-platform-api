@@ -10,7 +10,6 @@ from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversa
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
-from fleetmule_core.models.user import SystemRoleEnum
 from pydantic import BaseModel, model_validator
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -247,10 +246,6 @@ async def list_conversations(
     blocked_only: when True, returns only conversations with blocked contacts.
     By default, blocked contacts' conversations are excluded.
     """
-    # TODO: SystemRoleEnum.user is disabled from unifiedchat access — revisit
-    # once per-user chat permissions are defined.
-    if current_user.role == SystemRoleEnum.user:
-        return []
 
     stmt = select(UcConversation)
 

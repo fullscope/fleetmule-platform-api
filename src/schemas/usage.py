@@ -21,7 +21,9 @@ class UsageSummaryResponse(BaseModel):
     billing_period_start: str  # ISO date
     billing_period_end: str  # ISO date
     categories: list[CategoryUsage]
-    team_members: TeamMembersUsage | None  # None for past months (no historical snapshot)
+    team_members: (
+        TeamMembersUsage | None
+    )  # None for past months (no historical snapshot)
 
 
 class DailyUsageItem(BaseModel):

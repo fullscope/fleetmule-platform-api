@@ -656,9 +656,13 @@ class TestProvisionVoiceForInbox:
             captured["friendly_name"] = kwargs["friendly_name"]
             return "AP_CARRIER"
 
+        # Custom inboxes resolve their Twilio client from per-inbox creds,
+        # not from settings — patch the inbox-scoped builder instead of
+        # build_twilio_client (which only fires for primary inboxes now).
         with (
-            patch(f"{_MODULE}.build_twilio_client", return_value=mock_client),
+            patch(f"{_MODULE}._build_inbox_twilio_client", return_value=mock_client),
             patch(f"{_MODULE}.register_call_webhook", side_effect=fake_register),
+            patch(f"{_MODULE}.register_sms_webhook", new_callable=AsyncMock),
         ):
             await provision_voice_for_inbox(
                 db=db,

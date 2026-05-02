@@ -49,6 +49,7 @@ class IncomingEmailService:
             db=self.db,
             inbox_id=self.inbox.id,
             contact_id=contact.id,
+            carrier_id=self.inbox.carrier_id,
         )
         conversation, created = await builder.find_or_create()
 
@@ -58,6 +59,7 @@ class IncomingEmailService:
             db=self.db,
             conversation_id=conversation.id,
             inbox_id=self.inbox.id,
+            carrier_id=self.inbox.carrier_id,
         )
         content_attributes = {}
         if body_html:
@@ -114,5 +116,6 @@ class IncomingEmailService:
             db=self.db,
             inbox_id=self.inbox.id,
             source_id=email,
+            carrier_id=self.inbox.carrier_id,
         )
         return await builder.find_or_create(email=email)

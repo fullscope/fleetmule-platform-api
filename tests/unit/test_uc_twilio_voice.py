@@ -51,10 +51,18 @@ def _mock_settings(
 
 
 def _mock_inbox(twiml_app_sid: str | None = "AP_test_sid", inbox_id: int = 7):
+    """Build an inbox stub.
+
+    Defaults to ``UcInboxType.primary`` so the credential resolution path in
+    ``mint_voice_token`` reads from settings (the platform creds) — most
+    existing tests check against ``settings.unifiedchat.twilio.*``.
+    """
+    from fleetmule_core.models.uc_inbox import UcInboxType
+
     inbox = MagicMock()
     inbox.id = inbox_id
     inbox.twiml_app_sid = twiml_app_sid
-    inbox.type = "primary"
+    inbox.type = UcInboxType.primary
     return inbox
 
 
@@ -85,181 +93,83 @@ def _override_db(app: FastAPI, db: AsyncMock | None = None):
 # ---------------------------------------------------------------------------
 
 
-class TestMintVoiceToken:
-    """Tests for POST /voice/token."""
+def _mock_custom_inbox(
+    *, inbox_id: int, carrier_id: int, twiml_app_sid: str | None = "AP_carrier"
+):
+    """Inbox stub for a carrier-owned (custom) inbox."""
+    from fleetmule_core.models.uc_inbox import UcInboxType
 
-    def test_missing_twilio_config_returns_503(self):
-        """When any Twilio credential is empty, return 503."""
-        app = _build_app()
-        user = _mock_user()
-        _override_auth(app, user)
-        _override_db(app)
+    inbox = MagicMock()
+    inbox.id = inbox_id
+    inbox.carrier_id = carrier_id
+    inbox.type = UcInboxType.custom
+    inbox.twiml_app_sid = twiml_app_sid
+    return inbox
 
-        settings = _mock_settings(account_sid="", api_key_sid="SKtest")
-        with patch(f"{_MODULE}.settings", settings):
-            client = TestClient(app, raise_server_exceptions=False)
-            resp = client.post("/voice/token", json={"carrier_id": None})
 
-        assert resp.status_code == 503
-        assert "not configured" in resp.json()["detail"]
+class TestMintVoiceTokens:
+    """``POST /voice/tokens`` returns one access token per inbox the user
+    can act on. Each token is signed with that inbox's owning Twilio
+    account so the browser can register a Device per account — see
+    ``list_voice_inboxes_for_user`` for the access rules.
+    """
 
-    def test_missing_api_key_secret_returns_503(self):
-        """When api_key_secret is empty, return 503."""
-        app = _build_app()
-        user = _mock_user()
-        _override_auth(app, user)
-        _override_db(app)
-
-        settings = _mock_settings(api_key_secret="")
-        with patch(f"{_MODULE}.settings", settings):
-            client = TestClient(app, raise_server_exceptions=False)
-            resp = client.post("/voice/token", json={})
-
-        assert resp.status_code == 503
-
-    def test_inbox_without_twiml_app_sid_returns_503(self):
-        """When the resolved inbox has no twiml_app_sid, return 503."""
-        app = _build_app()
-        user = _mock_user()
-        _override_auth(app, user)
-        _override_db(app)
-
-        settings = _mock_settings()
-        inbox = _mock_inbox(twiml_app_sid=None, inbox_id=42)
-
-        with (
-            patch(f"{_MODULE}.settings", settings),
-            patch(
-                f"{_MODULE}.resolve_inbox_for_user",
-                new_callable=AsyncMock,
-                return_value=inbox,
-            ),
-        ):
-            client = TestClient(app, raise_server_exceptions=False)
-            resp = client.post("/voice/token", json={"carrier_id": 10})
-
-        assert resp.status_code == 503
-        assert "Inbox 42" in resp.json()["detail"]
-        assert "not provisioned" in resp.json()["detail"]
-
-    def test_successful_token_mint(self):
-        """Happy path: returns token, identity, and ttl."""
+    def test_returns_token_per_provisioned_inbox(self):
+        """One eligible inbox → one entry. Multi-token shape."""
         app = _build_app()
         user = _mock_user(user_id=5)
         _override_auth(app, user)
         _override_db(app)
 
         settings = _mock_settings()
-        inbox = _mock_inbox(twiml_app_sid="AP_real_sid")
+        primary = _mock_inbox(twiml_app_sid="AP_primary", inbox_id=1)
 
         mock_token = MagicMock()
-        mock_token.to_jwt.return_value = "fake-jwt-token"
+        mock_token.to_jwt.return_value = "jwt-primary"
 
         with (
             patch(f"{_MODULE}.settings", settings),
             patch(
-                f"{_MODULE}.resolve_inbox_for_user",
+                f"{_MODULE}.list_voice_inboxes_for_user",
                 new_callable=AsyncMock,
-                return_value=inbox,
+                return_value=[primary],
             ),
             patch(f"{_MODULE}.AccessToken", return_value=mock_token),
             patch(f"{_MODULE}.VoiceGrant") as mock_grant_cls,
         ):
             client = TestClient(app)
-            resp = client.post("/voice/token", json={"carrier_id": 10})
+            resp = client.post("/voice/tokens", json={"identities": []})
 
         assert resp.status_code == 200
         data = resp.json()
-        assert data["token"] == "fake-jwt-token"
-        assert data["identity"].startswith("operator-5-")
-        assert data["ttl"] == 3600
-
-        # Verify VoiceGrant was created with correct params
-        mock_grant_cls.assert_called_once_with(
+        assert len(data["tokens"]) == 1
+        entry = data["tokens"][0]
+        assert entry["token"] == "jwt-primary"
+        assert entry["inbox_id"] == 1
+        assert entry["ttl"] == 3600
+        # identity format: operator-{user}-{inbox}-{hex}
+        parts = entry["identity"].split("-")
+        assert parts[0] == "operator"
+        assert parts[1] == "5"
+        assert parts[2] == "1"
+        # VoiceGrant uses this inbox's TwiML App SID, not the platform default.
+        mock_grant_cls.assert_called_with(
             incoming_allow=True,
-            outgoing_application_sid="AP_real_sid",
+            outgoing_application_sid="AP_primary",
         )
-        mock_token.add_grant.assert_called_once()
 
-    def test_token_mint_without_body(self):
-        """When no request body is sent, carrier_id defaults to None."""
+    def test_emits_one_entry_per_inbox(self):
+        """Two inboxes → two entries, each with its own identity and account."""
         app = _build_app()
-        user = _mock_user()
+        user = _mock_user(user_id=5)
         _override_auth(app, user)
         _override_db(app)
 
         settings = _mock_settings()
-        inbox = _mock_inbox()
-
-        mock_token = MagicMock()
-        mock_token.to_jwt.return_value = "jwt-no-body"
-
-        with (
-            patch(f"{_MODULE}.settings", settings),
-            patch(
-                f"{_MODULE}.resolve_inbox_for_user",
-                new_callable=AsyncMock,
-                return_value=inbox,
-            ) as mock_resolve,
-            patch(f"{_MODULE}.AccessToken", return_value=mock_token),
-            patch(f"{_MODULE}.VoiceGrant"),
-        ):
-            client = TestClient(app)
-            # Send empty JSON body (body defaults to None for carrier_id)
-            resp = client.post("/voice/token")
-
-        assert resp.status_code == 200
-        # resolve_inbox_for_user should be called with carrier_id=None
-        mock_resolve.assert_called_once()
-        call_kwargs = mock_resolve.call_args
-        assert call_kwargs.kwargs.get("carrier_id") is None or (
-            len(call_kwargs.args) >= 3 and call_kwargs.args[2] is None
+        primary = _mock_inbox(twiml_app_sid="AP_primary", inbox_id=1)
+        custom = _mock_custom_inbox(
+            inbox_id=2, carrier_id=99, twiml_app_sid="AP_carrier"
         )
-
-    def test_token_mint_with_carrier_id(self):
-        """When carrier_id is provided, it's passed to resolve_inbox_for_user."""
-        app = _build_app()
-        user = _mock_user()
-        _override_auth(app, user)
-        _override_db(app)
-
-        settings = _mock_settings()
-        inbox = _mock_inbox()
-
-        mock_token = MagicMock()
-        mock_token.to_jwt.return_value = "jwt-with-carrier"
-
-        with (
-            patch(f"{_MODULE}.settings", settings),
-            patch(
-                f"{_MODULE}.resolve_inbox_for_user",
-                new_callable=AsyncMock,
-                return_value=inbox,
-            ) as mock_resolve,
-            patch(f"{_MODULE}.AccessToken", return_value=mock_token),
-            patch(f"{_MODULE}.VoiceGrant"),
-        ):
-            client = TestClient(app)
-            resp = client.post("/voice/token", json={"carrier_id": 42})
-
-        assert resp.status_code == 200
-        mock_resolve.assert_called_once()
-        _, kwargs = mock_resolve.call_args
-        assert kwargs["carrier_id"] == 42
-
-    def test_access_token_created_with_correct_params(self):
-        """Verify AccessToken is initialized with account SID, key, secret."""
-        app = _build_app()
-        user = _mock_user()
-        _override_auth(app, user)
-        _override_db(app)
-
-        settings = _mock_settings(
-            account_sid="ACabc",
-            api_key_sid="SKxyz",
-            api_key_secret="s3cret",
-        )
-        inbox = _mock_inbox()
 
         mock_token = MagicMock()
         mock_token.to_jwt.return_value = "jwt"
@@ -267,55 +177,430 @@ class TestMintVoiceToken:
         with (
             patch(f"{_MODULE}.settings", settings),
             patch(
-                f"{_MODULE}.resolve_inbox_for_user",
+                f"{_MODULE}.list_voice_inboxes_for_user",
                 new_callable=AsyncMock,
-                return_value=inbox,
+                return_value=[primary, custom],
             ),
-            patch(f"{_MODULE}.AccessToken", return_value=mock_token) as mock_at,
+            patch(
+                f"{_MODULE}.get_phone_credentials",
+                return_value={
+                    "twilio_account_sid": "AC_carrier",
+                    "twilio_phone_number": "+15551234567",
+                    "twilio_api_key_sid": "SK_carrier",
+                    "twilio_api_key_secret": "s_carrier",
+                    "twilio_auth_token": "",
+                },
+            ),
+            patch(f"{_MODULE}.AccessToken", return_value=mock_token),
             patch(f"{_MODULE}.VoiceGrant"),
         ):
             client = TestClient(app)
-            resp = client.post("/voice/token", json={})
+            resp = client.post("/voice/tokens", json={"identities": []})
 
         assert resp.status_code == 200
-        mock_at.assert_called_once()
-        args, kwargs = mock_at.call_args
-        assert args == ("ACabc", "SKxyz", "s3cret")
-        assert kwargs["ttl"] == 3600
-        assert kwargs["identity"].startswith("operator-1-")
+        tokens = resp.json()["tokens"]
+        assert {t["inbox_id"] for t in tokens} == {1, 2}
+        # The carrier inbox surfaces its carrier_id back to the browser.
+        carrier_entry = next(t for t in tokens if t["inbox_id"] == 2)
+        assert carrier_entry["carrier_id"] == 99
 
-    def test_all_twilio_fields_empty_returns_503(self):
-        """When all three Twilio fields are empty strings, return 503."""
-        app = _build_app()
-        user = _mock_user()
-        _override_auth(app, user)
-        _override_db(app)
-
-        settings = _mock_settings(account_sid="", api_key_sid="", api_key_secret="")
-        with patch(f"{_MODULE}.settings", settings):
-            client = TestClient(app, raise_server_exceptions=False)
-            resp = client.post("/voice/token", json={})
-
-        assert resp.status_code == 503
-
-    def test_resolve_inbox_error_propagates(self):
-        """If resolve_inbox_for_user raises, the error propagates as 500."""
+    def test_skips_inbox_without_twiml_app_sid(self):
+        """A half-provisioned inbox is silently skipped, not a 503."""
         app = _build_app()
         user = _mock_user()
         _override_auth(app, user)
         _override_db(app)
 
         settings = _mock_settings()
+        primary = _mock_inbox(twiml_app_sid=None, inbox_id=1)
+        custom = _mock_custom_inbox(inbox_id=2, carrier_id=99, twiml_app_sid="AP_ok")
+
+        mock_token = MagicMock()
+        mock_token.to_jwt.return_value = "jwt"
 
         with (
             patch(f"{_MODULE}.settings", settings),
             patch(
-                f"{_MODULE}.resolve_inbox_for_user",
+                f"{_MODULE}.list_voice_inboxes_for_user",
                 new_callable=AsyncMock,
-                side_effect=ValueError("no inbox found"),
+                return_value=[primary, custom],
+            ),
+            patch(
+                f"{_MODULE}.get_phone_credentials",
+                return_value={
+                    "twilio_account_sid": "AC",
+                    "twilio_phone_number": "",
+                    "twilio_api_key_sid": "SK",
+                    "twilio_api_key_secret": "secret",
+                    "twilio_auth_token": "",
+                },
+            ),
+            patch(f"{_MODULE}.AccessToken", return_value=mock_token),
+            patch(f"{_MODULE}.VoiceGrant"),
+        ):
+            client = TestClient(app)
+            resp = client.post("/voice/tokens", json={"identities": []})
+
+        assert resp.status_code == 200
+        tokens = resp.json()["tokens"]
+        assert [t["inbox_id"] for t in tokens] == [2]
+
+    def test_skips_inbox_without_creds(self):
+        """A custom inbox with no Twilio creds set is skipped, not a 503 —
+        the user still gets Devices for their other inboxes."""
+        app = _build_app()
+        user = _mock_user()
+        _override_auth(app, user)
+        _override_db(app)
+
+        settings = _mock_settings()
+        primary = _mock_inbox(twiml_app_sid="AP_primary", inbox_id=1)
+        custom = _mock_custom_inbox(inbox_id=2, carrier_id=99, twiml_app_sid="AP_ok")
+
+        mock_token = MagicMock()
+        mock_token.to_jwt.return_value = "jwt"
+
+        with (
+            patch(f"{_MODULE}.settings", settings),
+            patch(
+                f"{_MODULE}.list_voice_inboxes_for_user",
+                new_callable=AsyncMock,
+                return_value=[primary, custom],
+            ),
+            patch(
+                f"{_MODULE}.get_phone_credentials",
+                return_value={
+                    "twilio_account_sid": "",
+                    "twilio_phone_number": "",
+                    "twilio_api_key_sid": "",
+                    "twilio_api_key_secret": "",
+                    "twilio_auth_token": "",
+                },
+            ),
+            patch(f"{_MODULE}.AccessToken", return_value=mock_token),
+            patch(f"{_MODULE}.VoiceGrant"),
+        ):
+            client = TestClient(app)
+            resp = client.post("/voice/tokens", json={"identities": []})
+
+        assert resp.status_code == 200
+        tokens = resp.json()["tokens"]
+        assert [t["inbox_id"] for t in tokens] == [1]
+
+    def test_returns_empty_list_when_no_accessible_inboxes(self):
+        """User with no inbox memberships and no admin role gets an empty
+        list — not a 503. Browser hides voice features in that case."""
+        app = _build_app()
+        user = _mock_user()
+        _override_auth(app, user)
+        _override_db(app)
+
+        with (
+            patch(f"{_MODULE}.settings", _mock_settings()),
+            patch(
+                f"{_MODULE}.list_voice_inboxes_for_user",
+                new_callable=AsyncMock,
+                return_value=[],
             ),
         ):
-            client = TestClient(app, raise_server_exceptions=False)
-            resp = client.post("/voice/token", json={"carrier_id": 1})
+            client = TestClient(app)
+            resp = client.post("/voice/tokens", json={"identities": []})
 
-        assert resp.status_code == 500
+        assert resp.status_code == 200
+        assert resp.json() == {"tokens": [], "skipped": []}
+
+    def test_reuses_identity_when_caller_passes_matching_one(self):
+        """Identity reuse keeps presence/heartbeat entries stable across
+        the hourly tokenWillExpire refresh."""
+        app = _build_app()
+        user = _mock_user(user_id=7)
+        _override_auth(app, user)
+        _override_db(app)
+
+        primary = _mock_inbox(twiml_app_sid="AP_primary", inbox_id=3)
+        existing_identity = "operator-7-3-deadbeef"
+
+        mock_token = MagicMock()
+        mock_token.to_jwt.return_value = "jwt"
+
+        with (
+            patch(f"{_MODULE}.settings", _mock_settings()),
+            patch(
+                f"{_MODULE}.list_voice_inboxes_for_user",
+                new_callable=AsyncMock,
+                return_value=[primary],
+            ),
+            patch(f"{_MODULE}.AccessToken", return_value=mock_token) as mock_at,
+            patch(f"{_MODULE}.VoiceGrant"),
+        ):
+            client = TestClient(app)
+            resp = client.post(
+                "/voice/tokens", json={"identities": [existing_identity]}
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["tokens"][0]["identity"] == existing_identity
+        # AccessToken called with the reused identity.
+        _, kwargs = mock_at.call_args
+        assert kwargs["identity"] == existing_identity
+
+    def test_ignores_other_users_identity(self):
+        """An identity belonging to another user can't be reused — the
+        backend mints a fresh one for the calling user."""
+        app = _build_app()
+        user = _mock_user(user_id=7)
+        _override_auth(app, user)
+        _override_db(app)
+
+        primary = _mock_inbox(twiml_app_sid="AP_primary", inbox_id=3)
+        # Belongs to user 99, not 7.
+        foreign_identity = "operator-99-3-cafef00d"
+
+        mock_token = MagicMock()
+        mock_token.to_jwt.return_value = "jwt"
+
+        with (
+            patch(f"{_MODULE}.settings", _mock_settings()),
+            patch(
+                f"{_MODULE}.list_voice_inboxes_for_user",
+                new_callable=AsyncMock,
+                return_value=[primary],
+            ),
+            patch(f"{_MODULE}.AccessToken", return_value=mock_token),
+            patch(f"{_MODULE}.VoiceGrant"),
+        ):
+            client = TestClient(app)
+            resp = client.post("/voice/tokens", json={"identities": [foreign_identity]})
+
+        assert resp.status_code == 200
+        identity = resp.json()["tokens"][0]["identity"]
+        assert identity != foreign_identity
+        assert identity.startswith("operator-7-3-")
+
+    def test_custom_inbox_uses_carrier_creds_for_token(self):
+        """Custom inbox tokens are signed with the carrier's account SID +
+        API key, never the platform settings creds."""
+        app = _build_app()
+        user = _mock_user(user_id=5)
+        _override_auth(app, user)
+        _override_db(app)
+
+        custom = _mock_custom_inbox(
+            inbox_id=2, carrier_id=99, twiml_app_sid="AP_carrier"
+        )
+
+        mock_token = MagicMock()
+        mock_token.to_jwt.return_value = "jwt"
+
+        with (
+            patch(f"{_MODULE}.settings", _mock_settings(account_sid="AC_PLATFORM")),
+            patch(
+                f"{_MODULE}.list_voice_inboxes_for_user",
+                new_callable=AsyncMock,
+                return_value=[custom],
+            ),
+            patch(
+                f"{_MODULE}.get_phone_credentials",
+                return_value={
+                    "twilio_account_sid": "AC_CARRIER",
+                    "twilio_phone_number": "+1555",
+                    "twilio_api_key_sid": "SK_CARRIER",
+                    "twilio_api_key_secret": "carrier_secret",
+                    "twilio_auth_token": "",
+                },
+            ),
+            patch(f"{_MODULE}.AccessToken", return_value=mock_token) as mock_at,
+            patch(f"{_MODULE}.VoiceGrant"),
+        ):
+            client = TestClient(app)
+            resp = client.post("/voice/tokens", json={"identities": []})
+
+        assert resp.status_code == 200
+        args, kwargs = mock_at.call_args
+        # Account SID + API key SID + secret all from the carrier, not platform.
+        assert args == ("AC_CARRIER", "SK_CARRIER", "carrier_secret")
+        assert kwargs["ttl"] == 3600
+
+
+# ---------------------------------------------------------------------------
+# Busy-presence helpers — multi-inbox concurrency lock
+# ---------------------------------------------------------------------------
+
+
+class _BusyRedisStub:
+    """Tiny in-memory stand-in for the two sorted sets the helpers consult.
+
+    Keeps things synchronous-looking while still satisfying the AsyncMock
+    surface the helpers expect (``zrangebyscore`` / ``zremrangebyscore`` /
+    ``zadd`` / ``zrem``).
+    """
+
+    def __init__(self) -> None:
+        # member -> expiry_ts. Expired entries are pruned on read.
+        self.online: dict[str, int] = {}
+        self.busy: dict[str, int] = {}
+
+    def _bucket(self, key):
+        decoded = key.decode() if isinstance(key, bytes) else key
+        return self.busy if decoded == "uc:voice:busy" else self.online
+
+    async def zrangebyscore(self, key, lo, _hi):
+        bucket = self._bucket(key)
+        floor = -(10**12) if lo in ("-inf", "+inf") else int(lo)
+        return [m for m, score in bucket.items() if score >= floor]
+
+    async def zremrangebyscore(self, key, _lo, hi):
+        bucket = self._bucket(key)
+        ceil_ = int(hi) if hi not in ("-inf", "+inf") else 10**12
+        stale = [m for m, score in bucket.items() if score <= ceil_]
+        for m in stale:
+            del bucket[m]
+        return len(stale)
+
+    async def zadd(self, key, mapping):
+        self._bucket(key).update(mapping)
+        return len(mapping)
+
+    async def zrem(self, key, member):
+        return 1 if self._bucket(key).pop(member, None) is not None else 0
+
+
+class TestBusyPresenceHelpers:
+    """``get_busy_user_ids`` / ``is_user_busy`` derive user-level state from
+    the per-identity busy sorted set, with TTL pruning baked in."""
+
+    async def test_busy_user_ids_extracts_user_id_from_identity(self):
+        from src.api.v1.endpoints.uc_twilio_voice import get_busy_user_ids
+
+        redis = _BusyRedisStub()
+        await redis.zadd("uc:voice:busy", {"operator-7-aabb": 9_999_999_999})
+        await redis.zadd("uc:voice:busy", {"operator-12-ccdd": 9_999_999_999})
+
+        ids = await get_busy_user_ids(redis)
+        assert ids == {7, 12}
+
+    async def test_busy_user_ids_ignores_malformed_entries(self):
+        from src.api.v1.endpoints.uc_twilio_voice import get_busy_user_ids
+
+        redis = _BusyRedisStub()
+        await redis.zadd(
+            "uc:voice:busy",
+            {"operator-3-aabb": 9_999_999_999, "garbage-entry": 9_999_999_999},
+        )
+
+        ids = await get_busy_user_ids(redis)
+        assert ids == {3}
+
+    async def test_busy_user_ids_prunes_stale_entries(self):
+        """Entries past TTL are removed from the sorted set in place — a
+        crashed browser must not leave the user locked out forever."""
+        import time
+
+        from src.api.v1.endpoints.uc_twilio_voice import get_busy_user_ids
+
+        redis = _BusyRedisStub()
+        now = int(time.time())
+        await redis.zadd("uc:voice:busy", {"operator-3-stale": now - 10})
+        await redis.zadd("uc:voice:busy", {"operator-4-fresh": now + 60})
+
+        ids = await get_busy_user_ids(redis)
+        assert ids == {4}
+        # Pruned in place — the next call sees only the live entry.
+        assert "operator-3-stale" not in redis.busy
+
+    async def test_is_user_busy_true_when_any_identity_engaged(self):
+        """One tab on a call locks the user across all their other tabs."""
+        from src.api.v1.endpoints.uc_twilio_voice import is_user_busy
+
+        redis = _BusyRedisStub()
+        await redis.zadd("uc:voice:busy", {"operator-9-tabA": 9_999_999_999})
+
+        assert await is_user_busy(redis, 9) is True
+        assert await is_user_busy(redis, 10) is False
+
+
+class TestHeartbeatBusyState:
+    """``/heartbeat`` toggles the busy entry based on the browser-reported
+    ``is_busy`` flag, with the same TTL semantics as presence."""
+
+    def _make_app(self, user_id: int = 5):
+        from src.api.deps import get_current_active_user, get_uc_redis
+
+        app = FastAPI()
+        app.include_router(uc_twilio_voice.router, prefix="/voice")
+        user = MagicMock()
+        user.id = user_id
+        user.is_active = True
+
+        async def _user():
+            return user
+
+        redis = _BusyRedisStub()
+
+        async def _redis():
+            return redis
+
+        app.dependency_overrides[get_current_active_user] = _user
+        app.dependency_overrides[get_uc_redis] = _redis
+        return app, redis
+
+    def test_heartbeat_with_is_busy_true_registers_busy(self):
+        app, redis = self._make_app(user_id=5)
+        client = TestClient(app)
+
+        resp = client.post(
+            "/voice/heartbeat",
+            json={"identity": "operator-5-aabb", "is_busy": True},
+        )
+
+        assert resp.status_code == 200
+        assert "operator-5-aabb" in redis.busy
+        assert "operator-5-aabb" in redis.online
+
+    def test_heartbeat_with_is_busy_false_clears_busy_immediately(self):
+        """When the call ends and the heartbeat flips back to false, the
+        busy entry is removed right away — no waiting for TTL — so the
+        next inbound call can ring this user without delay."""
+        app, redis = self._make_app(user_id=5)
+        # Pre-seed busy as if a prior heartbeat reported is_busy=True.
+        redis.busy["operator-5-aabb"] = 9_999_999_999
+
+        client = TestClient(app)
+        resp = client.post(
+            "/voice/heartbeat",
+            json={"identity": "operator-5-aabb", "is_busy": False},
+        )
+
+        assert resp.status_code == 200
+        assert "operator-5-aabb" not in redis.busy
+
+    def test_heartbeat_default_is_busy_false_clears_lingering_entry(self):
+        """Old clients that don't send the field default to available so
+        we don't accidentally lock them in busy from an earlier state."""
+        app, redis = self._make_app(user_id=5)
+        redis.busy["operator-5-aabb"] = 9_999_999_999
+
+        client = TestClient(app)
+        resp = client.post(
+            "/voice/heartbeat",
+            json={"identity": "operator-5-aabb"},
+        )
+
+        assert resp.status_code == 200
+        assert "operator-5-aabb" not in redis.busy
+
+    def test_heartbeat_rejects_other_users_identity_for_busy_toggle(self):
+        """Identity ownership check fires before busy state mutation so
+        user A can't flip user B's busy lock."""
+        app, redis = self._make_app(user_id=5)
+        redis.busy["operator-9-other"] = 9_999_999_999
+
+        client = TestClient(app)
+        resp = client.post(
+            "/voice/heartbeat",
+            json={"identity": "operator-9-other", "is_busy": False},
+        )
+
+        assert resp.status_code == 403
+        # Lock unchanged.
+        assert "operator-9-other" in redis.busy

@@ -24,6 +24,7 @@ from src.api.deps import (
     assert_in_uc_scope,
     get_uc_db,
     get_uc_dispatcher,
+    get_uc_redis,
 )
 from src.events.types import UcEventType
 from src.schemas.uc_contact import (
@@ -702,6 +703,7 @@ async def initiate_contact_call(
     carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
+    redis: Any = Depends(get_uc_redis),
 ) -> Any:
     """Persist an outgoing voice_call message; the browser SDK places the call.
 
@@ -709,9 +711,21 @@ async def initiate_contact_call(
     as the ``MessageId`` param — the /voice TwiML webhook stamps the
     resulting CallSid onto this message and dispatches the first
     CALL_STATUS_UPDATED with the real SID.
+
+    Rejects with 409 if any of the calling user's browser tabs is already
+    ringing or in a call on any inbox — the platform serializes voice
+    activity per user across inboxes (see uc_twilio_voice.is_user_busy).
     """
+    from src.api.v1.endpoints.uc_twilio_voice import is_user_busy
     from src.events.types import UcEventType as _Evt
     from src.services.unifiedchat_service.calls.send import InitiateCallService
+
+    caller_id = body.sender_id or current_user.id
+    if await is_user_busy(redis, caller_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You're already on a call.",
+        )
 
     contact = await UcContact.find(db, contact_id)
     if not contact:
@@ -733,7 +747,7 @@ async def initiate_contact_call(
     sender_email = getattr(current_user, "email", None)
 
     conversation, message = await service.initiate(
-        sender_id=body.sender_id or current_user.id,
+        sender_id=caller_id,
         sender_name=sender_name,
         sender_email=sender_email,
     )

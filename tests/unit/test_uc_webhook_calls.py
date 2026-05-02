@@ -12,6 +12,23 @@ from pydantic import SecretStr
 from src.api.v1.endpoints import uc_webhook_calls
 
 
+@pytest.fixture(autouse=True)
+def _no_inbox_token_lookup():
+    """Default to "no custom inbox" so signature checks use the platform token.
+
+    Inbox lookup hits the DB; the bare-bones test app stubs ``get_uc_db``
+    with an ``AsyncMock`` and that doesn't behave like a real session.
+    Patching the resolver to return ``None`` keeps the validator on the
+    platform-token path the existing tests assert against.
+    """
+    with patch.object(
+        uc_webhook_calls,
+        "resolve_inbox_auth_token",
+        new=AsyncMock(return_value=None),
+    ):
+        yield
+
+
 def _make_mock_settings(
     twilio_auth_token: str = "",
     twilio_phone_number: str = "+15550000000",
@@ -31,15 +48,73 @@ def _make_mock_settings(
 _SETTINGS_PATCH_TARGET = "src.utils.twilio_sig.get_settings"
 
 
+class _PresenceMap:
+    """Routes Redis ``zrangebyscore`` by key so the /voice handler can
+    consult the presence and busy sorted sets independently in tests.
+
+    The two existing keys we care about are ``uc:voice:online`` (presence)
+    and ``uc:voice:busy``. Tests mutate ``presence`` / ``busy`` directly to
+    seed each set without worrying about the other.
+
+    NB: this is plain ``def`` (not ``async``) so AsyncMock's side_effect
+    handling treats the returned list as the resolved value — wrapping
+    it in a coroutine here would require the caller to double-await.
+    """
+
+    def __init__(self) -> None:
+        self.presence: list[str] = []
+        self.busy: list[str] = []
+
+    def __call__(self, key, *_args, **_kwargs) -> list[str]:
+        decoded = key.decode() if isinstance(key, bytes) else key
+        if decoded == "uc:voice:busy":
+            return list(self.busy)
+        return list(self.presence)
+
+
 @pytest.fixture
 def fake_redis() -> AsyncMock:
-    """Async Redis stub — empty presence set by default."""
+    """Async Redis stub — empty presence and busy sets by default.
+
+    Use ``fake_redis.sets.presence`` / ``fake_redis.sets.busy`` to seed
+    the two sorted-set views the /voice handler reads.
+    """
+    sets = _PresenceMap()
     redis = AsyncMock()
-    redis.zrangebyscore = AsyncMock(return_value=[])
+    redis.sets = sets
+    redis.zrangebyscore = AsyncMock(side_effect=sets)
     redis.zremrangebyscore = AsyncMock(return_value=0)
     redis.zadd = AsyncMock(return_value=1)
     redis.zrem = AsyncMock(return_value=1)
     return redis
+
+
+_DEFAULT_INBOX_ID = 7
+
+
+@pytest.fixture(autouse=True)
+def _stub_inbox_lookup():
+    """Stub the To→inbox lookup that scopes the /voice fan-out.
+
+    The handler resolves which inbox owns the called number so it can
+    filter the fan-out to identities registered for that inbox's
+    Twilio account. Tests don't drive a real DB; this returns a stub
+    primary inbox with id=_DEFAULT_INBOX_ID, so identities formatted
+    as ``operator-{user}-7-{hex}`` are accepted into the fan-out.
+    Tests that need a different inbox can patch over this.
+    """
+    from fleetmule_core.models.uc_inbox import UcInboxType
+
+    inbox = MagicMock()
+    inbox.id = _DEFAULT_INBOX_ID
+    inbox.type = UcInboxType.primary
+
+    with patch.object(
+        uc_webhook_calls,
+        "find_inbox_by_phone_number",
+        new=AsyncMock(return_value=inbox),
+    ):
+        yield
 
 
 @pytest.fixture
@@ -277,9 +352,9 @@ class TestInboundVoiceCall:
         self, client: TestClient, fake_redis: AsyncMock
     ):
         """When operators are online the TwiML fans out one <Client> per identity."""
-        fake_redis.zrangebyscore.return_value = [
-            "operator-1-aabbccdd",
-            "operator-2-11223344",
+        fake_redis.sets.presence[:] = [
+            "operator-1-7-aabbccdd",
+            "operator-2-7-11223344",
         ]
         celery_mock = MagicMock()
         form = {
@@ -293,14 +368,14 @@ class TestInboundVoiceCall:
 
         body = resp.text
         assert "<Dial" in body
-        assert "<Client>operator-1-aabbccdd</Client>" in body
-        assert "<Client>operator-2-11223344</Client>" in body
+        assert "<Client>operator-1-7-aabbccdd</Client>" in body
+        assert "<Client>operator-2-7-11223344</Client>" in body
 
     def test_inbound_ringing_no_operators_goes_straight_to_voicemail(
         self, client: TestClient, fake_redis: AsyncMock
     ):
         """Empty presence set → skip <Dial>, prompt voicemail directly."""
-        fake_redis.zrangebyscore.return_value = []
+        fake_redis.sets.presence.clear()
         celery_mock = MagicMock()
         form = {
             "CallSid": "CAabc",
@@ -336,7 +411,7 @@ class TestInboundVoiceCall:
         self, client: TestClient, fake_redis: AsyncMock
     ):
         """The <Dial action> attribute must include the configured API base URL."""
-        fake_redis.zrangebyscore.return_value = ["operator-1-aabbccdd"]
+        fake_redis.sets.presence[:] = ["operator-1-7-aabbccdd"]
         celery_mock = MagicMock()
         form = {
             "CallSid": "CAabc",
@@ -352,6 +427,93 @@ class TestInboundVoiceCall:
             "https://api.example.com/api/v1/unifiedchat/webhooks/calls/voice/voicemail"
             in body
         )
+
+    def test_inbound_skips_busy_user_in_fanout(
+        self, client: TestClient, fake_redis: AsyncMock
+    ):
+        """Operators whose user is in the busy set are excluded from <Dial>.
+
+        User 1 is in another call on a different inbox, user 2 is free —
+        the fan-out includes only user 2's identity.
+        """
+        fake_redis.sets.presence[:] = [
+            "operator-1-7-aabbccdd",
+            "operator-2-7-11223344",
+        ]
+        fake_redis.sets.busy[:] = ["operator-1-7-aabbccdd"]
+        celery_mock = MagicMock()
+        form = {
+            "CallSid": "CAabc",
+            "From": "+15551234567",
+            "To": "+15550000000",
+            "CallStatus": "ringing",
+            "Direction": "inbound",
+        }
+        resp = self._post(client, form, celery_mock)
+
+        body = resp.text
+        assert "<Dial" in body
+        assert "<Client>operator-1-7-aabbccdd</Client>" not in body
+        assert "<Client>operator-2-7-11223344</Client>" in body
+
+    def test_inbound_all_busy_returns_busy_say_and_hangup(
+        self, client: TestClient, fake_redis: AsyncMock
+    ):
+        """When every online operator is busy → say "All operators are busy"
+        and hang up, instead of dialing dead Devices or going to voicemail."""
+        fake_redis.sets.presence[:] = [
+            "operator-1-7-aabbccdd",
+            "operator-2-7-11223344",
+        ]
+        fake_redis.sets.busy[:] = [
+            "operator-1-7-aabbccdd",
+            "operator-2-7-11223344",
+        ]
+        celery_mock = MagicMock()
+        form = {
+            "CallSid": "CAabc",
+            "From": "+15551234567",
+            "To": "+15550000000",
+            "CallStatus": "ringing",
+            "Direction": "inbound",
+        }
+        resp = self._post(client, form, celery_mock)
+
+        body = resp.text
+        assert "All operators are busy" in body
+        assert "<Hangup" in body
+        assert "<Dial" not in body
+        # Voicemail must not be offered when humans are simply on parallel
+        # calls — the caller should retry, not leave a voicemail.
+        assert "<Record" not in body
+
+    def test_inbound_busy_lock_per_user_not_per_identity(
+        self, client: TestClient, fake_redis: AsyncMock
+    ):
+        """Multi-tab scenario: a busy entry on *one* of user 1's identities
+        must lock out *all* identities for user 1, since the user can only
+        handle one call at a time regardless of which tab they're in."""
+        fake_redis.sets.presence[:] = [
+            "operator-1-7-tabA",
+            "operator-1-7-tabB",
+            "operator-2-7-other",
+        ]
+        # Only one tab reported busy, but both should be excluded.
+        fake_redis.sets.busy[:] = ["operator-1-7-tabA"]
+        celery_mock = MagicMock()
+        form = {
+            "CallSid": "CAabc",
+            "From": "+15551234567",
+            "To": "+15550000000",
+            "CallStatus": "ringing",
+            "Direction": "inbound",
+        }
+        resp = self._post(client, form, celery_mock)
+
+        body = resp.text
+        assert "<Client>operator-1-7-tabA</Client>" not in body
+        assert "<Client>operator-1-7-tabB</Client>" not in body
+        assert "<Client>operator-2-7-other</Client>" in body
 
 
 # ---------------------------------------------------------------------------

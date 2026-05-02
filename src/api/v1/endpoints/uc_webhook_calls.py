@@ -11,10 +11,20 @@ from twilio.twiml.voice_response import VoiceResponse
 
 from src.api.deps import get_uc_db, get_uc_dispatcher
 from src.api.v1.endpoints.auth import limiter
-from src.api.v1.endpoints.uc_twilio_voice import get_online_operators
+from src.api.v1.endpoints.uc_twilio_voice import (
+    get_busy_user_ids,
+    get_online_operators,
+)
 from src.events.types import UcEventType
+from src.services.unifiedchat_service.calls.operator_identity import (
+    inbox_id_from_identity,
+    user_id_from_identity,
+)
+from src.services.unifiedchat_service.inbox_resolver import (
+    find_inbox_by_phone_number,
+)
 from src.settings import get_settings, settings
-from src.utils.twilio_sig import validate_twilio_signature
+from src.utils.twilio_sig import resolve_inbox_auth_token, validate_twilio_signature
 from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
@@ -124,7 +134,8 @@ async def receive_voice(
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not validate_twilio_signature(url, payload, signature):
+    inbox_token = await resolve_inbox_auth_token(db, payload)
+    if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_voice_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
@@ -211,9 +222,18 @@ async def receive_voice(
         f"{base}/api/v1/unifiedchat/webhooks/calls/voice/recorded" if base else None
     )
 
+    # Resolve which inbox owns the called number — Twilio's ``<Client>``
+    # lookup is scoped to the account that owns this call leg, so the
+    # fan-out can only safely include identities the operator's browser
+    # registered against that same Twilio account. Multi-account users
+    # (super_admin / multi-carrier) hold one Device per inbox; this is
+    # how we pick the right one for the leg currently ringing.
+    inbox = await find_inbox_by_phone_number(db, to_field)
+
     redis = request.app.state.unifiedchat_redis
     try:
         online = await get_online_operators(redis)
+        busy_user_ids = await get_busy_user_ids(redis)
     except Exception as exc:
         # Redis unavailable — degrade to voicemail rather than 500ing on Twilio.
         logger.exception(
@@ -222,13 +242,61 @@ async def receive_voice(
             error=str(exc),
         )
         online = []
+        busy_user_ids = set()
+
+    # Filter the fan-out to identities that:
+    #   1. Were minted for this specific inbox (so the <Client> resolves
+    #      under the right Twilio account), and
+    #   2. Belong to a user who isn't already in another call (multi-inbox
+    #      concurrency rule — one call at a time per user across inboxes).
+    # Identities without an inbox segment are legacy ``operator-{user}-{hex}``
+    # tokens minted before multi-Device support; we conservatively skip them
+    # here rather than guessing which account they belong to. They expire on
+    # the next /tokens refresh.
+    available = [
+        ident
+        for ident in online
+        if (inbox is not None and inbox_id_from_identity(ident) == inbox.id)
+        and user_id_from_identity(ident) not in busy_user_ids
+    ]
+    # Anyone-busy detection still operates on the inbox-scoped pool: if every
+    # Device that *could* take this call is locked, decline the call rather
+    # than pushing to voicemail.
+    inbox_scoped_online = [
+        ident
+        for ident in online
+        if inbox is not None and inbox_id_from_identity(ident) == inbox.id
+    ]
+    all_busy = bool(inbox_scoped_online) and not available
 
     vr = VoiceResponse()
-    if not online:
+    if all_busy:
+        # Every signed-in operator is on another call already — tell the
+        # caller and hang up, rather than ringing dead Devices for 25s
+        # or pushing them straight to voicemail (which would be confusing
+        # when there's a human just on a parallel call).
+        logger.info(
+            "twilio_voice_all_operators_busy",
+            call_sid=payload.get("CallSid"),
+            inbox_id=(inbox.id if inbox else None),
+            inbox_online_count=len(inbox_scoped_online),
+            online_count=len(online),
+            busy_user_count=len(busy_user_ids),
+        )
+        vr.say("All operators are busy. Please try again later.", voice="alice")
+        vr.hangup()
+        return Response(content=str(vr), media_type="application/xml")
+
+    if not available:
         # No operator is currently signed in — skip the <Dial> entirely and
         # drop the caller straight into voicemail so they don't sit through a
         # 25 s ring to dead Devices.
-        logger.info("twilio_voice_no_operators_online", call_sid=payload.get("CallSid"))
+        logger.info(
+            "twilio_voice_no_operators_online",
+            call_sid=payload.get("CallSid"),
+            inbox_id=(inbox.id if inbox else None),
+            to=to_field,
+        )
         vr.say(
             "Sorry, no one is available. Please leave a message after the tone.",
             voice="alice",
@@ -243,7 +311,8 @@ async def receive_voice(
     logger.info(
         "twilio_voice_fanout",
         call_sid=payload.get("CallSid"),
-        operator_count=len(online),
+        operator_count=len(available),
+        skipped_busy=len(online) - len(available),
     )
     dial_kwargs = {
         "timeout": 25,
@@ -257,14 +326,17 @@ async def receive_voice(
             recording_status_callback_event="completed",
         )
     dial = vr.dial(**dial_kwargs)
-    for identity in online:
+    for identity in available:
         dial.client(identity)
     return Response(content=str(vr), media_type="application/xml")
 
 
 @router.post("/voice/voicemail")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
-async def voice_voicemail(request: Request):
+async def voice_voicemail(
+    request: Request,
+    db: AsyncSession = Depends(get_uc_db),
+):
     """Fallback TwiML invoked when no browser client answered the inbound call.
 
     Twilio POSTs here via the <Dial action=...> attribute when DialCallStatus
@@ -275,7 +347,8 @@ async def voice_voicemail(request: Request):
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not validate_twilio_signature(url, payload, signature):
+    inbox_token = await resolve_inbox_auth_token(db, payload)
+    if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_voicemail_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
@@ -310,7 +383,10 @@ async def voice_voicemail(request: Request):
 
 @router.post("/voice/recorded")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
-async def voice_recorded(request: Request):
+async def voice_recorded(
+    request: Request,
+    db: AsyncSession = Depends(get_uc_db),
+):
     """Terminal endpoint for Twilio's <Record action> callback.
 
     Returns empty TwiML so Twilio hangs up cleanly without re-entering /voice.
@@ -320,7 +396,8 @@ async def voice_recorded(request: Request):
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not validate_twilio_signature(url, payload, signature):
+    inbox_token = await resolve_inbox_auth_token(db, payload)
+    if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_voice_recorded_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
@@ -342,7 +419,10 @@ async def voice_recorded(request: Request):
 
 @router.post("/voice/call-recorded")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
-async def voice_call_recorded(request: Request):
+async def voice_call_recorded(
+    request: Request,
+    db: AsyncSession = Depends(get_uc_db),
+):
     """Twilio recordingStatusCallback for the dual-channel <Dial> recording.
 
     Distinct from /voice/recorded (voicemail <Record>) so call audio and
@@ -355,7 +435,8 @@ async def voice_call_recorded(request: Request):
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not validate_twilio_signature(url, payload, signature):
+    inbox_token = await resolve_inbox_auth_token(db, payload)
+    if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_call_recording_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 
@@ -378,14 +459,18 @@ async def voice_call_recorded(request: Request):
 
 @router.post("/status")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
-async def call_status(request: Request):
+async def call_status(
+    request: Request,
+    db: AsyncSession = Depends(get_uc_db),
+):
     """Twilio status callback — fires on call lifecycle transitions."""
     form = await request.form()
     payload: dict[str, str] = {k: str(v) for k, v in form.items()}
 
     signature = request.headers.get("X-Twilio-Signature")
     url = str(request.url)
-    if not validate_twilio_signature(url, payload, signature):
+    inbox_token = await resolve_inbox_auth_token(db, payload)
+    if not validate_twilio_signature(url, payload, signature, token=inbox_token):
         logger.warning("twilio_call_status_invalid_signature", url=url)
         raise HTTPException(status_code=403, detail="Invalid webhook signature")
 

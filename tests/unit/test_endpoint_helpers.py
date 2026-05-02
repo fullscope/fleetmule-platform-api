@@ -161,30 +161,35 @@ class TestSsnLastFour:
 
 class TestIdentityFor:
     def test_returns_string_starting_with_operator_prefix(self):
-        result = _identity_for(42)
-        assert result.startswith("operator-42-")
+        # Format: operator-{user_id}-{inbox_id}-{hex}
+        result = _identity_for(42, 5)
+        assert result.startswith("operator-42-5-")
 
     def test_suffix_is_8_hex_chars(self):
         # secrets.token_hex(4) produces 8 hex chars (4 bytes * 2 hex per byte)
-        result = _identity_for(7)
-        prefix = "operator-7-"
+        result = _identity_for(7, 3)
+        prefix = "operator-7-3-"
         suffix = result[len(prefix) :]
         assert len(suffix) == 8
         assert all(c in "0123456789abcdef" for c in suffix)
 
     def test_different_calls_produce_different_suffixes(self):
         # Non-deterministic: repeated calls must not return identical identities
-        results = {_identity_for(1) for _ in range(20)}
+        results = {_identity_for(1, 2) for _ in range(20)}
         # With 2^32 possible suffixes, a collision in 20 tries is astronomically rare
         assert len(results) > 1
 
     def test_different_user_ids_produce_different_prefixes(self):
-        id_1 = _identity_for(1)
-        id_10 = _identity_for(10)
-        assert id_1.startswith("operator-1-")
-        assert id_10.startswith("operator-10-")
-        # Ensure the prefixes are different strings
-        assert "operator-1-" != "operator-10-"
+        id_1 = _identity_for(1, 7)
+        id_10 = _identity_for(10, 7)
+        assert id_1.startswith("operator-1-7-")
+        assert id_10.startswith("operator-10-7-")
+
+    def test_different_inbox_ids_produce_different_prefixes(self):
+        id_a = _identity_for(5, 1)
+        id_b = _identity_for(5, 2)
+        assert id_a.startswith("operator-5-1-")
+        assert id_b.startswith("operator-5-2-")
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +218,7 @@ class TestIdentityBelongsTo:
         assert _identity_belongs_to("operator-42", 42) is False
 
     def test_works_with_identity_for_output(self):
-        identity = _identity_for(7)
+        identity = _identity_for(7, 3)
         assert _identity_belongs_to(identity, 7) is True
         assert _identity_belongs_to(identity, 8) is False
 

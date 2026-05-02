@@ -219,7 +219,11 @@ class SecuritySettings(BaseSettings):
 
         Generate secure keys with::
 
+            # SECRET_KEY, BOT_API_KEY (any string ≥ 32 chars):
             python -c 'import secrets; print(secrets.token_urlsafe(48))'
+
+            # ENCRYPTION_KEY (must be a Fernet key — 32 url-safe base64 bytes):
+            python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
         """
         env = os.environ.get("APP_ENV", "dev").lower()
         if env not in _STRICT_ENVS:
@@ -239,7 +243,7 @@ class SecuritySettings(BaseSettings):
             raise ValueError(
                 "ENCRYPTION_KEY must be non-empty in prod/staging. "
                 "SSN encryption uses this key. "
-                "Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))'"
+                "Generate one with: python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'"
             )
 
         # -- BOT_API_KEY --------------------------------------------------------
