@@ -138,12 +138,18 @@ class TestUsageSummaryEndpoint:
         assert "billing_period_start" in data
         assert "billing_period_end" in data
 
-        # Three categories: molly_agent, document_ai, bulk_intake.
-        assert len(data["categories"]) == 3
+        # Seven categories: molly_agent, document_ai, bulk_intake,
+        # plus domain stats: mvr_checks, clearinghouse_queries, psp_checks,
+        # agreements_signed.
+        assert len(data["categories"]) == 7
         cat_keys = {c["category"] for c in data["categories"]}
         assert "molly_agent" in cat_keys
         assert "document_ai" in cat_keys
         assert "bulk_intake" in cat_keys
+        assert "mvr_checks" in cat_keys
+        assert "clearinghouse_queries" in cat_keys
+        assert "psp_checks" in cat_keys
+        assert "agreements_signed" in cat_keys
 
         # Credit-based categories should have zero usage and a positive limit.
         for cat in data["categories"]:
@@ -162,9 +168,44 @@ class TestUsageSummaryEndpoint:
         assert bulk["used_credits"] == 0
         assert bulk["credit_limit"] is None
 
+        # Domain stats are count-based with zero usage and positive limits.
+        for stat_key in (
+            "mvr_checks",
+            "clearinghouse_queries",
+            "psp_checks",
+            "agreements_signed",
+        ):
+            stat = next(c for c in data["categories"] if c["category"] == stat_key)
+            assert stat["used_count"] == 0
+            assert stat["count_limit"] is not None
+            assert stat["count_limit"] > 0
+            assert stat["used_credits"] == 0
+            assert stat["credit_limit"] is None
+
         # Team members: one member (admin_user who was just given access).
         assert data["team_members"]["used"] >= 1
         assert data["team_members"]["limit"] > 0
+
+        # Storage: cumulative metrics (current month).
+        assert data["storage"] is not None
+        assert data["storage"]["total_bytes"] >= 0
+        assert data["storage"]["total_count"] >= 0
+        assert data["storage"]["storage_limit_bytes"] is not None
+        assert data["storage"]["storage_limit_bytes"] > 0
+        assert data["storage"]["count_limit"] is not None
+        assert data["storage"]["count_limit"] > 0
+
+        # Entity counts: live snapshot (current month).
+        assert data["entity_counts"] is not None
+        assert data["entity_counts"]["active_drivers"] is not None
+        assert data["entity_counts"]["active_drivers"]["used"] >= 0
+        assert data["entity_counts"]["active_drivers"]["limit"] > 0
+        assert data["entity_counts"]["active_vehicles"] is not None
+        assert data["entity_counts"]["active_vehicles"]["used"] >= 0
+        assert data["entity_counts"]["active_vehicles"]["limit"] > 0
+        assert data["entity_counts"]["driver_applications"] is not None
+        assert data["entity_counts"]["driver_applications"]["used"] >= 0
+        assert data["entity_counts"]["driver_applications"]["limit"] > 0
 
     @_skip_if_no_usage
     @pytest.mark.asyncio
@@ -191,14 +232,18 @@ class TestUsageSummaryEndpoint:
 
     @_skip_if_no_usage
     @pytest.mark.asyncio
-    async def test_summary_past_month_returns_null_team_members(
+    async def test_summary_past_month_returns_null_snapshots(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Summary for a past month returns team_members=null (no historical snapshot)."""
+        """Summary for a past month returns null for snapshot fields.
+
+        team_members, storage, and entity_counts are live snapshots and are
+        only meaningful for the current billing month.
+        """
         carrier = await _make_carrier(db, usdot="9910006")
         await _give_carrier_access(db, admin_user, carrier)
 
@@ -210,6 +255,8 @@ class TestUsageSummaryEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["team_members"] is None
+        assert data["storage"] is None
+        assert data["entity_counts"] is None
 
     @_skip_if_no_usage
     @pytest.mark.asyncio

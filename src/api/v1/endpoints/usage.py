@@ -20,8 +20,10 @@ from src.schemas.usage import (
     CategoryUsage,
     DailyUsageItem,
     DailyUsageResponse,
+    EntityCountsUsage,
     MemberUsageItem,
     MemberUsageResponse,
+    StorageUsage,
     TeamMembersUsage,
     UsageSummaryResponse,
 )
@@ -46,6 +48,10 @@ _CATEGORY_DISPLAY_NAMES: dict[str, str] = {
     _CATEGORY_MOLLY_AGENT: "Molly AI Assistant",
     _CATEGORY_DOCUMENT_AI: "Document AI",
     _PSEUDO_CATEGORY_BULK_INTAKE: "Bulk Intake",
+    "mvr_checks": "MVR Checks",
+    "clearinghouse_queries": "Clearinghouse Queries",
+    "psp_checks": "PSP Checks",
+    "agreements_signed": "Agreements Signed",
 }
 
 
@@ -94,6 +100,11 @@ async def get_usage_summary(
     plus the carrier's team member count vs. the configured limit.
     """
     from fleetmule_core.models.user_carrier_role import UserCarrierRole  # noqa: PLC0415
+    from fleetmule_core.services.usage.carrier_statistics_service import (  # noqa: PLC0415
+        get_entity_counts,
+        get_monthly_statistics,
+        get_storage_statistics,
+    )
     from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
         get_monthly_summary,
     )
@@ -162,12 +173,33 @@ async def get_usage_summary(
         )
     )
 
-    # Team members: only meaningful for the current billing month because
-    # we don't store historical snapshots of membership counts.
+    # Monthly statistics from domain tables (MVR, PSP, Clearinghouse, etc.)
+    stats = await get_monthly_statistics(db, client.id, month_start)
+    for stat_key, stat_data in stats.items():
+        count = stat_data["count"]
+        limit = stat_data["limit"]
+        pct = round((count / limit) * 100, 2) if limit and limit > 0 else 0.0
+        categories.append(
+            CategoryUsage(
+                category=stat_key,
+                display_name=_CATEGORY_DISPLAY_NAMES.get(stat_key, stat_key),
+                used_credits=0,
+                credit_limit=None,
+                used_count=count,
+                count_limit=limit,
+                usage_percent=pct,
+            )
+        )
+
+    # Team members, storage, and entity counts are only meaningful for the
+    # current billing month — we don't store historical snapshots.
     today = datetime.now(UTC).date()
     current_month_start = today.replace(day=1)
 
     team_members: TeamMembersUsage | None = None
+    storage: StorageUsage | None = None
+    entity_counts: EntityCountsUsage | None = None
+
     if month_start == current_month_start:
         result = await db.exec(
             select(func.count(distinct(UserCarrierRole.user_id))).where(
@@ -177,6 +209,47 @@ async def get_usage_summary(
         member_count = result.one() or 0
         team_members_limit = limits["team_members_limit"]
         team_members = TeamMembersUsage(used=member_count, limit=team_members_limit)
+
+        # Storage statistics (cumulative, not month-scoped)
+        storage_raw = await get_storage_statistics(db, client.id)
+        storage_data = storage_raw["document_storage"]
+        storage = StorageUsage(
+            total_bytes=storage_data["total_bytes"],
+            total_count=storage_data["total_count"],
+            storage_limit_bytes=storage_data["storage_limit_bytes"],
+            count_limit=storage_data["count_limit"],
+            storage_percent=round(
+                (storage_data["total_bytes"] / storage_data["storage_limit_bytes"])
+                * 100,
+                2,
+            )
+            if storage_data["storage_limit_bytes"]
+            and storage_data["storage_limit_bytes"] > 0
+            else 0.0,
+            count_percent=round(
+                (storage_data["total_count"] / storage_data["count_limit"]) * 100,
+                2,
+            )
+            if storage_data["count_limit"] and storage_data["count_limit"] > 0
+            else 0.0,
+        )
+
+        # Entity counts (live point-in-time snapshot)
+        entity_raw = await get_entity_counts(db, client.id)
+        entity_counts = EntityCountsUsage(
+            active_drivers=TeamMembersUsage(
+                used=entity_raw["active_drivers"]["count"],
+                limit=entity_raw["active_drivers"]["limit"],
+            ),
+            active_vehicles=TeamMembersUsage(
+                used=entity_raw["active_vehicles"]["count"],
+                limit=entity_raw["active_vehicles"]["limit"],
+            ),
+            driver_applications=TeamMembersUsage(
+                used=entity_raw["driver_applications"]["count"],
+                limit=entity_raw["driver_applications"]["limit"],
+            ),
+        )
 
     logger.info(
         "usage_summary_fetched",
@@ -191,6 +264,8 @@ async def get_usage_summary(
         billing_period_end=period_end.isoformat(),
         categories=categories,
         team_members=team_members,
+        storage=storage,
+        entity_counts=entity_counts,
     )
 
 
