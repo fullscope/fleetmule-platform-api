@@ -25,7 +25,9 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
-from src.settings import settings
+from src.services.unifiedchat_service.calls.recording_auth import (
+    resolve_recording_auth,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -60,7 +62,7 @@ class CallTranscriptionService:
         try:
             await self._dispatch_message_updated(message, processing_attrs)
 
-            wav_bytes = await self._download_recording(recording_url)
+            wav_bytes = await self._download_recording(recording_url, message)
             call_direction = self._call_direction(message)
             dialogue = await _transcribe_call_dialogue(wav_bytes, call_direction)
 
@@ -192,18 +194,17 @@ class CallTranscriptionService:
             },
         )
 
-    async def _download_recording(self, recording_url: str) -> bytes:
-        twilio = settings.unifiedchat.twilio
+    async def _download_recording(
+        self, recording_url: str, message: UcMessage
+    ) -> bytes:
+        # Auth must match the Twilio account that owns the recording —
+        # custom inboxes use the carrier's sub-account creds, not platform's.
+        sid, secret = await resolve_recording_auth(self.db, message)
         url = (
             recording_url if recording_url.endswith(".wav") else f"{recording_url}.wav"
         )
-        secret = twilio.api_key_secret
-        if hasattr(secret, "get_secret_value"):
-            secret = secret.get_secret_value()
         async with httpx.AsyncClient(timeout=_DOWNLOAD_TIMEOUT_SECONDS) as http:
-            resp = await http.get(
-                url, auth=(twilio.api_key_sid, secret), follow_redirects=True
-            )
+            resp = await http.get(url, auth=(sid, secret), follow_redirects=True)
             resp.raise_for_status()
             return resp.content
 
