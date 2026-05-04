@@ -21,6 +21,7 @@ from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
 from src.db import init_db
 from src.middleware import AccessLogMiddleware, RBACCacheMiddleware, RequestIDMiddleware
+from src.middleware.audit_middleware import AuditMiddleware
 from src.middleware.security_headers import SecurityHeadersMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
@@ -341,6 +342,11 @@ app.add_middleware(
 )
 
 app.add_middleware(AccessLogMiddleware)
+# AuditMiddleware sits inside AccessLogMiddleware so that structlog contextvars
+# (request_id, user_id, user_email) are already bound when we read them after
+# the response is produced.  Fire-and-forget background task writes AuditLog
+# entries for successful (2xx) POST/PATCH/PUT/DELETE on carrier-nested routes.
+app.add_middleware(AuditMiddleware)
 app.add_middleware(RequestIDMiddleware)
 
 app.add_middleware(SecurityHeadersMiddleware)
