@@ -2,18 +2,25 @@
 
 Covers:
   POST /api/v1/webhooks/checkr        — Checkr background check and MVR completions
-  POST /api/v1/webhooks/tazworks      — TazWorks MVR order status postbacks
+  POST /api/v1/webhooks/tazworks      — TazWorks Advanced API event-notification webhooks
   POST /api/v1/webhooks/resend        — Resend email event receipt
   POST /api/v1/webhooks/agentphone/sms — AgentPhone inbound SMS
 
 All four endpoints are unauthenticated public POST endpoints (no bearer token
 required). External service calls (notify_screening_complete, MVR PDF fetch,
 S3) are mocked to keep tests isolated and fast.
+
+TazWorks webhook notes:
+  The endpoint returns 200 immediately and does all processing in a
+  BackgroundTask.  Tests must mock ``fleetmule_core.db.session.async_session_factory``
+  (used by the background task) to yield the test DB session so assertions on
+  driver state can be verified without a real PostgreSQL connection.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -37,6 +44,63 @@ _RESEND_URL = "/api/v1/webhooks/resend"
 _AGENTPHONE_SMS_URL = "/api/v1/webhooks/agentphone/sms"
 
 _FAKE_PDF = b"%PDF-1.4\nfake pdf bytes"
+
+# TazWorks Advanced API webhook helpers
+# -----------------------------------------------------------------------
+# The webhook payload is an event *notification* only — it does not carry
+# the order status.  The background task calls get_order_status() to fetch
+# the real status from TazWorks.
+#
+# resourcePath format:
+#   order.completed / order.canceled:
+#       /clients/{clientGuid}/orders/{orderGuid}
+#   order.search.completed:
+#       /clients/{clientGuid}/orders/{orderGuid}/searches/{searchGuid}
+
+_TW_CLIENT_GUID = "a68f2ea1-d7ce-46ff-8919-c3839b007a43"
+_TW_ORDER_GUID = "5da87ec6-bb3b-4ab1-b0c7-b1112822a80c"
+_TW_SEARCH_GUID = "3ebb89c2-391c-406b-a529-fc2841e2cfa2"
+
+
+def _tw_payload(
+    event: str = "order.completed",
+    order_guid: str = _TW_ORDER_GUID,
+    client_guid: str = _TW_CLIENT_GUID,
+    timestamp: int = 1580153480,
+) -> dict:
+    """Build a minimal TazWorks Advanced API event-notification payload."""
+    if event == "order.search.completed":
+        resource_path = (
+            f"/clients/{client_guid}/orders/{order_guid}/searches/{_TW_SEARCH_GUID}"
+        )
+        resource_guid = _TW_SEARCH_GUID
+    else:
+        resource_path = f"/clients/{client_guid}/orders/{order_guid}"
+        resource_guid = order_guid
+    return {
+        "version": 1,
+        "resourceGuid": resource_guid,
+        "event": event,
+        "resourcePath": resource_path,
+        "timestamp": timestamp,
+        "baseClientGuid": client_guid,
+        "instanceGuid": "ed583a4c-50a9-419f-9c89-f4c7e04a5cb6",
+    }
+
+
+def _make_tw_session_factory(db):
+    """Return a mock async_session_factory context manager that yields *db*.
+
+    This lets background tasks use the test DB session instead of opening a
+    real PostgreSQL connection.
+    """
+
+    @contextlib.asynccontextmanager
+    async def _factory():
+        yield db
+
+    return _factory
+
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -65,7 +129,7 @@ async def test_driver(db: AsyncSession, test_carrier: Client) -> Driver:
         last_name="Doe",
         email="john.doe@webhooktest.com",
         checkr_report_id="rpt_test123",
-        mvr_order_id="ord_test456",
+        mvr_order_id=_TW_ORDER_GUID,
         lifecycle_stage=LifecycleStage.background_check,
     )
     await driver.save(db)
@@ -452,23 +516,42 @@ class TestCheckrWebhookSignature:
 
 
 class TestTazworksWebhook:
-    """POST /api/v1/webhooks/tazworks"""
+    """POST /api/v1/webhooks/tazworks — real TazWorks Advanced API payload format.
+
+    The webhook payload is an event notification only; the handler returns 200
+    immediately and processes the order in a BackgroundTask.  Tests mock:
+      - ``fleetmule_core.db.session.async_session_factory`` → yields the test DB session
+      - ``fleetmule_core.services.mvr_service.get_mvr_service`` → mock MVR service
+      - ``fleetmule_core.services.notification_service.notify_screening_complete``
+    """
 
     @pytest.mark.asyncio
-    async def test_order_complete_sets_mvr_status_clear(
+    async def test_order_completed_sets_mvr_status_clear(
         self,
         client: AsyncClient,
         db: AsyncSession,
         test_driver: Driver,
     ):
-        """TazWorks 'complete' postback sets mvr_status='clear', mvr_result='pass'."""
+        """order.completed event triggers background task; driver gets mvr_status='clear'."""
         mock_mvr = MagicMock()
+        mock_mvr.get_order_status = AsyncMock(
+            return_value={
+                "orderDetail": {
+                    "status": "complete",
+                    "reportUrl": "https://tazworks.example/report/ord",
+                }
+            }
+        )
         mock_mvr.get_order_report_pdf = AsyncMock(return_value=_FAKE_PDF)
 
         mock_s3 = MagicMock()
         mock_s3.upload_file = MagicMock(return_value=True)
 
         with (
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
             patch(
                 "fleetmule_core.services.mvr_service.get_mvr_service",
                 return_value=mock_mvr,
@@ -484,11 +567,7 @@ class TestTazworksWebhook:
         ):
             resp = await client.post(
                 _TAZWORKS_URL,
-                json={
-                    "orderGuid": "ord_test456",
-                    "orderStatus": "complete",
-                    "reportUrl": "https://tazworks.example/report/ord_test456",
-                },
+                json=_tw_payload("order.completed", _TW_ORDER_GUID),
             )
 
         assert resp.status_code == 200
@@ -500,113 +579,24 @@ class TestTazworksWebhook:
         assert test_driver.mvr_completed_at is not None
 
     @pytest.mark.asyncio
-    async def test_order_pending_sets_mvr_status_pending(
+    async def test_order_completed_internal_error_sets_mvr_status_error(
         self,
         client: AsyncClient,
         db: AsyncSession,
         test_driver: Driver,
     ):
-        """TazWorks 'pending' postback sets mvr_status='pending', no PDF fetch."""
-        resp = await client.post(
-            _TAZWORKS_URL,
-            json={
-                "orderGuid": "ord_test456",
-                "orderStatus": "pending",
-            },
-        )
-
-        assert resp.status_code == 200
-        assert resp.json() == {"status": "received"}
-
-        await db.refresh(test_driver)
-        assert test_driver.mvr_status == "pending"
-
-    @pytest.mark.asyncio
-    async def test_order_internal_error_sets_mvr_status_error(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        test_driver: Driver,
-    ):
-        """TazWorks 'internal-error' postback sets mvr_status='error'."""
-        resp = await client.post(
-            _TAZWORKS_URL,
-            json={
-                "orderGuid": "ord_test456",
-                "orderStatus": "internal-error",
-            },
-        )
-
-        assert resp.status_code == 200
-
-        await db.refresh(test_driver)
-        assert test_driver.mvr_status == "error"
-
-    @pytest.mark.asyncio
-    async def test_unknown_order_guid_returns_200(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        """Unknown orderGuid → 200 (idempotent no-op)."""
-        resp = await client.post(
-            _TAZWORKS_URL,
-            json={
-                "orderGuid": "GUID-DOES-NOT-EXIST-99999",
-                "orderStatus": "complete",
-            },
-        )
-
-        assert resp.status_code == 200
-        assert resp.json() == {"status": "received"}
-
-    @pytest.mark.asyncio
-    async def test_empty_order_guid_returns_200(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        """Empty/missing orderGuid → early 200, no DB access."""
-        resp = await client.post(
-            _TAZWORKS_URL,
-            json={
-                "orderGuid": "",
-                "orderStatus": "complete",
-            },
-        )
-
-        assert resp.status_code == 200
-        assert resp.json() == {"status": "received"}
-
-    @pytest.mark.asyncio
-    async def test_no_order_guid_field_returns_200(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-    ):
-        """Postback with no orderGuid field → early 200, no DB access."""
-        resp = await client.post(
-            _TAZWORKS_URL,
-            json={"orderStatus": "complete"},
-        )
-
-        assert resp.status_code == 200
-        assert resp.json() == {"status": "received"}
-
-    @pytest.mark.asyncio
-    async def test_order_complete_report_url_stored(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        test_driver: Driver,
-    ):
-        """'complete' postback with reportUrl stores it on the driver."""
-        expected_url = "https://tazworks.example/report/stored-url-test"
-
+        """order.completed with TazWorks status 'internal-error' sets mvr_status='error'."""
         mock_mvr = MagicMock()
+        mock_mvr.get_order_status = AsyncMock(
+            return_value={"orderDetail": {"status": "internal-error"}}
+        )
         mock_mvr.get_order_report_pdf = AsyncMock(return_value=None)
 
         with (
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
             patch(
                 "fleetmule_core.services.mvr_service.get_mvr_service",
                 return_value=mock_mvr,
@@ -618,17 +608,13 @@ class TestTazworksWebhook:
         ):
             resp = await client.post(
                 _TAZWORKS_URL,
-                json={
-                    "orderGuid": "ord_test456",
-                    "orderStatus": "complete",
-                    "reportUrl": expected_url,
-                },
+                json=_tw_payload("order.completed", _TW_ORDER_GUID),
             )
 
         assert resp.status_code == 200
 
         await db.refresh(test_driver)
-        assert test_driver.mvr_report_url == expected_url
+        assert test_driver.mvr_status == "error"
 
     @pytest.mark.asyncio
     async def test_order_canceled_sets_mvr_status_cancelled(
@@ -637,19 +623,208 @@ class TestTazworksWebhook:
         db: AsyncSession,
         test_driver: Driver,
     ):
-        """TazWorks 'canceled' postback sets mvr_status='cancelled'."""
-        resp = await client.post(
-            _TAZWORKS_URL,
-            json={
-                "orderGuid": "ord_test456",
-                "orderStatus": "canceled",
-            },
+        """order.canceled event → driver gets mvr_status='cancelled'."""
+        mock_mvr = MagicMock()
+        mock_mvr.get_order_status = AsyncMock(
+            return_value={"orderDetail": {"status": "canceled"}}
         )
+        mock_mvr.get_order_report_pdf = AsyncMock(return_value=None)
+
+        with (
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.services.mvr_service.get_mvr_service",
+                return_value=mock_mvr,
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                _TAZWORKS_URL,
+                json=_tw_payload("order.canceled", _TW_ORDER_GUID),
+            )
 
         assert resp.status_code == 200
 
         await db.refresh(test_driver)
         assert test_driver.mvr_status == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_order_search_completed_ignored_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """order.search.completed is logged and acknowledged — no DB changes."""
+        resp = await client.post(
+            _TAZWORKS_URL,
+            json=_tw_payload("order.search.completed", _TW_ORDER_GUID),
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+        # Driver state must be unchanged — background task was NOT dispatched
+        await db.refresh(test_driver)
+        assert test_driver.mvr_status is None
+
+    @pytest.mark.asyncio
+    async def test_unknown_event_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Unknown event type → 200, no processing."""
+        resp = await client.post(
+            _TAZWORKS_URL,
+            json=_tw_payload("applicant.created", _TW_ORDER_GUID),
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_missing_resource_path_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """order.completed with no recognizable resourcePath → early 200, no task."""
+        payload = {
+            "version": 1,
+            "event": "order.completed",
+            "resourceGuid": _TW_ORDER_GUID,
+            "resourcePath": "/clients/abc/WRONG_SEGMENT/xyz",
+            "timestamp": 1580153480,
+        }
+        resp = await client.post(_TAZWORKS_URL, json=payload)
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_unknown_order_guid_no_driver_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Background task finds no driver for order GUID → no-op, 200."""
+        unknown_guid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        mock_mvr = MagicMock()
+        mock_mvr.get_order_status = AsyncMock(
+            return_value={"orderDetail": {"status": "complete"}}
+        )
+
+        with (
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.services.mvr_service.get_mvr_service",
+                return_value=mock_mvr,
+            ),
+        ):
+            resp = await client.post(
+                _TAZWORKS_URL,
+                json=_tw_payload("order.completed", unknown_guid),
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_order_completed_report_url_stored(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """get_order_status reportUrl is stored on the driver."""
+        expected_url = "https://tazworks.example/report/stored-url-test"
+
+        mock_mvr = MagicMock()
+        mock_mvr.get_order_status = AsyncMock(
+            return_value={
+                "orderDetail": {
+                    "status": "complete",
+                    "reportUrl": expected_url,
+                }
+            }
+        )
+        mock_mvr.get_order_report_pdf = AsyncMock(return_value=None)
+
+        with (
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.services.mvr_service.get_mvr_service",
+                return_value=mock_mvr,
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                _TAZWORKS_URL,
+                json=_tw_payload("order.completed", _TW_ORDER_GUID),
+            )
+
+        assert resp.status_code == 200
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_report_url == expected_url
+
+    @pytest.mark.asyncio
+    async def test_stale_duplicate_event_skipped(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_driver: Driver,
+    ):
+        """A duplicate event with an older timestamp than mvr_completed_at is skipped."""
+        from datetime import UTC, datetime
+
+        # Pre-mark the driver as already completed
+        test_driver.mvr_completed_at = datetime(2020, 2, 1, 0, 0, 0, tzinfo=UTC)
+        test_driver.mvr_status = "clear"
+        await test_driver.save(db)
+
+        mock_mvr = MagicMock()
+        mock_mvr.get_order_status = AsyncMock(
+            return_value={"orderDetail": {"status": "complete"}}
+        )
+
+        # Stale timestamp: before mvr_completed_at (which is 2020-02-01)
+        stale_ts = 1580000000  # 2020-01-26 — older than the existing completed_at
+
+        with (
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.services.mvr_service.get_mvr_service",
+                return_value=mock_mvr,
+            ),
+        ):
+            resp = await client.post(
+                _TAZWORKS_URL,
+                json=_tw_payload("order.completed", _TW_ORDER_GUID, timestamp=stale_ts),
+            )
+
+        assert resp.status_code == 200
+        # get_order_status must NOT have been called (event was skipped)
+        mock_mvr.get_order_status.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -658,14 +833,13 @@ class TestTazworksWebhook:
 
 
 class TestTazWorksWebhookSecret:
-    """Shared-secret validation for TazWorks postback."""
+    """Shared-secret validation for TazWorks Advanced API webhook."""
 
     TAZWORKS_URL = "/api/v1/webhooks/tazworks"
     _SECRET = "test_tazworks_webhook_secret"
-    VALID_PAYLOAD = {
-        "orderGuid": "test-guid-001",
-        "orderStatus": "pending",
-    }
+    # Use a non-UUID resourcePath so the handler returns 200 early
+    # (no GUID to extract → no background task → no DB access needed).
+    VALID_PAYLOAD = _tw_payload("order.search.completed", _TW_ORDER_GUID)
 
     def _make_mock_settings(self, secret: str) -> MagicMock:
         mock_settings = MagicMock()
@@ -736,13 +910,36 @@ class TestTazWorksWebhookSecret:
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_accepts_bearer_token(
+    async def test_accepts_raw_authorization_header(
         self,
         client: AsyncClient,
         db: AsyncSession,
         test_driver: Driver,
     ):
-        """A request with the correct secret as Authorization: Bearer returns 200."""
+        """TazWorks sends the raw token as Authorization header (no 'Bearer ' prefix)."""
+        mock_settings = self._make_mock_settings(self._SECRET)
+
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=mock_settings,
+        ):
+            resp = await client.post(
+                self.TAZWORKS_URL,
+                json=self.VALID_PAYLOAD,
+                # Raw token — TazWorks does NOT send "Bearer " prefix
+                headers={"Authorization": self._SECRET},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "received"}
+
+    @pytest.mark.asyncio
+    async def test_rejects_bearer_prefixed_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """An Authorization header with 'Bearer ' prefix does NOT match the raw secret."""
         mock_settings = self._make_mock_settings(self._SECRET)
 
         with patch(
@@ -755,8 +952,8 @@ class TestTazWorksWebhookSecret:
                 headers={"Authorization": f"Bearer {self._SECRET}"},
             )
 
-        assert resp.status_code == 200
-        assert resp.json() == {"status": "received"}
+        # "Bearer <secret>" != "<secret>" — the header value includes the prefix
+        assert resp.status_code == 401
 
     @pytest.mark.asyncio
     async def test_skips_validation_when_no_secret_configured(
@@ -1265,6 +1462,10 @@ class TestCheckrWebhookProdEnforcement:
 class TestTazworksWebhookProdEnforcement:
     """TazWorks webhook rejects unsigned requests in prod/staging."""
 
+    # Use an order.search.completed event so 200 returns early without
+    # triggering background task DB access.
+    _PAYLOAD = _tw_payload("order.search.completed", _TW_ORDER_GUID)
+
     @pytest.mark.asyncio
     async def test_no_secret_in_prod_returns_503(
         self, client: AsyncClient, db: AsyncSession
@@ -1280,7 +1481,7 @@ class TestTazworksWebhookProdEnforcement:
         ):
             resp = await client.post(
                 _TAZWORKS_URL,
-                json={"orderGuid": "test", "orderStatus": "pending"},
+                json=self._PAYLOAD,
             )
 
         assert resp.status_code == 503
@@ -1300,7 +1501,7 @@ class TestTazworksWebhookProdEnforcement:
         ):
             resp = await client.post(
                 _TAZWORKS_URL,
-                json={"orderGuid": "test", "orderStatus": "pending"},
+                json=self._PAYLOAD,
             )
 
         assert resp.status_code == 503
@@ -1320,7 +1521,7 @@ class TestTazworksWebhookProdEnforcement:
         ):
             resp = await client.post(
                 _TAZWORKS_URL,
-                json={"orderGuid": "test", "orderStatus": "pending"},
+                json=self._PAYLOAD,
             )
 
         assert resp.status_code == 200
