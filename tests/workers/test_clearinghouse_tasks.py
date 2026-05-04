@@ -9,7 +9,7 @@ and constants for the three Clearinghouse worker tasks:
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 # ---------------------------------------------------------------------------
 # clearinghouse_browser — run_clearinghouse_check
@@ -326,3 +326,149 @@ class TestTakeClearinghouseScreenshotMetadata:
                 pass
 
         mock_run_async.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# _run_check — result.success=False guard (non-retryable failure path)
+# ---------------------------------------------------------------------------
+
+
+class TestRunCheckNonRetryableFailure:
+    """Tests for the result.success=False guard in _run_check().
+
+    These verify that a non-retryable Clearinghouse failure (e.g. driver info
+    mismatch) returns gracefully without raising, stamps the driver with error
+    status, and does not trigger a Celery retry.
+    """
+
+    def _make_driver_mock(self):
+        mock_driver = MagicMock()
+        mock_driver.license_number = "CDL123"
+        mock_driver.license_state = "CA"
+        mock_driver.date_of_birth = MagicMock(month=1, day=15, year=1985)
+        mock_driver.first_name = "John"
+        mock_driver.last_name = "Doe"
+        mock_driver.id = 1
+        mock_driver.save = AsyncMock()
+        return mock_driver
+
+    def _make_mocks(self, error_text="Driver info mismatch"):
+        """Build all mocks needed to exercise the result.success=False path."""
+        mock_result = MagicMock()
+        mock_result.success = False
+        mock_result.error = error_text
+        mock_result.submission_status = None
+        mock_result.result = None
+        mock_result.screenshot_bytes = None
+
+        mock_service = MagicMock()
+        mock_service.is_configured.return_value = True
+        mock_service.run_check = AsyncMock(return_value=mock_result)
+
+        mock_db = MagicMock()
+        mock_db_ctx = MagicMock()
+        mock_db_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_db_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        mock_activity = MagicMock()
+        mock_activity.save = AsyncMock()
+
+        return mock_service, mock_db_ctx, mock_activity
+
+    async def test_success_false_returns_dict_not_raises(self):
+        """result.success=False must return a failure dict, never raise."""
+        from src.workers.tasks.clearinghouse_browser import _run_check
+
+        mock_driver = self._make_driver_mock()
+        mock_service, mock_db_ctx, mock_activity = self._make_mocks()
+
+        with (
+            patch(
+                "fleetmule_core.models.driver.Driver.find",
+                new=AsyncMock(return_value=mock_driver),
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            # DriverInfo is imported locally inside _run_check; patch it at its
+            # source so the local `from ... import DriverInfo` picks up the mock.
+            patch(
+                "fleetmule_core.integrations.clearinghouse.DriverInfo",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.workers.async_bridge.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.models.candidate.CandidateActivity",
+                return_value=mock_activity,
+            ),
+        ):
+            result = await _run_check(driver_id=1, query_type="full", user_id="42")
+
+        assert result == {"success": False, "error": "Driver info mismatch"}
+
+    async def test_success_false_stamps_driver_error_status(self):
+        """result.success=False must stamp the driver with error status fields."""
+        from src.workers.tasks.clearinghouse_browser import _run_check
+
+        mock_driver = self._make_driver_mock()
+        mock_service, mock_db_ctx, mock_activity = self._make_mocks()
+
+        with (
+            patch(
+                "fleetmule_core.models.driver.Driver.find",
+                new=AsyncMock(return_value=mock_driver),
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.DriverInfo",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.workers.async_bridge.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.models.candidate.CandidateActivity",
+                return_value=mock_activity,
+            ),
+        ):
+            await _run_check(driver_id=1, query_type="full", user_id="42")
+
+        # Verify error status fields were written before save()
+        assert mock_driver.clearinghouse_status is not None
+        assert mock_driver.clearinghouse_submission_status is not None
+        assert mock_driver.clearinghouse_queried_at is not None
+        assert mock_driver.clearinghouse_error_message == "Driver info mismatch"
+        mock_driver.save.assert_called()
+
+    def test_success_false_does_not_call_self_retry(self):
+        """run_clearinghouse_check must NOT call self.retry() on a graceful failure."""
+        failure_dict = {"success": False, "error": "mismatch"}
+
+        with patch(
+            "src.workers.tasks.clearinghouse_browser.run_async",
+            return_value=failure_dict,
+        ):
+            from src.workers.tasks.clearinghouse_browser import run_clearinghouse_check
+
+            mock_self = MagicMock()
+            # __wrapped__ is set by functools.wraps inside the Celery decorator and
+            # points to the original function that accepts (self, ...) positionally.
+            # Pyright doesn't know Celery adds this attribute, hence the ignore.
+            result = run_clearinghouse_check.__wrapped__(  # type: ignore[attr-defined]
+                mock_self,
+                driver_id=1,
+                query_type="full",
+                user_id=None,
+                employer_usdot=None,
+            )
+
+        assert result == failure_dict
+        mock_self.retry.assert_not_called()
