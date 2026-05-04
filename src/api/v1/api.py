@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 
 from src.api.v1.endpoints import (
+    activity_log,
     admin,
     auth,
     bot_dms,
@@ -208,6 +209,13 @@ api_router.include_router(
     usage.router,
     prefix="/carriers/{client_id}/usage",
     tags=["usage", "mcp_exclude"],
+)
+
+# Activity Log — carrier-scoped audit trail
+api_router.include_router(
+    activity_log.router,
+    prefix="/carriers/{client_id}/activity-log",
+    tags=["activity-log", "mcp_exclude"],
 )
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)
