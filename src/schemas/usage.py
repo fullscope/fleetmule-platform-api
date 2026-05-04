@@ -16,6 +16,25 @@ class TeamMembersUsage(BaseModel):
     limit: int | None
 
 
+class StorageUsage(BaseModel):
+    """Cumulative document storage metrics."""
+
+    total_bytes: int
+    total_count: int
+    storage_limit_bytes: int | None
+    count_limit: int | None
+    storage_percent: float  # total_bytes / storage_limit_bytes * 100
+    count_percent: float  # total_count / count_limit * 100
+
+
+class EntityCountsUsage(BaseModel):
+    """Live entity counts (active drivers, vehicles, and submitted applications)."""
+
+    active_drivers: TeamMembersUsage | None
+    active_vehicles: TeamMembersUsage | None
+    driver_applications: TeamMembersUsage | None
+
+
 class UsageSummaryResponse(BaseModel):
     carrier_id: int
     billing_period_start: str  # ISO date
@@ -24,6 +43,8 @@ class UsageSummaryResponse(BaseModel):
     team_members: (
         TeamMembersUsage | None
     )  # None for past months (no historical snapshot)
+    storage: StorageUsage | None  # None for past months (cumulative, not historical)
+    entity_counts: EntityCountsUsage | None  # None for past months (live snapshot)
 
 
 class DailyUsageItem(BaseModel):
