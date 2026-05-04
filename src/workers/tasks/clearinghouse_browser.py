@@ -34,11 +34,12 @@ def run_clearinghouse_check(
     query_type: str = "full",
     user_id: str | None = None,
     employer_usdot: str | None = None,
-) -> dict:
+) -> dict | None:
     """Run a Clearinghouse browser check for a driver.
 
     Returns a dict with the result summary. The driver record is updated
-    in-place by the async handler.
+    in-place by the async handler. Returns None only on the Celery retry
+    path where self.retry() raises internally — callers never observe None.
     """
     try:
         return run_async(_run_check(driver_id, query_type, user_id, employer_usdot))
@@ -116,6 +117,46 @@ async def _run_check(
         )
 
         now = datetime.now(UTC)
+
+        if not result.success:
+            error_msg = result.error or "Clearinghouse check failed."
+            logger.error(
+                "clearinghouse_driver_data_mismatch",
+                driver_id=driver_id,
+                error=error_msg,
+                non_retryable=True,
+            )
+            driver.clearinghouse_queried_at = now
+            if qt == ClearinghouseQueryType.limited:
+                driver.clearinghouse_limited_submission_status = (
+                    ClearinghouseSubmissionStatus.error
+                )
+                driver.clearinghouse_limited_status = ClearinghouseStatus.error
+            else:
+                driver.clearinghouse_submission_status = (
+                    ClearinghouseSubmissionStatus.error
+                )
+                driver.clearinghouse_status = ClearinghouseStatus.error
+            driver.clearinghouse_error_message = error_msg[:500] if error_msg else None
+            await driver.save(db)
+
+            activity = CandidateActivity(
+                driver_id=driver.id,
+                type="clearinghouse_query_failed",
+                description=(
+                    f"FMCSA Clearinghouse {query_type} check failed: {error_msg}"
+                ),
+                metadata_={
+                    "query_type": query_type,
+                    "method": "clearinghouse_check",
+                    "error": error_msg,
+                },
+                actor_id=user_id,
+            )
+            await activity.save(db)
+
+            return {"success": False, "error": error_msg}
+
         _result_to_status = {
             ClearinghouseResult.not_prohibited.value: ClearinghouseStatus.not_prohibited,
             ClearinghouseResult.prohibited.value: ClearinghouseStatus.prohibited,
@@ -126,6 +167,7 @@ async def _run_check(
             ClearinghouseStatus(result.submission_status),
         )
 
+        driver.clearinghouse_error_message = None
         if qt == ClearinghouseQueryType.limited:
             driver.clearinghouse_limited_submission_status = result.submission_status
             driver.clearinghouse_limited_result = result.result
@@ -211,6 +253,7 @@ async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) ->
     """Mark driver clearinghouse status as error after permanent task failure."""
     from fleetmule_core.models.driver import (
         ClearinghouseQueryType,
+        ClearinghouseStatus,
         ClearinghouseSubmissionStatus,
         Driver,
     )
@@ -227,8 +270,11 @@ async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) ->
             driver.clearinghouse_limited_submission_status = (
                 ClearinghouseSubmissionStatus.error
             )
+            driver.clearinghouse_limited_status = ClearinghouseStatus.error
         else:
             driver.clearinghouse_submission_status = ClearinghouseSubmissionStatus.error
+            driver.clearinghouse_status = ClearinghouseStatus.error
+        driver.clearinghouse_error_message = error_msg[:500] if error_msg else None
         await driver.save(db)
         logger.warning(
             "clearinghouse_check_marked_error",
