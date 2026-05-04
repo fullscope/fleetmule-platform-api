@@ -1821,7 +1821,7 @@ async def run_psp(
     candidate.psp_raw_response = order.raw
 
     try:
-        if order.status in ("clear", "review"):
+        if order.status in ("clear", "review", "not-found"):
             # Offload synchronous PDF rendering (WeasyPrint / xhtml2pdf) to a
             # thread pool so it does not block the event loop.
             pdf_bytes = await asyncio.to_thread(
@@ -2056,87 +2056,19 @@ async def get_psp_status(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def refresh_psp(
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
-    """Re-query the PSP provider for updated data."""
-    from fleetmule_core.services.psp_service import get_psp_service
-    from fleetmule_core.services.psp_service.pdf import build_psp_pdf
-    from fleetmule_core.services.screening_report_service import attach_screening_report
+    """Return the cached PSP result without issuing a new FMCSA order.
 
-    psp_svc = get_psp_service()
-    try:
-        order = await psp_svc.order_psp(candidate, dot_number=client.usdot_number)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
-
-    now = datetime.now(UTC)
-
-    candidate.psp_order_id = order.order_id
-    candidate.psp_status = order.status
-    candidate.psp_result = (
-        "pass"
-        if order.status == "clear"
-        else ("review" if order.status == "review" else None)
-    )
-    candidate.psp_completed_at = (
-        now if order.status not in ("pending", "error") else None
-    )
-    # Compose the FMCSA portal URL with authCode so it actually loads
-    # when the recruiter clicks through (plain authCodeURL is not
-    # driver-specific and shows an empty portal view).
-    if order.report_url and order.auth_code:
-        candidate.psp_report_url = f"{order.report_url}?authCode={order.auth_code}"
-    else:
-        candidate.psp_report_url = order.report_url
-    candidate.psp_inspection_count = order.inspection_count
-    candidate.psp_violation_count = order.violation_count
-    candidate.psp_crash_count = order.crash_count
-    candidate.psp_oos_rate = order.oos_rate
-    # Persist the raw FMCSA response so the PDF can be regenerated
-    # later for free (see POST /regenerate-psp-pdf).
-    candidate.psp_raw_response = order.raw
-
-    # Build and attach the PSP PDF for terminal statuses.  Any failure here
-    # is non-fatal — the screening-status flow must not break because of a
-    # PDF glitch.  Mirrors the same block in run_psp above.
-    try:
-        if order.status in ("clear", "review"):
-            pdf_bytes = await asyncio.to_thread(
-                build_psp_pdf, candidate, order.raw or {}, order
-            )
-            filename = f"PSP_{candidate.last_name or 'driver'}_{order.order_id}.pdf"
-            _, doc_id = await attach_screening_report(
-                db,
-                candidate,
-                pdf_bytes,
-                document_type="PSP Report",
-                filename=filename,
-                uploaded_by_id=str(current_user.id),
-            )
-            candidate.psp_report_document_id = doc_id
-    except Exception as exc:
-        logger.error(
-            "psp_pdf_attach_failed_on_refresh",
-            candidate_id=candidate.id,
-            order_id=order.order_id,
-            error=str(exc),
+    FMCSA PSP is synchronous — results are always terminal on first call.
+    There is never a pending state to poll, so re-ordering would just
+    consume a paid FMCSA credit for no benefit.
+    """
+    if candidate.psp_status is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No PSP check has been run for this candidate.",
         )
-
-    await candidate.save(db)
-
-    # Audit trail
-    activity = CandidateActivity(
-        driver_id=candidate.id,
-        type="psp_check_refreshed",
-        description=f"PSP check refreshed by {current_user.first_name} {current_user.last_name}",
-        metadata_={"order_id": order.order_id, "status": order.status},
-        actor_id=str(current_user.id),
-    )
-    await activity.save(db)
-
     return candidate
 
 

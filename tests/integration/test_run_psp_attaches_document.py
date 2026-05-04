@@ -381,6 +381,74 @@ class TestRunPspAttachesDocument:
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
+    async def test_run_psp_not_found_status_attaches_pdf_document(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PSP order with status=not-found still generates and attaches a PDF document."""
+        not_found_order = PspOrderResult(
+            order_id="NOT_FOUND_001",
+            status="not-found",
+            report_url=None,
+            auth_code=None,
+            inspection_count=0,
+            violation_count=0,
+            crash_count=0,
+            oos_rate=0.0,
+            raw={
+                "driverInformationResponse": {"status": 1, "transKey": "NOT_FOUND_001"}
+            },
+        )
+
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="PSP400001")
+        candidate = await _make_candidate(db, carrier.id, last_name="Unknown")
+
+        mock_psp = MagicMock()
+        mock_psp.order_psp = AsyncMock(return_value=not_found_order)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.services.psp_service.get_psp_service",
+                return_value=mock_psp,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["psp_status"] == "not-found"
+
+        await db.refresh(candidate)
+        assert candidate.psp_report_document_id is not None
+
+        result = await db.exec(
+            select(EntityDocument).where(
+                EntityDocument.entity_id == candidate.id,
+                EntityDocument.document_type == "PSP Report",
+            )
+        )
+        doc = result.one_or_none()
+        assert doc is not None
+        assert doc.document_type == "PSP Report"
+
+    @pytest.mark.asyncio
     async def test_run_psp_without_carrier_permission_returns_403(
         self,
         client: AsyncClient,
