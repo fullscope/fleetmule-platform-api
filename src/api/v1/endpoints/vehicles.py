@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -128,11 +130,21 @@ async def update_vehicle(
 ):
     """Update vehicle details."""
     try:
+        data = vehicle_in.model_dump(exclude_unset=True)
+
+        if "is_reviewed" in data:
+            if data["is_reviewed"]:
+                data["reviewed_at"] = datetime.now(UTC)
+                data["reviewed_by"] = current_user.email
+            else:
+                data["reviewed_at"] = None
+                data["reviewed_by"] = None
+
         return await fleet_service.update_vehicle(
             db,
             actor=current_user,
             vehicle=vehicle,
-            data=vehicle_in.model_dump(exclude_unset=True),
+            data=data,
         )
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
