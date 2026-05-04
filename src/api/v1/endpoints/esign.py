@@ -223,6 +223,11 @@ async def update_global_template(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
         )
+    if template.locked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Template is locked and cannot be modified. Copy it first to make changes.",
+        )
     for key, value in template_in.model_dump(exclude_unset=True).items():
         setattr(template, key, value)
     await template.save(db)
@@ -231,13 +236,14 @@ async def update_global_template(
 
 @global_router.delete(
     "/global-templates/{template_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def delete_global_template(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     template_id: int,
-) -> Any:
+) -> Response:
     """Soft-delete (archive) a global eSign template."""
     template = await EsignTemplate.find(db, template_id)
     if template is None or not template.is_global:
@@ -246,7 +252,68 @@ async def delete_global_template(
         )
     template.status = EsignStatus.archived
     await template.save(db)
-    return {"detail": "Template archived"}
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@global_router.post(
+    "/global-templates/{template_id}/lock",
+    response_model=EsignTemplateRead,
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+)
+async def lock_global_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+) -> Any:
+    """Lock a global template to prevent further edits or deletion. Idempotent."""
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or not template.is_global:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
+        )
+    if template.locked_at is None:
+        template.locked_at = datetime.now(UTC)
+        template.locked_by_id = current_user.id
+        await template.save(db)
+    return template
+
+
+@global_router.post(
+    "/global-templates/{template_id}/copy",
+    response_model=EsignTemplateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+)
+async def copy_global_template(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    template_id: int,
+) -> Any:
+    """Deep-copy a global template. The copy is always global and unlocked."""
+    template = await EsignTemplate.find(db, template_id)
+    if template is None or not template.is_global:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Global template not found"
+        )
+    new_template = EsignTemplate(
+        client_id=None,
+        is_global=True,
+        is_importable=template.is_importable,
+        name=f"{template.name} (Copy)",
+        description=template.description,
+        category=template.category,
+        s3_key=template.s3_key,
+        status=EsignStatus.active,
+        content_html=template.content_html,
+        fields_definition=copy.deepcopy(template.fields_definition),
+        renderer_type=template.renderer_type,
+        overlay_config=copy.deepcopy(template.overlay_config),
+        attachments=copy.deepcopy(template.attachments),
+        locked_at=None,
+        locked_by_id=None,
+    )
+    await new_template.save(db)
+    return new_template
 
 
 @global_router.get(
@@ -930,11 +997,6 @@ async def delete_template(
     if template is None or template.client_id != client.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
-        )
-    if template.locked_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Template is locked and cannot be deleted. Unlock or copy it first.",
         )
     template.status = EsignStatus.archived
     await template.save(db)

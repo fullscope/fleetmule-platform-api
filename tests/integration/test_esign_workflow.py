@@ -2643,10 +2643,10 @@ class TestEsignTemplateLockAndCopy:
         assert "locked" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
-    async def test_delete_locked_template_returns_409(
+    async def test_delete_locked_template_succeeds(
         self, client: AsyncClient, db, admin_user, admin_token: str
     ):
-        """DELETE on a locked template must return 409 Conflict."""
+        """DELETE on a locked template should still succeed (lock prevents edits, not deletion)."""
         test_client, template = await self._make_client_and_template(
             db, admin_user, usdot="4010004"
         )
@@ -2662,7 +2662,7 @@ class TestEsignTemplateLockAndCopy:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
-        assert response.status_code == 409
+        assert response.status_code == 204
 
     @pytest.mark.asyncio
     async def test_copy_locked_template_produces_unlocked_clone(
@@ -2760,3 +2760,146 @@ class TestEsignTemplateLockAndCopy:
         )
 
         assert response.status_code == 403
+
+
+class TestEsignGlobalTemplateLockCopy:
+    """Tests for global eSign template lock and copy endpoints."""
+
+    async def _make_global_template(
+        self, db, *, name: str = "Global Test Template"
+    ) -> EsignTemplate:
+        template = EsignTemplate(
+            client_id=None,
+            is_global=True,
+            name=name,
+            category="contract",
+            content_html="<p>Hello {{name}}</p>",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "s1",
+                        "title": "S1",
+                        "fields": [{"id": "name", "label": "Name", "type": "text"}],
+                    }
+                ],
+                "signer_roles": [],
+            },
+        )
+        await template.save(db)
+        return template
+
+    @pytest.mark.asyncio
+    async def test_lock_global_template_sets_locked_at(
+        self, client: AsyncClient, db, super_admin_user, super_admin_token: str
+    ):
+        """POST /lock sets locked_at and locked_by_id, returns 200."""
+        template = await self._make_global_template(db, name="Lock SetTest Global")
+
+        response = await client.post(
+            f"/api/v1/esign/global-templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["locked_at"] is not None
+        assert data["locked_by_id"] == super_admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_lock_global_template_idempotent(
+        self, client: AsyncClient, db, super_admin_token: str
+    ):
+        """Calling /lock twice on a global template returns 200 both times."""
+        template = await self._make_global_template(db, name="Idempotent Lock Global")
+
+        first_resp = await client.post(
+            f"/api/v1/esign/global-templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert first_resp.status_code == 200
+        first_locked_at = first_resp.json()["locked_at"]
+
+        second_resp = await client.post(
+            f"/api/v1/esign/global-templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert second_resp.status_code == 200
+        assert second_resp.json()["locked_at"] == first_locked_at
+
+    @pytest.mark.asyncio
+    async def test_update_locked_global_template_returns_409(
+        self, client: AsyncClient, db, super_admin_token: str
+    ):
+        """PATCH on a locked global template must return 409 Conflict."""
+        template = await self._make_global_template(db, name="Update Lock Test Global")
+
+        await client.post(
+            f"/api/v1/esign/global-templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        response = await client.patch(
+            f"/api/v1/esign/global-templates/{template.id}",
+            json={"name": "Should Fail"},
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 409
+        assert "locked" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_delete_locked_global_template_succeeds(
+        self, client: AsyncClient, db, super_admin_token: str
+    ):
+        """DELETE on a locked global template should still succeed (lock prevents edits, not deletion)."""
+        template = await self._make_global_template(db, name="Delete Lock Test Global")
+
+        await client.post(
+            f"/api/v1/esign/global-templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        response = await client.delete(
+            f"/api/v1/esign/global-templates/{template.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_copy_global_template_produces_unlocked_clone(
+        self, client: AsyncClient, db, super_admin_token: str
+    ):
+        """POST /copy returns 201 with an unlocked global clone whose name ends with '(Copy)'."""
+        template = await self._make_global_template(db, name="Copy Source Global")
+
+        await client.post(
+            f"/api/v1/esign/global-templates/{template.id}/lock",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        response = await client.post(
+            f"/api/v1/esign/global-templates/{template.id}/copy",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["locked_at"] is None
+        assert data["locked_by_id"] is None
+        assert data["is_global"] is True
+        assert data["client_id"] is None
+        assert data["name"].endswith("(Copy)")
+        assert data["id"] != template.id
+
+    @pytest.mark.asyncio
+    async def test_lock_global_template_not_found_returns_404(
+        self, client: AsyncClient, db, super_admin_token: str
+    ):
+        """POST /lock on a non-existent global template returns 404."""
+        response = await client.post(
+            "/api/v1/esign/global-templates/999999/lock",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 404
