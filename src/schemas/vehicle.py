@@ -43,4 +43,8 @@ class VehicleRead(SQLModel):
     archived_reason: str | None = None
     moved_to_active_at: datetime | None = None
 
+    is_reviewed: bool = False
+    reviewed_at: datetime | None = None
+    reviewed_by: str | None = None
+
     current_driver: DriverRead | None = None

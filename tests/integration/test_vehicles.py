@@ -580,3 +580,90 @@ class TestVehiclesUnassignEndpoint:
         )
 
         assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# TestVehicleIsReviewedToggle
+# ---------------------------------------------------------------------------
+
+
+class TestVehicleIsReviewedToggle:
+    """PATCH /api/v1/carriers/{client_id}/vehicles/{vehicle_id} is_reviewed toggle."""
+
+    @pytest.mark.asyncio
+    async def test_patch_vehicle_set_reviewed(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH with is_reviewed=true sets reviewed_at and reviewed_by."""
+        tc = await _make_client(db, "VIR111111", "Vehicle Reviewed Set")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "VIR-001")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_reviewed": True},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_reviewed"] is True
+        assert data["reviewed_at"] is not None
+        assert data["reviewed_by"] == admin_user.email
+
+    @pytest.mark.asyncio
+    async def test_patch_vehicle_unset_reviewed(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH with is_reviewed=false clears reviewed_at and reviewed_by."""
+        tc = await _make_client(db, "VIR222222", "Vehicle Reviewed Unset")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "VIR-002")
+
+        # First set reviewed to true
+        await client.patch(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_reviewed": True},
+        )
+
+        # Then unset it
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_reviewed": False},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_reviewed"] is False
+        assert data["reviewed_at"] is None
+        assert data["reviewed_by"] is None
+
+    @pytest.mark.asyncio
+    async def test_patch_vehicle_without_is_reviewed_does_not_mutate(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH without is_reviewed leaves existing reviewed fields unchanged."""
+        tc = await _make_client(db, "VIR333333", "Vehicle Reviewed No Mutate")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "VIR-003")
+
+        # Set reviewed first
+        await client.patch(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_reviewed": True},
+        )
+
+        # Now patch a different field without touching is_reviewed
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"notes": "some note"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_reviewed"] is True
+        assert data["reviewed_at"] is not None

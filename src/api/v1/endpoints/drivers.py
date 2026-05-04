@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -156,6 +157,15 @@ async def update_driver(
     )
 
     data = driver_in.model_dump(exclude_unset=True)
+
+    if "is_reviewed" in data:
+        if data["is_reviewed"]:
+            data["reviewed_at"] = datetime.now(UTC)
+            data["reviewed_by"] = current_user.email
+        else:
+            data["reviewed_at"] = None
+            data["reviewed_by"] = None
+
     compliance_changed = bool(COMPLIANCE_FIELDS & data.keys())
     cdl_changed = bool(CDL_FIELDS & data.keys())
 

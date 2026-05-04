@@ -1185,3 +1185,134 @@ class TestDriverGetEnrichment:
         assert data["id"] == driver.id
         assert data["current_vehicle_id"] is None
         assert data["current_vehicle_unit_number"] is None
+
+
+class TestDriverIsReviewedToggle:
+    """Test PATCH /api/v1/carriers/{client_id}/drivers/{driver_id} is_reviewed toggle."""
+
+    async def _setup_carrier_with_admin_membership(
+        self, db: AsyncSession, user: User, usdot: str, name: str
+    ) -> Client:
+        carrier = Client(
+            name=name,
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=carrier.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+        return carrier
+
+    async def _create_driver(
+        self, db: AsyncSession, client_id: int, email: str
+    ) -> Driver:
+        driver = Driver(
+            client_id=client_id,
+            first_name="Review",
+            last_name="Driver",
+            email=email,
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+        return driver
+
+    @pytest.mark.asyncio
+    async def test_patch_driver_set_reviewed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with is_reviewed=true sets reviewed_at and reviewed_by."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "IR111111", "Driver Reviewed Set"
+        )
+        driver = await self._create_driver(db, carrier.id, "ir_driver1@example.com")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_reviewed": True},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_reviewed"] is True
+        assert data["reviewed_at"] is not None
+        assert data["reviewed_by"] == admin_user.email
+
+    @pytest.mark.asyncio
+    async def test_patch_driver_unset_reviewed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with is_reviewed=false clears reviewed_at and reviewed_by."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "IR222222", "Driver Reviewed Unset"
+        )
+        driver = await self._create_driver(db, carrier.id, "ir_driver2@example.com")
+
+        # First set reviewed to true
+        await client.patch(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_reviewed": True},
+        )
+
+        # Then unset it
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_reviewed": False},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_reviewed"] is False
+        assert data["reviewed_at"] is None
+        assert data["reviewed_by"] is None
+
+    @pytest.mark.asyncio
+    async def test_patch_driver_without_is_reviewed_does_not_mutate(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH without is_reviewed leaves existing reviewed fields unchanged."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "IR333333", "Driver Reviewed No Mutate"
+        )
+        driver = await self._create_driver(db, carrier.id, "ir_driver3@example.com")
+
+        # Set reviewed first
+        await client.patch(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_reviewed": True},
+        )
+
+        # Now patch a different field without touching is_reviewed
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"notes": "some note"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_reviewed"] is True
+        assert data["reviewed_at"] is not None
