@@ -8,6 +8,7 @@ login, 2FA, query wizard, and result capture.
 
 from __future__ import annotations
 
+import re
 import structlog
 
 from src.workers.async_bridge import run_async
@@ -101,15 +102,20 @@ async def _run_check(
 
         qt = ClearinghouseQueryType(query_type)
 
+        # Normalize CDL fields before sending to FMCSA:
+        # - Strip non-alphanumeric chars from CDL number (hyphens, spaces, dots, etc.)
+        # - Trim whitespace from name and state fields
+        cdl_normalized = re.sub(r"[^A-Za-z0-9]", "", driver.license_number)
+
         driver_info = DriverInfo(
-            first_name=driver.first_name or "",
-            last_name=driver.last_name or "",
+            first_name=(driver.first_name or "").strip(),
+            last_name=(driver.last_name or "").strip(),
             dob_month=str(driver.date_of_birth.month),
             dob_day=str(driver.date_of_birth.day),
             dob_year=str(driver.date_of_birth.year),
-            cdl_number=driver.license_number,
+            cdl_number=cdl_normalized,
             country="United States",
-            state=driver.license_state,
+            state=(driver.license_state or "").strip(),
         )
 
         result = await service.run_check(
