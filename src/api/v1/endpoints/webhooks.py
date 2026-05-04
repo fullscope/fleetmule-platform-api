@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -248,6 +249,159 @@ async def checkr_webhook(
     return {"status": "received"}
 
 
+# Regex to extract the order GUID from TazWorks resourcePath.
+# Matches the UUID-like segment immediately after "/orders/".
+# Path formats:
+#   order.completed / order.canceled:
+#       /clients/{clientGuid}/orders/{orderGuid}
+#   order.search.completed:
+#       /clients/{clientGuid}/orders/{orderGuid}/searches/{searchGuid}
+_TAZWORKS_ORDER_GUID_RE = re.compile(
+    r"/orders/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+
+# Normalize TazWorks orderDetail.status → our standard values.
+# "complete" is terminal — everything else is still in-flight or errored.
+_TAZWORKS_STATUS_MAP: dict[str, str] = {
+    "new": "pending",
+    "pending": "pending",
+    "app-pending": "pending",
+    "app-ready": "pending",
+    "dispatched qc": "pending",
+    "draft": "pending",
+    "end-user": "pending",
+    "pre-pull": "pending",
+    "pending review": "pending",
+    "qa review": "pending",
+    "client message": "pending",
+    "archived": "pending",
+    "complete": "clear",
+    "internal-error": "error",
+    "canceled": "cancelled",
+}
+
+
+async def _process_tazworks_order_completed(
+    order_guid: str,
+    event_timestamp: int | None,
+) -> None:
+    """Background task: fetch real order status from TazWorks API, update driver, attach PDF.
+
+    Called for ``order.completed`` and ``order.canceled`` events. All I/O is
+    done here so the webhook handler can return 200 immediately and satisfy
+    TazWorks' 5-second response window.
+
+    A fresh DB session is opened here because the request-scoped session is
+    already closed by the time the background task runs.
+    """
+    from fleetmule_core.db.session import async_session_factory
+    from fleetmule_core.services.mvr_service import get_mvr_service
+    from fleetmule_core.services.notification_service import notify_screening_complete
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    async with async_session_factory() as db:
+        result = await db.execute(
+            select(Driver).where(Driver.mvr_order_id == order_guid)
+        )
+        driver = result.scalar_one_or_none()
+        if not driver:
+            logger.warning(
+                "tazworks_bg_driver_not_found",
+                order_guid=order_guid,
+            )
+            return
+
+        # Duplicate / out-of-order guard: if mvr_completed_at is already set and the
+        # incoming event's timestamp is older, skip — the order was already processed.
+        if driver.mvr_completed_at is not None and event_timestamp is not None:
+            completed_ts = int(driver.mvr_completed_at.timestamp())
+            if event_timestamp < completed_ts:
+                logger.info(
+                    "tazworks_bg_stale_event_skipped",
+                    driver_id=driver.id,
+                    order_guid=order_guid,
+                    event_ts=event_timestamp,
+                    completed_ts=completed_ts,
+                )
+                return
+
+        # Fetch the real order status from TazWorks API.
+        mvr_service = get_mvr_service()
+        try:
+            status_response = await mvr_service.get_order_status(order_guid)
+        except Exception as exc:
+            logger.error(
+                "tazworks_bg_get_order_status_failed",
+                order_guid=order_guid,
+                error=str(exc),
+            )
+            return
+
+        order_detail = status_response.get("orderDetail") or {}
+        raw_status: str = (order_detail.get("status") or "").strip().lower()
+        report_url: str | None = order_detail.get("reportUrl") or None
+
+        normalized_status = _TAZWORKS_STATUS_MAP.get(raw_status, "pending")
+        is_terminal = normalized_status in ("clear", "cancelled", "error")
+
+        driver.mvr_status = normalized_status
+        if normalized_status == "clear":
+            driver.mvr_result = "pass"
+        elif normalized_status in ("error", "cancelled"):
+            driver.mvr_result = None
+        elif normalized_status != "pending":
+            driver.mvr_result = "review"
+        if report_url:
+            driver.mvr_report_url = report_url
+        if is_terminal:
+            driver.mvr_completed_at = datetime.now(UTC)
+        await driver.save(db)
+
+        if normalized_status == "clear":
+            # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
+            # Guard against re-delivery: skip if a document is already attached.
+            if not driver.mvr_report_document_id:
+                try:
+                    pdf_bytes = await mvr_service.get_order_report_pdf(order_guid)
+                    if pdf_bytes:
+                        filename = f"MVR_{driver.last_name}_{order_guid}.pdf"
+                        _, doc_id = await attach_screening_report(
+                            db,
+                            driver,
+                            pdf_bytes,
+                            document_type="MVR Report",
+                            filename=filename,
+                            uploaded_by_id=None,  # webhook-initiated, no user actor
+                        )
+                        driver.mvr_report_document_id = doc_id
+                        await driver.save(db)
+                except Exception as exc:
+                    logger.error(
+                        "tazworks_bg_pdf_attach_failed",
+                        driver_id=driver.id,
+                        order_guid=order_guid,
+                        error=str(exc),
+                    )
+
+        passed = normalized_status == "clear"
+
+        await notify_screening_complete(
+            client_id=driver.client_id,
+            candidate_id=driver.id,
+            candidate_name=f"{driver.first_name} {driver.last_name}",
+            screening_type="MVR",
+            passed=passed,
+            db=db,
+        )
+
+        logger.info(
+            "tazworks_bg_order_processed",
+            driver_id=driver.id,
+            order_guid=order_guid,
+            normalized_status=normalized_status,
+        )
+
+
 @router.post("/tazworks")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def tazworks_webhook(
@@ -255,25 +409,38 @@ async def tazworks_webhook(
     db: AsyncSessionDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    """
-    Handle TazWorks MVR order status postback (data postback).
+    """Handle TazWorks Advanced API event-notification webhooks.
 
-    TazWorks sends a JSON postback when an order status changes (configured
-    in the TazWorks portal under client postback settings).
+    TazWorks sends a JSON notification when an order or search changes state.
+    The payload is a *notification only* — it does NOT contain order results.
+    We must call the TazWorks API to fetch the actual status after receipt.
 
-    Expected JSON payload:
+    Expected JSON payload::
+
         {
-          "orderGuid": "3d3429e3-...",
-          "orderStatus": "complete",    # or "new", "pending", "internal-error", etc.
-          "reportUrl": "https://..."    # optional — link to the report
+          "version": 1,
+          "resourceGuid": "<search-or-order-guid>",
+          "event": "order.completed",
+          "resourcePath": "/clients/{clientGuid}/orders/{orderGuid}",
+          "timestamp": 1580153480,
+          "baseClientGuid": "<clientGuid>",
+          "instanceGuid": "<instanceGuid>"
         }
 
-    TazWorks orderStatus values:
-        new, pending, app-pending, app-ready, pending review,
-        complete, internal-error, canceled, client message,
-        dispatched qc, draft, end-user, pre-pull, qa review, archived
+    Events handled:
+      - ``order.completed``        — terminal; triggers full status fetch + PDF attach
+      - ``order.canceled``         — terminal; triggers status fetch (sets cancelled)
+      - ``order.search.completed`` — partial; logged only, no further processing
+      - any other event            — logged and acknowledged
 
-    Configure postback URL in TazWorks portal:  <base_url>/api/v1/webhooks/tazworks
+    TazWorks retries if we don't respond 2XX within 5 seconds, so we return
+    200 immediately and do all heavy work in a ``BackgroundTasks`` callback.
+
+    Auth: ``Authorization: <token>`` header (raw token, no "Bearer " prefix) or
+    ``?secret=`` query param (for postback URL embedding).
+
+    Configure notification URL in TazWorks portal:
+        <base_url>/api/v1/webhooks/tazworks[?secret=<token>]
     """
     # ------------------------------------------------------------------
     # Shared-secret validation (defense-in-depth; IP allow-listing is
@@ -281,13 +448,11 @@ async def tazworks_webhook(
     # ------------------------------------------------------------------
     webhook_secret = get_settings().tazworks.webhook_secret.get_secret_value()
     if webhook_secret:
-        # Accept secret from ?secret= query param (simplest for TazWorks
-        # postback URL config) or Authorization: Bearer <token> header.
-        provided = request.query_params.get("secret", "")
+        # Primary: Authorization: <raw-token>  (TazWorks sends no "Bearer " prefix)
+        # Fallback: ?secret= query param (convenient for postback URL embedding)
+        provided = request.headers.get("authorization", "").strip()
         if not provided:
-            auth_header = request.headers.get("authorization", "")
-            if auth_header.lower().startswith("bearer "):
-                provided = auth_header[7:]
+            provided = request.query_params.get("secret", "")
         if not hmac.compare_digest(provided.encode(), webhook_secret.encode()):
             logger.warning("tazworks_webhook_invalid_secret")
             raise HTTPException(status_code=401, detail="Invalid webhook secret")
@@ -310,125 +475,60 @@ async def tazworks_webhook(
         )
 
     payload = await request.json()
-    logger.info("tazworks_webhook_received", payload=payload)
 
-    # Support both flat postback format {"orderGuid", "orderStatus", "reportUrl"}
-    # and nested format {"orderDetail": {"status", "reportUrl"}, ...}
-    order_detail = payload.get("orderDetail") or {}
+    tw_event: str = payload.get("event", "")
+    resource_guid: str = payload.get("resourceGuid", "")
+    resource_path: str = payload.get("resourcePath", "")
+    event_timestamp: int | None = payload.get("timestamp")
 
-    order_guid: str = (
-        payload.get("orderGuid") or order_detail.get("orderGuid") or ""
-    ).strip()
-    if not order_guid:
+    logger.info(
+        "tazworks_webhook_received",
+        tw_event=tw_event,
+        resource_guid=resource_guid,
+        resource_path=resource_path,
+        timestamp=event_timestamp,
+    )
+
+    if tw_event == "order.search.completed":
+        # Individual search completed — useful for progress tracking but not terminal.
+        # Log it and return 200; we only act on the full order completion.
+        logger.info(
+            "tazworks_webhook_search_completed_ignored",
+            resource_guid=resource_guid,
+            resource_path=resource_path,
+        )
         return {"status": "received"}
 
-    raw_status: str = (
-        (payload.get("orderStatus") or order_detail.get("status") or "").strip().lower()
-    )
-    report_url: str | None = (
-        payload.get("reportUrl") or order_detail.get("reportUrl") or None
-    )
-
-    # Normalize TazWorks orderStatus → our standard values
-    # "complete" is terminal — everything else is still in-flight or errored
-    STATUS_MAP: dict[str, str] = {
-        "new": "pending",
-        "pending": "pending",
-        "app-pending": "pending",
-        "app-ready": "pending",
-        "dispatched qc": "pending",
-        "draft": "pending",
-        "end-user": "pending",
-        "pre-pull": "pending",
-        "pending review": "pending",
-        "qa review": "pending",
-        "client message": "pending",
-        "archived": "pending",
-        "complete": "clear",
-        "internal-error": "error",
-        "canceled": "cancelled",
-    }
-    normalized_status = STATUS_MAP.get(raw_status, "pending")
-    is_complete = raw_status == "complete"
-
-    result = await db.execute(select(Driver).where(Driver.mvr_order_id == order_guid))
-    driver = result.scalar_one_or_none()
-    if not driver:
-        return {"status": "received"}  # idempotent — unknown order GUID
-
-    driver.mvr_status = normalized_status
-    # Derive mvr_result from normalized status
-    if normalized_status == "clear":
-        driver.mvr_result = "pass"
-    elif normalized_status in ("error", "cancelled"):
-        driver.mvr_result = None
-    elif normalized_status != "pending":
-        driver.mvr_result = "review"
-    if report_url:
-        driver.mvr_report_url = report_url
-    if is_complete:
-        driver.mvr_completed_at = datetime.now(UTC)
-    await driver.save(db)
-
-    if is_complete:
-        # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
-        # Guard against re-delivery: skip if a document is already attached.
-        if not driver.mvr_report_document_id:
-            try:
-                from fleetmule_core.services.mvr_service import get_mvr_service
-                from fleetmule_core.services.screening_report_service import (
-                    attach_screening_report,
-                )
-
-                mvr_service = get_mvr_service()
-                pdf_bytes = await mvr_service.get_order_report_pdf(order_guid)
-                if pdf_bytes:
-                    filename = f"MVR_{driver.last_name}_{order_guid}.pdf"
-                    _, doc_id = await attach_screening_report(
-                        db,
-                        driver,
-                        pdf_bytes,
-                        document_type="MVR Report",
-                        filename=filename,
-                        uploaded_by_id=None,  # webhook-initiated, no user actor
-                    )
-                    driver.mvr_report_document_id = doc_id
-                    await driver.save(db)
-            except Exception as exc:
-                logger.error(
-                    "mvr_pdf_attach_failed",
-                    driver_id=driver.id,
-                    order_guid=order_guid,
-                    error=str(exc),
-                )
-
-        passed = normalized_status == "clear"
-
-        # In-app notification
-        from fleetmule_core.services.notification_service import (
-            notify_screening_complete,
+    if tw_event not in ("order.completed", "order.canceled"):
+        # Unknown / future event type — acknowledge and move on.
+        logger.info(
+            "tazworks_webhook_unknown_event_ignored",
+            tw_event=tw_event,
+            resource_guid=resource_guid,
         )
+        return {"status": "received"}
 
-        await notify_screening_complete(
-            client_id=driver.client_id,
-            candidate_id=driver.id,
-            candidate_name=f"{driver.first_name} {driver.last_name}",
-            screening_type="MVR",
-            passed=passed,
-            db=db,
+    # Extract the order GUID from resourcePath.
+    # Path format: /clients/{clientGuid}/orders/{orderGuid}[/searches/{searchGuid}]
+    match = _TAZWORKS_ORDER_GUID_RE.search(resource_path)
+    if not match:
+        logger.warning(
+            "tazworks_webhook_no_order_guid_in_path",
+            tw_event=tw_event,
+            resource_path=resource_path,
         )
+        return {"status": "received"}
 
-        # SMS temporarily disabled — uncomment when ready to enable
-        # from fleetmule_core.integrations.sms import get_sms_service
-        # sms_service = get_sms_service()
-        # if sms_service.is_configured() and driver.phone:
-        #     sms_type = "mvr_passed" if passed else "mvr_failed"
-        #     background_tasks.add_task(
-        #         sms_service.send_hiring_sms,
-        #         driver,
-        #         sms_type,
-        #         {"candidateName": f"{driver.first_name} {driver.last_name}"},
-        #     )
+    order_guid = match.group(1)
+
+    # Return 200 immediately — TazWorks will retry if we take > 5 seconds.
+    # All heavy processing (API calls, DB writes, PDF fetch, notifications)
+    # happens inside the background task using a fresh DB session.
+    background_tasks.add_task(
+        _process_tazworks_order_completed,
+        order_guid,
+        event_timestamp,
+    )
 
     return {"status": "received"}
 
