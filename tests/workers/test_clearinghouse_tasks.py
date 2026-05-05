@@ -459,10 +459,13 @@ class TestRunCheckNonRetryableFailure:
             from src.workers.tasks.clearinghouse_browser import run_clearinghouse_check
 
             mock_self = MagicMock()
-            # __wrapped__ is set by functools.wraps inside the Celery decorator and
-            # points to the original function that accepts (self, ...) positionally.
-            # Pyright doesn't know Celery adds this attribute, hence the ignore.
-            result = run_clearinghouse_check.__wrapped__(  # type: ignore[attr-defined]
+            # __wrapped__ lives on the Celery task class. Accessing it through
+            # the instance triggers the descriptor protocol and binds the task
+            # itself as `self`, so we'd pass mock_self into `driver_id`. Pull
+            # it off the class to get the raw function and bind mock_self
+            # ourselves.
+            raw_fn = run_clearinghouse_check.__class__.__wrapped__  # type: ignore[attr-defined]
+            result = raw_fn(
                 mock_self,
                 driver_id=1,
                 query_type="full",

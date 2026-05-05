@@ -9,6 +9,7 @@ login, 2FA, query wizard, and result capture.
 from __future__ import annotations
 
 import re
+
 import structlog
 
 from src.workers.async_bridge import run_async
