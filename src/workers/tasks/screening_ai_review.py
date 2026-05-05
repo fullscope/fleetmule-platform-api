@@ -141,6 +141,12 @@ async def _run_screening_ai_review_async(
             )
 
         except Exception:
+            # Intentionally swallowed: notification MUST fire even when AI
+            # fails.  The task-level autoretry_for handles infrastructure
+            # errors (DB down, import errors) that occur *outside* this
+            # try block; AI transient errors are accepted as graceful
+            # degradation — the notification still goes out without a
+            # summary.
             logger.error(
                 "screening_ai_review_failed",
                 driver_id=driver_id,
