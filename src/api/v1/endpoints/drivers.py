@@ -18,6 +18,7 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.driver import (
     CDLScanResult,
     DriverCreate,
+    DriverListItem,
     DriverRead,
     DriverTerminateRequest,
     DriverUpdate,
@@ -31,7 +32,7 @@ router = APIRouter()
 MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
-@router.get("/", response_model=FleetPage[DriverRead])
+@router.get("/", response_model=FleetPage[DriverListItem])
 async def list_drivers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -80,7 +81,7 @@ async def list_drivers(
     async def transform(items: list) -> list:
         driver_dicts = [d.model_dump() for d in items]
         enriched = await fleet_service.enrich_drivers_with_vehicle(db, driver_dicts)
-        return [DriverRead.model_validate(d) for d in enriched]
+        return [DriverListItem.model_validate(d) for d in enriched]
 
     return await paginate(db, stmt, transformer=transform)
 
