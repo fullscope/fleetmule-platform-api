@@ -14,6 +14,34 @@ from sqlmodel import SQLModel
 from src.schemas.driver import DriverRead
 
 
+class DriverBrief(SQLModel):
+    """Minimal driver info for nested display in vehicle lists."""
+
+    id: int
+    first_name: str
+    last_name: str
+
+
+class VehicleListItem(SQLModel):
+    """Lightweight vehicle representation for list endpoints."""
+
+    id: int
+    client_id: int
+    unit_number: str
+    type: VehicleType
+    vin: str | None = None
+    year: int | None = None
+    make: str | None = None
+    model: str | None = None
+    status: VehicleStatus
+    odometer_miles: int | None = None
+    is_reviewed: bool = False
+    moved_to_active_at: datetime | None = None
+    archived_at: datetime | None = None
+    created_at: datetime | None = None
+    current_driver: DriverBrief | None = None
+
+
 class VehicleRead(SQLModel):
     id: int
     client_id: int
