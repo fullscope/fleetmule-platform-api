@@ -218,18 +218,13 @@ async def checkr_webhook(
         driver.checkr_mvr_result = mvr_result
         await driver.save(db)
 
-        # In-app notification for MVR result
-        from fleetmule_core.services.notification_service import (
-            notify_screening_complete,
-        )
+        # Enqueue AI review + notification for MVR result
+        from src.workers.tasks.screening_ai_review import run_screening_ai_review
 
-        await notify_screening_complete(
-            client_id=driver.client_id,
-            candidate_id=driver.id,
-            candidate_name=f"{driver.first_name} {driver.last_name}",
-            screening_type="MVR",
-            passed=mvr_result == "clear",
-            db=db,
+        run_screening_ai_review.delay(
+            driver_id=driver.id,
+            screening_type="mvr",
+            send_notification=True,
         )
 
         # SMS temporarily disabled — uncomment when ready to enable
@@ -296,7 +291,6 @@ async def _process_tazworks_order_completed(
     """
     from fleetmule_core.db.session import async_session_factory
     from fleetmule_core.services.mvr_service import get_mvr_service
-    from fleetmule_core.services.notification_service import notify_screening_complete
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
     async with async_session_factory() as db:
@@ -383,15 +377,12 @@ async def _process_tazworks_order_completed(
                         error=str(exc),
                     )
 
-        passed = normalized_status == "clear"
+        from src.workers.tasks.screening_ai_review import run_screening_ai_review
 
-        await notify_screening_complete(
-            client_id=driver.client_id,
-            candidate_id=driver.id,
-            candidate_name=f"{driver.first_name} {driver.last_name}",
-            screening_type="MVR",
-            passed=passed,
-            db=db,
+        run_screening_ai_review.delay(
+            driver_id=driver.id,
+            screening_type="mvr",
+            send_notification=True,
         )
 
         logger.info(
