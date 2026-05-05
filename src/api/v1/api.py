@@ -17,6 +17,7 @@ from src.api.v1.endpoints import (
     esign,
     fleet_maintenance,
     insurance_contacts,
+    molly_memories,
     notification_preferences,
     notifications,
     pev,
@@ -261,6 +262,13 @@ api_router.include_router(
     notification_preferences.preferences_router,
     prefix="/users/me/notification-preferences",
     tags=["notifications", "mcp_exclude"],
+)
+
+# Molly memories (user-scoped, personal AI preferences)
+api_router.include_router(
+    molly_memories.router,
+    prefix="/users/me/memories",
+    tags=["molly", "mcp_exclude"],
 )
 
 # Public & Webhooks
