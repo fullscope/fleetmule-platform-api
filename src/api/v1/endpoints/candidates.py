@@ -55,7 +55,9 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.candidate import (
+    AiReviewAcceptedResponse,
     CandidateDetailRead,
+    CdlDocumentItem,
     CdlReviewUpdate,
     ClearinghouseQueryRequest,
     ClearinghouseTaskStatusResponse,
@@ -69,6 +71,7 @@ from src.schemas.candidate import (
     RejectApplicationRequest,
     RoadTestResultRequest,
     RoadTestScheduleRequest,
+    ScreeningReviewResponse,
     SendApplicationRequest,
     SendApplicationResponse,
     SendConsentsRequest,
@@ -2392,6 +2395,7 @@ _CANDIDATE_STAGES = {"lead", "screening", "background_check", "offer", "onboardi
 
 @router.get(
     "/{candidate_id}/cdl-documents",
+    response_model=list[CdlDocumentItem],
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
 )
@@ -2444,6 +2448,7 @@ async def get_cdl_documents(
 
 @router.post(
     "/{candidate_id}/ai-cdl-review",
+    response_model=ScreeningReviewResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
 )
@@ -2571,30 +2576,31 @@ async def ai_cdl_review(
     }
 
 
+_ASYNC_REVIEW_STEPS = {"mvr", "clearinghouse", "psp"}
+
+
 @router.post(
     "/{candidate_id}/ai-review/{step_id}",
+    response_model=AiReviewAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
 )
 async def ai_review_step(
     step_id: str,
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
-    """Trigger AI review for a specific screening step.
+    """Trigger async AI review for a screening step (MVR, PSP, Clearinghouse).
 
-    For CDL: runs synchronously and returns result.
-    For MVR/PSP/Clearinghouse: enqueues Celery task, returns 202.
+    Enqueues a Celery task and returns 202 Accepted.
+    For CDL review, use the dedicated POST /ai-cdl-review endpoint instead.
     """
-    from fleetmule_core.services.screening_review import VALID_SCREENING_STEPS
-
-    if step_id not in VALID_SCREENING_STEPS:
-        raise HTTPException(status_code=400, detail=f"Invalid step: {step_id}")
-
-    if step_id == "cdl_review":
-        return await ai_cdl_review(db, current_user, client, candidate)
+    if step_id not in _ASYNC_REVIEW_STEPS:
+        valid = ", ".join(sorted(_ASYNC_REVIEW_STEPS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid step: {step_id}. Valid steps: {valid}",
+        )
 
     from src.workers.tasks.screening_ai_review import run_screening_ai_review
 

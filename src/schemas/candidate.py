@@ -49,3 +49,29 @@ class SendConsentsResponse(SQLModel):
 
 class CandidateDetailRead(DriverRead):
     activities: list[CandidateActivityRead] = []
+
+
+class CdlDocumentItem(SQLModel):
+    """Single CDL document file with presigned URL."""
+
+    document_type: str
+    file_id: int
+    url: str
+    filename: str
+    mime_type: str
+
+
+class ScreeningReviewResponse(SQLModel):
+    """AI screening review result."""
+
+    summary: str
+    decision: str
+    key_findings: list[str]
+    risk_factors: list[str]
+
+
+class AiReviewAcceptedResponse(SQLModel):
+    """Response when an async AI review is queued."""
+
+    status: str
+    message: str
