@@ -2457,7 +2457,9 @@ async def ai_cdl_review(
     from fleetmule_core.integrations.s3.s3_service import get_s3_service
     from fleetmule_core.models.document import EntityDocument
     from fleetmule_core.services.screening_review import (
-        ScreeningReviewResult,  # noqa: F401
+        MODEL_NAME as SCREENING_MODEL_NAME,
+    )
+    from fleetmule_core.services.screening_review import (
         review_cdl,
     )
     from fleetmule_core.services.usage.constants import (
@@ -2544,7 +2546,7 @@ async def ai_cdl_review(
         "key_findings": review_result.key_findings,
         "risk_factors": review_result.risk_factors,
         "reviewed_at": datetime.now(UTC).isoformat(),
-        "model": "gemini-2.5-flash",
+        "model": SCREENING_MODEL_NAME,
     }
     candidate.ai_screening_reviews = reviews
     flag_modified(candidate, "ai_screening_reviews")
@@ -2558,7 +2560,7 @@ async def ai_cdl_review(
         source=SOURCE_SCREENING_REVIEW,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
-        model_spec="gemini-2.5-flash",
+        model_spec=SCREENING_MODEL_NAME,
     )
 
     return {

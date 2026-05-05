@@ -47,7 +47,7 @@ async def _run_screening_ai_review_async(
     from datetime import UTC, datetime
 
     from fleetmule_core.models.driver import Driver
-    from fleetmule_core.services.screening_review import review_screening
+    from fleetmule_core.services.screening_review import MODEL_NAME, review_screening
     from fleetmule_core.services.usage.constants import (
         CATEGORY_DOCUMENT_AI,
         SOURCE_SCREENING_REVIEW,
@@ -113,7 +113,7 @@ async def _run_screening_ai_review_async(
                 "key_findings": review_result.key_findings,
                 "risk_factors": review_result.risk_factors,
                 "reviewed_at": datetime.now(UTC).isoformat(),
-                "model": "gemini-2.5-flash",
+                "model": MODEL_NAME,
             }
             driver.ai_screening_reviews = reviews
             flag_modified(driver, "ai_screening_reviews")
@@ -130,7 +130,7 @@ async def _run_screening_ai_review_async(
                 source=SOURCE_SCREENING_REVIEW,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                model_spec="gemini-2.5-flash",
+                model_spec=MODEL_NAME,
             )
 
             logger.info(
@@ -165,8 +165,6 @@ async def _run_screening_ai_review_async(
                 ai_summary=ai_summary,
             )
 
-        await db.commit()
-
 
 async def _send_notification_only(driver_id: int, screening_type: str) -> None:
     """Fallback: send notification without AI summary when API key is missing."""
@@ -189,7 +187,6 @@ async def _send_notification_only(driver_id: int, screening_type: str) -> None:
             passed=passed,
             db=db,
         )
-        await db.commit()
 
 
 def _screening_type_label(screening_type: str) -> str:
@@ -205,7 +202,9 @@ def _screening_type_label(screening_type: str) -> str:
 def _determine_passed(driver: Any, screening_type: str) -> bool:
     """Determine if the screening result is a pass based on driver fields."""
     if screening_type == "mvr":
-        return driver.mvr_status == "clear"
+        # Check primary TazWorks field; fall back to legacy Checkr field
+        status = driver.mvr_status or getattr(driver, "checkr_mvr_status", None)
+        return status == "clear"
     if screening_type == "clearinghouse":
         from fleetmule_core.models.driver import ClearinghouseResult
 
