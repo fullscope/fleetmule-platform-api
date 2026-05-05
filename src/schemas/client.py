@@ -117,6 +117,7 @@ class ClientSettingsRead(SQLModel):
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
     hiring_pipeline: HiringPipelineSettings | None = None
+    hiring_requirements: str | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -126,3 +127,4 @@ class ClientSettingsUpdate(SQLModel):
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
     hiring_pipeline: HiringPipelineSettings | None = None
+    hiring_requirements: str | None = None
