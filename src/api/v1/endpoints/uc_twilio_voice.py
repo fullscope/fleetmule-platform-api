@@ -22,6 +22,7 @@ TwiML App.
 
 import secrets
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -35,6 +36,7 @@ from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
@@ -44,8 +46,10 @@ from src.api.deps import (
     CurrentUser,
     authenticate_request_with_optional_token,
     get_uc_db,
+    get_uc_dispatcher,
     get_uc_redis,
 )
+from src.events.types import UcEventType
 from src.services.unifiedchat_service.calls.operator_identity import (
     inbox_id_from_identity,
     user_id_from_identity,
@@ -498,6 +502,7 @@ async def get_call_recording(
 async def trigger_call_transcription(
     call_sid: str,
     current_user: CurrentUser,
+    regenerate: bool = Query(default=False),
     db: AsyncSession = Depends(get_uc_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -507,6 +512,11 @@ async def trigger_call_transcription(
     no longer auto-fired when Twilio finishes the recording. Idempotent for
     in-flight or completed transcripts — the task itself is a no-op when no
     recording URL is attached.
+
+    Pass ``regenerate=true`` to force a fresh run when a cached transcript
+    or summary already exists. Used by the modal's retry button when only
+    the summary half of the pipeline failed (transcript is ``ready`` so
+    the cache short-circuit would otherwise block re-running).
     """
     result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
     message = result.first()
@@ -535,26 +545,30 @@ async def trigger_call_transcription(
     # The frontend's isReady check should keep us out of here in the happy path,
     # but defending here prevents duplicate Gemini work on accidental re-POSTs
     # or a race between click and the MESSAGE_UPDATED WebSocket event.
+    # ``regenerate=true`` bypasses the cache so a failed-summary retry can
+    # actually re-run the pipeline (transcript is ``ready`` in that case so
+    # the cached path would otherwise block).
     transcript = data.get("transcript") or {}
     transcript_status = transcript.get("status")
-    if transcript_status == "ready" and transcript.get("dialogue") is not None:
-        logger.info(
-            "call_transcription_skipped_cached",
-            call_sid=call_sid,
-            user_id=current_user.id,
-        )
-        return {"ok": True, "call_sid": call_sid, "transcript_status": "ready"}
-    if transcript_status == "processing":
-        logger.info(
-            "call_transcription_skipped_in_flight",
-            call_sid=call_sid,
-            user_id=current_user.id,
-        )
-        return {
-            "ok": True,
-            "call_sid": call_sid,
-            "transcript_status": "processing",
-        }
+    if not regenerate:
+        if transcript_status == "ready" and transcript.get("dialogue") is not None:
+            logger.info(
+                "call_transcription_skipped_cached",
+                call_sid=call_sid,
+                user_id=current_user.id,
+            )
+            return {"ok": True, "call_sid": call_sid, "transcript_status": "ready"}
+        if transcript_status == "processing":
+            logger.info(
+                "call_transcription_skipped_in_flight",
+                call_sid=call_sid,
+                user_id=current_user.id,
+            )
+            return {
+                "ok": True,
+                "call_sid": call_sid,
+                "transcript_status": "processing",
+            }
 
     celery_app.send_task(
         "src.workers.tasks.uc_calls.process_call_transcription",
@@ -564,5 +578,102 @@ async def trigger_call_transcription(
         "call_transcription_triggered",
         call_sid=call_sid,
         user_id=current_user.id,
+        regenerate=regenerate,
     )
     return {"ok": True, "call_sid": call_sid, "transcript_status": "queued"}
+
+
+class _MarkActionExecutedBody(BaseModel):
+    resource_ref: dict[str, Any] | None = None
+
+
+@router.post(
+    "/calls/{call_sid}/summary/actions/{action_id}/executed",
+    status_code=status.HTTP_200_OK,
+)
+async def mark_call_summary_action_executed(
+    call_sid: str,
+    action_id: str,
+    body: _MarkActionExecutedBody,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+    dispatcher=Depends(get_uc_dispatcher),
+):
+    """Stamp a suggested action as executed on the persisted call summary.
+
+    The frontend's modal POSTs the actual action (create task, update
+    candidate, etc.) to its existing domain endpoint using its own API
+    client — that path keeps native RBAC and validation. Once the modal
+    succeeds it calls this endpoint with an optional ``resource_ref``
+    pointing at what was just created/updated, and we record the
+    executed-state on the matching action so the UI badges it as done
+    and other operators see the change live via MESSAGE_UPDATED.
+    """
+    result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+    message = result.first()
+    if not message:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        if message.carrier_id is not None:
+            membership = await main_db.exec(
+                select(UserCarrierRole.carrier_id).where(
+                    UserCarrierRole.user_id == current_user.id,
+                    UserCarrierRole.carrier_id == message.carrier_id,
+                )
+            )
+            if membership.first() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    attrs = dict(message.content_attributes or {})
+    data = dict(attrs.get("data") or {})
+    summary = dict(data.get("summary") or {})
+    actions = list(summary.get("suggested_actions") or [])
+
+    target_index = next(
+        (i for i, a in enumerate(actions) if a.get("id") == action_id),
+        None,
+    )
+    if target_index is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    updated = dict(actions[target_index])
+    if updated.get("executed_at"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Action already marked executed.",
+        )
+    updated["executed_at"] = datetime.now(UTC).isoformat()
+    updated["executed_by_user_id"] = current_user.id
+    updated["executed_resource_ref"] = body.resource_ref
+    actions[target_index] = updated
+
+    summary["suggested_actions"] = actions
+    data["summary"] = summary
+    attrs["data"] = data
+    message.content_attributes = attrs
+    flag_modified(message, "content_attributes")
+    await message.save(db)
+
+    await dispatcher.dispatch(
+        UcEventType.MESSAGE_UPDATED,
+        {
+            "carrier_id": message.carrier_id,
+            "conversation_id": message.conversation_id,
+            "message_id": message.id,
+            "status": message.status,
+            "content_attributes": attrs,
+            "event": UcEventType.MESSAGE_UPDATED.value,
+        },
+    )
+
+    logger.info(
+        "call_summary_action_executed",
+        call_sid=call_sid,
+        action_id=action_id,
+        action_code=updated.get("code"),
+        user_id=current_user.id,
+        resource_ref=body.resource_ref,
+    )
+    return {"ok": True, "action": updated}

@@ -28,6 +28,7 @@ from src.events.types import UcEventType
 from src.services.unifiedchat_service.calls.recording_auth import (
     resolve_recording_auth,
 )
+from src.services.unifiedchat_service.calls.summary import summarise_dialogue
 
 logger = structlog.get_logger(__name__)
 
@@ -66,6 +67,27 @@ class CallTranscriptionService:
             call_direction = self._call_direction(message)
             dialogue = await _transcribe_call_dialogue(wav_bytes, call_direction)
 
+            # Generate the AI summary in the same pipeline so the operator
+            # gets transcript + summary from a single trigger and a single
+            # MESSAGE_UPDATED event. Summary failure is non-fatal — the
+            # transcript is still useful on its own, so we persist a
+            # ``summary.status="failed"`` marker rather than failing the
+            # whole task.
+            summary_blob: dict | None
+            if dialogue.strip():
+                try:
+                    summary_blob = await summarise_dialogue(dialogue)
+                except Exception as exc:
+                    logger.exception("call_summary_inline_failed", call_sid=call_sid)
+                    summary_blob = {
+                        "status": "failed",
+                        "error": f"{type(exc).__name__}: {exc}"[:500],
+                        "completed_at": datetime.now(UTC).isoformat(),
+                    }
+            else:
+                # No speech detected — nothing to summarise.
+                summary_blob = None
+
             # Re-fetch in case CallStatusService mutated content_attributes while
             # we were waiting on Gemini — last write wins on the JSONB blob.
             message = await self._find_message(call_sid) or message
@@ -82,6 +104,12 @@ class CallTranscriptionService:
             transcript.pop("customer", None)
             transcript.pop("agent", None)
             data["transcript"] = transcript
+            if summary_blob is not None:
+                data["summary"] = summary_blob
+            else:
+                # Empty-call case: drop any stale summary from a prior run so
+                # the UI doesn't show outdated content.
+                data.pop("summary", None)
             attrs["data"] = data
             message.content_attributes = attrs
             # JSONB columns aren't wrapped in MutableDict here, so reassignment is
