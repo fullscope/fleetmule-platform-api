@@ -3,7 +3,7 @@ from datetime import datetime
 from fleetmule_core.models.carrier import AuthorityStatus
 from fleetmule_core.schemas.pipeline import VALID_STEP_IDS, HiringPipelineStepConfig
 from pydantic import ConfigDict, field_validator
-from sqlmodel import Field, SQLModel
+from sqlmodel import SQLModel
 
 
 class ClientCreate(SQLModel):
@@ -111,13 +111,16 @@ class HiringPipelineSettings(SQLModel):
         return v
 
 
+_VALID_HIRING_STEP_IDS = {"cdl_review", "mvr", "clearinghouse", "psp"}
+
+
 class ClientSettingsRead(SQLModel):
     """Response schema for client settings."""
 
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
     hiring_pipeline: HiringPipelineSettings | None = None
-    hiring_requirements: str | None = None
+    hiring_requirements: dict[str, str] | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -127,4 +130,25 @@ class ClientSettingsUpdate(SQLModel):
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
     hiring_pipeline: HiringPipelineSettings | None = None
-    hiring_requirements: str | None = Field(default=None, max_length=5000)
+    hiring_requirements: dict[str, str] | None = None
+
+    @field_validator("hiring_requirements")
+    @classmethod
+    def validate_hiring_requirements(
+        cls,
+        v: dict[str, str] | None,
+    ) -> dict[str, str] | None:
+        if v is None:
+            return v
+        invalid_keys = set(v.keys()) - _VALID_HIRING_STEP_IDS
+        if invalid_keys:
+            raise ValueError(
+                f"Invalid hiring requirement step IDs: {sorted(invalid_keys)}. "
+                f"Must be one of: {sorted(_VALID_HIRING_STEP_IDS)}"
+            )
+        for step_id, text in v.items():
+            if len(text) > 5000:
+                raise ValueError(
+                    f"Hiring requirement for step '{step_id}' exceeds 5000 characters"
+                )
+        return v
