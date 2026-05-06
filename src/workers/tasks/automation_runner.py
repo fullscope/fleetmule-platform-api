@@ -66,6 +66,9 @@ async def _execute_automation_async(task_id: int, run_id: int):
         except Exception:
             # SQLite (tests) doesn't support FOR UPDATE SKIP LOCKED — fall back
             # to a plain read so tests still exercise the rest of the function.
+            # Roll back any aborted transaction first so subsequent queries
+            # don't raise InFailedSQLTransactionError on asyncpg.
+            await db.rollback()
             run_obj = await db.get(ScheduledTaskRun, run_id)
             result_row = (run_obj.status,) if run_obj else None
 
@@ -120,6 +123,11 @@ async def _execute_automation_async(task_id: int, run_id: int):
                 run_id=run_id,
                 exc_info=True,
             )
+            # Roll back any partial writes from the failed handler before
+            # writing the failure status — asyncpg leaves the session in a
+            # broken state after any DB error and every subsequent query will
+            # raise InFailedSQLTransactionError until an explicit ROLLBACK.
+            await db.rollback()
             run.status = RunStatus.failed
             run.error_message = str(exc)
 
@@ -129,14 +137,28 @@ async def _execute_automation_async(task_id: int, run_id: int):
                 (run.finished_at - run.started_at).total_seconds() * 1000
             )
 
-        db.add(run)
-        await db.commit()
+        try:
+            db.add(run)
+            await db.commit()
 
-        # Update task stats
-        task.last_run_at = run.started_at
-        task.run_count = (task.run_count or 0) + 1
-        db.add(task)
-        await db.commit()
+            # Update task stats
+            task.last_run_at = run.started_at
+            task.run_count = (task.run_count or 0) + 1
+            db.add(task)
+            await db.commit()
+        except Exception:
+            # A commit failure here (e.g. a serialisation error or connection
+            # drop) must not leave the session permanently broken.  Roll back
+            # so the context-manager can close cleanly, then re-raise so
+            # Celery marks the task as failed and schedules a retry.
+            logger.error(
+                "automation_runner_commit_error",
+                task_id=task_id,
+                run_id=run_id,
+                exc_info=True,
+            )
+            await db.rollback()
+            raise
 
         # Deliver output if successful
         if run.status == RunStatus.success:

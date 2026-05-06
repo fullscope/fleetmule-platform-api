@@ -55,7 +55,9 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.candidate import (
+    AiReviewAcceptedResponse,
     CandidateDetailRead,
+    CdlDocumentItem,
     CdlReviewUpdate,
     ClearinghouseQueryRequest,
     ClearinghouseTaskStatusResponse,
@@ -69,6 +71,7 @@ from src.schemas.candidate import (
     RejectApplicationRequest,
     RoadTestResultRequest,
     RoadTestScheduleRequest,
+    ScreeningReviewResponse,
     SendApplicationRequest,
     SendApplicationResponse,
     SendConsentsRequest,
@@ -1783,7 +1786,6 @@ async def run_psp(
     candidate: DriverDep,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
-    from fleetmule_core.services.notification_service import notify_screening_complete
     from fleetmule_core.services.psp_service import get_psp_service
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
@@ -1861,16 +1863,14 @@ async def run_psp(
     )
     await activity.save(db)
 
-    # In-app notification for terminal statuses
+    # Enqueue AI review + notification for terminal statuses
     if order.status in ("clear", "review", "not-found", "error"):
-        passed = order.status == "clear"
-        await notify_screening_complete(
-            client_id=candidate.client_id,
-            candidate_id=candidate.id,
-            candidate_name=f"{candidate.first_name} {candidate.last_name}",
-            screening_type="PSP",
-            passed=passed,
-            db=db,
+        from src.workers.tasks.screening_ai_review import run_screening_ai_review
+
+        run_screening_ai_review.delay(
+            driver_id=candidate.id,
+            screening_type="psp",
+            send_notification=True,
         )
 
     return candidate
@@ -2384,3 +2384,230 @@ async def scan_cdl(
         quality_issues=quality_issues,
         is_limited_term=cdl_data.is_limited_term,
     )
+
+
+# ---------------------------------------------------------------------------
+# AI Screening Review endpoints
+# ---------------------------------------------------------------------------
+
+_CANDIDATE_STAGES = {"lead", "screening", "background_check", "offer", "onboarding"}
+
+
+@router.get(
+    "/{candidate_id}/cdl-documents",
+    response_model=list[CdlDocumentItem],
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def get_cdl_documents(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Return CDL Front/Back document presigned view URLs for the candidate."""
+    from fleetmule_core.integrations.s3.s3_service import get_s3_service
+    from fleetmule_core.models.document import EntityDocument
+    from sqlalchemy.orm import selectinload
+
+    entity_type = (
+        "candidate" if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES else "driver"
+    )
+
+    stmt = (
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type == entity_type,
+            EntityDocument.entity_id == candidate.id,
+            EntityDocument.document_type.in_(["CDL Front", "CDL Back"]),
+        )
+        .options(selectinload(EntityDocument.files))
+    )
+    result = await db.execute(stmt)
+    docs = result.scalars().all()
+
+    s3_service = get_s3_service()
+    items = []
+    for doc in docs:
+        for f in doc.files:
+            url = s3_service.get_presigned_download_url(
+                f.s3_key, expiration=900, disposition="inline"
+            )
+            items.append(
+                {
+                    "document_type": doc.document_type,
+                    "file_id": f.id,
+                    "url": url,
+                    "filename": f.filename,
+                    "mime_type": f.mime_type or "image/jpeg",
+                }
+            )
+
+    return items
+
+
+@router.post(
+    "/{candidate_id}/ai-cdl-review",
+    response_model=ScreeningReviewResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def ai_cdl_review(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Run AI review of candidate's CDL documents. Returns structured review."""
+    from fleetmule_core.integrations.s3.s3_service import get_s3_service
+    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.services.screening_review import (
+        MODEL_NAME as SCREENING_MODEL_NAME,
+    )
+    from fleetmule_core.services.screening_review import (
+        review_cdl,
+    )
+    from fleetmule_core.services.usage.constants import (
+        CATEGORY_DOCUMENT_AI,
+        SOURCE_SCREENING_REVIEW,
+    )
+    from fleetmule_core.services.usage.usage_service import record_usage
+    from sqlalchemy.orm import selectinload
+    from sqlalchemy.orm.attributes import flag_modified
+
+    settings = get_settings()
+    google_api_key: str | None = None
+    if settings.GOOGLE_API_KEY is not None:
+        google_api_key = settings.GOOGLE_API_KEY.get_secret_value()
+    if not google_api_key and settings.AGENTS_CONFIG:
+        google_api_key = settings.AGENTS_CONFIG.get("google_api_key")
+
+    if not google_api_key:
+        raise HTTPException(status_code=503, detail="AI service not configured")
+
+    entity_type = (
+        "candidate" if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES else "driver"
+    )
+
+    stmt = (
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type == entity_type,
+            EntityDocument.entity_id == candidate.id,
+            EntityDocument.document_type.in_(["CDL Front", "CDL Back"]),
+        )
+        .options(selectinload(EntityDocument.files))
+    )
+    result = await db.execute(stmt)
+    docs = result.scalars().all()
+
+    if not docs:
+        raise HTTPException(status_code=404, detail="No CDL documents found")
+
+    s3_service = get_s3_service()
+    cdl_images: list[bytes] = []
+    for doc in docs:
+        for f in doc.files:
+            img_bytes = await asyncio.to_thread(s3_service.download_file, f.s3_key)
+            if img_bytes:
+                cdl_images.append(img_bytes)
+
+    if not cdl_images:
+        raise HTTPException(status_code=404, detail="Could not download CDL images")
+
+    carrier_requirements: str | None = None
+    if client.settings:
+        carrier_requirements = client.settings.get("hiring_requirements")
+
+    candidate_info = {
+        "license_number": candidate.license_number,
+        "license_state": candidate.license_state,
+        "license_class": candidate.license_class,
+        "license_expiry": str(candidate.license_expiry)
+        if candidate.license_expiry
+        else None,
+        "date_of_birth": str(candidate.date_of_birth)
+        if candidate.date_of_birth
+        else None,
+    }
+
+    try:
+        review_result, input_tokens, output_tokens = await review_cdl(
+            google_api_key=google_api_key,
+            candidate_name=f"{candidate.first_name} {candidate.last_name}",
+            cdl_images=cdl_images,
+            carrier_requirements=carrier_requirements,
+            candidate_info=candidate_info,
+        )
+    except Exception:
+        logger.error("ai_cdl_review_failed", exc_info=True)
+        raise HTTPException(status_code=503, detail="AI review failed") from None
+
+    reviews = dict(candidate.ai_screening_reviews or {})
+    reviews["cdl_review"] = {
+        "summary": review_result.summary,
+        "decision": review_result.decision,
+        "key_findings": review_result.key_findings,
+        "risk_factors": review_result.risk_factors,
+        "reviewed_at": datetime.now(UTC).isoformat(),
+        "model": SCREENING_MODEL_NAME,
+    }
+    candidate.ai_screening_reviews = reviews
+    flag_modified(candidate, "ai_screening_reviews")
+    await candidate.save(db)
+
+    await record_usage(
+        db=db,
+        carrier_id=client.id,
+        user_id=current_user.id,
+        category=CATEGORY_DOCUMENT_AI,
+        source=SOURCE_SCREENING_REVIEW,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        model_spec=SCREENING_MODEL_NAME,
+    )
+
+    return {
+        "summary": review_result.summary,
+        "decision": review_result.decision,
+        "key_findings": review_result.key_findings,
+        "risk_factors": review_result.risk_factors,
+    }
+
+
+_ASYNC_REVIEW_STEPS = {"mvr", "clearinghouse", "psp"}
+
+
+@router.post(
+    "/{candidate_id}/ai-review/{step_id}",
+    response_model=AiReviewAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def ai_review_step(
+    step_id: str,
+    candidate: DriverDep,
+) -> Any:
+    """Trigger async AI review for a screening step (MVR, PSP, Clearinghouse).
+
+    Enqueues a Celery task and returns 202 Accepted.
+    For CDL review, use the dedicated POST /ai-cdl-review endpoint instead.
+    """
+    if step_id not in _ASYNC_REVIEW_STEPS:
+        valid = ", ".join(sorted(_ASYNC_REVIEW_STEPS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid step: {step_id}. Valid steps: {valid}",
+        )
+
+    from src.workers.tasks.screening_ai_review import run_screening_ai_review
+
+    run_screening_ai_review.delay(
+        driver_id=candidate.id,
+        screening_type=step_id,
+        send_notification=False,
+    )
+
+    return {"status": "accepted", "message": f"AI review for {step_id} has been queued"}

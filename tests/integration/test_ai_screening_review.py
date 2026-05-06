@@ -1,0 +1,440 @@
+"""Integration tests for AI screening review endpoints.
+
+Tests:
+- GET /{candidate_id}/cdl-documents
+- POST /{candidate_id}/ai-cdl-review
+- POST /{candidate_id}/ai-review/{step_id}
+- Carrier settings hiring_requirements field
+"""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.document import (
+    DocumentStatus,
+    EntityDocument,
+    EntityDocumentFile,
+    EntityType,
+)
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_carrier(db: AsyncSession, user: User, *, usdot: str) -> Client:
+    """Create a carrier with membership + carrier_owner for the user."""
+    c = Client(
+        name="AI Screening Test Carrier",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await c.save(db)
+    m = UserClientMembership(user_id=user.id, client_id=c.id, access_scope="full")
+    await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=c)
+    return c
+
+
+async def _make_candidate(
+    db: AsyncSession,
+    client_id: int,
+    *,
+    first_name: str = "Jane",
+    last_name: str = "Driver",
+) -> Driver:
+    driver = Driver(
+        client_id=client_id,
+        first_name=first_name,
+        last_name=last_name,
+        lifecycle_stage=LifecycleStage.screening,
+    )
+    await driver.save(db)
+    return driver
+
+
+async def _make_cdl_documents(
+    db: AsyncSession,
+    client_id: int,
+    candidate_id: int,
+) -> list[EntityDocument]:
+    """Create CDL Front and CDL Back documents with mock files."""
+    docs = []
+    for doc_type in ("CDL Front", "CDL Back"):
+        doc = EntityDocument(
+            client_id=client_id,
+            entity_type=EntityType.candidate,
+            entity_id=candidate_id,
+            document_type=doc_type,
+            status=DocumentStatus.pending_review,
+        )
+        await doc.save(db)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            filename=f"{doc_type.lower().replace(' ', '_')}.jpg",
+            s3_key=f"test/{doc_type.lower().replace(' ', '_')}.jpg",
+            size_bytes=1024,
+            mime_type="image/jpeg",
+            is_primary=True,
+        )
+        await f.save(db)
+        docs.append(doc)
+    return docs
+
+
+BASE = "/api/v1/carriers/{client_id}/candidates"
+
+
+# ---------------------------------------------------------------------------
+# GET /{candidate_id}/cdl-documents
+# ---------------------------------------------------------------------------
+
+
+class TestGetCdlDocuments:
+    """Test GET /candidates/{candidate_id}/cdl-documents"""
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_list_when_no_cdl_docs(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="CDL0001")
+        candidate = await _make_candidate(db, carrier.id)
+
+        with patch(
+            "fleetmule_core.integrations.s3.s3_service.get_s3_service"
+        ) as mock_s3:
+            mock_s3.return_value = MagicMock()
+            resp = await client.get(
+                f"{BASE.format(client_id=carrier.id)}/{candidate.id}/cdl-documents",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == []
+
+    @pytest.mark.asyncio
+    async def test_returns_cdl_docs_with_presigned_urls(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="CDL0002")
+        candidate = await _make_candidate(db, carrier.id)
+        await _make_cdl_documents(db, carrier.id, candidate.id)
+
+        mock_s3_svc = MagicMock()
+        mock_s3_svc.get_presigned_download_url.return_value = (
+            "https://s3.example.com/signed"
+        )
+
+        with patch(
+            "fleetmule_core.integrations.s3.s3_service.get_s3_service",
+            return_value=mock_s3_svc,
+        ):
+            resp = await client.get(
+                f"{BASE.format(client_id=carrier.id)}/{candidate.id}/cdl-documents",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 2
+        assert data[0]["url"] == "https://s3.example.com/signed"
+        doc_types = {item["document_type"] for item in data}
+        assert doc_types == {"CDL Front", "CDL Back"}
+
+    @pytest.mark.asyncio
+    async def test_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="CDL0003")
+        candidate = await _make_candidate(db, carrier.id)
+
+        resp = await client.get(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/cdl-documents",
+        )
+        assert resp.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# POST /{candidate_id}/ai-cdl-review
+# ---------------------------------------------------------------------------
+
+
+class TestAiCdlReview:
+    """Test POST /candidates/{candidate_id}/ai-cdl-review"""
+
+    @pytest.mark.asyncio
+    async def test_returns_404_when_no_cdl_docs(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="AICDL001")
+        candidate = await _make_candidate(db, carrier.id)
+
+        # Must set API key so the check passes before we hit the 404 path
+        from src.settings.settings import get_settings
+
+        settings = get_settings()
+        monkeypatch.setattr(
+            settings,
+            "GOOGLE_API_KEY",
+            MagicMock(get_secret_value=lambda: "test-key"),
+        )
+
+        resp = await client.post(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-cdl-review",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_returns_503_when_no_api_key(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="AICDL002")
+        candidate = await _make_candidate(db, carrier.id)
+        await _make_cdl_documents(db, carrier.id, candidate.id)
+
+        # Ensure no API key is set
+        from src.settings.settings import get_settings
+
+        settings = get_settings()
+        monkeypatch.setattr(settings, "GOOGLE_API_KEY", None)
+        monkeypatch.setattr(settings, "AGENTS_CONFIG", None)
+
+        resp = await client.post(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-cdl-review",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_happy_path_returns_review(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="AICDL003")
+        candidate = await _make_candidate(db, carrier.id)
+        await _make_cdl_documents(db, carrier.id, candidate.id)
+
+        from fleetmule_core.services.screening_review.models import (
+            ScreeningReviewResult,
+        )
+
+        mock_result = ScreeningReviewResult(
+            summary="CDL verified. All info matches.",
+            decision="pass",
+            key_findings=["CDL class A matches", "Expiry valid"],
+            risk_factors=[],
+        )
+
+        from src.settings.settings import get_settings
+
+        settings = get_settings()
+        monkeypatch.setattr(
+            settings,
+            "GOOGLE_API_KEY",
+            MagicMock(get_secret_value=lambda: "test-key"),
+        )
+
+        mock_s3_svc = MagicMock()
+        mock_s3_svc.download_file.return_value = b"fake-jpeg-bytes"
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.s3_service.get_s3_service",
+                return_value=mock_s3_svc,
+            ),
+            patch(
+                "fleetmule_core.services.screening_review.review_cdl",
+                new_callable=AsyncMock,
+                return_value=(mock_result, 100, 50),
+            ) as mock_review,
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-cdl-review",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["decision"] == "pass"
+        assert data["summary"] == "CDL verified. All info matches."
+        assert len(data["key_findings"]) == 2
+        assert data["risk_factors"] == []
+        mock_review.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# POST /{candidate_id}/ai-review/{step_id}
+# ---------------------------------------------------------------------------
+
+
+class TestAiReviewStep:
+    """Test POST /candidates/{candidate_id}/ai-review/{step_id}"""
+
+    @pytest.mark.asyncio
+    async def test_invalid_step_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP001")
+        candidate = await _make_candidate(db, carrier.id)
+
+        resp = await client.post(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/invalid_step",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 400
+        assert "Invalid step" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_cdl_review_not_valid_for_async_endpoint(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """cdl_review should be rejected — use /ai-cdl-review instead."""
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP002")
+        candidate = await _make_candidate(db, carrier.id)
+
+        resp = await client.post(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/cdl_review",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_valid_step_returns_202_accepted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP003")
+        candidate = await _make_candidate(db, carrier.id)
+
+        with patch(
+            "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+        ) as mock_task:
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/mvr",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 202
+        data = resp.json()
+        assert data["status"] == "accepted"
+        assert "mvr" in data["message"]
+
+    @pytest.mark.asyncio
+    async def test_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP004")
+        candidate = await _make_candidate(db, carrier.id)
+
+        resp = await client.post(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/mvr",
+        )
+        assert resp.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Carrier settings: hiring_requirements
+# ---------------------------------------------------------------------------
+
+
+class TestHiringRequirementsSettings:
+    """Test PATCH/GET carrier settings with hiring_requirements field."""
+
+    @pytest.mark.asyncio
+    async def test_set_and_get_hiring_requirements(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="HR0001")
+
+        # Set hiring_requirements
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            json={"hiring_requirements": "No violations in last 2 years."},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+
+        # Read it back
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["hiring_requirements"] == "No violations in last 2 years."
+
+    @pytest.mark.asyncio
+    async def test_hiring_requirements_max_length(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="HR0002")
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            json={"hiring_requirements": "x" * 5001},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 422

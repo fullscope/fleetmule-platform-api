@@ -59,6 +59,8 @@ app.conf.include = [
     "src.workers.tasks.notification_dispatch",
     # Deferred post-save work triggered by driver updates
     "src.workers.tasks.driver_post_save",
+    # AI screening review (CDL, MVR, PSP, Clearinghouse)
+    "src.workers.tasks.screening_ai_review",
 ]
 
 app.conf.task_routes = {

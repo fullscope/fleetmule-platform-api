@@ -70,7 +70,6 @@ async def _poll_clearinghouse_consents() -> None:
         ClearinghouseSubmissionStatus,
         Driver,
     )
-    from fleetmule_core.services.notification_service import notify_screening_complete
     from sqlmodel import select
     # SMS temporarily disabled — uncomment when ready to enable
     # from fleetmule_core.integrations.sms import get_sms_service
@@ -216,14 +215,15 @@ async def _poll_clearinghouse_consents() -> None:
                         )
                         await activity.save(db)
 
-                        # In-app notification
-                        await notify_screening_complete(
-                            client_id=driver.client_id,
-                            candidate_id=driver.id,
-                            candidate_name=f"{driver.first_name} {driver.last_name}",
-                            screening_type="Clearinghouse",
-                            passed=(ch_result == ClearinghouseResult.not_prohibited),
-                            db=db,
+                        # Enqueue AI review + notification
+                        from src.workers.tasks.screening_ai_review import (
+                            run_screening_ai_review,
+                        )
+
+                        run_screening_ai_review.delay(
+                            driver_id=driver.id,
+                            screening_type="clearinghouse",
+                            send_notification=True,
                         )
 
                         # SMS temporarily disabled — uncomment when ready to enable

@@ -3,7 +3,7 @@ from datetime import datetime
 from fleetmule_core.models.carrier import AuthorityStatus
 from fleetmule_core.schemas.pipeline import VALID_STEP_IDS, HiringPipelineStepConfig
 from pydantic import ConfigDict, field_validator
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 
 class ClientCreate(SQLModel):
@@ -117,6 +117,7 @@ class ClientSettingsRead(SQLModel):
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
     hiring_pipeline: HiringPipelineSettings | None = None
+    hiring_requirements: str | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -126,3 +127,4 @@ class ClientSettingsUpdate(SQLModel):
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
     hiring_pipeline: HiringPipelineSettings | None = None
+    hiring_requirements: str | None = Field(default=None, max_length=5000)
