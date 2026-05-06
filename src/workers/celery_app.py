@@ -18,6 +18,10 @@ app.conf.update(
     task_time_limit=300,
     task_soft_time_limit=240,
     worker_max_tasks_per_child=100,
+    # Store task args/kwargs in the result backend so the status endpoint can
+    # validate that a polled task_id actually belongs to the requested candidate
+    # (prevents cross-tenant task_id probing).
+    result_extended=True,
 )
 
 if settings.REDIS_URL and settings.REDIS_URL.startswith("rediss://"):

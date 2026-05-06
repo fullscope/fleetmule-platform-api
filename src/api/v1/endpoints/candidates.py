@@ -1350,10 +1350,31 @@ async def get_clearinghouse_check_status(
     candidate: DriverDep,
     task_id: str,
 ) -> Any:
-    """Poll the status of a dispatched Clearinghouse browser check task."""
+    """Poll the status of a dispatched Clearinghouse browser check task.
+
+    Security: validates that the task_id was dispatched for this candidate by
+    comparing result.kwargs['driver_id'] against candidate.id (requires
+    result_extended=True in Celery config so kwargs are stored in the backend).
+    Returns 404 when the task belongs to a different driver to prevent
+    cross-tenant task metadata probing. PENDING tasks (not yet picked up by a
+    worker) have no stored kwargs and are accepted unconditionally — the
+    candidate ownership check is still enforced by DriverDep.
+    """
     from celery.result import AsyncResult
 
     result = AsyncResult(task_id)
+
+    # Guard against cross-tenant probing: when kwargs are available in the
+    # result backend (result_extended=True), confirm the task belongs to this
+    # candidate.  PENDING tasks have no stored kwargs yet, so we skip the
+    # check for that state only.
+    if result.state != "PENDING":
+        task_kwargs = result.kwargs  # None when result_extended is off or not yet set
+        if task_kwargs is not None:
+            stored_driver_id = task_kwargs.get("driver_id")
+            if stored_driver_id is not None and stored_driver_id != candidate.id:
+                raise HTTPException(status_code=404, detail="Task not found")
+
     if result.state == "PENDING":
         return {"task_id": task_id, "status": "pending"}
     if result.state == "STARTED":
@@ -1361,7 +1382,9 @@ async def get_clearinghouse_check_status(
     if result.state == "SUCCESS":
         return {"task_id": task_id, "status": "completed"}
     if result.state == "FAILURE":
-        return {"task_id": task_id, "status": "failed", "error": str(result.result)}
+        # Never expose raw result.result — it may contain PII (driver name, DOB,
+        # license number) from the failed task.
+        return {"task_id": task_id, "status": "failed", "error": "Clearinghouse check failed"}
     if result.state == "RETRY":
         return {"task_id": task_id, "status": "retrying"}
     return {"task_id": task_id, "status": result.state.lower()}

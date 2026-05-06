@@ -1094,7 +1094,12 @@ class TestClearinghouseCheckEndpoints:
         admin_user: User,
         admin_token: str,
     ):
-        """PENDING Celery task state maps to status='pending' in a 200 response."""
+        """PENDING Celery task state maps to status='pending' in a 200 response.
+
+        PENDING tasks have not yet been picked up by a worker so no kwargs are
+        stored in the result backend yet — the tenant check is bypassed for
+        this state only.
+        """
         from unittest.mock import MagicMock
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK100007")
@@ -1104,6 +1109,8 @@ class TestClearinghouseCheckEndpoints:
         with patch("celery.result.AsyncResult") as mock_async_result:
             mock_result = MagicMock()
             mock_result.state = "PENDING"
+            # PENDING: no kwargs stored in backend yet
+            mock_result.kwargs = None
             mock_async_result.return_value = mock_result
 
             resp = await client.get(
@@ -1170,7 +1177,10 @@ class TestClearinghouseCheckEndpoints:
         admin_user: User,
         admin_token: str,
     ):
-        """FAILURE Celery task state maps to status='failed' with error detail."""
+        """FAILURE state maps to status='failed' with a sanitized generic error.
+
+        Raw exception detail must NOT be exposed — it may contain PII.
+        """
         from unittest.mock import MagicMock
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200003")
@@ -1180,7 +1190,10 @@ class TestClearinghouseCheckEndpoints:
         with patch("celery.result.AsyncResult") as mock_async_result:
             mock_result = MagicMock()
             mock_result.state = "FAILURE"
-            mock_result.result = Exception("Playwright crashed")
+            mock_result.result = Exception("Playwright crashed with DOB=1985-06-15")
+            # kwargs=None simulates result_extended storing the correct driver_id;
+            # None means the check is skipped (backward-compatible).
+            mock_result.kwargs = {"driver_id": candidate.id, "query_type": "limited"}
             mock_async_result.return_value = mock_result
 
             resp = await client.get(
@@ -1193,7 +1206,10 @@ class TestClearinghouseCheckEndpoints:
         assert data["task_id"] == task_id
         assert data["status"] == "failed"
         assert data["error"] is not None
-        assert "Playwright crashed" in data["error"]
+        # Raw exception detail (incl. PII) must not leak through
+        assert "Playwright crashed" not in data["error"]
+        assert "DOB" not in data["error"]
+        assert data["error"] == "Clearinghouse check failed"
 
     @pytest.mark.asyncio
     async def test_clearinghouse_check_status_success(
@@ -1213,6 +1229,7 @@ class TestClearinghouseCheckEndpoints:
         with patch("celery.result.AsyncResult") as mock_async_result:
             mock_result = MagicMock()
             mock_result.state = "SUCCESS"
+            mock_result.kwargs = {"driver_id": candidate.id, "query_type": "limited"}
             mock_async_result.return_value = mock_result
 
             resp = await client.get(
@@ -1223,6 +1240,79 @@ class TestClearinghouseCheckEndpoints:
         assert resp.status_code == 200
         data = resp.json()
         assert data["task_id"] == task_id
+        assert data["status"] == "completed"
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_status_cross_tenant_task_id_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Polling a task_id that belongs to a different driver must return 404.
+
+        This prevents cross-tenant probing: a user with hiring.view on carrier A
+        must not be able to read task metadata (including PII) from a task that
+        was dispatched for a driver on carrier B.
+        """
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200005")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        task_id = "other-tenant-task-uuid-999"
+        other_driver_id = candidate.id + 9999  # guaranteed different id
+
+        with patch("celery.result.AsyncResult") as mock_async_result:
+            mock_result = MagicMock()
+            mock_result.state = "SUCCESS"
+            # task kwargs show it was dispatched for a different driver
+            mock_result.kwargs = {
+                "driver_id": other_driver_id,
+                "query_type": "limited",
+            }
+            mock_async_result.return_value = mock_result
+
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_check_status_no_stored_kwargs_still_returns_state(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When result_extended is off (kwargs=None) the endpoint degrades gracefully.
+
+        The cross-tenant check is skipped and the task state is returned as
+        normal. This keeps backward compatibility when result_extended has not
+        yet been applied to an existing deployment.
+        """
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200006")
+        candidate = await _make_clearinghouse_candidate(db, c.id)
+        task_id = "no-kwargs-task-uuid-111"
+
+        with patch("celery.result.AsyncResult") as mock_async_result:
+            mock_result = MagicMock()
+            mock_result.state = "SUCCESS"
+            mock_result.kwargs = None  # result_extended not enabled
+            mock_async_result.return_value = mock_result
+
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check/{task_id}/status",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
         assert data["status"] == "completed"
 
     # -----------------------------------------------------------------------
