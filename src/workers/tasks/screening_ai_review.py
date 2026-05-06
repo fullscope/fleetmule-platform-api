@@ -89,7 +89,11 @@ async def _run_screening_ai_review_async(
             )
             carrier = carrier_result.scalar_one_or_none()
             if carrier and carrier.settings:
-                carrier_requirements = carrier.settings.get("hiring_requirements")
+                hr = carrier.settings.get("hiring_requirements")
+                if isinstance(hr, dict):
+                    carrier_requirements = hr.get(screening_type)
+                elif isinstance(hr, str):
+                    carrier_requirements = hr  # backward compat
 
         screening_data = _assemble_screening_data(driver, screening_type)
         candidate_name = f"{driver.first_name} {driver.last_name}"
@@ -112,11 +116,18 @@ async def _run_screening_ai_review_async(
                 "decision": review_result.decision,
                 "key_findings": review_result.key_findings,
                 "risk_factors": review_result.risk_factors,
-                "reviewed_at": datetime.now(UTC).isoformat(),
+                "reviewed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "model": MODEL_NAME,
             }
             driver.ai_screening_reviews = reviews
             flag_modified(driver, "ai_screening_reviews")
+
+            # Auto-update step status based on AI decision
+            if review_result.decision == "flag_for_review":
+                _apply_ai_flag(driver, screening_type)
+            elif review_result.decision == "pass":
+                _apply_ai_pass(driver, screening_type)
+
             await driver.save(db)
 
             ai_summary = review_result.summary
@@ -170,6 +181,7 @@ async def _run_screening_ai_review_async(
                 db=db,
                 ai_summary=ai_summary,
             )
+            await db.commit()
 
 
 async def _send_notification_only(driver_id: int, screening_type: str) -> None:
@@ -193,6 +205,7 @@ async def _send_notification_only(driver_id: int, screening_type: str) -> None:
             passed=passed,
             db=db,
         )
+        await db.commit()
 
 
 def _screening_type_label(screening_type: str) -> str:
@@ -218,6 +231,44 @@ def _determine_passed(driver: Any, screening_type: str) -> bool:
     if screening_type == "psp":
         return driver.psp_status == "clear"
     return True
+
+
+def _apply_ai_flag(driver: Any, screening_type: str) -> None:
+    """Set the step status to flagged when AI finds issues.
+
+    For MVR/PSP: sets result to "review" so the UI shows the flag.
+    For CDL: always sets "failed" (no external provider to conflict with).
+    For Clearinghouse: no-op — status comes from FMCSA, AI summary in
+    the UI is the primary signal.
+    """
+    if screening_type == "mvr":
+        driver.mvr_result = "review"
+    elif screening_type == "psp":
+        driver.psp_result = "review"
+    elif screening_type == "clearinghouse":
+        pass  # Status comes from FMCSA; AI summary is the signal
+    elif screening_type == "cdl_review":
+        driver.cdl_review_status = "failed"
+
+
+def _apply_ai_pass(driver: Any, screening_type: str) -> None:
+    """Clear a previous AI flag when a re-run passes.
+
+    For MVR/PSP: clears a previous AI-set "review" result.
+    For CDL: always sets "verified".
+    For Clearinghouse: no-op — status comes from FMCSA.
+    """
+    if screening_type == "mvr":
+        if driver.mvr_result == "review":
+            driver.mvr_result = "pass"
+    elif screening_type == "psp":
+        if driver.psp_result == "review":
+            driver.psp_result = "pass"
+    elif screening_type == "clearinghouse":
+        pass  # Status comes from FMCSA; AI summary is the signal
+    elif screening_type == "cdl_review":
+        driver.cdl_review_status = "verified"
+        driver.cdl_review_notes = None
 
 
 def _assemble_screening_data(driver: Any, screening_type: str) -> dict:

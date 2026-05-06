@@ -405,10 +405,10 @@ class TestHiringRequirementsSettings:
     ):
         carrier = await _make_carrier(db, admin_user, usdot="HR0001")
 
-        # Set hiring_requirements
+        # Set hiring_requirements (per-step dict)
         resp = await client.patch(
             f"/api/v1/carriers/{carrier.id}/settings",
-            json={"hiring_requirements": "No violations in last 2 years."},
+            json={"hiring_requirements": {"mvr": "No violations in last 2 years."}},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert resp.status_code == 200
@@ -420,7 +420,7 @@ class TestHiringRequirementsSettings:
         )
         assert resp.status_code == 200
         data = resp.json()
-        assert data["hiring_requirements"] == "No violations in last 2 years."
+        assert data["hiring_requirements"] == {"mvr": "No violations in last 2 years."}
 
     @pytest.mark.asyncio
     async def test_hiring_requirements_max_length(
@@ -434,7 +434,24 @@ class TestHiringRequirementsSettings:
 
         resp = await client.patch(
             f"/api/v1/carriers/{carrier.id}/settings",
-            json={"hiring_requirements": "x" * 5001},
+            json={"hiring_requirements": {"mvr": "x" * 5001}},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_hiring_requirements_invalid_step(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="HR0003")
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            json={"hiring_requirements": {"invalid_step": "some text"}},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert resp.status_code == 422

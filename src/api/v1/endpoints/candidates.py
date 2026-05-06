@@ -2518,7 +2518,11 @@ async def ai_cdl_review(
 
     carrier_requirements: str | None = None
     if client.settings:
-        carrier_requirements = client.settings.get("hiring_requirements")
+        hr = client.settings.get("hiring_requirements")
+        if isinstance(hr, dict):
+            carrier_requirements = hr.get("cdl_review")
+        elif isinstance(hr, str):
+            carrier_requirements = hr  # backward compat
 
     candidate_info = {
         "license_number": candidate.license_number,
@@ -2550,11 +2554,22 @@ async def ai_cdl_review(
         "decision": review_result.decision,
         "key_findings": review_result.key_findings,
         "risk_factors": review_result.risk_factors,
-        "reviewed_at": datetime.now(UTC).isoformat(),
+        "reviewed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model": SCREENING_MODEL_NAME,
     }
     candidate.ai_screening_reviews = reviews
     flag_modified(candidate, "ai_screening_reviews")
+
+    # Auto-update CDL step status based on AI decision.
+    # The user just triggered the AI review, so always apply the verdict.
+    # They can still override manually via "Mark Complete" / "Mark Undone".
+    if review_result.decision == "flag_for_review":
+        candidate.cdl_review_status = "failed"
+        candidate.cdl_review_notes = f"AI flagged: {review_result.summary[:200]}"
+    elif review_result.decision == "pass":
+        candidate.cdl_review_status = "verified"
+        candidate.cdl_review_notes = None
+
     await candidate.save(db)
 
     await record_usage(
