@@ -82,6 +82,7 @@ from src.schemas.candidate import (
     WithdrawRequest,
 )
 from src.schemas.driver import (
+    CandidateListItem,
     CDLScanResult,
     DriverCreate,
     DriverRead,
@@ -189,7 +190,7 @@ def format_remaining_time(seconds: int) -> str:
     return f"{secs} second{'s' if secs > 1 else ''}"
 
 
-@router.get("/", response_model=FleetPage[DriverRead])
+@router.get("/", response_model=FleetPage[CandidateListItem])
 async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
