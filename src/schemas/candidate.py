@@ -1,5 +1,7 @@
 """Candidate schemas — domain schemas re-exported from core."""
 
+from typing import Literal
+
 from fleetmule_core.schemas.candidate import (  # noqa: F401
     CandidateActivityRead,
     CdlReviewUpdate,
@@ -65,7 +67,7 @@ class ScreeningReviewResponse(SQLModel):
     """AI screening review result."""
 
     summary: str
-    decision: str
+    decision: Literal["pass", "flag_for_review"]
     key_findings: list[str]
     risk_factors: list[str]
 

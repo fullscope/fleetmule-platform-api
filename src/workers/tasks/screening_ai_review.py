@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 import structlog
+from celery.exceptions import SoftTimeLimitExceeded
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -98,6 +99,30 @@ async def _run_screening_ai_review_async(
         screening_data = _assemble_screening_data(driver, screening_type)
         candidate_name = f"{driver.first_name} {driver.last_name}"
 
+        # Skip AI call if no meaningful screening data exists
+        if not screening_data or all(v is None for v in screening_data.values()):
+            logger.warning(
+                "screening_ai_review_no_data",
+                driver_id=driver_id,
+                screening_type=screening_type,
+            )
+            if send_notification:
+                from fleetmule_core.services.notification_service import (
+                    notify_screening_complete,
+                )
+
+                passed = _determine_passed(driver, screening_type)
+                await notify_screening_complete(
+                    client_id=driver.client_id,
+                    candidate_id=driver.id,
+                    candidate_name=candidate_name,
+                    screening_type=_screening_type_label(screening_type),
+                    passed=passed,
+                    db=db,
+                )
+                await db.commit()
+            return
+
         ai_summary: str | None = None
         ai_decision: str | None = None
 
@@ -151,6 +176,8 @@ async def _run_screening_ai_review_async(
                 decision=ai_decision,
             )
 
+        except SoftTimeLimitExceeded:
+            raise  # Let Celery's retry machinery handle timeouts
         except Exception:
             # Intentionally swallowed: notification MUST fire even when AI
             # fails.  The task-level autoretry_for handles infrastructure

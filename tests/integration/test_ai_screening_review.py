@@ -7,6 +7,7 @@ Tests:
 - Carrier settings hiring_requirements field
 """
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -19,10 +20,15 @@ from fleetmule_core.models.document import (
     EntityType,
 )
 from fleetmule_core.models.driver import Driver, LifecycleStage
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -88,6 +94,45 @@ async def _make_cdl_documents(
         await f.save(db)
         docs.append(doc)
     return docs
+
+
+async def _make_viewer_user(
+    db: AsyncSession,
+    carrier: Client,
+    admin_user: User,
+    *,
+    email_suffix: str = "",
+) -> tuple[User, str]:
+    """Create a user with viewer carrier role (lacks hiring.manage).
+
+    Returns the user and a JWT token for that user.
+    """
+    email = f"viewer{email_suffix}@test-ai-screening.com"
+    user = User(
+        email=email,
+        first_name="Viewer",
+        last_name="User",
+        hashed_password=get_password_hash("viewer_password"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+
+    # Membership row (required by ClientDep)
+    m = UserClientMembership(user_id=user.id, client_id=carrier.id, access_scope="full")
+    await m.save(db)
+
+    # Assign viewer carrier role (does NOT include hiring.manage)
+    await assign_carrier_role(
+        db,
+        user=user,
+        carrier_id=carrier.id,
+        role_name="viewer",
+        actor=admin_user,
+    )
+
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    return user, token
 
 
 BASE = "/api/v1/carriers/{client_id}/candidates"
@@ -172,6 +217,26 @@ class TestGetCdlDocuments:
             f"{BASE.format(client_id=carrier.id)}/{candidate.id}/cdl-documents",
         )
         assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_returns_403_without_hiring_manage(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="CDL0004")
+        candidate = await _make_candidate(db, carrier.id)
+        _, viewer_token = await _make_viewer_user(
+            db, carrier, admin_user, email_suffix="_cdl0004"
+        )
+
+        resp = await client.get(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/cdl-documents",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert resp.status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +365,26 @@ class TestAiCdlReview:
         assert data["risk_factors"] == []
         mock_review.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_returns_403_without_hiring_manage(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="AICDL004")
+        candidate = await _make_candidate(db, carrier.id)
+        _, viewer_token = await _make_viewer_user(
+            db, carrier, admin_user, email_suffix="_aicdl004"
+        )
+
+        resp = await client.post(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-cdl-review",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert resp.status_code == 403
+
 
 # ---------------------------------------------------------------------------
 # POST /{candidate_id}/ai-review/{step_id}
@@ -354,7 +439,10 @@ class TestAiReviewStep:
         admin_token: str,
     ):
         carrier = await _make_carrier(db, admin_user, usdot="AISTEP003")
+        # Set mvr_status so the screening data guard passes
         candidate = await _make_candidate(db, carrier.id)
+        candidate.mvr_status = "clear"
+        await candidate.save(db)
 
         with patch(
             "src.workers.tasks.screening_ai_review.run_screening_ai_review"
@@ -385,6 +473,26 @@ class TestAiReviewStep:
             f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/mvr",
         )
         assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_returns_403_without_hiring_manage(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP005")
+        candidate = await _make_candidate(db, carrier.id)
+        _, viewer_token = await _make_viewer_user(
+            db, carrier, admin_user, email_suffix="_aistep005"
+        )
+
+        resp = await client.post(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/mvr",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert resp.status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -455,3 +563,23 @@ class TestHiringRequirementsSettings:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_returns_403_without_hiring_manage(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="HR0004")
+        _, viewer_token = await _make_viewer_user(
+            db, carrier, admin_user, email_suffix="_hr0004"
+        )
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            json={"hiring_requirements": {"mvr": "No violations in last 2 years."}},
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert resp.status_code == 403

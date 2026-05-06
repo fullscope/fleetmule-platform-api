@@ -2617,6 +2617,20 @@ async def ai_review_step(
             detail=f"Invalid step: {step_id}. Valid steps: {valid}",
         )
 
+    # Verify candidate has screening data for this step
+    _STEP_STATUS_FIELDS = {
+        "mvr": "mvr_status",
+        "clearinghouse": "clearinghouse_status",
+        "psp": "psp_status",
+    }
+    status_field = _STEP_STATUS_FIELDS.get(step_id)
+    if status_field and getattr(candidate, status_field, None) is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No {step_id.upper()} screening data found for this candidate. "
+            f"Run the {step_id.upper()} screening first.",
+        )
+
     from src.workers.tasks.screening_ai_review import run_screening_ai_review
 
     run_screening_ai_review.delay(
