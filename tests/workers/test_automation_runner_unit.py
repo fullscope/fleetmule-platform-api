@@ -529,7 +529,9 @@ class TestExecuteAutomationAsync:
         mock_db.add = MagicMock()
         mock_db.commit = AsyncMock()
 
-        mock_handler = AsyncMock(return_value={"output_text": "ok", "output_data": None})
+        mock_handler = AsyncMock(
+            return_value={"output_text": "ok", "output_data": None}
+        )
 
         with (
             patch(
@@ -552,7 +554,8 @@ class TestExecuteAutomationAsync:
         # rollback must appear before the second get() call (the fallback read)
         rollback_idx = next(i for i, v in enumerate(call_order) if v == "rollback")
         second_get_idx = next(
-            i for i, (n, v) in enumerate(zip(range(len(call_order)), call_order))
+            i
+            for i, (n, v) in enumerate(zip(range(len(call_order)), call_order))
             if v == "get" and i > 0
         )
         assert rollback_idx < second_get_idx, (
@@ -757,7 +760,9 @@ class TestRollbackBehaviour:
 
         mock_db.commit = AsyncMock(side_effect=_commit)
 
-        mock_handler = AsyncMock(return_value={"output_text": "ok", "output_data": None})
+        mock_handler = AsyncMock(
+            return_value={"output_text": "ok", "output_data": None}
+        )
 
         with (
             patch(

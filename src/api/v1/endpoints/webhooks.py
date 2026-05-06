@@ -377,13 +377,29 @@ async def _process_tazworks_order_completed(
                         error=str(exc),
                     )
 
-        from src.workers.tasks.screening_ai_review import run_screening_ai_review
+        # Only enqueue AI review + notification for actionable results;
+        # skip cancelled/error orders to avoid misleading summaries.
+        if normalized_status in ("clear", "review", "not-found"):
+            from src.workers.tasks.screening_ai_review import run_screening_ai_review
 
-        run_screening_ai_review.delay(
-            driver_id=driver.id,
-            screening_type="mvr",
-            send_notification=True,
-        )
+            run_screening_ai_review.delay(
+                driver_id=driver.id,
+                screening_type="mvr",
+                send_notification=True,
+            )
+        elif normalized_status in ("cancelled", "error"):
+            from fleetmule_core.services.notification_service import (
+                notify_screening_complete,
+            )
+
+            await notify_screening_complete(
+                client_id=driver.client_id,
+                candidate_id=driver.id,
+                candidate_name=f"{driver.first_name} {driver.last_name}",
+                screening_type="MVR",
+                passed=False,
+                db=db,
+            )
 
         logger.info(
             "tazworks_bg_order_processed",
