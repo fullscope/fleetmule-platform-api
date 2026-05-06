@@ -33,10 +33,13 @@ def run_screening_ai_review(
     driver_id: int,
     screening_type: str,
     send_notification: bool = True,
+    document_id: int | None = None,
 ) -> None:
     """Run AI screening review and optionally send notification."""
     run_async(
-        _run_screening_ai_review_async(driver_id, screening_type, send_notification)
+        _run_screening_ai_review_async(
+            driver_id, screening_type, send_notification, document_id
+        )
     )
 
 
@@ -44,11 +47,16 @@ async def _run_screening_ai_review_async(
     driver_id: int,
     screening_type: str,
     send_notification: bool,
+    document_id: int | None = None,
 ) -> None:
     from datetime import UTC, datetime
 
     from fleetmule_core.models.driver import Driver
-    from fleetmule_core.services.screening_review import MODEL_NAME, review_screening
+    from fleetmule_core.services.screening_review import (
+        MODEL_NAME,
+        review_screening,
+        review_screening_document,
+    )
     from fleetmule_core.services.usage.constants import (
         CATEGORY_DOCUMENT_AI,
         SOURCE_SCREENING_REVIEW,
@@ -99,13 +107,103 @@ async def _run_screening_ai_review_async(
         screening_data = _assemble_screening_data(driver, screening_type)
         candidate_name = f"{driver.first_name} {driver.last_name}"
 
+        ai_summary: str | None = None
+        ai_decision: str | None = None
+
         # Skip AI call if no meaningful screening data exists
         if not screening_data or all(v is None for v in screening_data.values()):
-            logger.warning(
-                "screening_ai_review_no_data",
-                driver_id=driver_id,
-                screening_type=screening_type,
-            )
+            # Fallback: try document-based review if a document_id was provided
+            if document_id:
+                doc_bytes, doc_media_types = await _download_document_files(
+                    db, document_id, client_id=driver.client_id
+                )
+                if doc_bytes:
+                    # Same exception strategy as the provider-data branch
+                    # (L269-283): if Gemini fails, the notification still
+                    # fires without a summary.  Partial-commit risk: if
+                    # driver.save() succeeds but record_usage() raises,
+                    # we have a committed review but unrecorded usage —
+                    # accepted trade-off, same as provider-data path.
+                    try:
+                        (
+                            review_result,
+                            input_tokens,
+                            output_tokens,
+                        ) = await review_screening_document(
+                            google_api_key=google_api_key,
+                            candidate_name=candidate_name,
+                            screening_type=screening_type,
+                            document_bytes=doc_bytes,
+                            document_media_types=doc_media_types,
+                            carrier_requirements=carrier_requirements,
+                        )
+
+                        reviews = dict(driver.ai_screening_reviews or {})
+                        reviews[screening_type] = {
+                            "summary": review_result.summary,
+                            "decision": review_result.decision,
+                            "key_findings": review_result.key_findings,
+                            "risk_factors": review_result.risk_factors,
+                            "reviewed_at": datetime.now(UTC).strftime(
+                                "%Y-%m-%dT%H:%M:%SZ"
+                            ),
+                            "model": MODEL_NAME,
+                        }
+                        driver.ai_screening_reviews = reviews
+                        flag_modified(driver, "ai_screening_reviews")
+
+                        if review_result.decision == "flag_for_review":
+                            _apply_ai_flag(driver, screening_type)
+                        elif review_result.decision == "pass":
+                            _apply_ai_pass(driver, screening_type)
+
+                        await driver.save(db)
+
+                        ai_summary = review_result.summary
+                        ai_decision = review_result.decision
+
+                        await record_usage(
+                            db=db,
+                            carrier_id=driver.client_id,
+                            user_id=None,
+                            category=CATEGORY_DOCUMENT_AI,
+                            source=SOURCE_SCREENING_REVIEW,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            model_spec=MODEL_NAME,
+                        )
+
+                        logger.info(
+                            "screening_document_review_completed",
+                            driver_id=driver_id,
+                            screening_type=screening_type,
+                            decision=ai_decision,
+                            document_id=document_id,
+                        )
+                    except SoftTimeLimitExceeded:
+                        raise
+                    except Exception:
+                        logger.error(
+                            "screening_document_review_failed",
+                            driver_id=driver_id,
+                            screening_type=screening_type,
+                            document_id=document_id,
+                            exc_info=True,
+                        )
+                else:
+                    logger.warning(
+                        "screening_ai_review_document_download_failed",
+                        driver_id=driver_id,
+                        document_id=document_id,
+                    )
+            else:
+                logger.warning(
+                    "screening_ai_review_no_data",
+                    driver_id=driver_id,
+                    screening_type=screening_type,
+                )
+
+            # Send notification if requested (with or without AI summary)
             if send_notification:
                 from fleetmule_core.services.notification_service import (
                     notify_screening_complete,
@@ -119,12 +217,10 @@ async def _run_screening_ai_review_async(
                     screening_type=_screening_type_label(screening_type),
                     passed=passed,
                     db=db,
+                    ai_summary=ai_summary,
                 )
                 await db.commit()
             return
-
-        ai_summary: str | None = None
-        ai_decision: str | None = None
 
         try:
             review_result, input_tokens, output_tokens = await review_screening(
@@ -209,6 +305,52 @@ async def _run_screening_ai_review_async(
                 ai_summary=ai_summary,
             )
             await db.commit()
+
+
+async def _download_document_files(
+    db: Any, document_id: int, client_id: int | None = None
+) -> tuple[list[bytes], list[str]]:
+    """Download all files for a document from S3.
+
+    Args:
+        db: AsyncSession.
+        document_id: EntityDocument primary key.
+        client_id: Optional tenant filter — when provided, the query also
+            checks ``EntityDocument.client_id`` to prevent cross-tenant
+            document access.
+
+    Returns:
+        Tuple of (file_bytes_list, media_types_list).
+    """
+    import asyncio
+
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.models.document import EntityDocument
+    from sqlalchemy.orm import selectinload
+    from sqlmodel import select
+
+    filters = [EntityDocument.id == document_id]
+    if client_id is not None:
+        filters.append(EntityDocument.client_id == client_id)
+
+    result = await db.execute(
+        select(EntityDocument)
+        .where(*filters)
+        .options(selectinload(EntityDocument.files))
+    )
+    doc = result.scalar_one_or_none()
+    if not doc or not doc.files:
+        return [], []
+
+    s3_service = get_s3_service()
+    doc_bytes: list[bytes] = []
+    media_types: list[str] = []
+    for f in doc.files:
+        data = await asyncio.to_thread(s3_service.download_file, f.s3_key)
+        if data:
+            doc_bytes.append(data)
+            media_types.append(f.mime_type or "application/pdf")
+    return doc_bytes, media_types
 
 
 async def _send_notification_only(driver_id: int, screening_type: str) -> None:
