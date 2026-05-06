@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 
 from src.api.v1.endpoints import (
+    action_confirmations,
     activity_log,
     admin,
     auth,
@@ -210,6 +211,13 @@ api_router.include_router(
     usage.router,
     prefix="/carriers/{client_id}/usage",
     tags=["usage", "mcp_exclude"],
+)
+
+# Action Confirmations — carrier-scoped agent action confirmation guard
+api_router.include_router(
+    action_confirmations.router,
+    prefix="/carriers/{client_id}/action-confirmations",
+    tags=["action-confirmations", "mcp_exclude"],
 )
 
 # Activity Log — carrier-scoped audit trail
