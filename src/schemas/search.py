@@ -16,6 +16,10 @@ class SearchResultItem(BaseModel):
     archived: bool
     carrier_id: int | None = None
     carrier_name: str | None = None
+    # Direct contact fields — populated for drivers so the command palette
+    # can prefill the "new conversation" modal without an extra fetch.
+    email: str | None = None
+    phone: str | None = None
 
 
 class SearchResponse(BaseModel):

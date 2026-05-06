@@ -21,7 +21,8 @@ class TestReviewScreeningDocumentValidation:
     @pytest.mark.asyncio
     async def test_raises_on_mismatched_lengths(self):
         with pytest.raises(
-            ValueError, match="document_bytes and document_media_types must have the same length"
+            ValueError,
+            match="document_bytes and document_media_types must have the same length",
         ):
             await review_screening_document(
                 google_api_key="fake-key",

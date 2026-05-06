@@ -56,6 +56,8 @@ def _build_driver_result(
         archived=driver.archived_at is not None,
         carrier_id=client_id,
         carrier_name=carrier_name,
+        email=driver.email,
+        phone=driver.phone,
     )
 
 

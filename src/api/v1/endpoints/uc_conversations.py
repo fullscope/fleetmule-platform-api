@@ -177,9 +177,13 @@ async def _find_or_create_contact(
     email: str | None,
     phone_number: str | None,
     name: str | None,
-    carrier_scope: list[int] | None,
+    carrier_id: int | None,
 ) -> UcContact:
-    """Find an existing contact by email/phone or create a guest contact."""
+    """Find an existing contact by (email/phone, carrier_id) or create one.
+
+    Contacts are scoped per-carrier: a row with the same email/phone but a
+    different carrier_id is a distinct contact and will not be reused.
+    """
     stmt = select(UcContact)
     if channel == NewConversationChannel.email:
         normalized = (email or "").strip().lower()
@@ -188,16 +192,12 @@ async def _find_or_create_contact(
         normalized = (phone_number or "").strip()
         stmt = stmt.where(UcContact.phone_number == normalized)
 
-    if carrier_scope is not None:
-        stmt = stmt.where(
-            sa.or_(
-                UcContact.carrier_id.in_(carrier_scope),
-                UcContact.carrier_id.is_(None),
-            )
-        )
+    if carrier_id is None:
+        stmt = stmt.where(UcContact.carrier_id.is_(None))
+    else:
+        stmt = stmt.where(UcContact.carrier_id == carrier_id)
 
-    result = await db.exec(stmt.limit(1))
-    existing = result.first()
+    existing = (await db.exec(stmt.limit(1))).first()
     if existing:
         return existing
 
@@ -208,7 +208,7 @@ async def _find_or_create_contact(
         if channel == NewConversationChannel.phone
         else None,
         is_guest=True,
-        carrier_id=(carrier_scope[0] if carrier_scope else None),
+        carrier_id=carrier_id,
     )
     await contact.save(db)
     logger.info(
@@ -387,6 +387,7 @@ async def start_conversation(
     inbox = await UcInbox.find(db, body.inbox_id)
     if not inbox:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Inbox not found")
+    assert_in_uc_scope(carrier_scope, inbox.carrier_id)
 
     if body.channel == NewConversationChannel.email:
         if not (inbox.email or getattr(inbox, "agentmail_mailbox_id", None)):
@@ -409,7 +410,7 @@ async def start_conversation(
         email=body.email,
         phone_number=body.phone_number,
         name=body.name,
-        carrier_scope=carrier_scope,
+        carrier_id=inbox.carrier_id,
     )
 
     if contact.is_blocked:
@@ -419,7 +420,7 @@ async def start_conversation(
         db=db,
         inbox_id=inbox.id,
         contact_id=contact.id,
-        carrier_id=contact.carrier_id,
+        carrier_id=inbox.carrier_id,
         lock_to_single=inbox.lock_to_single_conversation,
     )
     conversation, created = await builder.find_or_create(
