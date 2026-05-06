@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from fleetmule_core.models.document import EntityType
@@ -208,7 +209,13 @@ class EsignTemplateUpdate(SQLModel):
 
 
 class EsignTemplateListRead(SQLModel):
-    """Lightweight schema for template list endpoints (excludes content_html)."""
+    """Lightweight schema for template list endpoints.
+
+    Excludes content_html, attachments, fields_definition, and renderer_type.
+    Frontend uses signer_count (computed) instead of fields_definition.
+    signer_roles is extracted from fields_definition for the send-document dialog.
+    description is kept because the library panel displays it.
+    """
 
     id: int
     client_id: int | None = None
@@ -220,12 +227,11 @@ class EsignTemplateListRead(SQLModel):
     s3_key: str | None = None
     is_form_based: bool = False
     status: EsignStatus
-    fields_definition: dict | None = None
-    renderer_type: RendererType = RendererType.html
+    signer_count: int = 0
+    signer_roles: list[dict[str, Any]] | None = None
     locked_at: datetime | None = None
     created_at: datetime
     updated_at: datetime | None = None
-    attachments: list[EsignAttachmentItem] | None = None
 
 
 class EsignTemplateRead(SQLModel):
@@ -322,8 +328,16 @@ class EsignAgreementRead(SQLModel):
     package_id: int | None = None
 
 
+class EsignSignerBrief(SQLModel):
+    """Minimal signer info for agreement list views."""
+
+    name: str
+    email: str
+    status: EsignSignerStatus
+
+
 class EsignAgreementListRead(SQLModel):
-    """Agreement read schema for list endpoints — signers omit the secret token."""
+    """Agreement list schema — excludes field_values/attachments, slim signers."""
 
     id: int
     uuid: UUID
@@ -335,11 +349,9 @@ class EsignAgreementListRead(SQLModel):
     status: EsignAgreementStatus
     completed_at: datetime | None = None
     archived_at: datetime | None = None
-    field_values: dict | None = None
-    attachments: list[EsignAttachmentItem] | None = None
     created_at: datetime
     updated_at: datetime | None = None
-    signers: list[EsignSignerSummaryRead] = []
+    signers: list[EsignSignerBrief] = []
     template_name: str | None = None
     package_id: int | None = None
 

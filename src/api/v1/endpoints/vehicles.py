@@ -19,6 +19,7 @@ from src.schemas.vehicle import (
     VehicleAssignmentCreate,
     VehicleAssignmentRead,
     VehicleCreate,
+    VehicleListItem,
     VehicleRead,
     VehicleUpdate,
 )
@@ -41,7 +42,7 @@ class UnassignDriver(BaseModel):
 
 @router.get(
     "/",
-    response_model=FleetPage[VehicleRead],
+    response_model=FleetPage[VehicleListItem],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicles(
@@ -74,10 +75,13 @@ async def list_vehicles(
         },
         default_column=Vehicle.created_at,
     )
-    page = await paginate(db, stmt)
-    enriched = await fleet_service.enrich_vehicles_with_current_driver(db, page.items)
-    enriched_reads = [VehicleRead.model_validate(item) for item in enriched]
-    return page.model_copy(update={"items": enriched_reads})
+    async def transform(items: list) -> list:
+        enriched = await fleet_service.enrich_vehicles_with_current_driver_brief(
+            db, items
+        )
+        return [VehicleListItem.model_validate(item) for item in enriched]
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post(
