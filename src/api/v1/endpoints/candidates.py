@@ -2593,6 +2593,25 @@ async def ai_cdl_review(
 
 _ASYNC_REVIEW_STEPS = {"mvr", "clearinghouse", "psp"}
 
+# FK shortcuts: step_id → driver model field holding entity_document.id
+_STEP_DOC_FK: dict[str, str] = {
+    "mvr": "mvr_report_document_id",
+    "psp": "psp_report_document_id",
+}
+
+# Document type strings per step (covers all known sources: screening attachment,
+# required_documents.py constants, and AI auto-classification).
+_STEP_DOC_TYPES: dict[str, list[str]] = {
+    "mvr": ["MVR Report", "Pre-hire MVR report"],
+    "psp": ["PSP Report", "PSP report"],
+    "clearinghouse": [
+        "clearinghouse_full_query",
+        "clearinghouse_limited_query",
+        "Clearinghouse Query Result",
+        "Clearinghouse pre-employment query result",
+    ],
+}
+
 
 @router.post(
     "/{candidate_id}/ai-review/{step_id}",
@@ -2603,6 +2622,8 @@ _ASYNC_REVIEW_STEPS = {"mvr", "clearinghouse", "psp"}
 )
 async def ai_review_step(
     step_id: str,
+    db: AsyncSessionDep,
+    client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
     """Trigger async AI review for a screening step (MVR, PSP, Clearinghouse).
@@ -2617,19 +2638,57 @@ async def ai_review_step(
             detail=f"Invalid step: {step_id}. Valid steps: {valid}",
         )
 
-    # Verify candidate has screening data for this step
     _STEP_STATUS_FIELDS = {
         "mvr": "mvr_status",
         "clearinghouse": "clearinghouse_status",
         "psp": "psp_status",
     }
     status_field = _STEP_STATUS_FIELDS.get(step_id)
-    if status_field and getattr(candidate, status_field, None) is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"No {step_id.upper()} screening data found for this candidate. "
-            f"Run the {step_id.upper()} screening first.",
-        )
+    has_screening_data = (
+        status_field and getattr(candidate, status_field, None) is not None
+    )
+
+    # If no provider data, try to find an uploaded document for this step
+    document_id: int | None = None
+    if not has_screening_data:
+        # Check FK shortcut first (MVR/PSP have direct document FKs)
+        fk_field = _STEP_DOC_FK.get(step_id)
+        if fk_field:
+            document_id = getattr(candidate, fk_field, None)
+
+        # Fallback: query EntityDocument by document type
+        if not document_id:
+            doc_types = _STEP_DOC_TYPES.get(step_id, [])
+            if doc_types:
+                from fleetmule_core.models.document import EntityDocument
+
+                entity_type = (
+                    "candidate"
+                    if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
+                    else "driver"
+                )
+                stmt = (
+                    select(EntityDocument)
+                    .where(
+                        EntityDocument.client_id == client.id,
+                        EntityDocument.entity_type == entity_type,
+                        EntityDocument.entity_id == candidate.id,
+                        EntityDocument.document_type.in_(doc_types),
+                    )
+                    .order_by(EntityDocument.created_at.desc())
+                    .limit(1)
+                )
+                result = await db.execute(stmt)
+                doc = result.scalar_one_or_none()
+                if doc:
+                    document_id = doc.id
+
+        if not document_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No {step_id.upper()} screening data or uploaded report found. "
+                f"Run the {step_id.upper()} screening or upload a report document first.",
+            )
 
     from src.workers.tasks.screening_ai_review import run_screening_ai_review
 
@@ -2637,6 +2696,7 @@ async def ai_review_step(
         driver_id=candidate.id,
         screening_type=step_id,
         send_notification=False,
+        document_id=document_id,
     )
 
     return {"status": "accepted", "message": f"AI review for {step_id} has been queued"}

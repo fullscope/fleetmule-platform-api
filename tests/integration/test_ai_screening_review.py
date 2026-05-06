@@ -494,6 +494,160 @@ class TestAiReviewStep:
         )
         assert resp.status_code == 403
 
+    @pytest.mark.asyncio
+    async def test_no_data_no_document_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """No screening data AND no uploaded document → 400."""
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP006")
+        candidate = await _make_candidate(db, carrier.id)
+        # No mvr_status set, no document uploaded
+
+        resp = await client.post(
+            f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/mvr",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 400
+        assert "upload a report document" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_no_data_but_fk_document_returns_202(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """No screening data but mvr_report_document_id is set → 202."""
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP007")
+        candidate = await _make_candidate(db, carrier.id)
+
+        # Create an MVR report document and link via FK
+        doc = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.candidate,
+            entity_id=candidate.id,
+            document_type="MVR Report",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            filename="mvr_report.pdf",
+            s3_key="test/mvr_report.pdf",
+            size_bytes=2048,
+            mime_type="application/pdf",
+            is_primary=True,
+        )
+        await f.save(db)
+        candidate.mvr_report_document_id = doc.id
+        await candidate.save(db)
+
+        with patch(
+            "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+        ) as mock_task:
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/mvr",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 202
+        mock_task.delay.assert_called_once()
+        assert mock_task.delay.call_args.kwargs["document_id"] == doc.id
+
+    @pytest.mark.asyncio
+    async def test_no_data_but_entity_document_query_returns_202(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """No screening data, no FK, but EntityDocument exists by type → 202."""
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP008")
+        candidate = await _make_candidate(db, carrier.id)
+
+        # Create a PSP report document (no FK link)
+        doc = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.candidate,
+            entity_id=candidate.id,
+            document_type="PSP Report",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            filename="psp_report.pdf",
+            s3_key="test/psp_report.pdf",
+            size_bytes=3072,
+            mime_type="application/pdf",
+            is_primary=True,
+        )
+        await f.save(db)
+        # Note: candidate.psp_report_document_id is NOT set
+
+        with patch(
+            "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+        ) as mock_task:
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/psp",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 202
+        mock_task.delay.assert_called_once()
+        assert mock_task.delay.call_args.kwargs["document_id"] == doc.id
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_document_fallback_returns_202(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Clearinghouse has no FK — relies on EntityDocument type query."""
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP009")
+        candidate = await _make_candidate(db, carrier.id)
+
+        doc = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.candidate,
+            entity_id=candidate.id,
+            document_type="clearinghouse_full_query",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            filename="clearinghouse.png",
+            s3_key="test/clearinghouse.png",
+            size_bytes=4096,
+            mime_type="image/png",
+            is_primary=True,
+        )
+        await f.save(db)
+
+        with patch(
+            "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+        ) as mock_task:
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/clearinghouse",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 202
+        mock_task.delay.assert_called_once()
+        assert mock_task.delay.call_args.kwargs["document_id"] == doc.id
+
 
 # ---------------------------------------------------------------------------
 # Carrier settings: hiring_requirements
