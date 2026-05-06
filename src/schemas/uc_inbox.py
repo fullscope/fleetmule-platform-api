@@ -1,7 +1,33 @@
 from typing import Any, Literal
 
 from fleetmule_core.models.uc_inbox import UcInboxType
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class ChannelDefaults(BaseModel):
+    """Per-channel preferences stored alongside the channel config.
+
+    Currently only ``use_system_default`` — when ``True`` (the default for
+    a freshly-created inbox) the carrier inherits the platform-wide channel
+    settings; flipping to ``False`` is the operator's signal that the form
+    fields under ``additional_attributes.channels[<channel>]`` should be
+    treated as the source of truth.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    use_system_default: bool = True
+
+
+class ChannelDefaultsMap(BaseModel):
+    """Aggregate of per-channel default preferences.  Each entry is optional;
+    a missing key implies ``ChannelDefaults()`` (system default = True)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    email: ChannelDefaults | None = None
+    telegram: ChannelDefaults | None = None
+    phone: ChannelDefaults | None = None
 
 
 class InboxRead(BaseModel):
@@ -17,6 +43,31 @@ class InboxRead(BaseModel):
     email: str | None = None
     phone_number: str | None = None
     telegram_id: str | None = None
+    channel_defaults: ChannelDefaultsMap | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _extract_channel_defaults(cls, value: Any) -> Any:
+        # When validating a SQLModel row (``from_attributes=True``), pull the
+        # per-channel defaults out of the JSON ``additional_attributes`` blob
+        # so callers see a typed, narrow surface instead of the raw bag (which
+        # also holds the encrypted channel config).
+        if not hasattr(value, "additional_attributes"):
+            return value
+        attrs = getattr(value, "additional_attributes", None) or {}
+        defaults = attrs.get("channel_defaults") if isinstance(attrs, dict) else None
+        if not defaults:
+            return value
+        # Return a dict so Pydantic continues populating the rest of the
+        # fields from the model attributes; the synthesised ``channel_defaults``
+        # entry overrides the absent default.
+        data = {
+            field: getattr(value, field, None)
+            for field in cls.model_fields
+            if field != "channel_defaults"
+        }
+        data["channel_defaults"] = defaults
+        return data
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +174,26 @@ class InboxChannelsRead(BaseModel):
     email: EmailChannelRead | None = None
     telegram: TelegramChannelRead | None = None
     phone: PhoneChannelRead | None = None
+
+
+class InboxChannelsUpdate(BaseModel):
+    """Aggregate write payload used by the create/update inbox endpoints.
+
+    Each block is optional.  When present, the matching channel config is
+    applied; absent blocks leave the existing config untouched.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    email: EmailChannelUpdate | None = None
+    telegram: TelegramChannelUpdate | None = None
+    phone: PhoneChannelUpdate | None = None
+
+
+class InboxReadWithChannels(InboxRead):
+    """Inbox row + masked channel configs returned by mutation endpoints."""
+
+    channels: InboxChannelsRead = Field(default_factory=InboxChannelsRead)
 
 
 # Generic update body used by the single ``PUT .../channels/{name}`` endpoint

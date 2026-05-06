@@ -10,9 +10,12 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db
 from src.schemas.uc_inbox import (
+    ChannelDefaultsMap,
     ChannelUpdateBody,
     InboxChannelsRead,
+    InboxChannelsUpdate,
     InboxRead,
+    InboxReadWithChannels,
 )
 from src.services.unifiedchat_service.calls.initialize import provision_voice_for_inbox
 from src.services.unifiedchat_service.inbox_channels import (
@@ -23,6 +26,7 @@ from src.services.unifiedchat_service.inbox_channels import (
     get_channels_view,
     set_channel_config,
 )
+from src.services.unifiedchat_service.inbox_resolver import load_primary_inbox
 from src.settings import get_settings
 
 _MANAGE_PERMISSION = "inboxes.manage"
@@ -32,6 +36,8 @@ router = APIRouter()
 
 
 class InboxCreate(SQLModel):
+    model_config = {"extra": "ignore"}
+
     name: str
     # ``type`` is deliberately absent — callers always create ``custom``
     # inboxes; the ``primary`` inbox is provisioned by uc_initialize() at
@@ -44,6 +50,11 @@ class InboxCreate(SQLModel):
     email: str | None = None
     phone_number: str | None = None
     telegram_id: str | None = None
+    # Per-channel preferences merged into ``additional_attributes.channel_defaults``.
+    channel_defaults: ChannelDefaultsMap | None = None
+    # Per-channel config (SMTP / Twilio / Telegram bot creds) applied
+    # atomically with the create — saves the modal a second round-trip.
+    channels: InboxChannelsUpdate | None = None
 
 
 class InboxUpdate(SQLModel):
@@ -58,6 +69,13 @@ class InboxUpdate(SQLModel):
     greeting_message: str | None = None
     enable_auto_assignment: bool | None = None
     lock_to_single_conversation: bool | None = None
+    # Per-channel preferences merged into ``additional_attributes.channel_defaults``
+    # so toggling one channel doesn't clobber the others or the encrypted
+    # channel config that lives in the same JSON column.
+    channel_defaults: ChannelDefaultsMap | None = None
+    # Same per-channel config payload accepted on create — apply atomically
+    # so the settings modal can save the whole form in one PATCH.
+    channels: InboxChannelsUpdate | None = None
 
 
 @router.get("/", response_model=list[InboxRead])
@@ -68,9 +86,12 @@ async def list_inboxes(
 ) -> Any:
     """List inboxes the caller can see.
 
-    Users see only the custom inboxes belonging to carriers they hold any
-    role in — the platform's primary inbox is only visible to carriers the
-    user explicitly belongs to. super_admin/admin see every inbox.
+    Carrier users see the custom inboxes for carriers they hold a role in.
+    They additionally see the platform primary inbox when at least one of
+    those carrier inboxes has a channel configured to use the system
+    default — the modal needs the primary row to render the "System
+    default" send-from option. super_admin/admin always see every inbox,
+    including the primary.
     """
     if carrier_ids is not None and not carrier_ids:
         return []
@@ -78,12 +99,34 @@ async def list_inboxes(
     if carrier_ids is not None:
         stmt = stmt.where(UcInbox.carrier_id.in_(carrier_ids))
     result = await db.exec(stmt)
-    inboxes = result.all()
+    inboxes = list(result.all())
+
+    if carrier_ids is not None and any(
+        _any_channel_uses_system_default(i) for i in inboxes
+    ):
+        primary = await load_primary_inbox(db)
+        if primary is not None:
+            inboxes.append(primary)
+
     logger.info("inboxes_listed", user_id=current_user.id, count=len(inboxes))
     return inboxes
 
 
-@router.post("/", response_model=InboxRead, status_code=status.HTTP_201_CREATED)
+def _any_channel_uses_system_default(inbox: UcInbox) -> bool:
+    """True if any channel on ``inbox`` is set (or defaults) to use the
+    platform-wide system default config. The schema default for
+    ``use_system_default`` is True, so an absent flag counts."""
+    defaults = (inbox.additional_attributes or {}).get("channel_defaults") or {}
+    for channel in (CHANNEL_EMAIL, CHANNEL_TELEGRAM, CHANNEL_PHONE):
+        prefs = defaults.get(channel) or {}
+        if prefs.get("use_system_default", True):
+            return True
+    return False
+
+
+@router.post(
+    "/", response_model=InboxReadWithChannels, status_code=status.HTTP_201_CREATED
+)
 async def create_inbox(
     body: InboxCreate,
     current_user: CurrentUser,
@@ -93,6 +136,10 @@ async def create_inbox(
 
     All users must supply ``carrier_id`` and hold ``inboxes.manage`` on
     that carrier (i.e. ``carrier_owner`` or ``carrier_admin``).
+
+    Optionally accepts ``channel_defaults`` and a ``channels`` payload
+    (per-channel SMTP / Twilio / Telegram config) so the settings modal
+    can submit the whole form in a single round-trip.
 
     If the inbox is voice-capable (``phone_number`` + ``carrier_id``),
     provisions a per-carrier Twilio TwiML App and stores its SID on the
@@ -122,12 +169,29 @@ async def create_inbox(
             detail="Carrier already has an inbox",
         )
 
-    inbox = UcInbox(type=UcInboxType.custom, **body.model_dump())
+    payload = body.model_dump(exclude_unset=True)
+    incoming_defaults = payload.pop("channel_defaults", None)
+    incoming_channels = payload.pop("channels", None)
+
+    inbox = UcInbox(type=UcInboxType.custom, **payload)
+    _merge_channel_defaults(inbox, incoming_defaults)
+    channels_touched = _apply_channel_updates(inbox, incoming_channels)
+
+    # Always derive the email forwarding address so the modal can render it
+    # in the post-create response even when the operator didn't customize
+    # the email channel.
+    ensure_email_carrier_uid(inbox)
+
     await inbox.save(db)
-    logger.info("inbox_created", inbox_id=inbox.id, carrier_id=inbox.carrier_id)
+    logger.info(
+        "inbox_created",
+        inbox_id=inbox.id,
+        carrier_id=inbox.carrier_id,
+        channels_touched=sorted(channels_touched),
+    )
 
     await _provision_if_applicable(db, inbox)
-    return inbox
+    return _to_inbox_with_channels(inbox)
 
 
 @router.get("/{inbox_id}", response_model=InboxRead)
@@ -151,7 +215,7 @@ async def get_inbox(
     return inbox
 
 
-@router.patch("/{inbox_id}", response_model=InboxRead)
+@router.patch("/{inbox_id}", response_model=InboxReadWithChannels)
 async def update_inbox(
     inbox_id: int,
     body: InboxUpdate,
@@ -163,9 +227,14 @@ async def update_inbox(
     All users can update only inboxes whose ``carrier_id`` they hold
     ``inboxes.manage`` on, and cannot move an inbox to a different carrier.
 
+    Optionally accepts a ``channels`` payload (per-channel SMTP / Twilio /
+    Telegram config) so the settings modal can save the whole form in
+    one PATCH.
+
     Re-runs voice provisioning when ``phone_number`` or ``carrier_id``
-    changes, or when the inbox is voice-capable but still missing a
-    ``twiml_app_sid`` (typically recovers from a prior failure).
+    changes, when the phone channel config is touched, or when the inbox
+    is voice-capable but still missing a ``twiml_app_sid`` (typically
+    recovers from a prior failure).
     """
     inbox = await UcInbox.find(db, inbox_id)
     if not inbox:
@@ -204,20 +273,35 @@ async def update_inbox(
     previous_phone = inbox.phone_number
     previous_carrier_id = inbox.carrier_id
 
-    for field, value in body.model_dump(exclude_unset=True).items():
+    updates = body.model_dump(exclude_unset=True)
+    incoming_defaults = updates.pop("channel_defaults", None)
+    incoming_channels = updates.pop("channels", None)
+
+    _merge_channel_defaults(inbox, incoming_defaults)
+
+    for field, value in updates.items():
         setattr(inbox, field, value)
+
+    channels_touched = _apply_channel_updates(inbox, incoming_channels)
+
     await inbox.save(db)
-    logger.info("inbox_updated", inbox_id=inbox.id)
+    logger.info(
+        "inbox_updated",
+        inbox_id=inbox.id,
+        channels_touched=sorted(channels_touched),
+    )
 
     voice_identity_changed = (
         inbox.phone_number != previous_phone or inbox.carrier_id != previous_carrier_id
     )
-    needs_provisioning = voice_identity_changed or (
-        inbox.phone_number and not inbox.twiml_app_sid
+    needs_provisioning = (
+        voice_identity_changed
+        or CHANNEL_PHONE in channels_touched
+        or (inbox.phone_number and not inbox.twiml_app_sid)
     )
     if needs_provisioning:
         await _provision_if_applicable(db, inbox)
-    return inbox
+    return _to_inbox_with_channels(inbox)
 
 
 _VALID_CHANNELS = {CHANNEL_EMAIL, CHANNEL_TELEGRAM, CHANNEL_PHONE}
@@ -345,6 +429,65 @@ async def update_inbox_channel(
         telegram=view.get(CHANNEL_TELEGRAM),
         phone=view.get(CHANNEL_PHONE),
     )
+
+
+def _merge_channel_defaults(inbox: UcInbox, incoming: dict[str, Any] | None) -> None:
+    """Merge ``incoming`` channel defaults into ``additional_attributes``.
+
+    ``channel_defaults`` is a virtual field that lives inside the
+    ``additional_attributes`` JSON column, so we merge in rather than
+    overwriting to keep the encrypted channel config under
+    ``additional_attributes["channels"]`` and any sibling defaults intact.
+    """
+    if not incoming:
+        return
+    attrs = dict(inbox.additional_attributes or {})
+    existing_defaults = dict(attrs.get("channel_defaults") or {})
+    for channel_name, channel_prefs in incoming.items():
+        if channel_prefs is None:
+            continue
+        existing_defaults[channel_name] = {
+            **(existing_defaults.get(channel_name) or {}),
+            **channel_prefs,
+        }
+    attrs["channel_defaults"] = existing_defaults
+    inbox.additional_attributes = attrs
+
+
+def _apply_channel_updates(inbox: UcInbox, incoming: dict[str, Any] | None) -> set[str]:
+    """Apply per-channel config blocks from a combined create/update body.
+
+    Returns the set of channel names that were touched so callers can
+    decide whether to (re-)provision Twilio.  The phone number is mirrored
+    onto ``inbox.phone_number`` whenever the phone channel is set so the
+    canonical column stays in sync.
+    """
+    if not incoming:
+        return set()
+    touched: set[str] = set()
+    for channel in (CHANNEL_EMAIL, CHANNEL_TELEGRAM, CHANNEL_PHONE):
+        cfg = incoming.get(channel)
+        if cfg is None:
+            continue
+        set_channel_config(inbox, channel, cfg)
+        touched.add(channel)
+        if channel == CHANNEL_PHONE:
+            new_phone = cfg.get("twilio_phone_number")
+            if isinstance(new_phone, str) and new_phone:
+                inbox.phone_number = new_phone
+    return touched
+
+
+def _to_inbox_with_channels(inbox: UcInbox) -> InboxReadWithChannels:
+    """Build the combined response (inbox row + masked channels view)."""
+    inbox_data = InboxRead.model_validate(inbox).model_dump()
+    view = get_channels_view(inbox)
+    channels = InboxChannelsRead(
+        email=view.get(CHANNEL_EMAIL),
+        telegram=view.get(CHANNEL_TELEGRAM),
+        phone=view.get(CHANNEL_PHONE),
+    )
+    return InboxReadWithChannels(**inbox_data, channels=channels)
 
 
 async def _provision_if_applicable(db: AsyncSession, inbox: UcInbox) -> None:
