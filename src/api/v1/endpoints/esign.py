@@ -73,7 +73,6 @@ from src.schemas.esign import (
     EsignSendPreviewField,
     EsignSendPreviewSection,
     EsignSignerRead,
-    EsignSignerSummaryRead,
     EsignSigningLinkResponse,
     EsignTemplateCreate,
     EsignTemplateListRead,
@@ -386,8 +385,20 @@ async def list_global_templates(
     templates = result.all()
     return [
         EsignTemplateListRead(
-            **{k: v for k, v in t.model_dump().items() if k != "content_html"},
+            **{
+                k: v
+                for k, v in t.model_dump().items()
+                if k
+                not in (
+                    "content_html",
+                    "fields_definition",
+                    "attachments",
+                    "renderer_type",
+                )
+            },
             is_form_based=bool(t.content_html),
+            signer_count=len((t.fields_definition or {}).get("signers", [])),
+            signer_roles=(t.fields_definition or {}).get("signer_roles") or None,
         )
         for t in templates
     ]
@@ -806,8 +817,20 @@ async def list_templates(
     async def transform(items: list) -> list:
         return [
             EsignTemplateListRead(
-                **{k: v for k, v in t.model_dump().items() if k != "content_html"},
+                **{
+                    k: v
+                    for k, v in t.model_dump().items()
+                    if k
+                    not in (
+                        "content_html",
+                        "fields_definition",
+                        "attachments",
+                        "renderer_type",
+                    )
+                },
                 is_form_based=bool(t.content_html),
+                signer_count=len((t.fields_definition or {}).get("signers", [])),
+                signer_roles=(t.fields_definition or {}).get("signer_roles") or None,
             )
             for t in items
         ]
@@ -1646,12 +1669,12 @@ async def list_agreements(
     async def transform(items: list) -> list:
         response = []
         for agreement in items:
-            data = agreement.model_dump()
+            data = agreement.model_dump(exclude={"field_values", "attachments"})
             data["template_name"] = (
                 agreement.template.name if agreement.template else None
             )
             data["signers"] = [
-                EsignSignerSummaryRead.model_validate(s).model_dump()
+                {"name": s.name, "email": s.email, "status": s.status}
                 for s in agreement.signers
             ]
             response.append(data)
