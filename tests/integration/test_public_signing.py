@@ -17,6 +17,7 @@ from fleetmule_core.models.esign import (
     EsignSigner,
     EsignStatus,
     EsignTemplate,
+    RendererType,
 )
 from fleetmule_core.models.pev import PevRequest
 from httpx import AsyncClient
@@ -516,6 +517,7 @@ def _mock_pdf():
     pdf.generate_esign_pdf.return_value = _MINIMAL_PDF
     pdf.generate_signed_document_pdf.return_value = _MINIMAL_PDF
     pdf.generate_signatures_page_pdf.return_value = _MINIMAL_PDF
+    pdf.generate_weasyprint_pdf.return_value = _MINIMAL_PDF
     return pdf
 
 
@@ -525,6 +527,7 @@ def _mock_pdf_service_with_signed_doc():
     pdf.generate_esign_pdf.return_value = _MINIMAL_PDF
     pdf.generate_signed_document_pdf.return_value = _MINIMAL_PDF
     pdf.generate_signatures_page_pdf.return_value = _MINIMAL_PDF
+    pdf.generate_weasyprint_pdf.return_value = _MINIMAL_PDF
     return pdf
 
 
@@ -2834,3 +2837,103 @@ class TestDateSignedAutofillScope:
         # For PEV templates date_signed must be auto-injected when absent
         assert "date_signed" in stored
         assert stored["date_signed"] != ""
+
+
+class TestWeasyprintSignaturesPage:
+    """Tests that the WeasyPrint renderer appends a signatures page to the signed PDF."""
+
+    @pytest.mark.asyncio
+    async def test_weasyprint_signing_calls_generate_signatures_page_pdf(
+        self, client: AsyncClient, db
+    ):
+        """Signing a WeasyPrint template must call both generate_weasyprint_pdf
+        and generate_signatures_page_pdf so the final PDF includes a signatures page."""
+        test_client = Client(
+            name="WeasyPrint Sig Co",
+            usdot_number="9991001",
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="WeasyPrint Agreement",
+            content_html="<p>Driver: {{driver_name}}</p>",
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "main",
+                        "title": "Main",
+                        "order": 1,
+                        "fields": [
+                            {
+                                "id": "driver_name",
+                                "label": "Full Name",
+                                "type": "text",
+                                "required": True,
+                                "signer_role": "driver",
+                                "order": 1,
+                            },
+                        ],
+                    }
+                ],
+                "signer_roles": [
+                    {"role": "driver", "label": "Driver", "order": 1},
+                ],
+            },
+            renderer_type=RendererType.weasyprint,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="WP Signer",
+            email="wp@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        payload = {
+            "signer_name": "WP Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {"driver_name": "Jane Doe"},
+        }
+
+        pdf_mock = _mock_pdf_service_with_signed_doc()
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
+                new=pdf_mock,
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "success"
+
+        pdf_mock.generate_weasyprint_pdf.assert_called_once()
+        pdf_mock.generate_signatures_page_pdf.assert_called_once()
