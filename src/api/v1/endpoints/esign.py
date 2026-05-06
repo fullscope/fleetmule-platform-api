@@ -397,7 +397,11 @@ async def list_global_templates(
                 )
             },
             is_form_based=bool(t.content_html),
-            signer_count=len((t.fields_definition or {}).get("signers", [])),
+            signer_count=len(
+                (t.fields_definition or {}).get("signers")
+                or (t.fields_definition or {}).get("signer_roles")
+                or []
+            ),
             signer_roles=(t.fields_definition or {}).get("signer_roles") or None,
         )
         for t in templates
@@ -829,7 +833,11 @@ async def list_templates(
                     )
                 },
                 is_form_based=bool(t.content_html),
-                signer_count=len((t.fields_definition or {}).get("signers", [])),
+                signer_count=len(
+                    (t.fields_definition or {}).get("signers")
+                    or (t.fields_definition or {}).get("signer_roles")
+                    or []
+                ),
                 signer_roles=(t.fields_definition or {}).get("signer_roles") or None,
             )
             for t in items
