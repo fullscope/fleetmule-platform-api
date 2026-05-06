@@ -147,7 +147,11 @@ async def checkr_webhook(
             hint="Set CHECKR_WEBHOOK_SECRET to enable signature validation",
         )
 
-    payload = json.loads(raw_body)
+    try:
+        payload = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        logger.warning("checkr_webhook_malformed_json")
+        raise HTTPException(status_code=400, detail="Malformed JSON payload") from None
 
     event_type = payload.get("type")
     obj = payload.get("data", {}).get("object", {})
@@ -601,7 +605,12 @@ async def resend_webhook(
             hint="Set APP_RESEND__WEBHOOK_SECRET to enable signature validation",
         )
 
-    payload = json.loads(raw_body)
+    try:
+        payload = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        logger.warning("resend_webhook_malformed_json")
+        raise HTTPException(status_code=400, detail="Malformed JSON payload") from None
+
     event_type = payload.get("type")
     logger.info("resend_webhook_received", event_type=event_type)
 
@@ -684,7 +693,11 @@ async def agentphone_sms_webhook(
             hint="Set APP_AGENTPHONE_SMS__WEBHOOK_SECRET or APP_AGENTPHONE_SMS__WEBHOOK_URL to auto-register",
         )
 
-    payload = json.loads(raw_body)
+    try:
+        payload = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        logger.warning("agentphone_sms_webhook_malformed_json")
+        raise HTTPException(status_code=400, detail="Malformed JSON payload") from None
 
     event = payload.get("event", "")
     from_number = payload.get("from", "")
