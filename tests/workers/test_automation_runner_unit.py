@@ -463,6 +463,7 @@ class TestExecuteAutomationAsync:
         mock_db.execute = AsyncMock(side_effect=Exception("SKIP LOCKED not supported"))
         mock_db.add = MagicMock()
         mock_db.commit = AsyncMock()
+        mock_db.rollback = AsyncMock()
 
         mock_handler = AsyncMock(
             return_value={"output_text": "ok", "output_data": None}
@@ -488,6 +489,75 @@ class TestExecuteAutomationAsync:
 
         # At least 2 get() calls: one for ScheduledTask, one for fallback ScheduledTaskRun
         assert call_count["get"] >= 2
+        # rollback() must be called before the fallback db.get() to clear the
+        # broken transaction that asyncpg leaves behind after a DB error.
+        mock_db.rollback.assert_called()
+
+    async def test_skip_locked_fallback_rolls_back_before_get(self):
+        """rollback() must be called before the fallback db.get() in the idempotency guard.
+
+        asyncpg leaves the session in a permanently broken state after any DB
+        error — every subsequent query raises InFailedSQLTransactionError until
+        an explicit ROLLBACK is issued.
+        """
+        from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
+
+        mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
+        mock_run_obj = MagicMock()
+        mock_run_obj.status = RunStatus.pending
+
+        call_order: list[str] = []
+
+        mock_db = AsyncMock()
+
+        async def _rollback():
+            call_order.append("rollback")
+
+        async def _get(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import ScheduledTask
+
+            call_order.append("get")
+            if model_class is ScheduledTask:
+                return mock_task
+            return mock_run_obj
+
+        mock_db.rollback = AsyncMock(side_effect=_rollback)
+        mock_db.get = AsyncMock(side_effect=_get)
+        mock_db.execute = AsyncMock(
+            side_effect=Exception("InFailedSQLTransactionError")
+        )
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        mock_handler = AsyncMock(return_value={"output_text": "ok", "output_data": None})
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.automation_runner.AUTOMATION_HANDLERS",
+                {ScheduledTaskType.compliance_scan: mock_handler},
+            ),
+            patch(
+                "fleetmule_core.services.tasks_service.deliver_output",
+                new_callable=AsyncMock,
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _execute_automation_async
+
+            await _execute_automation_async(task_id=1, run_id=100)
+
+        # rollback must appear before the second get() call (the fallback read)
+        rollback_idx = next(i for i, v in enumerate(call_order) if v == "rollback")
+        second_get_idx = next(
+            i for i, (n, v) in enumerate(zip(range(len(call_order)), call_order))
+            if v == "get" and i > 0
+        )
+        assert rollback_idx < second_get_idx, (
+            f"rollback() must precede fallback db.get(); call order was {call_order}"
+        )
 
     async def test_deliver_output_error_is_swallowed(self):
         """Delivery failure after a successful run must not propagate — it is logged only."""
@@ -584,6 +654,178 @@ class TestExecuteAutomationAsync:
             await _execute_automation_async(task_id=1, run_id=100)
 
         mock_db.commit.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# TestRollbackBehaviour — session rollback on error paths
+# ---------------------------------------------------------------------------
+
+
+class TestRollbackBehaviour:
+    """Verify that the session is rolled back on every error path so asyncpg
+    does not leave the connection in a permanently broken transaction state."""
+
+    async def test_handler_exception_triggers_rollback_before_failure_commit(self):
+        """When a handler raises, rollback() must be called before writing the
+        failed status so that asyncpg's broken-transaction flag is cleared."""
+        from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
+
+        mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
+        mock_run = _make_run()
+
+        mock_db = AsyncMock()
+
+        def _get_side_effect(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import (
+                ScheduledTask,
+                ScheduledTaskRun,
+            )
+
+            if model_class is ScheduledTask:
+                return mock_task
+            if model_class is ScheduledTaskRun:
+                return mock_run
+            return None
+
+        mock_db.get = AsyncMock(side_effect=_get_side_effect)
+
+        mock_row = MagicMock()
+        mock_row.fetchone.return_value = (RunStatus.pending,)
+        mock_db.execute = AsyncMock(return_value=mock_row)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+        mock_db.rollback = AsyncMock()
+
+        mock_handler = AsyncMock(side_effect=RuntimeError("db constraint violated"))
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.automation_runner.AUTOMATION_HANDLERS",
+                {ScheduledTaskType.compliance_scan: mock_handler},
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _execute_automation_async
+
+            await _execute_automation_async(task_id=1, run_id=100)
+
+        mock_db.rollback.assert_called()
+        assert mock_run.status == RunStatus.failed
+
+    async def test_commit_failure_rolls_back_and_reraises(self):
+        """If a final commit fails, rollback() is called and the exception
+        propagates so Celery marks the task as failed and schedules a retry."""
+        from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
+
+        mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
+        mock_run = _make_run()
+
+        mock_db = AsyncMock()
+
+        def _get_side_effect(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import (
+                ScheduledTask,
+                ScheduledTaskRun,
+            )
+
+            if model_class is ScheduledTask:
+                return mock_task
+            if model_class is ScheduledTaskRun:
+                return mock_run
+            return None
+
+        mock_db.get = AsyncMock(side_effect=_get_side_effect)
+
+        mock_row = MagicMock()
+        mock_row.fetchone.return_value = (RunStatus.pending,)
+        mock_db.execute = AsyncMock(return_value=mock_row)
+        mock_db.add = MagicMock()
+        mock_db.rollback = AsyncMock()
+
+        commit_call_count = {"n": 0}
+
+        async def _commit():
+            commit_call_count["n"] += 1
+            if commit_call_count["n"] == 1:
+                # First commit (marking run as running) succeeds
+                return
+            # Second commit (writing final run status) fails
+            raise RuntimeError("connection lost during commit")
+
+        mock_db.commit = AsyncMock(side_effect=_commit)
+
+        mock_handler = AsyncMock(return_value={"output_text": "ok", "output_data": None})
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.automation_runner.AUTOMATION_HANDLERS",
+                {ScheduledTaskType.compliance_scan: mock_handler},
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _execute_automation_async
+
+            with pytest.raises(RuntimeError, match="connection lost during commit"):
+                await _execute_automation_async(task_id=1, run_id=100)
+
+        # rollback must have been called to clean up the broken session
+        mock_db.rollback.assert_called()
+
+    async def test_handler_exception_does_not_propagate_to_caller(self):
+        """A handler error is swallowed (run is marked failed), not re-raised."""
+        from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
+
+        mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
+        mock_run = _make_run()
+
+        mock_db = AsyncMock()
+
+        def _get_side_effect(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import (
+                ScheduledTask,
+                ScheduledTaskRun,
+            )
+
+            if model_class is ScheduledTask:
+                return mock_task
+            if model_class is ScheduledTaskRun:
+                return mock_run
+            return None
+
+        mock_db.get = AsyncMock(side_effect=_get_side_effect)
+
+        mock_row = MagicMock()
+        mock_row.fetchone.return_value = (RunStatus.pending,)
+        mock_db.execute = AsyncMock(return_value=mock_row)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+        mock_db.rollback = AsyncMock()
+
+        mock_handler = AsyncMock(side_effect=ValueError("bad config"))
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.automation_runner.AUTOMATION_HANDLERS",
+                {ScheduledTaskType.compliance_scan: mock_handler},
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _execute_automation_async
+
+            # Must NOT raise — handler errors are captured in the run record
+            await _execute_automation_async(task_id=1, run_id=100)
+
+        assert mock_run.status == RunStatus.failed
+        assert "bad config" in mock_run.error_message
 
 
 # ---------------------------------------------------------------------------

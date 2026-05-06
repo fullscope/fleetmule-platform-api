@@ -420,7 +420,10 @@ async def get_carrier_settings(
         else None
     )
     return ClientSettingsRead(
-        required_documents=rd, telegram_bot=tb, hiring_pipeline=hp
+        required_documents=rd,
+        telegram_bot=tb,
+        hiring_pipeline=hp,
+        hiring_requirements=raw.get("hiring_requirements"),
     )
 
 
@@ -464,6 +467,13 @@ async def update_carrier_settings(
         else:
             current_settings["hiring_pipeline"] = hp_update
 
+    if "hiring_requirements" in update_data:
+        hr_update = update_data["hiring_requirements"]
+        if hr_update is None:
+            current_settings.pop("hiring_requirements", None)
+        else:
+            current_settings["hiring_requirements"] = hr_update
+
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
     await carrier.save(db)
@@ -485,7 +495,10 @@ async def update_carrier_settings(
         else None
     )
     return ClientSettingsRead(
-        required_documents=rd, telegram_bot=tb, hiring_pipeline=hp
+        required_documents=rd,
+        telegram_bot=tb,
+        hiring_pipeline=hp,
+        hiring_requirements=raw.get("hiring_requirements"),
     )
 
 
