@@ -1734,11 +1734,32 @@ async def _generate_signed_document_pdf(
             template.fields_definition,
             use_label_fallback=False,
         )
-        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
+        wp_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
             None,
             pdf_service.generate_weasyprint_pdf,
             compiled_html,
         )
+
+        # Generate Fleetmule signatures page
+        sig_page_bytes = await asyncio.get_running_loop().run_in_executor(
+            None,
+            pdf_service.generate_signatures_page_pdf,
+            template.name,
+            signers,
+        )
+
+        # Merge: WeasyPrint PDF pages + signatures page
+        writer = PdfWriter()
+        wp_reader = PdfReader(BytesIO(wp_pdf_bytes))
+        for page in wp_reader.pages:
+            writer.add_page(page)
+        sig_reader = PdfReader(BytesIO(sig_page_bytes))
+        for page in sig_reader.pages:
+            writer.add_page(page)
+
+        output = BytesIO()
+        writer.write(output)
+        pdf_bytes = output.getvalue()
     else:
         # Default: ReportLab html_to_flowables + appended signatures section
         compiled_html = _compile_esign_html_public(
