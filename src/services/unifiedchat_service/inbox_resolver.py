@@ -116,10 +116,9 @@ async def upsert_primary_inbox(
 
     changed: dict[str, object] = {}
     for field, value in derived.items():
-        if field in ("type", "carrier_id") or value is not None:
-            if getattr(inbox, field) != value:
-                setattr(inbox, field, value)
-                changed[field] = value
+        if (field in ("type", "carrier_id") or value is not None) and getattr(inbox, field) != value:
+            setattr(inbox, field, value)
+            changed[field] = value
 
     if not changed:
         logger.info("primary_inbox_unchanged", inbox_id=inbox.id)

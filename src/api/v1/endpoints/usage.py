@@ -418,9 +418,8 @@ async def get_usage_members(
         member.sources[src] = member.sources.get(src, 0) + credits
 
         # Keep the most recent last_used across all source rows.
-        if last_used is not None:
-            if member.last_used is None or last_used > member.last_used:
-                member.last_used = last_used
+        if last_used is not None and (member.last_used is None or last_used > member.last_used):
+            member.last_used = last_used
 
     logger.info(
         "usage_members_fetched",

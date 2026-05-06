@@ -564,10 +564,9 @@ class BotApiKeyAuthMiddleware:
             legacy_user_id_header = False
             if not user_id:
                 telegram_user_id_val = headers.get(b"x-telegram-user-id", b"").decode()
-                if telegram_user_id_val:
-                    if self._legacy_accepted:
-                        user_id = telegram_user_id_val
-                        legacy_user_id_header = True
+                if telegram_user_id_val and self._legacy_accepted:
+                    user_id = telegram_user_id_val
+                    legacy_user_id_header = True
                     # If not legacy_accepted and only X-Telegram-User-Id present with
                     # an API key, we fall through — the API-key + missing user-id path
                     # below handles the rejection cleanly.

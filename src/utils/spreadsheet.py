@@ -119,8 +119,7 @@ def format_table(name: str, rows: list[list[str]]) -> str:
     header = rows[0] if rows else []
     lines = [f'Sheet: "{name}" ({total_rows} rows)', "| " + " | ".join(header) + " |"]
     char_count = sum(len(ln) for ln in lines)
-    data_rows_shown = 0
-    for row in rows[1:]:
+    for data_rows_shown, row in enumerate(rows[1:]):
         line = "| " + " | ".join(row) + " |"
         if char_count + len(line) + 1 > MAX_EXTRACT_CHARS:
             remaining = total_rows - 1 - data_rows_shown
@@ -129,5 +128,4 @@ def format_table(name: str, rows: list[list[str]]) -> str:
             break
         lines.append(line)
         char_count += len(line) + 1
-        data_rows_shown += 1
     return "\n".join(lines)

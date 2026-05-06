@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from typing import Annotated, Any
 
@@ -400,10 +400,8 @@ async def authenticate_request_with_optional_token(
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED) from exc
     finally:
-        try:
+        with suppress(StopAsyncIteration):
             await db_gen.__anext__()
-        except StopAsyncIteration:
-            pass
 
 
 # ──────────────────────────────────────────────

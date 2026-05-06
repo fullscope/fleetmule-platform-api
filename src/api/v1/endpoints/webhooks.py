@@ -91,9 +91,8 @@ def _verify_svix_signature(
     # Check each v1 entry in the comma-separated signature header
     for entry in svix_signature.split(" "):
         parts = entry.split(",", 1)
-        if len(parts) == 2 and parts[0] == "v1":
-            if hmac.compare_digest(expected, parts[1]):
-                return True
+        if len(parts) == 2 and parts[0] == "v1" and hmac.compare_digest(expected, parts[1]):
+            return True
     return False
 
 
@@ -351,31 +350,30 @@ async def _process_tazworks_order_completed(
             driver.mvr_completed_at = datetime.now(UTC)
         await driver.save(db)
 
-        if normalized_status == "clear":
+        if normalized_status == "clear" and not driver.mvr_report_document_id:
             # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
             # Guard against re-delivery: skip if a document is already attached.
-            if not driver.mvr_report_document_id:
-                try:
-                    pdf_bytes = await mvr_service.get_order_report_pdf(order_guid)
-                    if pdf_bytes:
-                        filename = f"MVR_{driver.last_name}_{order_guid}.pdf"
-                        _, doc_id = await attach_screening_report(
-                            db,
-                            driver,
-                            pdf_bytes,
-                            document_type="MVR Report",
-                            filename=filename,
-                            uploaded_by_id=None,  # webhook-initiated, no user actor
-                        )
-                        driver.mvr_report_document_id = doc_id
-                        await driver.save(db)
-                except Exception as exc:
-                    logger.error(
-                        "tazworks_bg_pdf_attach_failed",
-                        driver_id=driver.id,
-                        order_guid=order_guid,
-                        error=str(exc),
+            try:
+                pdf_bytes = await mvr_service.get_order_report_pdf(order_guid)
+                if pdf_bytes:
+                    filename = f"MVR_{driver.last_name}_{order_guid}.pdf"
+                    _, doc_id = await attach_screening_report(
+                        db,
+                        driver,
+                        pdf_bytes,
+                        document_type="MVR Report",
+                        filename=filename,
+                        uploaded_by_id=None,  # webhook-initiated, no user actor
                     )
+                    driver.mvr_report_document_id = doc_id
+                    await driver.save(db)
+            except Exception as exc:
+                logger.error(
+                    "tazworks_bg_pdf_attach_failed",
+                    driver_id=driver.id,
+                    order_guid=order_guid,
+                    error=str(exc),
+                )
 
         # Only enqueue AI review + notification for actionable results;
         # skip cancelled/error orders to avoid misleading summaries.

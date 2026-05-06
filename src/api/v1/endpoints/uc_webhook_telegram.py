@@ -28,18 +28,17 @@ async def receive_update(
 
     expected_secret = settings.unifiedchat.telegram.webhook_secret.get_secret_value()
 
-    if expected_secret:
-        if not hmac.compare_digest(
-            x_telegram_bot_api_secret_token or "", expected_secret
-        ):
-            logger.warning(
-                "telegram_webhook_auth_failed",
-                has_token=x_telegram_bot_api_secret_token is not None,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Invalid secret token",
-            )
+    if expected_secret and not hmac.compare_digest(
+        x_telegram_bot_api_secret_token or "", expected_secret
+    ):
+        logger.warning(
+            "telegram_webhook_auth_failed",
+            has_token=x_telegram_bot_api_secret_token is not None,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid secret token",
+        )
 
     celery_app.send_task(
         "src.workers.tasks.uc_telegram.process_telegram_event",

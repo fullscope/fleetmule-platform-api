@@ -85,10 +85,7 @@ def _extract_from_response(body_bytes: bytes) -> tuple[str | None, str | None]:
 
 def _should_skip(rest_path: str) -> bool:
     """Return True if this path is a non-mutation POST that shouldn't be audited."""
-    for suffix in _SKIP_SUFFIXES:
-        if rest_path.endswith(suffix):
-            return True
-    return False
+    return any(rest_path.endswith(suffix) for suffix in _SKIP_SUFFIXES)
 
 
 def _infer_action(method: str, rest_path: str) -> tuple[str, str, str | None] | None:

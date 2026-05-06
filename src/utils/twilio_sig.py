@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+
 from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from sqlmodel import select
@@ -63,10 +65,8 @@ async def resolve_inbox_auth_token(
         value = payload.get(field)
         if value:
             candidates.append(value)
-            try:
+            with suppress(Exception):
                 candidates.append(BaseSmsService.format_phone_number(value))
-            except Exception:
-                pass
 
     seen: set[str] = set()
     for number in candidates:

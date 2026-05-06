@@ -168,12 +168,11 @@ async def update_user(
     target_user_is_super_admin = user.role == SystemRoleEnum.super_admin
 
     # Admin cannot modify admin-level users (except themselves for non-role fields)
-    if current_user_is_admin and not current_user_is_super_admin:
-        if target_user_is_admin and user.id != current_user.id:
-            raise HTTPException(
-                status_code=403,
-                detail="Admins cannot modify other admin-level users",
-            )
+    if current_user_is_admin and not current_user_is_super_admin and target_user_is_admin and user.id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Admins cannot modify other admin-level users",
+        )
 
     # Only super_admin can promote to super_admin
     if user_in.role == SystemRoleEnum.super_admin and not current_user_is_super_admin:

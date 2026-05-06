@@ -160,9 +160,8 @@ class ConversationStartRequest(BaseModel):
         if self.channel == NewConversationChannel.email:
             if not (self.email and self.email.strip()):
                 raise ValueError("email is required when channel is 'email'")
-        elif self.channel == NewConversationChannel.phone:
-            if not (self.phone_number and self.phone_number.strip()):
-                raise ValueError("phone_number is required when channel is 'phone'")
+        elif self.channel == NewConversationChannel.phone and not (self.phone_number and self.phone_number.strip()):
+            raise ValueError("phone_number is required when channel is 'phone'")
         return self
 
 

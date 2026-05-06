@@ -226,19 +226,18 @@ async def proxy_email_attachment(
     #  get_uc_carrier_scope() pattern which also needs the same cleanup.
     from fleetmule_core.models.user import SystemRoleEnum
 
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if msg.carrier_id is not None:
-            membership_result = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == current_user.id,
-                    UserCarrierRole.carrier_id == msg.carrier_id,
-                )
+    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin) and msg.carrier_id is not None:
+        membership_result = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == msg.carrier_id,
             )
-            if membership_result.first() is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Attachment not found",
-                )
+        )
+        if membership_result.first() is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Attachment not found",
+            )
 
     attrs = msg.content_attributes or {}
     agentmail_inbox_id = attrs.get("agentmail_inbox_id")
