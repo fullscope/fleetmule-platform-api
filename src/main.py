@@ -13,6 +13,7 @@ from fleetmule_core.services.docs.system_templates import sync_system_templates
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -340,6 +341,12 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Accept"],
     expose_headers=["Content-Disposition", "X-Request-ID"],
 )
+
+# GZip-compress responses >= 500 bytes.  Placed inside CORS so that
+# Access-Control-* headers are added to the compressed response.
+# Starlette's GZipMiddleware skips streaming responses (SSE, WebSocket)
+# and only fires when the client sends Accept-Encoding: gzip.
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 app.add_middleware(AccessLogMiddleware)
 # AuditMiddleware sits inside AccessLogMiddleware so that structlog contextvars
