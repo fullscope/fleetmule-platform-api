@@ -102,6 +102,12 @@ def _stub_inbox_lookup():
     primary inbox with id=_DEFAULT_INBOX_ID, so identities formatted
     as ``operator-{user}-7-{hex}`` are accepted into the fan-out.
     Tests that need a different inbox can patch over this.
+
+    Also stubs the audience resolvers (called for primary-inbox calls
+    to expand the fan-out to carriers that "own" the caller as a
+    contact) to return empty lists by default — the AsyncMock DB
+    override in the ``client`` fixture can't satisfy real queries, and
+    most existing tests assert admin-only behavior anyway.
     """
     from fleetmule_core.models.uc_inbox import UcInboxType
 
@@ -109,10 +115,22 @@ def _stub_inbox_lookup():
     inbox.id = _DEFAULT_INBOX_ID
     inbox.type = UcInboxType.primary
 
-    with patch.object(
-        uc_webhook_calls,
-        "find_inbox_by_phone_number",
-        new=AsyncMock(return_value=inbox),
+    with (
+        patch.object(
+            uc_webhook_calls,
+            "find_inbox_by_phone_number",
+            new=AsyncMock(return_value=inbox),
+        ),
+        patch.object(
+            uc_webhook_calls,
+            "find_carrier_ids_with_contact_phone",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch.object(
+            uc_webhook_calls,
+            "find_inbox_ids_routing_through_primary_voice",
+            new=AsyncMock(return_value=[]),
+        ),
     ):
         yield
 
@@ -514,6 +532,55 @@ class TestInboundVoiceCall:
         assert "<Client>operator-1-7-tabA</Client>" not in body
         assert "<Client>operator-1-7-tabB</Client>" not in body
         assert "<Client>operator-2-7-other</Client>" in body
+
+    def test_inbound_dedupes_fanout_to_one_leg_per_user(
+        self, client: TestClient, fake_redis: AsyncMock
+    ):
+        """Each user contributes at most one <Client> leg to the fan-out.
+
+        Admin (user 1) holds identities for both the called primary inbox (7)
+        and a carrier inbox (99) that routes through primary's voice
+        transport. Carrier user (user 2) has only the carrier inbox identity.
+        Without dedup, admin's two legs cause cross-cancellation in Twilio
+        when admin rejects — collapsing to one leg per user keeps each
+        operator's reject scoped to their own leg.
+
+        Admin's leg should be the carrier-inbox identity, not the primary
+        one, so the operator rings on the same inbox the conversation will
+        be recorded against (resolve_record_inbox redirects primary→carrier
+        once the contact is claimed).
+        """
+        fake_redis.sets.presence[:] = [
+            "operator-1-7-adminPri",  # admin on primary inbox
+            "operator-1-99-adminCar",  # admin on carrier system-default inbox
+            "operator-2-99-carrUser",  # carrier user on the same carrier inbox
+        ]
+        celery_mock = MagicMock()
+        form = {
+            "CallSid": "CAabc",
+            "From": "+15551234567",
+            "To": "+15550000000",
+            "CallStatus": "ringing",
+            "Direction": "inbound",
+        }
+        with (
+            patch.object(
+                uc_webhook_calls,
+                "find_carrier_ids_with_contact_phone",
+                new=AsyncMock(return_value=[5]),
+            ),
+            patch.object(
+                uc_webhook_calls,
+                "find_inbox_ids_routing_through_primary_voice",
+                new=AsyncMock(return_value=[99]),
+            ),
+        ):
+            resp = self._post(client, form, celery_mock)
+
+        body = resp.text
+        assert "<Client>operator-1-7-adminPri</Client>" not in body
+        assert "<Client>operator-1-99-adminCar</Client>" in body
+        assert "<Client>operator-2-99-carrUser</Client>" in body
 
 
 # ---------------------------------------------------------------------------

@@ -38,10 +38,17 @@ class InitiateCallService:
         db: AsyncSession,
         inbox: UcInbox,
         contact: UcContact,
+        transport_inbox: UcInbox | None = None,
     ):
         self.db = db
         self.inbox = inbox
         self.contact = contact
+        # The TwiML App SID and Twilio from-number come from
+        # ``transport_inbox`` when supplied — lets a carrier inbox flagged
+        # ``use_system_default`` place calls through the platform primary
+        # inbox while the conversation/message stays on the carrier's own
+        # ``inbox``.
+        self.transport_inbox = transport_inbox or inbox
 
     async def initiate(
         self,
@@ -55,11 +62,11 @@ class InitiateCallService:
                 "Contact has no phone number",
             )
 
-        application_sid = (self.inbox.twiml_app_sid or "").strip()
+        application_sid = (self.transport_inbox.twiml_app_sid or "").strip()
         if not application_sid:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
-                f"Inbox {self.inbox.id} has no TwiML App SID — "
+                f"Inbox {self.transport_inbox.id} has no TwiML App SID — "
                 "voice is not provisioned for this inbox yet",
             )
 
@@ -73,7 +80,7 @@ class InitiateCallService:
         conversation, _ = await builder.find_or_create()
 
         to_phone = BaseSmsService.format_phone_number(self.contact.phone_number)
-        from_phone = self.inbox.phone_number or ""
+        from_phone = self.transport_inbox.phone_number or ""
 
         msg_builder = MessageBuilder(
             db=self.db,

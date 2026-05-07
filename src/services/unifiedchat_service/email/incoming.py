@@ -12,6 +12,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
 
 logger = structlog.get_logger(__name__)
 
@@ -44,12 +45,14 @@ class IncomingEmailService:
         # Step 1: identify contact by from_address
         contact, contact_inbox = await self._set_contact(from_address)
 
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+
         # Step 2: find or create conversation
         builder = ConversationBuilder(
             db=self.db,
-            inbox_id=self.inbox.id,
+            inbox_id=record_inbox.id,
             contact_id=contact.id,
-            carrier_id=self.inbox.carrier_id,
+            carrier_id=record_inbox.carrier_id,
         )
         conversation, created = await builder.find_or_create()
 
@@ -58,8 +61,8 @@ class IncomingEmailService:
         msg_builder = MessageBuilder(
             db=self.db,
             conversation_id=conversation.id,
-            inbox_id=self.inbox.id,
-            carrier_id=self.inbox.carrier_id,
+            inbox_id=record_inbox.id,
+            carrier_id=record_inbox.carrier_id,
         )
         content_attributes = {}
         if body_html:
@@ -89,7 +92,7 @@ class IncomingEmailService:
         # Step 4: dispatch events
         event_payload = {
             "carrier_id": conversation.carrier_id,
-            "inbox_id": self.inbox.id,
+            "inbox_id": record_inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
             "event": UcEventType.MESSAGE_CREATED.value,
@@ -106,7 +109,7 @@ class IncomingEmailService:
             UcEventType.INBOX_UPDATED,
             {
                 "carrier_id": conversation.carrier_id,
-                "inbox_id": self.inbox.id,
+                "inbox_id": record_inbox.id,
                 "event": UcEventType.INBOX_UPDATED.value,
             },
         )

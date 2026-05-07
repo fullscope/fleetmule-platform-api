@@ -17,8 +17,11 @@ inbox and later persist the resolved TwiML App SID on it.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import structlog
 from fastapi import HTTPException, status
+from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
@@ -26,6 +29,8 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = structlog.get_logger(__name__)
+
+ChannelDefaultName = Literal["email", "telegram", "phone"]
 
 PRIMARY_INBOX_NAME = "Fleetmule Platform"
 
@@ -135,6 +140,47 @@ async def upsert_primary_inbox(
     return inbox
 
 
+async def resolve_transport_inbox(
+    db: AsyncSession,
+    record_inbox: UcInbox,
+    channel: ChannelDefaultName,
+) -> UcInbox:
+    """Return the inbox whose credentials should drive `channel` transport.
+
+    When ``record_inbox.additional_attributes.channel_defaults.<channel>.
+    use_system_default`` is explicitly True, transport falls back to the
+    platform primary inbox so carriers can send through the shared
+    Fleetmule mailbox / Twilio number without provisioning their own.
+    Conversations, contacts, and messages stay scoped to ``record_inbox``'s
+    carrier — only the outbound transport differs.
+
+    Absent or False flags preserve current behaviour and return
+    ``record_inbox`` unchanged.
+
+    Raises HTTPException 503 when fallback is requested but the primary
+    inbox has not been provisioned yet.
+    """
+    if record_inbox.type == UcInboxType.primary:
+        return record_inbox
+
+    attrs = record_inbox.additional_attributes or {}
+    defaults = (attrs.get("channel_defaults") or {}).get(channel) or {}
+    if not defaults.get("use_system_default"):
+        return record_inbox
+
+    primary = await load_primary_inbox(db)
+    if primary is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                f"Inbox {record_inbox.id} is configured to use the platform "
+                f"default for {channel}, but the primary inbox is not "
+                "provisioned."
+            ),
+        )
+    return primary
+
+
 async def find_inbox_by_phone_number(
     db: AsyncSession,
     phone_number: str | None,
@@ -168,6 +214,96 @@ async def find_inbox_by_phone_number(
         if inbox is not None:
             return inbox
     return None
+
+
+async def resolve_record_inbox(
+    db: AsyncSession,
+    inbox: UcInbox,
+    contact: UcContact,
+) -> UcInbox:
+    """Return the inbox an incoming message's conversation/message should be
+    recorded on.
+
+    Defaults to ``inbox`` (the one the webhook resolved from a To-address /
+    chat_id / phone number). When the message landed on the platform primary
+    inbox and the contact is already claimed by a carrier
+    (``contact.carrier_id`` set), redirect to that carrier's custom inbox so
+    the existing thread — migrated there at contact-assignment time by
+    ``PATCH /unifiedchat/contacts/{id}`` — is reused instead of duplicated
+    onto the primary inbox where only admins would see it.
+
+    Mirrors the outgoing convention used by ``InitiateCallService`` etc.,
+    where transport flows through one inbox while the thread lives on
+    another.
+    """
+    if inbox.type != UcInboxType.primary or contact.carrier_id is None:
+        return inbox
+
+    result = await db.exec(
+        select(UcInbox)
+        .where(
+            UcInbox.type == UcInboxType.custom,
+            UcInbox.carrier_id == contact.carrier_id,
+        )
+        .limit(1)
+    )
+    carrier_inbox = result.first()
+    return carrier_inbox or inbox
+
+
+async def find_carrier_ids_with_contact_phone(
+    db: AsyncSession,
+    phone_number: str,
+) -> list[int]:
+    """Return distinct carrier_ids whose contacts include ``phone_number``.
+
+    Used to scope inbound-call routing for the platform primary number: a
+    call from an unknown caller reaches admins only, but once a carrier has
+    registered the caller as a contact (``UcContact.carrier_id IS NOT NULL``)
+    that carrier's operators join the modal/fan-out audience.
+    """
+    if not phone_number:
+        return []
+    result = await db.exec(
+        select(UcContact.carrier_id)
+        .where(
+            UcContact.phone_number == phone_number,
+            UcContact.carrier_id.is_not(None),
+        )
+        .distinct()
+    )
+    return sorted({cid for cid in result.all() if cid is not None})
+
+
+async def find_inbox_ids_routing_through_primary_voice(
+    db: AsyncSession,
+    carrier_ids: list[int],
+) -> list[int]:
+    """Return inbox ids for ``carrier_ids`` whose phone transport is primary.
+
+    A custom inbox with ``channel_defaults.phone.use_system_default=True``
+    shares the platform primary's Twilio account for voice — its operators
+    register Devices keyed by the carrier inbox id but against the primary
+    account, so the fan-out for a primary-number call must include those
+    inbox ids when the carrier is in the call's audience.
+    """
+    if not carrier_ids:
+        return []
+    result = await db.exec(
+        select(UcInbox).where(
+            UcInbox.type == UcInboxType.custom,
+            UcInbox.carrier_id.in_(carrier_ids),
+        )
+    )
+    inbox_ids: list[int] = []
+    for inbox in result.all():
+        if inbox.id is None:
+            continue
+        attrs = inbox.additional_attributes or {}
+        defaults = (attrs.get("channel_defaults") or {}).get("phone") or {}
+        if defaults.get("use_system_default"):
+            inbox_ids.append(inbox.id)
+    return inbox_ids
 
 
 async def list_voice_inboxes_for_user(

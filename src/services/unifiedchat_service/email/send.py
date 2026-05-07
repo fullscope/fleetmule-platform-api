@@ -49,10 +49,16 @@ class SendEmailService:
         db: AsyncSession,
         inbox: UcInbox,
         conversation: UcConversation,
+        transport_inbox: UcInbox | None = None,
     ):
         self.db = db
         self.inbox = inbox
         self.conversation = conversation
+        # Transport (SMTP / AgentMail) is driven by ``transport_inbox`` when
+        # supplied — used so a carrier inbox flagged ``use_system_default``
+        # can send via the platform primary inbox while messages stay
+        # recorded against the carrier's own ``inbox``.
+        self.transport_inbox = transport_inbox or inbox
 
     async def send_text(
         self,
@@ -265,7 +271,9 @@ class SendEmailService:
 
     def _use_smtp(self) -> bool:
         """Return True when this inbox should send via its own SMTP server."""
-        return self.inbox.type == UcInboxType.custom and has_smtp_config(self.inbox)
+        return self.transport_inbox.type == UcInboxType.custom and has_smtp_config(
+            self.transport_inbox
+        )
 
     async def _dispatch_send(
         self,
@@ -284,7 +292,7 @@ class SendEmailService:
         """
         if self._use_smtp():
             result, sent = await get_smtp_email_service().send_unifiedchat_email(
-                inbox=self.inbox,
+                inbox=self.transport_inbox,
                 to=to,
                 subject=subject,
                 body_html=body_html,
@@ -324,7 +332,7 @@ class SendEmailService:
 
     def _require_mailbox_id(self) -> str:
         """Return the configured AgentMail mailbox ID or raise 503."""
-        mailbox_id = self.inbox.agentmail_mailbox_id
+        mailbox_id = self.transport_inbox.agentmail_mailbox_id
         if not mailbox_id:
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,

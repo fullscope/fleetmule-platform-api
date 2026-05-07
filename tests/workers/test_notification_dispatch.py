@@ -220,6 +220,11 @@ class TestEmailSend:
                 "fleetmule_core.integrations.email.get_default_email_service",
                 return_value=mock_email_service,
             ),
+            patch(
+                "fleetmule_core.services.notification_email_builder"
+                ".build_notification_email_html",
+                return_value=("subject", "<html></html>"),
+            ),
             patch("src.workers.tasks.notification_dispatch.settings", mock_settings),
         ):
             await _send_notification_email_async(user_with_email.id, payload)

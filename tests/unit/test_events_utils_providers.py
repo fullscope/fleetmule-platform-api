@@ -39,6 +39,7 @@ class TestRegisterListeners:
             UcEventType.CONVERSATION_CREATED,
             UcEventType.CONVERSATION_STATUS_CHANGED,
             UcEventType.CONVERSATION_UPDATED,
+            UcEventType.CONTACT_UPDATED,
             UcEventType.INBOX_UPDATED,
             UcEventType.MESSAGE_UPDATED,
             UcEventType.CALL_STATUS_UPDATED,
@@ -50,14 +51,6 @@ class TestRegisterListeners:
             assert len(dispatcher._listeners[event_type]) >= 1, (
                 f"{event_type!r} has no listeners"
             )
-
-    def test_register_listeners_does_not_register_contact_updated(self):
-        """CONTACT_UPDATED is not wired in register_listeners — confirm it's absent."""
-        dispatcher = UcEventDispatcher(
-            redis=MagicMock(), db_session_factory=MagicMock()
-        )
-        register_listeners(dispatcher)
-        assert UcEventType.CONTACT_UPDATED not in dispatcher._listeners
 
 
 # ---------------------------------------------------------------------------

@@ -110,15 +110,24 @@ async def inbox_ws(websocket: WebSocket):
                 # Only forward events for carriers the user is a member of.
                 # Guest contacts have carrier_id=None — forward those too,
                 # since they originate from shared inboxes the user already
-                # has access to (e.g. an inbound call from an unknown number).
+                # has access to (e.g. an inbound message from an unknown
+                # number on the platform primary inbox).
                 # carrier_ids=None means admin: forward every event.
+                #
+                # ``audience_carrier_ids`` overrides the default rule for
+                # call events that route by contact-to-carrier match: empty
+                # list = admin-only, non-empty = admin + listed carriers.
+                # When the field is absent the legacy carrier_id rule
+                # applies (so non-call events on shared inboxes still
+                # broadcast as before).
                 event_carrier = data.get("carrier_id")
-                if (
-                    carrier_ids is not None
-                    and event_carrier is not None
-                    and event_carrier not in carrier_ids
-                ):
-                    continue
+                event_audience = data.get("audience_carrier_ids")
+                if carrier_ids is not None:
+                    if isinstance(event_audience, list):
+                        if not (set(event_audience) & set(carrier_ids)):
+                            continue
+                    elif event_carrier is not None and event_carrier not in carrier_ids:
+                        continue
 
                 event = {
                     "event": msg["channel"]

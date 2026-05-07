@@ -16,6 +16,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
 from src.settings import settings as uc_settings
 
 logger = structlog.get_logger(__name__)
@@ -73,10 +74,13 @@ class TelegramIncomingMessageService:
                 sender, contact_telegram_id, contact_source_id
             )
 
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+
         # Step 2: find or create conversation
         # For groups, key the conversation by the group chat_id so all
         # members' messages land in the same conversation thread.
         conversation, created = await self._set_conversation(
+            record_inbox=record_inbox,
             contact_id=contact.id,
             identifier=self.chat_id if self.is_group else None,
         )
@@ -161,8 +165,8 @@ class TelegramIncomingMessageService:
         builder = MessageBuilder(
             db=self.db,
             conversation_id=conversation.id,
-            inbox_id=self.inbox.id,
-            carrier_id=self.inbox.carrier_id,
+            inbox_id=record_inbox.id,
+            carrier_id=record_inbox.carrier_id,
         )
         message = await builder.create(
             content=content,
@@ -177,7 +181,7 @@ class TelegramIncomingMessageService:
         # Step 5: dispatch events
         payload = {
             "carrier_id": conversation.carrier_id,
-            "inbox_id": self.inbox.id,
+            "inbox_id": record_inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
             "event": UcEventType.MESSAGE_CREATED.value,
@@ -192,7 +196,7 @@ class TelegramIncomingMessageService:
             UcEventType.INBOX_UPDATED,
             {
                 "carrier_id": conversation.carrier_id,
-                "inbox_id": self.inbox.id,
+                "inbox_id": record_inbox.id,
                 "event": UcEventType.INBOX_UPDATED.value,
             },
         )
@@ -231,13 +235,18 @@ class TelegramIncomingMessageService:
             telegram_username=None,
         )
 
-    async def _set_conversation(self, contact_id: int, identifier: str | None = None):
+    async def _set_conversation(
+        self,
+        record_inbox: UcInbox,
+        contact_id: int,
+        identifier: str | None = None,
+    ):
         builder = ConversationBuilder(
             db=self.db,
-            inbox_id=self.inbox.id,
+            inbox_id=record_inbox.id,
             contact_id=contact_id,
-            carrier_id=self.inbox.carrier_id,
-            lock_to_single=self.inbox.lock_to_single_conversation,
+            carrier_id=record_inbox.carrier_id,
+            lock_to_single=record_inbox.lock_to_single_conversation,
         )
         additional_attributes = None
         if self.is_group:
