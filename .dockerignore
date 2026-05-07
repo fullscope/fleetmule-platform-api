@@ -46,17 +46,20 @@ var
 *.egg
 *.so
 
-# Testing
+# Testing (not needed in image — Dockerfile only copies src/)
+tests/
 .pytest_cache
 .coverage
 htmlcov
 .tox
 *.cover
 
-# Specific IDE/editor files (optional)
+# IDE / editor / AI
 .vscode
 .idea
 .swp
+.claude
+.ruff_cache
 
 # CI/CD
 .github
