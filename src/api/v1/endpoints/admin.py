@@ -364,7 +364,11 @@ async def list_permissions(
     return grouped
 
 
-@router.put("/roles/{role_id}/permissions", response_model=RoleRead)
+@router.put(
+    "/roles/{role_id}/permissions",
+    response_model=RoleRead,
+    dependencies=[Depends(require_system_permission("system.roles.manage"))],
+)
 async def update_role_permissions(
     *,
     db: AsyncSessionDep,
@@ -406,7 +410,11 @@ async def update_role_permissions(
     return RoleRead(**r_dict)
 
 
-@router.post("/roles", response_model=RoleRead)
+@router.post(
+    "/roles",
+    response_model=RoleRead,
+    dependencies=[Depends(require_system_permission("system.roles.manage"))],
+)
 async def create_role(
     *, db: AsyncSessionDep, current_user: AdminUser, data: RoleCreate
 ) -> Any:
@@ -445,7 +453,7 @@ async def create_role(
 @router.delete(
     "/roles/{role_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    dependencies=[Depends(require_system_permission("system.roles.manage"))],
 )
 async def delete_role(
     *,

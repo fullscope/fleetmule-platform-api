@@ -696,16 +696,16 @@ class TestAdminRoles:
                 assert field in role
 
     @pytest.mark.asyncio
-    async def test_create_custom_role_returns_200(
+    async def test_create_custom_role_as_super_admin_returns_200(
         self,
         client: AsyncClient,
-        admin_user: User,
-        admin_token: str,
+        super_admin_user: User,
+        super_admin_token: str,
     ):
-        """Admin can create a custom role with no permissions."""
+        """super_admin can create a custom role with no permissions."""
         response = await client.post(
             "/api/v1/admin/roles",
-            headers={"Authorization": f"Bearer {admin_token}"},
+            headers={"Authorization": f"Bearer {super_admin_token}"},
             json={
                 "key": "custom_test_role",
                 "name": "Custom Test Role",
@@ -720,12 +720,32 @@ class TestAdminRoles:
         assert data["permissions"] == []
 
     @pytest.mark.asyncio
+    async def test_create_role_as_admin_returns_403(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """admin without system.roles.manage is denied role creation."""
+        response = await client.post(
+            "/api/v1/admin/roles",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "key": "admin_cannot_create",
+                "name": "Admin Cannot Create",
+                "description": "Should be blocked",
+                "permission_ids": [],
+            },
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
     async def test_create_duplicate_role_key_returns_409(
         self,
         client: AsyncClient,
         db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
+        super_admin_user: User,
+        super_admin_token: str,
     ):
         """Creating a role with an existing key returns 409."""
         existing_role = Role(
@@ -738,7 +758,7 @@ class TestAdminRoles:
 
         response = await client.post(
             "/api/v1/admin/roles",
-            headers={"Authorization": f"Bearer {admin_token}"},
+            headers={"Authorization": f"Bearer {super_admin_token}"},
             json={
                 "key": "dup_role_key",
                 "name": "Duplicate",
@@ -860,6 +880,62 @@ class TestAdminRoles:
         )
         assert response.status_code == 409
         assert "Cannot delete:" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_delete_role_as_admin_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """admin without system.roles.manage cannot delete a role (Bug 1 fix)."""
+        custom_role = Role(
+            key="admin_del_blocked",
+            name="Admin Del Blocked",
+            description="Should not be deletable by admin",
+            is_system=False,
+        )
+        await custom_role.save(db)
+
+        response = await client.delete(
+            f"/api/v1/admin/roles/{custom_role.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# TestAdminUpdateRolePermissionsGate
+# ---------------------------------------------------------------------------
+
+
+class TestAdminUpdateRolePermissionsGate:
+    """PUT /api/v1/admin/roles/{role_id}/permissions — permission gate tests."""
+
+    @pytest.mark.asyncio
+    async def test_update_role_permissions_as_admin_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """admin without system.roles.manage cannot update role permissions (Bug 2 fix)."""
+        custom_role = Role(
+            key="admin_perm_update_blocked",
+            name="Admin Perm Update Blocked",
+            description="Should not be modifiable by admin",
+            is_system=False,
+        )
+        await custom_role.save(db)
+
+        response = await client.put(
+            f"/api/v1/admin/roles/{custom_role.id}/permissions",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"permission_ids": []},
+        )
+        assert response.status_code == 403
 
 
 # ---------------------------------------------------------------------------
