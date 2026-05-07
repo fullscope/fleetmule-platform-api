@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from sqlmodel import select
@@ -9,6 +10,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from twilio.request_validator import RequestValidator
 
 from src.settings.settings import get_settings
+
+logger = structlog.get_logger(__name__)
 
 
 def validate_twilio_signature(
@@ -66,7 +69,7 @@ async def resolve_inbox_auth_token(
             try:
                 candidates.append(BaseSmsService.format_phone_number(value))
             except Exception:
-                pass
+                logger.debug("phone_format_fallback", exc_info=True)
 
     seen: set[str] = set()
     for number in candidates:

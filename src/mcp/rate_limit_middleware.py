@@ -94,6 +94,7 @@ def _extract_bearer_sub(scope: dict[str, Any]) -> str | None:
         claims = json.loads(payload_bytes)
         return str(claims.get("sub")) if claims.get("sub") is not None else None
     except Exception:
+        logger.warning("rate_limit_check_error", exc_info=True)
         return None
 
 
