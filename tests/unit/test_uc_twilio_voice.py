@@ -104,6 +104,12 @@ def _mock_custom_inbox(
     inbox.carrier_id = carrier_id
     inbox.type = UcInboxType.custom
     inbox.twiml_app_sid = twiml_app_sid
+    # Default to {} so resolve_transport_inbox short-circuits on
+    # ``use_system_default`` being absent — without this the auto-MagicMock
+    # chain (additional_attributes → .get(...) → .get(...)) returns truthy
+    # values and the resolver falls through to ``await load_primary_inbox``
+    # against the AsyncMock DB, yielding an unawaited coroutine.
+    inbox.additional_attributes = {}
     return inbox
 
 

@@ -10,7 +10,7 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_contact_inbox import UcContactInbox
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
-from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
@@ -224,15 +224,78 @@ async def update_contact(
     for key, value in data.items():
         setattr(contact, key, value)
 
-    # Cascade carrier_id change to this contact's conversations so they stay
-    # in sync with the contact's owning carrier.
+    # Cascade carrier reassignment to this contact's conversations, messages,
+    # and contact↔inbox links so a future call/message lookup finds the
+    # existing thread instead of starting a new one.
     if carrier_changed:
+        if new_carrier_id is not None:
+            target_result = await db.exec(
+                select(UcInbox)
+                .where(
+                    UcInbox.type == UcInboxType.custom,
+                    UcInbox.carrier_id == new_carrier_id,
+                )
+                .limit(1)
+            )
+            target_inbox = target_result.first()
+            if target_inbox is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=(
+                        f"No UnifiedChat inbox is provisioned for carrier "
+                        f"{new_carrier_id}"
+                    ),
+                )
+        else:
+            from src.services.unifiedchat_service.inbox_resolver import (
+                load_primary_inbox,
+            )
+
+            target_inbox = await load_primary_inbox(db)
+            if target_inbox is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Platform primary inbox not provisioned",
+                )
+
         convs_result = await db.exec(
             select(UcConversation).where(UcConversation.contact_id == contact.id)
         )
         for conv in convs_result.all():
             conv.carrier_id = new_carrier_id
+            conv.inbox_id = target_inbox.id
             db.add(conv)
+
+        msgs_result = await db.exec(
+            select(UcMessage).where(UcMessage.contact_id == contact.id)
+        )
+        for msg in msgs_result.all():
+            msg.carrier_id = new_carrier_id
+            msg.inbox_id = target_inbox.id
+            db.add(msg)
+
+        # Ensure the target inbox has a UcContactInbox row for each known
+        # source_id so lookups by (inbox_id, source_id) find this contact.
+        ci_result = await db.exec(
+            select(UcContactInbox).where(UcContactInbox.contact_id == contact.id)
+        )
+        existing_links = list(ci_result.all())
+        target_source_ids = {
+            ci.source_id for ci in existing_links if ci.inbox_id == target_inbox.id
+        }
+        for ci in existing_links:
+            if ci.inbox_id == target_inbox.id:
+                continue
+            if ci.source_id in target_source_ids:
+                continue
+            db.add(
+                UcContactInbox(
+                    contact_id=contact.id,
+                    inbox_id=target_inbox.id,
+                    source_id=ci.source_id,
+                )
+            )
+            target_source_ids.add(ci.source_id)
 
     await contact.save(db)
 
@@ -719,6 +782,7 @@ async def initiate_contact_call(
     from src.api.v1.endpoints.uc_twilio_voice import is_user_busy
     from src.events.types import UcEventType as _Evt
     from src.services.unifiedchat_service.calls.send import InitiateCallService
+    from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 
     caller_id = body.sender_id or current_user.id
     if await is_user_busy(redis, caller_id):
@@ -738,7 +802,18 @@ async def initiate_contact_call(
     if not inbox:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
-    service = InitiateCallService(db=db, inbox=inbox, contact=contact)
+    # When the carrier inbox flags ``use_system_default`` for the phone
+    # channel, transport (TwiML App SID, from-number) falls back to the
+    # platform primary inbox. The conversation, contact, and message stay
+    # scoped to the carrier's own ``inbox``.
+    transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
+
+    service = InitiateCallService(
+        db=db,
+        inbox=inbox,
+        contact=contact,
+        transport_inbox=transport_inbox,
+    )
     parts = [
         getattr(current_user, "first_name", None),
         getattr(current_user, "last_name", None),

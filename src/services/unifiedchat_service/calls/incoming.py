@@ -2,7 +2,7 @@ import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.uc_channel_phone import ChannelPhone
 from fleetmule_core.models.uc_conversation import ConversationStatus
-from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import (
     ChannelType,
     ContentType,
@@ -10,6 +10,7 @@ from fleetmule_core.models.uc_message import (
     MessageType,
     UcMessage,
 )
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -22,6 +23,10 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.inbox_resolver import (
+    find_carrier_ids_with_contact_phone,
+    resolve_record_inbox,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -73,14 +78,16 @@ class CallIncomingService:
 
         contact, _ = await self._set_contact(from_phone, geo_label)
 
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+
         # Use call_sid as the conversation identifier when not locked to single —
         # keeps this specific call grouped with its status updates.
         builder = ConversationBuilder(
             db=self.db,
-            inbox_id=self.inbox.id,
+            inbox_id=record_inbox.id,
             contact_id=contact.id,
-            carrier_id=self.inbox.carrier_id,
-            lock_to_single=self.inbox.lock_to_single_conversation,
+            carrier_id=record_inbox.carrier_id,
+            lock_to_single=record_inbox.lock_to_single_conversation,
         )
         conversation, created = await builder.find_or_create()
 
@@ -92,13 +99,31 @@ class CallIncomingService:
             )
             return (conversation.id, 0, call_sid)
 
+        # When the conversation lives on the platform primary inbox, route
+        # the modal audience by which carriers have registered the caller
+        # as a contact. Empty list = admin-only; non-empty = admin + listed
+        # carriers. For carrier-owned inboxes the audience is implicit (the
+        # inbox's own carrier), so we leave the field unset and let the
+        # legacy carrier_id-based WS filter apply.
+        audience_carrier_ids: list[int] | None = None
+        if record_inbox.type == UcInboxType.primary:
+            audience_carrier_ids = await find_carrier_ids_with_contact_phone(
+                self.db, from_phone
+            )
+            attrs = dict(conversation.additional_attributes or {})
+            if attrs.get("voice_audience_carrier_ids") != audience_carrier_ids:
+                attrs["voice_audience_carrier_ids"] = audience_carrier_ids
+                conversation.additional_attributes = attrs
+                flag_modified(conversation, "additional_attributes")
+                await conversation.save(self.db)
+
         await self._ensure_channel_phone(from_phone)
 
         msg_builder = MessageBuilder(
             db=self.db,
-            carrier_id=self.inbox.carrier_id,
+            carrier_id=record_inbox.carrier_id,
             conversation_id=conversation.id,
-            inbox_id=self.inbox.id,
+            inbox_id=record_inbox.id,
         )
         message = await msg_builder.create(
             content=f"Incoming call from {from_phone}",
@@ -120,12 +145,14 @@ class CallIncomingService:
             },
         )
 
-        base_event = {
+        base_event: dict = {
             "carrier_id": conversation.carrier_id,
-            "inbox_id": self.inbox.id,
+            "inbox_id": record_inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
         }
+        if audience_carrier_ids is not None:
+            base_event["audience_carrier_ids"] = audience_carrier_ids
         await self.dispatcher.dispatch(
             UcEventType.MESSAGE_CREATED,
             {**base_event, "event": UcEventType.MESSAGE_CREATED.value},
@@ -150,13 +177,16 @@ class CallIncomingService:
                 "call_duration": None,
             },
         )
+        inbox_updated_event: dict = {
+            "carrier_id": conversation.carrier_id,
+            "inbox_id": record_inbox.id,
+            "event": UcEventType.INBOX_UPDATED.value,
+        }
+        if audience_carrier_ids is not None:
+            inbox_updated_event["audience_carrier_ids"] = audience_carrier_ids
         await self.dispatcher.dispatch(
             UcEventType.INBOX_UPDATED,
-            {
-                "carrier_id": conversation.carrier_id,
-                "inbox_id": self.inbox.id,
-                "event": UcEventType.INBOX_UPDATED.value,
-            },
+            inbox_updated_event,
         )
 
         return (conversation.id, message.id, call_sid)

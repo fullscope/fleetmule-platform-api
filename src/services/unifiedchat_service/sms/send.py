@@ -32,10 +32,16 @@ class SendSmsService:
         db: AsyncSession,
         inbox: UcInbox,
         conversation: UcConversation,
+        transport_inbox: UcInbox | None = None,
     ):
         self.db = db
         self.inbox = inbox
         self.conversation = conversation
+        # Twilio credentials and the from-number come from
+        # ``transport_inbox`` when supplied — lets a carrier inbox flagged
+        # ``use_system_default`` send through the platform primary inbox
+        # while messages stay recorded against the carrier's own ``inbox``.
+        self.transport_inbox = transport_inbox or inbox
 
     async def send_text(
         self,
@@ -49,10 +55,12 @@ class SendSmsService:
         to_phone = await self._resolve_to_phone()
 
         try:
-            twilio_msg = await get_twilio_service_for_inbox(self.inbox).send_sms(
+            twilio_msg = await get_twilio_service_for_inbox(
+                self.transport_inbox
+            ).send_sms(
                 to_phone=to_phone,
                 body=content,
-                from_phone=self.inbox.phone_number,
+                from_phone=self.transport_inbox.phone_number,
             )
         except TwilioNotConfiguredError as exc:
             raise HTTPException(

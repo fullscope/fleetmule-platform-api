@@ -814,6 +814,7 @@ class TestUpdateContact:
             vehicle_count=0,
         )
         await new_carrier.save(db)
+        await _make_inbox(db, carrier_id=new_carrier.id, name="New Carrier Inbox")
 
         # Contact without a name
         contact = UcContact(
@@ -833,6 +834,113 @@ class TestUpdateContact:
         data = response.json()
         assert data["carrier_id"] == new_carrier.id
         assert data["name"] == "Big Trucking Co"
+
+    async def test_update_contact_assigning_carrier_moves_conversation_to_carrier_inbox(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Reassigning a contact to a carrier moves its existing conversation
+        and messages onto the carrier's inbox so a callback from that carrier
+        reuses the thread instead of starting a new one."""
+        from fleetmule_core.models.uc_inbox import UcInboxType
+
+        ac, _, token = uc_client
+
+        primary_inbox = UcInbox(
+            name="Fleetmule Platform",
+            type=UcInboxType.primary,
+            carrier_id=None,
+            phone_number="+15550000001",
+        )
+        await primary_inbox.save(db)
+
+        carrier = await _make_carrier(db, usdot="8880030")
+        carrier_inbox = await _make_inbox(
+            db, carrier_id=carrier.id, name="Carrier Inbox"
+        )
+
+        contact = await _make_contact(
+            db,
+            name="Caller",
+            carrier_id=None,
+            email=None,
+            phone_number="+15555550100",
+        )
+        link = UcContactInbox(
+            contact_id=contact.id,
+            inbox_id=primary_inbox.id,
+            source_id="+15555550100",
+        )
+        await link.save(db)
+
+        conv = await _make_conversation(
+            db,
+            inbox_id=primary_inbox.id,
+            contact_id=contact.id,
+            carrier_id=None,
+        )
+        msg = UcMessage(
+            conversation_id=conv.id,
+            inbox_id=primary_inbox.id,
+            carrier_id=None,
+            contact_id=contact.id,
+            message_type="incoming",
+            content="Incoming call from +15555550100",
+            content_type="voice_call",
+            channel_type="phone_call",
+            status="pending",
+            source_id="CA-test-sid",
+        )
+        await msg.save(db)
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"carrier_id": carrier.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+
+        await db.refresh(conv)
+        await db.refresh(msg)
+        assert conv.carrier_id == carrier.id
+        assert conv.inbox_id == carrier_inbox.id
+        assert msg.carrier_id == carrier.id
+        assert msg.inbox_id == carrier_inbox.id
+
+        from sqlmodel import select
+
+        ci_rows = (
+            await db.exec(
+                select(UcContactInbox).where(UcContactInbox.contact_id == contact.id)
+            )
+        ).all()
+        carrier_links = [ci for ci in ci_rows if ci.inbox_id == carrier_inbox.id]
+        assert len(carrier_links) == 1
+        assert carrier_links[0].source_id == "+15555550100"
+
+    async def test_update_contact_assign_carrier_without_inbox_returns_503(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Reassignment fails fast with 503 when the target carrier has no inbox."""
+        ac, _, token = uc_client
+        original_carrier = await _make_carrier(db, usdot="8880031")
+        new_carrier = Client(
+            name="Carrier With No Inbox",
+            usdot_number="8880032",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await new_carrier.save(db)
+
+        contact = await _make_contact(
+            db, name="Reassign", carrier_id=original_carrier.id
+        )
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"carrier_id": new_carrier.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 503
 
 
 # ---------------------------------------------------------------------------

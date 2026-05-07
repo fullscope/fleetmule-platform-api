@@ -32,6 +32,7 @@ from src.api.deps import (
 from src.events.types import UcEventType
 from src.schemas.uc_message import MessageCreate, MessageRead
 from src.services.unifiedchat_service.email.send import SendEmailService
+from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 from src.services.unifiedchat_service.sms.send import SendSmsService
 from src.services.unifiedchat_service.telegram.send import SendTelegramService
 
@@ -181,7 +182,13 @@ async def _create_sms_message(
     dispatcher,
 ) -> MessageRead:
     """Send an SMS via Twilio and persist the outgoing message."""
-    service = SendSmsService(db=db, inbox=inbox, conversation=conversation)
+    transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
+    service = SendSmsService(
+        db=db,
+        inbox=inbox,
+        conversation=conversation,
+        transport_inbox=transport_inbox,
+    )
     fallback_name, fallback_email = _resolve_sender_info(current_user)
 
     message = await service.send_text(
@@ -208,7 +215,13 @@ async def _create_email_message(
     dispatcher,
 ) -> MessageRead:
     """Send a text message via AgentMail and persist the outgoing message."""
-    service = SendEmailService(db=db, inbox=inbox, conversation=conversation)
+    transport_inbox = await resolve_transport_inbox(db, inbox, "email")
+    service = SendEmailService(
+        db=db,
+        inbox=inbox,
+        conversation=conversation,
+        transport_inbox=transport_inbox,
+    )
     fallback_name, fallback_email = _resolve_sender_info(current_user)
 
     message = await service.send_text(
@@ -369,7 +382,13 @@ async def _create_email_file_message(
     dispatcher,
 ) -> MessageRead:
     """Send one or more files as email attachments in a single email."""
-    service = SendEmailService(db=db, inbox=inbox, conversation=conversation)
+    transport_inbox = await resolve_transport_inbox(db, inbox, "email")
+    service = SendEmailService(
+        db=db,
+        inbox=inbox,
+        conversation=conversation,
+        transport_inbox=transport_inbox,
+    )
     sender_name, sender_email = _resolve_sender_info(current_user)
 
     message = await service.send_files(

@@ -283,6 +283,11 @@ class TestSendNotificationEmailAsync:
                 new=AsyncMock(return_value=True),
             ),
             patch(
+                "fleetmule_core.services.notification_email_builder"
+                ".build_notification_email_html",
+                return_value=("subject", "<html></html>"),
+            ),
+            patch(
                 "src.workers.tasks.notification_dispatch.settings",
                 mock_settings,
             ),

@@ -26,7 +26,6 @@ from src.services.unifiedchat_service.inbox_channels import (
     get_channels_view,
     set_channel_config,
 )
-from src.services.unifiedchat_service.inbox_resolver import load_primary_inbox
 from src.settings import get_settings
 
 _MANAGE_PERMISSION = "inboxes.manage"
@@ -86,12 +85,10 @@ async def list_inboxes(
 ) -> Any:
     """List inboxes the caller can see.
 
-    Carrier users see the custom inboxes for carriers they hold a role in.
-    They additionally see the platform primary inbox when at least one of
-    those carrier inboxes has a channel configured to use the system
-    default — the modal needs the primary row to render the "System
-    default" send-from option. super_admin/admin always see every inbox,
-    including the primary.
+    Carrier users see only the custom inboxes for carriers they hold a
+    role in — the platform primary inbox is hidden from them even when
+    one of their carrier inboxes is configured to use the system default.
+    super_admin/admin always see every inbox, including the primary.
     """
     if carrier_ids is not None and not carrier_ids:
         return []
@@ -101,27 +98,8 @@ async def list_inboxes(
     result = await db.exec(stmt)
     inboxes = list(result.all())
 
-    if carrier_ids is not None and any(
-        _any_channel_uses_system_default(i) for i in inboxes
-    ):
-        primary = await load_primary_inbox(db)
-        if primary is not None:
-            inboxes.append(primary)
-
     logger.info("inboxes_listed", user_id=current_user.id, count=len(inboxes))
     return inboxes
-
-
-def _any_channel_uses_system_default(inbox: UcInbox) -> bool:
-    """True if any channel on ``inbox`` is set (or defaults) to use the
-    platform-wide system default config. The schema default for
-    ``use_system_default`` is True, so an absent flag counts."""
-    defaults = (inbox.additional_attributes or {}).get("channel_defaults") or {}
-    for channel in (CHANNEL_EMAIL, CHANNEL_TELEGRAM, CHANNEL_PHONE):
-        prefs = defaults.get(channel) or {}
-        if prefs.get("use_system_default", True):
-            return True
-    return False
 
 
 @router.post(

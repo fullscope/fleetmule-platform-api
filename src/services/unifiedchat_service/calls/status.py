@@ -82,7 +82,19 @@ class CallStatusService:
             else None
         )
 
-        event = {
+        # Inbound calls landing on the platform primary inbox stamp the
+        # audience on the conversation at incoming time. Re-emit it on every
+        # status callback so the WS filter routes mid-call updates to the
+        # same set of users that saw the initial ring.
+        audience_carrier_ids: list[int] | None = None
+        if conversation is not None:
+            stored = (conversation.additional_attributes or {}).get(
+                "voice_audience_carrier_ids"
+            )
+            if isinstance(stored, list):
+                audience_carrier_ids = [int(c) for c in stored if c is not None]
+
+        event: dict = {
             "carrier_id": message.carrier_id,
             "inbox_id": message.inbox_id,
             "conversation_id": message.conversation_id,
@@ -97,28 +109,36 @@ class CallStatusService:
             "contact_phone": contact.phone_number if contact else None,
             "call_duration": duration_int,
         }
+        if audience_carrier_ids is not None:
+            event["audience_carrier_ids"] = audience_carrier_ids
         await self.dispatcher.dispatch(UcEventType.CALL_STATUS_UPDATED, event)
 
         # Also push a MESSAGE_UPDATED so the chat bubble status refreshes.
+        message_updated_event: dict = {
+            "carrier_id": message.carrier_id,
+            "conversation_id": message.conversation_id,
+            "message_id": message.id,
+            "status": message.status,
+            "event": UcEventType.MESSAGE_UPDATED.value,
+        }
+        if audience_carrier_ids is not None:
+            message_updated_event["audience_carrier_ids"] = audience_carrier_ids
         await self.dispatcher.dispatch(
             UcEventType.MESSAGE_UPDATED,
-            {
-                "carrier_id": message.carrier_id,
-                "conversation_id": message.conversation_id,
-                "message_id": message.id,
-                "status": message.status,
-                "event": UcEventType.MESSAGE_UPDATED.value,
-            },
+            message_updated_event,
         )
 
         if conversation and call_status in _TERMINAL_STATUSES:
+            inbox_updated_event: dict = {
+                "carrier_id": conversation.carrier_id,
+                "inbox_id": conversation.inbox_id,
+                "event": UcEventType.INBOX_UPDATED.value,
+            }
+            if audience_carrier_ids is not None:
+                inbox_updated_event["audience_carrier_ids"] = audience_carrier_ids
             await self.dispatcher.dispatch(
                 UcEventType.INBOX_UPDATED,
-                {
-                    "carrier_id": conversation.carrier_id,
-                    "inbox_id": conversation.inbox_id,
-                    "event": UcEventType.INBOX_UPDATED.value,
-                },
+                inbox_updated_event,
             )
 
     async def _find_message(self, call_sid: str) -> UcMessage | None:

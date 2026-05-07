@@ -60,6 +60,7 @@ from src.services.unifiedchat_service.calls.recording_auth import (
 from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
 from src.services.unifiedchat_service.inbox_resolver import (
     list_voice_inboxes_for_user,
+    resolve_transport_inbox,
 )
 from src.settings import settings
 from src.workers.celery_app import app as celery_app
@@ -308,7 +309,19 @@ async def mint_voice_tokens(
     skipped: list[SkippedInbox] = []
 
     for inbox in inboxes:
-        if not inbox.twiml_app_sid:
+        # When the carrier inbox flags ``use_system_default`` for the phone
+        # channel, voice transport falls back to the platform primary
+        # inbox: the access token is signed with primary's Twilio account
+        # and grants the primary's TwiML App. The entry's ``inbox_id`` and
+        # ``identity`` still reference the carrier inbox, so the browser
+        # registers a Device keyed by that id and ``placeCall`` finds it.
+        try:
+            transport = await resolve_transport_inbox(db, inbox, "phone")
+        except HTTPException:
+            # Fallback was requested but the primary inbox isn't
+            # provisioned — surface the same way as the original missing-
+            # twiml-app skip so the frontend can render the inbox in a
+            # half-provisioned state instead of failing the whole mint.
             skipped.append(
                 SkippedInbox(
                     inbox_id=inbox.id,
@@ -319,7 +332,18 @@ async def mint_voice_tokens(
             )
             continue
 
-        creds = _voice_sdk_creds_for_inbox(inbox)
+        if not transport.twiml_app_sid:
+            skipped.append(
+                SkippedInbox(
+                    inbox_id=inbox.id,
+                    inbox_type=str(inbox.type),
+                    carrier_id=inbox.carrier_id,
+                    reason="no_twiml_app_sid",
+                )
+            )
+            continue
+
+        creds = _voice_sdk_creds_for_inbox(transport)
         if creds is None:
             skipped.append(
                 SkippedInbox(
@@ -354,7 +378,7 @@ async def mint_voice_tokens(
         token.add_grant(
             VoiceGrant(
                 incoming_allow=True,
-                outgoing_application_sid=inbox.twiml_app_sid,
+                outgoing_application_sid=transport.twiml_app_sid,
             )
         )
 

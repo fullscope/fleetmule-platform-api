@@ -66,9 +66,14 @@ class ContactInboxBuilder:
                 telegram_username=telegram_username,
                 avatar_url=avatar_url,
                 additional_attributes=additional_attributes or {},
+                is_guest=self.carrier_id is None,
             )
             await contact.save(self.db)
-            logger.info("contact_created", contact_id=contact.id)
+            logger.info(
+                "contact_created",
+                contact_id=contact.id,
+                is_guest=contact.is_guest,
+            )
 
         # Create contact_inbox link
         contact_inbox = UcContactInbox(
@@ -91,29 +96,32 @@ class ContactInboxBuilder:
         email: str | None,
         phone_number: str | None,
     ) -> UcContact | None:
+        # Scope by carrier_id so the same identifier under a different carrier
+        # gets its own contact. Primary inbox (carrier_id is None) keeps the
+        # global match — _resolve_record_inbox relies on it to route a primary
+        # inbound to the carrier that already owns the caller.
+        def _scope(stmt):
+            if self.carrier_id is not None:
+                return stmt.where(UcContact.carrier_id == self.carrier_id)
+            return stmt
+
         if telegram_id:
             result = await self.db.exec(
-                select(UcContact).where(
-                    UcContact.telegram_id == telegram_id,
-                )
+                _scope(select(UcContact).where(UcContact.telegram_id == telegram_id))
             )
             if contact := result.first():
                 return contact
 
         if email:
             result = await self.db.exec(
-                select(UcContact).where(
-                    UcContact.email == email,
-                )
+                _scope(select(UcContact).where(UcContact.email == email))
             )
             if contact := result.first():
                 return contact
 
         if phone_number:
             result = await self.db.exec(
-                select(UcContact).where(
-                    UcContact.phone_number == phone_number,
-                )
+                _scope(select(UcContact).where(UcContact.phone_number == phone_number))
             )
             if contact := result.first():
                 return contact

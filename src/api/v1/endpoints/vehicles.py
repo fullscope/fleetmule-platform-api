@@ -75,6 +75,7 @@ async def list_vehicles(
         },
         default_column=Vehicle.created_at,
     )
+
     async def transform(items: list) -> list:
         enriched = await fleet_service.enrich_vehicles_with_current_driver_brief(
             db, items

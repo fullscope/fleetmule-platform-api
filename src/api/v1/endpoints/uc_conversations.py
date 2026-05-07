@@ -33,6 +33,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.email.send import SendEmailService
+from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 from src.services.unifiedchat_service.sms.send import SendSmsService
 
 logger = structlog.get_logger(__name__)
@@ -207,14 +208,15 @@ async def _find_or_create_contact(
         phone_number=phone_number.strip()
         if channel == NewConversationChannel.phone
         else None,
-        is_guest=True,
+        is_guest=carrier_id is None,
         carrier_id=carrier_id,
     )
     await contact.save(db)
     logger.info(
-        "uc_guest_contact_created",
+        "uc_contact_created",
         contact_id=contact.id,
         channel=channel.value,
+        is_guest=contact.is_guest,
     )
     return contact
 
@@ -389,18 +391,27 @@ async def start_conversation(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Inbox not found")
     assert_in_uc_scope(carrier_scope, inbox.carrier_id)
 
+    # When the carrier inbox flags ``use_system_default`` for the requested
+    # channel, ``transport_inbox`` resolves to the platform primary inbox so
+    # we send through the shared mailbox / Twilio number. The conversation,
+    # contact, and messages still belong to the carrier's own ``inbox``.
     if body.channel == NewConversationChannel.email:
-        if not (inbox.email or getattr(inbox, "agentmail_mailbox_id", None)):
+        transport_inbox = await resolve_transport_inbox(db, inbox, "email")
+        if not (
+            transport_inbox.email
+            or getattr(transport_inbox, "agentmail_mailbox_id", None)
+        ):
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST,
                 "This inbox is not configured for email",
             )
         channel_type = ChannelType.email
     else:
-        if not inbox.phone_number:
+        transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
+        if not transport_inbox.phone_number:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST,
-                "This inbox is not configured for SMS",
+                "This inbox is not configured for Voice Call and SMS",
             )
         channel_type = ChannelType.sms
 
@@ -436,7 +447,12 @@ async def start_conversation(
         sender_email = getattr(current_user, "email", None)
 
         if channel_type == ChannelType.email:
-            service = SendEmailService(db=db, inbox=inbox, conversation=conversation)
+            service = SendEmailService(
+                db=db,
+                inbox=inbox,
+                conversation=conversation,
+                transport_inbox=transport_inbox,
+            )
             message = await service.send_text(
                 content=body.initial_message,
                 sender_id=current_user.id,
@@ -444,7 +460,12 @@ async def start_conversation(
                 sender_email=sender_email,
             )
         else:
-            service = SendSmsService(db=db, inbox=inbox, conversation=conversation)
+            service = SendSmsService(
+                db=db,
+                inbox=inbox,
+                conversation=conversation,
+                transport_inbox=transport_inbox,
+            )
             message = await service.send_text(
                 content=body.initial_message,
                 sender_id=current_user.id,
