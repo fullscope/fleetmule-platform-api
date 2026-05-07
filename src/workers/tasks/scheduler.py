@@ -92,13 +92,15 @@ async def _poll_due_tasks_async():
                     triggered_by=TriggeredBy.scheduler,
                 )
                 db.add(run)
-                await db.commit()
-                await db.refresh(run)
 
-                # Update next_run_at on the task
+                # Update next_run_at atomically with the run record so that a
+                # crash between the two writes cannot leave next_run_at in the
+                # past and trigger a duplicate run on the next poll.
                 task.next_run_at = _calculate_next_run(task)
                 db.add(task)
+
                 await db.commit()
+                await db.refresh(run)
 
                 # Dispatch to appropriate runner
                 if task.task_type == ScheduledTaskType.cron_agent:
