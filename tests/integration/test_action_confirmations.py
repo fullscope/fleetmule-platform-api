@@ -24,10 +24,15 @@ from fleetmule_agents.core.confirmation_store import (
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient as HttpxClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -616,3 +621,141 @@ class TestConfirmAlreadyActedUpon:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert resp.status_code == 410
+
+
+# ---------------------------------------------------------------------------
+# 403 — unpermissioned carrier role (viewer lacks hiring.manage)
+# ---------------------------------------------------------------------------
+
+
+async def _make_viewer_user_for_carrier(
+    db: AsyncSession,
+    carrier: Client,
+    admin_user: User,
+    *,
+    email_suffix: str = "",
+) -> tuple[User, str]:
+    """Create a user with viewer carrier role (lacks hiring.manage).
+
+    Returns the user and a JWT token.
+    """
+    user = User(
+        email=f"viewer{email_suffix}@test-action-confirm.com",
+        first_name="Viewer",
+        last_name="User",
+        hashed_password=get_password_hash("viewer_password_123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+
+    # Membership row required by ClientDep
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+
+    # Assign viewer role — does NOT include hiring.manage
+    await assign_carrier_role(
+        db,
+        user=user,
+        carrier_id=carrier.id,
+        role_name="viewer",
+        actor=admin_user,
+    )
+
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    return user, token
+
+
+class TestActionConfirmationPermissions:
+    """Viewer role (lacks hiring.manage) receives 403 on all three endpoints."""
+
+    async def test_get_confirmation_viewer_returns_403(
+        self,
+        client: HttpxClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """GET /{id} returns 403 for a user with viewer carrier role."""
+        mem_store = _force_in_memory_store()
+        carrier = await _make_carrier(db, admin_user, suffix="50001")
+        candidate = await _make_candidate(db, carrier.id)
+
+        confirmation = _make_pending_confirmation(
+            client_id=carrier.id,
+            user_id=admin_user.id,
+            candidate_id=candidate.id,
+        )
+        await mem_store.create(confirmation)
+
+        _, viewer_token = await _make_viewer_user_for_carrier(
+            db, carrier, admin_user, email_suffix="_50001"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/action-confirmations/{confirmation.id}",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert resp.status_code == 403
+
+    async def test_confirm_action_viewer_returns_403(
+        self,
+        client: HttpxClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST /{id}/confirm returns 403 for a user with viewer carrier role."""
+        mem_store = _force_in_memory_store()
+        carrier = await _make_carrier(db, admin_user, suffix="50002")
+        candidate = await _make_candidate(db, carrier.id)
+
+        confirmation = _make_pending_confirmation(
+            client_id=carrier.id,
+            user_id=admin_user.id,
+            candidate_id=candidate.id,
+        )
+        await mem_store.create(confirmation)
+
+        _, viewer_token = await _make_viewer_user_for_carrier(
+            db, carrier, admin_user, email_suffix="_50002"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/action-confirmations/{confirmation.id}/confirm",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert resp.status_code == 403
+
+    async def test_cancel_action_viewer_returns_403(
+        self,
+        client: HttpxClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST /{id}/cancel returns 403 for a user with viewer carrier role."""
+        mem_store = _force_in_memory_store()
+        carrier = await _make_carrier(db, admin_user, suffix="50003")
+        candidate = await _make_candidate(db, carrier.id)
+
+        confirmation = _make_pending_confirmation(
+            client_id=carrier.id,
+            user_id=admin_user.id,
+            candidate_id=candidate.id,
+        )
+        await mem_store.create(confirmation)
+
+        _, viewer_token = await _make_viewer_user_for_carrier(
+            db, carrier, admin_user, email_suffix="_50003"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/action-confirmations/{confirmation.id}/cancel",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert resp.status_code == 403

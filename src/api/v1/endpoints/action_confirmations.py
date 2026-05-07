@@ -19,6 +19,7 @@ from fleetmule_agents.core.confirmation_store import (
     ConfirmationStatus,
     get_confirmation_store,
 )
+from fleetmule_core.exceptions import NotFound as DomainNotFound
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
@@ -166,17 +167,25 @@ async def confirm_action(
             user=current_user,
             confirmation=confirmation,
         )
+    except DomainNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:
         logger.error(
-            "action_confirmation.execution_failed",
-            confirmation_id=confirmation_id,
-            action_type=str(confirmation.action_type),
+            "action_execution_failed",
+            confirmation_id=str(confirmation_id),
             error=str(exc),
-            exc_info=True,
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Action execution failed: {exc}",
+            detail="Action execution failed.",
         ) from exc
 
     return ConfirmActionResponse(
@@ -221,7 +230,7 @@ async def cancel_action(
     ):
         _raise_gone()
 
-    cancelled = await store.cancel(confirmation_id)
+    await store.cancel(confirmation_id)
 
     logger.info(
         "action_confirmation.cancelled",
@@ -233,5 +242,5 @@ async def cancel_action(
 
     return CancelActionResponse(
         confirmation_id=confirmation_id,
-        status="cancelled" if cancelled else "cancelled",
+        status="cancelled",
     )

@@ -72,7 +72,9 @@ async def _execute_mvr(
     """Initiate an MVR check for the candidate in the payload."""
     from fleetmule_core.services import hiring_service
 
-    candidate_id: int = payload["candidate_id"]
+    candidate_id = payload.get("candidate_id")
+    if candidate_id is None:
+        raise ValueError("Missing candidate_id in confirmation payload")
     candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client_id)
 
     await hiring_service.run_mvr(
@@ -102,7 +104,9 @@ async def _execute_psp(
     from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.services import hiring_service
 
-    candidate_id: int = payload["candidate_id"]
+    candidate_id = payload.get("candidate_id")
+    if candidate_id is None:
+        raise ValueError("Missing candidate_id in confirmation payload")
     candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client_id)
     client_obj = await Client.find(db, client_id)
 
@@ -138,8 +142,12 @@ async def _execute_clearinghouse(
     from fleetmule_core.models.driver import ClearinghouseQueryType
     from fleetmule_core.services import hiring_service
 
-    candidate_id: int = payload["candidate_id"]
-    query_type_str: str = payload["query_type"]
+    candidate_id = payload.get("candidate_id")
+    if candidate_id is None:
+        raise ValueError("Missing candidate_id in confirmation payload")
+    query_type_str = payload.get("query_type")
+    if query_type_str is None:
+        raise ValueError("Missing query_type in confirmation payload")
 
     candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client_id)
     query_type = ClearinghouseQueryType(query_type_str)
