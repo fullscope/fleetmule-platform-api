@@ -60,6 +60,7 @@ async def forward_bot_auth_to_internal_call(request: httpx.Request) -> None:
     try:
         bot_api_key = get_settings().BOT_API_KEY.get_secret_value()
     except Exception:
+        logger.debug("openapi_proxy_auth_error", exc_info=True)
         return
     if not bot_api_key:
         return

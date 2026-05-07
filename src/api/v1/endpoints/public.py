@@ -1235,7 +1235,7 @@ async def sign_application(
                 f"Email: {driver.email or 'N/A'}"
             )
 
-            async with httpx.AsyncClient() as client_http:
+            async with httpx.AsyncClient(timeout=30.0) as client_http:
                 await client_http.post(
                     f"https://api.telegram.org/bot{bot_token}/sendMessage",
                     json={"chat_id": chat_id, "text": text},

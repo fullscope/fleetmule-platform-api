@@ -25,6 +25,10 @@ from __future__ import annotations
 
 import inspect
 
+import structlog
+
+logger = structlog.get_logger(__name__)
+
 
 def _check_support() -> bool:
     try:
@@ -33,6 +37,7 @@ def _check_support() -> bool:
         sig = inspect.signature(get_email_service().send_user_invite)
         return "idempotency_key" in sig.parameters
     except Exception:
+        logger.debug("email_compat_check_error", exc_info=True)
         return False
 
 
