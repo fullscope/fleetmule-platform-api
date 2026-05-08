@@ -99,7 +99,6 @@ class ClientPaymentCardCreate(SQLModel):
     card_label: str
     card_last_four: str
     card_holder_name: str
-    # TODO: encrypt these before storing using EncryptionService from fleetmule_core.db.encryption
     card_number: str
     card_expiry: str
     card_cvv: str
