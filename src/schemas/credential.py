@@ -63,5 +63,5 @@ class ClientCredentialDetailRead(ClientCredentialRead):
     """Detail response — includes sensitive fields."""
 
     password: str
-    totp_secret: str | None = None
+    has_totp_secret: bool = False
     mfa_backup_codes: str | None = None

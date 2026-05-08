@@ -51,9 +51,9 @@ async def _create_payment_card(
     card_label: str = "Main Visa",
     card_last_four: str = "4242",
     card_holder_name: str = "Fleet Manager",
-    encrypted_card_number: str = "enc_1234",
-    encrypted_expiry: str = "enc_1226",
-    encrypted_cvv: str = "enc_123",
+    card_number: str = "enc_1234",
+    card_expiry: str = "enc_1226",
+    card_cvv: str = "enc_123",
     billing_zip: str | None = "90210",
     is_default_backup: bool = False,
     is_active: bool = True,
@@ -64,9 +64,9 @@ async def _create_payment_card(
         card_label=card_label,
         card_last_four=card_last_four,
         card_holder_name=card_holder_name,
-        encrypted_card_number=encrypted_card_number,
-        encrypted_expiry=encrypted_expiry,
-        encrypted_cvv=encrypted_cvv,
+        card_number=card_number,
+        card_expiry=card_expiry,
+        card_cvv=card_cvv,
         billing_zip=billing_zip,
         is_default_backup=is_default_backup,
         is_active=is_active,
@@ -177,9 +177,9 @@ class TestPaymentCardCreateEndpoint:
             "card_label": "Fleet Visa",
             "card_last_four": "1234",
             "card_holder_name": "John Doe",
-            "encrypted_card_number": "enc_card_number_xyz",
-            "encrypted_expiry": "enc_1227",
-            "encrypted_cvv": "enc_456",
+            "card_number": "4111111111111234",
+            "card_expiry": "12/27",
+            "card_cvv": "456",
             "billing_zip": "12345",
             "is_default_backup": True,
         }
@@ -198,10 +198,10 @@ class TestPaymentCardCreateEndpoint:
         assert data["is_active"] is True
         assert data["client_id"] == carrier.id
         assert data["id"] is not None
-        # Encrypted fields must NOT appear in the read response
-        assert "encrypted_card_number" not in data
-        assert "encrypted_expiry" not in data
-        assert "encrypted_cvv" not in data
+        # Sensitive card fields must NOT appear in the read response
+        assert "card_number" not in data
+        assert "card_expiry" not in data
+        assert "card_cvv" not in data
 
     @pytest.mark.asyncio
     async def test_create_payment_card_missing_required_fields(

@@ -71,12 +71,12 @@ class TestGetAutomationClass:
         result = _get_automation_class("unknown_state")
         assert result is None
 
-    def test_returns_none_for_oregon_not_yet_registered(self):
-        """Oregon is a known PermitType but not yet in the registry — must return None."""
+    def test_returns_automation_class_for_oregon(self):
+        """Oregon is a registered permit type — must return its automation class."""
         from src.workers.tasks.permit_automation import _get_automation_class
 
         result = _get_automation_class("oregon")
-        assert result is None
+        assert result is not None
 
     def test_returns_none_for_empty_string(self):
         """Empty string permit type must return None without raising."""

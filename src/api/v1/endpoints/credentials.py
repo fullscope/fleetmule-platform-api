@@ -88,7 +88,9 @@ async def create_credential(
         client_id=client.id,
         user_id=current_user.id,
     )
-    return credential
+    response_data = ClientCredentialDetailRead.model_validate(credential)
+    response_data.has_totp_secret = bool(credential.totp_secret)
+    return response_data
 
 
 @router.get(
@@ -102,7 +104,9 @@ async def get_credential(
     credential: CredentialDep,
 ) -> Any:
     """Get a single credential with sensitive fields (password, mfa_backup_codes)."""
-    return credential
+    response_data = ClientCredentialDetailRead.model_validate(credential)
+    response_data.has_totp_secret = bool(credential.totp_secret)
+    return response_data
 
 
 @router.patch(
@@ -147,7 +151,9 @@ async def update_credential(
         client_id=credential.client_id,
         user_id=current_user.id,
     )
-    return credential
+    response_data = ClientCredentialDetailRead.model_validate(credential)
+    response_data.has_totp_secret = bool(credential.totp_secret)
+    return response_data
 
 
 @router.delete(
@@ -163,7 +169,7 @@ async def delete_credential(
     """Delete a credential."""
     if credential.is_system:
         raise HTTPException(
-            status_code=400,
+            status_code=409,
             detail="System credentials cannot be deleted. Update the username and password instead.",
         )
     await credential.delete(db)

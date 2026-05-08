@@ -71,16 +71,18 @@ async def create_payment_card(
 
     data = card_in.model_dump()
     data["client_id"] = client.id
-    # Extract last four digits from plaintext before encryption
-    data["card_last_four"] = card_in.card_number[-4:] if card_in.card_number else None
+    data["card_last_four"] = card_in.card_number[-4:] if card_in.card_number else ""
 
-    card = ClientPaymentCard(**data)
+    # Remove plaintext values before constructing — encrypt explicitly below
+    plaintext_number = data.pop("card_number")
+    plaintext_expiry = data.pop("card_expiry")
+    plaintext_cvv = data.pop("card_cvv")
 
     enc = get_encryption_service()
-    card.card_number = enc.encrypt(card_in.card_number)
-    card.card_expiry = enc.encrypt(card_in.card_expiry)
-    card.card_cvv = enc.encrypt(card_in.card_cvv)
-
+    card = ClientPaymentCard(**data)
+    card.card_number = enc.encrypt(plaintext_number)
+    card.card_expiry = enc.encrypt(plaintext_expiry)
+    card.card_cvv = enc.encrypt(plaintext_cvv)
     await card.save(db)
     logger.info(
         "payment_card_created",

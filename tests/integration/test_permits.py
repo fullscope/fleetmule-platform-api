@@ -202,7 +202,8 @@ class TestPermitCreateEndpoint:
         assert data["permit_type"] == "oregon"
         assert data["state_code"] == "OR"
         assert data["notes"] == "Test permit"
-        assert data["status"] == "pending"
+        # Non-IRP permits are auto-triggered to automation on creation
+        assert data["status"] == "triggered"
         assert data["client_id"] == carrier.id
         assert data["vehicle_id"] == vehicle.id
         assert data["id"] is not None
