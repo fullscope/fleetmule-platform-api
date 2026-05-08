@@ -1,5 +1,7 @@
 """Unit tests for permit_document_service."""
 
+from unittest.mock import MagicMock
+
 import pytest
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 
@@ -21,6 +23,17 @@ def _make_permit(
     )
     permit.id = id
     return permit
+
+
+@pytest.fixture(autouse=True)
+def _mock_s3(monkeypatch):
+    """Mock S3 service for all permit document tests."""
+    mock_s3 = MagicMock()
+    monkeypatch.setattr(
+        "src.services.permit_document_service.get_s3_service",
+        lambda: mock_s3,
+    )
+    return mock_s3
 
 
 class TestAttachPermitDocument:
@@ -121,3 +134,18 @@ class TestAttachPermitDocument:
         file_record = result.scalars().first()
 
         assert file_record.mime_type == "image/png"
+
+    async def test_attach_permit_document_calls_s3_upload(self, db, _mock_s3):
+        """attach_permit_document must call S3 upload with correct params."""
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit()
+        doc_bytes = b"PDF content"
+
+        await attach_permit_document(db, permit, doc_bytes)
+
+        _mock_s3.upload_file.assert_called_once()
+        call_kwargs = _mock_s3.upload_file.call_args
+        assert call_kwargs[1]["file_content"] == doc_bytes
+        assert "permits/" in call_kwargs[1]["object_name"]
+        assert call_kwargs[1]["content_type"] == "application/pdf"
