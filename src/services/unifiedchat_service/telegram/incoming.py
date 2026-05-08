@@ -1,5 +1,6 @@
 import httpx
 import structlog
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
 from fleetmule_core.models.uc_conversation import ConversationStatus
 from fleetmule_core.models.uc_inbox import UcInbox
@@ -179,11 +180,30 @@ class TelegramIncomingMessageService:
         )
 
         # Step 5: dispatch events
+        preview_source = content or ("[Media]" if media_attrs else "")
+        content_preview = (
+            preview_source[:140] + "…" if len(preview_source) > 140 else preview_source
+        ) or None
+        # Group messages: prefix the preview with the sender so the toast
+        # shows who in the group sent it.
+        if self.is_group and sender_name and content_preview:
+            content_preview = f"{sender_name}: {content_preview}"
+        contact_display_name = self.chat_title if self.is_group else contact.name
+        carrier_name: str | None = None
+        if conversation.carrier_id is not None:
+            carrier_obj = await Carrier.find(self.db, conversation.carrier_id)
+            carrier_name = carrier_obj.name if carrier_obj else None
         payload = {
             "carrier_id": conversation.carrier_id,
+            "carrier_name": carrier_name,
             "inbox_id": record_inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
+            "message_type": "incoming",
+            "channel_type": ChannelType.telegram,
+            "contact_id": contact.id,
+            "contact_name": contact_display_name,
+            "content_preview": content_preview,
             "event": UcEventType.MESSAGE_CREATED.value,
         }
         await self.dispatcher.dispatch(UcEventType.MESSAGE_CREATED, payload)

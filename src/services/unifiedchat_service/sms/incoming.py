@@ -1,5 +1,6 @@
 import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_channel_phone import ChannelPhone
 from fleetmule_core.models.uc_conversation import ConversationStatus
 from fleetmule_core.models.uc_inbox import UcInbox
@@ -92,11 +93,27 @@ class SmsIncomingMessageService:
             sender_name=contact.name,
         )
 
+        preview_source = content or (
+            "[Media]" if content_attributes.get("attachments") else ""
+        )
+        content_preview = (
+            preview_source[:140] + "…" if len(preview_source) > 140 else preview_source
+        ) or None
+        carrier_name: str | None = None
+        if conversation.carrier_id is not None:
+            carrier_obj = await Carrier.find(self.db, conversation.carrier_id)
+            carrier_name = carrier_obj.name if carrier_obj else None
         event_payload = {
             "carrier_id": conversation.carrier_id,
+            "carrier_name": carrier_name,
             "inbox_id": record_inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
+            "message_type": "incoming",
+            "channel_type": ChannelType.sms,
+            "contact_id": contact.id,
+            "contact_name": contact.name,
+            "content_preview": content_preview,
             "event": UcEventType.MESSAGE_CREATED.value,
         }
         await self.dispatcher.dispatch(UcEventType.MESSAGE_CREATED, event_payload)

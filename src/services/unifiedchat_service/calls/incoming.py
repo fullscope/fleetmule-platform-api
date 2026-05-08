@@ -1,5 +1,6 @@
 import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_channel_phone import ChannelPhone
 from fleetmule_core.models.uc_conversation import ConversationStatus
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
@@ -145,8 +146,13 @@ class CallIncomingService:
             },
         )
 
+        carrier_name: str | None = None
+        if conversation.carrier_id is not None:
+            carrier_obj = await Carrier.find(self.db, conversation.carrier_id)
+            carrier_name = carrier_obj.name if carrier_obj else None
         base_event: dict = {
             "carrier_id": conversation.carrier_id,
+            "carrier_name": carrier_name,
             "inbox_id": record_inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
@@ -155,7 +161,15 @@ class CallIncomingService:
             base_event["audience_carrier_ids"] = audience_carrier_ids
         await self.dispatcher.dispatch(
             UcEventType.MESSAGE_CREATED,
-            {**base_event, "event": UcEventType.MESSAGE_CREATED.value},
+            {
+                **base_event,
+                "event": UcEventType.MESSAGE_CREATED.value,
+                "message_type": MessageType.incoming,
+                "channel_type": ChannelType.phone_call,
+                "contact_id": contact.id,
+                "contact_name": contact.name,
+                "content_preview": f"Incoming call from {from_phone}",
+            },
         )
         if created:
             await self.dispatcher.dispatch(
