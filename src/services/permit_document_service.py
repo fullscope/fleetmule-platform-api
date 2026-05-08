@@ -1,6 +1,7 @@
 """Permit document service — uploads and attaches permit documents to vehicles."""
 
 import structlog
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.document import (
     EntityDocument,
     EntityDocumentFile,
@@ -19,12 +20,15 @@ async def attach_permit_document(
     filename: str = "permit.pdf",
     content_type: str = "application/pdf",
 ) -> EntityDocument:
-    """Upload permit document to S3, create EntityDocument + EntityDocumentFile, and link to permit.
-
-    # TODO: implement actual S3 upload using the existing S3 service pattern
-    # For now, creates the document records with a placeholder S3 key
-    """
+    """Upload permit document to S3, create EntityDocument + EntityDocumentFile, and link to permit."""
     s3_key = f"permits/{permit.client_id}/{permit.vehicle_id}/{permit.id}/{filename}"
+
+    s3_service = get_s3_service()
+    s3_service.upload_file(
+        file_content=document_bytes,
+        object_name=s3_key,
+        content_type=content_type,
+    )
 
     # Create EntityDocument
     doc = EntityDocument(

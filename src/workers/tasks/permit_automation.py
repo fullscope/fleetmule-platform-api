@@ -124,9 +124,9 @@ async def _run_automation(permit_id: int) -> dict:
         payment_card = None
         if cards:
             payment_card = {
-                "card_number": cards[0].card_number,
-                "expiry": cards[0].card_expiry,
-                "cvv": cards[0].card_cvv,
+                "card_number": cards[0].card_number_decrypted,
+                "expiry": cards[0].card_expiry_decrypted,
+                "cvv": cards[0].card_cvv_decrypted,
                 "billing_zip": cards[0].billing_zip,
             }
 
@@ -191,9 +191,9 @@ async def _run_automation(permit_id: int) -> dict:
                 # Try with backup card (last card — default_backup sorted last in asc)
                 backup_card = cards[-1]
                 automation._payment_card = {
-                    "card_number": backup_card.card_number,
-                    "expiry": backup_card.card_expiry,
-                    "cvv": backup_card.card_cvv,
+                    "card_number": backup_card.card_number_decrypted,
+                    "expiry": backup_card.card_expiry_decrypted,
+                    "cvv": backup_card.card_cvv_decrypted,
                     "billing_zip": backup_card.billing_zip,
                 }
                 retry_result = await automation.run()
