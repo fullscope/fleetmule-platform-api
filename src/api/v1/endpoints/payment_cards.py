@@ -67,10 +67,20 @@ async def create_payment_card(
     card_in: ClientPaymentCardCreate,
 ) -> Any:
     """Create a new payment card for this carrier."""
+    from fleetmule_core.db.encryption import get_encryption_service
+
     data = card_in.model_dump()
     data["client_id"] = client.id
+    # Extract last four digits from plaintext before encryption
+    data["card_last_four"] = card_in.card_number[-4:] if card_in.card_number else None
 
     card = ClientPaymentCard(**data)
+
+    enc = get_encryption_service()
+    card.card_number = enc.encrypt(card_in.card_number)
+    card.card_expiry = enc.encrypt(card_in.card_expiry)
+    card.card_cvv = enc.encrypt(card_in.card_cvv)
+
     await card.save(db)
     logger.info(
         "payment_card_created",
