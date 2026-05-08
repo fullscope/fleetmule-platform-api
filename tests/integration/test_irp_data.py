@@ -380,6 +380,14 @@ class TestTriggerIrpExtraction:
         carrier = await _create_carrier(db, admin_user, "9300001")
         vehicle = await _create_vehicle(db, carrier.id, "IRP-V-30")
 
+        # Pre-create an IRP record with a document_id so the 400-guard is satisfied
+        irp = VehicleIrpData(
+            client_id=carrier.id,
+            vehicle_id=vehicle.id,
+            document_id=99,
+        )
+        await irp.save(db)
+
         dispatched: list = []
 
         def fake_send_task(name, args=None, queue=None, **kwargs):
@@ -409,7 +417,7 @@ class TestTriggerIrpExtraction:
         admin_token: str,
         monkeypatch,
     ):
-        """POST /irp/extract creates a stub VehicleIrpData record when none exists."""
+        """POST /irp/extract with document_id creates a stub record when none exists."""
         carrier = await _create_carrier(db, admin_user, "9300002")
         vehicle = await _create_vehicle(db, carrier.id, "IRP-V-31")
 
@@ -420,8 +428,10 @@ class TestTriggerIrpExtraction:
 
         monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
 
+        # document_id is required — provide it as a query param
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp/extract",
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp/extract"
+            "?document_id=88",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 202
@@ -429,6 +439,7 @@ class TestTriggerIrpExtraction:
         assert data["vehicle_id"] == vehicle.id
         assert data["client_id"] == carrier.id
         assert data["id"] is not None
+        assert data["document_id"] == 88
 
     @pytest.mark.asyncio
     async def test_extract_with_document_id(
@@ -514,6 +525,14 @@ class TestTriggerIrpExtraction:
         carrier = await _create_carrier(db, admin_user, "9300006")
         vehicle = await _create_vehicle(db, carrier.id, "IRP-V-35")
 
+        # Pre-create an IRP record with a document_id so the 400-guard is satisfied
+        irp = VehicleIrpData(
+            client_id=carrier.id,
+            vehicle_id=vehicle.id,
+            document_id=77,
+        )
+        await irp.save(db)
+
         captured: list = []
 
         def fake_send_task(name, args=None, queue=None, **kwargs):
@@ -531,5 +550,6 @@ class TestTriggerIrpExtraction:
         assert len(captured) == 1
         task_args = captured[0]["args"]
         # args: [document_id, vehicle_id, client_id]
+        assert task_args[0] == 77  # document_id from the pre-existing record
         assert task_args[1] == vehicle.id
         assert task_args[2] == carrier.id

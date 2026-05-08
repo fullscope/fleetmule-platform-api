@@ -188,8 +188,9 @@ async def _run_automation(permit_id: int) -> dict:
                     "permit_automation_retrying_backup_card",
                     permit_id=permit_id,
                 )
-                # Try with backup card (last card — default_backup sorted last in asc)
-                backup_card = cards[-1]
+                # Try with backup card (explicitly flagged is_default_backup, else last card)
+                backup_cards = [c for c in cards if c.is_default_backup]
+                backup_card = backup_cards[0] if backup_cards else cards[-1]
                 automation._payment_card = {
                     "card_number": backup_card.card_number_decrypted,
                     "expiry": backup_card.card_expiry_decrypted,

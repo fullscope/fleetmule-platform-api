@@ -185,7 +185,7 @@ async def _fetch_document_bytes(document) -> tuple[bytes, str]:
         import boto3
 
         s3 = boto3.client("s3")
-        bucket = settings.S3_BUCKET_NAME
+        bucket = settings.AWS_S3_BUCKET_NAME
         response = s3.get_object(Bucket=bucket, Key=s3_key)
         return response["Body"].read(), content_type
     except Exception as exc:

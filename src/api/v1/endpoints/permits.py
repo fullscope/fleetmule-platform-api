@@ -128,6 +128,19 @@ async def create_permit(
         permit_type=permit.permit_type,
         user_id=current_user.id,
     )
+
+    # IRP permits use document extraction, not portal automation — skip auto-trigger
+    if permit.permit_type != PermitType.irp:
+        from src.workers.celery_app import app as celery_app
+
+        permit.status = PermitStatus.triggered
+        await permit.save(db)
+        celery_app.send_task(
+            "src.workers.tasks.permit_automation.run_permit_automation",
+            args=[permit.id],
+            queue="permits",
+        )
+
     return permit
 
 
@@ -442,6 +455,12 @@ async def trigger_irp_extraction(
     elif document_id is not None:
         irp_data.document_id = document_id
         await irp_data.save(db)
+
+    if irp_data.document_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No document is linked to this IRP record. Upload a document first.",
+        )
 
     # Dispatch the Celery extraction task
     from src.workers.celery_app import app as celery_app
