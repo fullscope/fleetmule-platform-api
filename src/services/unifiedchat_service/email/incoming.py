@@ -1,4 +1,5 @@
 import structlog
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, ContentType
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -90,11 +91,25 @@ class IncomingEmailService:
         )
 
         # Step 4: dispatch events
+        preview_source = subject or body_text or body_html or ""
+        content_preview = (
+            preview_source[:140] + "…" if len(preview_source) > 140 else preview_source
+        ) or None
+        carrier_name: str | None = None
+        if conversation.carrier_id is not None:
+            carrier_obj = await Carrier.find(self.db, conversation.carrier_id)
+            carrier_name = carrier_obj.name if carrier_obj else None
         event_payload = {
             "carrier_id": conversation.carrier_id,
+            "carrier_name": carrier_name,
             "inbox_id": record_inbox.id,
             "conversation_id": conversation.id,
             "message_id": message.id,
+            "message_type": "incoming",
+            "channel_type": ChannelType.email,
+            "contact_id": contact.id,
+            "contact_name": contact.name,
+            "content_preview": content_preview,
             "event": UcEventType.MESSAGE_CREATED.value,
         }
         await self.dispatcher.dispatch(UcEventType.MESSAGE_CREATED, event_payload)
