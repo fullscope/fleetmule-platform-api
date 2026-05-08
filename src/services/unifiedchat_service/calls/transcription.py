@@ -1,42 +1,156 @@
-"""On-demand transcription for a saved Twilio dual-channel call recording.
+"""On-demand transcription via Twilio Voice Intelligence.
 
-The recording URL is persisted on the call's ``UcMessage`` synchronously by
-``process_call_recording_url`` when Twilio fires the recordingStatusCallback.
-This service is only invoked when the operator explicitly requests a
-transcript: it downloads the WAV, splits the stereo stream into per-leg mono
-streams, and sends both as separate inputs to Gemini with explicit role
-labels — so speaker assignment is deterministic from call direction rather
-than something the model has to infer from voice characteristics.
+This module has two halves:
+
+1. ``CallTranscriptionService.process`` is invoked when the operator clicks
+   "Transcribe" on a call bubble. It creates a Twilio Voice Intelligence
+   transcript that points at the existing dual-channel recording, persists a
+   ``transcript.status="processing"`` marker, and returns immediately. Twilio
+   does the speech recognition out-of-band on its own infrastructure.
+
+2. ``CallTranscriptCompletedService.process`` runs after Twilio fires its
+   completion webhook. It fetches the per-channel sentences, formats them
+   with phone-number speaker labels (channel→participant mapping is
+   deterministic from call direction, not voice characteristics), persists
+   the dialogue, and runs the Gemini-based summary in the same task.
+
+The summary half still runs through ``summarise_dialogue`` because Voice
+Intelligence's transcript is plain dialogue — the summary/action-extraction
+step is independent of the transcription engine.
 """
 
 import asyncio
-import io
-import wave
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
-import httpx
 import structlog
-from fleetmule_core.agents.audio_agent import audio_agent
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
-from pydantic_ai import BinaryContent
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from twilio.base.exceptions import TwilioRestException
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
-from src.services.unifiedchat_service.calls.recording_auth import (
-    resolve_recording_auth,
-)
 from src.services.unifiedchat_service.calls.summary import summarise_dialogue
+from src.services.unifiedchat_service.providers.twilio_provider import (
+    build_twilio_client_for_inbox,
+)
+from src.settings import settings
 
 logger = structlog.get_logger(__name__)
 
-_DOWNLOAD_TIMEOUT_SECONDS = 60.0
-_NO_SPEECH_TOKEN = "NO_SPEECH_DETECTED"
+
+async def _voice_intelligence_service_sid(db: AsyncSession, inbox: UcInbox) -> str:
+    """Resolve the Voice Intelligence service SID for ``inbox``.
+
+    VI services are scoped to the Twilio account that owns the recording,
+    so each inbox resolves to a service on its own account:
+
+      - Primary inbox → the platform-account VI service.
+      - Custom inbox  → the carrier sub-account's VI service.
+
+    Resolution order:
+      1. The inbox's own ``additional_attributes.voice_intelligence_service_sid``
+         (provisioned by ``register_voice_intelligence_service`` at boot for
+         primary, and by ``provision_voice_for_inbox`` when the admin saves
+         a custom inbox).
+      2. For the primary inbox only: the env override
+         ``APP_UNIFIEDCHAT__TWILIO__VOICE_INTELLIGENCE_SERVICE_SID``. This
+         override does NOT apply to custom inboxes — using a platform SID
+         against a carrier sub-account 404s.
+
+    Raises ``RuntimeError`` when no SID is resolvable so the caller marks
+    the transcript as failed instead of silently doing nothing.
+    """
+    inbox_sid = (inbox.additional_attributes or {}).get(
+        "voice_intelligence_service_sid"
+    )
+    if inbox_sid:
+        return inbox_sid
+
+    from fleetmule_core.models.uc_inbox import UcInboxType
+
+    if inbox.type == UcInboxType.primary:
+        env_sid = settings.unifiedchat.twilio.voice_intelligence_service_sid
+        if env_sid:
+            return env_sid
+        raise RuntimeError(
+            "Platform Voice Intelligence service SID is not configured — "
+            "startup should have created one. Check the uc_initialize logs "
+            "for a twilio_voice_intelligence_provision_failed entry, or set "
+            "APP_UNIFIEDCHAT__TWILIO__VOICE_INTELLIGENCE_SERVICE_SID to override."
+        )
+
+    raise RuntimeError(
+        f"Carrier inbox {inbox.id} has no Voice Intelligence service "
+        "configured — re-save the inbox in the admin UI to provision one, "
+        "or check the inbox_voice_provision logs for the carrier sub-account."
+    )
+
+
+def _completion_callback_url() -> str | None:
+    base = (settings.API_BASE_URL or "").rstrip("/")
+    if not base:
+        return None
+    return f"{base}/api/v1/unifiedchat/webhooks/calls/voice/transcript-completed"
+
+
+@dataclass(frozen=True)
+class _Participant:
+    """Display identity for one side of a call.
+
+    ``name`` is the human-readable label (contact name for the customer,
+    operator name or inbox label for the agent); ``phone`` is the E.164
+    phone number we have on file. Either may be empty — the dialogue
+    formatter falls back through ``name (phone)`` → ``name`` → ``phone``
+    → ``Speaker N``.
+    """
+
+    name: str = ""
+    phone: str = ""
+
+    @property
+    def label(self) -> str:
+        if self.name and self.phone:
+            return f"{self.name} ({self.phone})"
+        return self.name or self.phone
+
+
+def _track_participant_map(
+    *,
+    call_direction: str,
+    customer: _Participant,
+    operator: _Participant,
+) -> dict[int, _Participant]:
+    """Map track index (0=parent, 1=child) → participant identity.
+
+    Twilio's ``record-from-answer-dual`` writes the parent leg to the left
+    channel and the dialed (child) leg to the right channel. Voice
+    Intelligence's ``media_channel`` on each sentence preserves that
+    ordering, but uses a 1-indexed value (``1``, ``2``) for stereo
+    recordings — so the caller normalizes by subtracting the minimum
+    observed channel before doing the lookup. Mapping is deterministic
+    from call direction; we never have to infer speakers from voice
+    characteristics.
+    """
+    if call_direction == "outbound":
+        # parent = operator (browser SDK), dialed = PSTN customer
+        return {0: operator, 1: customer}
+    # inbound: parent = PSTN customer, dialed = operator
+    return {0: customer, 1: operator}
 
 
 class CallTranscriptionService:
+    """Kicks off a Twilio Voice Intelligence transcript for a saved recording.
+
+    Returns as soon as the create call succeeds. The actual transcript text
+    arrives later via the completion webhook and is persisted by
+    ``CallTranscriptCompletedService``.
+    """
+
     def __init__(self, db: AsyncSession, dispatcher: UcEventDispatcher):
         self.db = db
         self.dispatcher = dispatcher
@@ -53,9 +167,18 @@ class CallTranscriptionService:
             return
 
         data = (message.content_attributes or {}).get("data") or {}
-        recording_url = data.get("call_recording_url")
-        if not recording_url:
-            logger.info("call_transcript_no_recording", call_sid=call_sid)
+        recording_sid = data.get("call_recording_sid")
+        if not recording_sid:
+            logger.info(
+                "call_transcript_no_recording_sid",
+                call_sid=call_sid,
+                has_recording_url=bool(data.get("call_recording_url")),
+            )
+            await self._mark_failed(
+                call_sid,
+                message,
+                RuntimeError("No Twilio recording SID is attached to this call yet."),
+            )
             return
 
         processing_attrs = self._build_processing_attrs(message)
@@ -63,91 +186,112 @@ class CallTranscriptionService:
         try:
             await self._dispatch_message_updated(message, processing_attrs)
 
-            wav_bytes = await self._download_recording(recording_url, message)
-            call_direction = self._call_direction(message)
-            dialogue = await _transcribe_call_dialogue(wav_bytes, call_direction)
+            inbox = (
+                await UcInbox.find(self.db, message.inbox_id)
+                if message.inbox_id
+                else None
+            )
+            if inbox is None:
+                raise RuntimeError(
+                    f"Message {message.id} is not bound to an inbox; "
+                    "cannot resolve Twilio account for Voice Intelligence."
+                )
 
-            # Generate the AI summary in the same pipeline so the operator
-            # gets transcript + summary from a single trigger and a single
-            # MESSAGE_UPDATED event. Summary failure is non-fatal — the
-            # transcript is still useful on its own, so we persist a
-            # ``summary.status="failed"`` marker rather than failing the
-            # whole task.
-            summary_blob: dict | None
-            if dialogue.strip():
+            client = build_twilio_client_for_inbox(inbox)
+            if client is None:
+                raise RuntimeError(
+                    "Twilio credentials are not configured for this inbox."
+                )
+
+            service_sid = await _voice_intelligence_service_sid(self.db, inbox)
+
+            # Twilio rejects ``participants[]`` when the channel uses
+            # ``source_sid`` (it's only valid for ``media_url`` mode), so
+            # we don't ship participant labels here. The channel→phone
+            # mapping is recomputed deterministically from call_direction +
+            # contact/inbox phones in the completion handler when we render
+            # the dialogue, so we don't lose the speaker labels — we just
+            # don't tell Twilio about them.
+            channel_kwargs: dict = {
+                "media_properties": {"source_sid": recording_sid},
+            }
+
+            # Voice Intelligence delivers completion callbacks at the
+            # service level (not per transcript), so we make sure the
+            # service's webhook_url points at our endpoint before kicking
+            # off the transcript. This is idempotent — Twilio just no-ops
+            # if the URL is already correct.
+            callback_url = _completion_callback_url()
+            if callback_url:
                 try:
-                    summary_blob = await summarise_dialogue(dialogue)
-                except Exception as exc:
-                    logger.exception("call_summary_inline_failed", call_sid=call_sid)
-                    summary_blob = {
-                        "status": "failed",
-                        "error": f"{type(exc).__name__}: {exc}"[:500],
-                        "completed_at": datetime.now(UTC).isoformat(),
-                    }
-            else:
-                # No speech detected — nothing to summarise.
-                summary_blob = None
+                    await asyncio.to_thread(
+                        client.intelligence.v2.services(service_sid).update,
+                        webhook_url=callback_url,
+                        webhook_http_method="POST",
+                    )
+                except TwilioRestException:
+                    logger.exception(
+                        "voice_intelligence_service_webhook_update_failed",
+                        service_sid=service_sid,
+                    )
 
-            # Re-fetch in case CallStatusService mutated content_attributes while
-            # we were waiting on Gemini — last write wins on the JSONB blob.
+            try:
+                vi_transcript = await asyncio.to_thread(
+                    client.intelligence.v2.transcripts.create,
+                    service_sid=service_sid,
+                    channel=channel_kwargs,
+                    # ``customer_key`` round-trips on the completion callback
+                    # so we can route the webhook back to this CallSid
+                    # without storing the transcript SID first.
+                    customer_key=call_sid,
+                )
+            except TwilioRestException as exc:
+                logger.exception(
+                    "call_transcript_create_failed",
+                    call_sid=call_sid,
+                    twilio_status=exc.status,
+                    twilio_code=exc.code,
+                )
+                raise
+
+            transcript_sid = getattr(vi_transcript, "sid", None)
+
+            # Persist the Voice Intelligence transcript SID on the message
+            # so the completion webhook handler can correlate ack-to-call,
+            # and so a manual retry knows there's an in-flight transcript.
             message = await self._find_message(call_sid) or message
             attrs = dict(message.content_attributes or {})
             data = dict(attrs.get("data") or {})
             transcript = dict(data.get("transcript") or {})
             transcript.update(
-                status="ready",
-                dialogue=dialogue,
-                completed_at=datetime.now(UTC).isoformat(),
+                status="processing",
+                started_at=datetime.now(UTC).isoformat(),
+                provider="twilio_voice_intelligence",
+                twilio_transcript_sid=transcript_sid,
             )
             transcript.pop("error", None)
-            # Drop the legacy split-by-speaker fields — the new schema is dialogue-only.
-            transcript.pop("customer", None)
-            transcript.pop("agent", None)
             data["transcript"] = transcript
-            if summary_blob is not None:
-                data["summary"] = summary_blob
-            else:
-                # Empty-call case: drop any stale summary from a prior run so
-                # the UI doesn't show outdated content.
-                data.pop("summary", None)
             attrs["data"] = data
             message.content_attributes = attrs
-            # JSONB columns aren't wrapped in MutableDict here, so reassignment is
-            # how SQLAlchemy detects the change. flag_modified is belt-and-suspenders
-            # in case object-identity comparison decides nothing changed.
             flag_modified(message, "content_attributes")
             await message.save(self.db)
 
-            # Dispatch the attrs we just set, NOT message.content_attributes —
-            # session.refresh() after commit can repopulate that field from the DB,
-            # and a stale read mid-Gemini call would otherwise mask the new dialogue.
             await self._dispatch_message_updated(message, attrs)
+
+            logger.info(
+                "call_transcript_kicked_off",
+                call_sid=call_sid,
+                message_id=message.id,
+                twilio_transcript_sid=transcript_sid,
+                recording_sid=recording_sid,
+            )
         except Exception as exc:
             logger.exception("call_transcript_processing_error", call_sid=call_sid)
-            # Persist failed state so a future page-load can show the error and
-            # offer retry. Processing state isn't persisted, so a worker crash
-            # leaves the DB at the prior state (no transcript) rather than
-            # stuck at "processing" — but a caught exception still needs an
-            # explicit failed marker for the UI.
             try:
                 await self._mark_failed(call_sid, message, exc)
             except Exception:
                 logger.exception("call_transcript_mark_failed_error", call_sid=call_sid)
             raise
-
-        saved_dialogue = (
-            (message.content_attributes or {})
-            .get("data", {})
-            .get("transcript", {})
-            .get("dialogue")
-        )
-        logger.info(
-            "call_transcript_attached",
-            call_sid=call_sid,
-            message_id=message.id,
-            dialogue_chars=len(dialogue),
-            persisted_dialogue_chars=len(saved_dialogue or ""),
-        )
 
     async def _find_message(self, call_sid: str) -> UcMessage | None:
         result = await self.db.exec(
@@ -161,16 +305,51 @@ class CallTranscriptionService:
         return (data.get("call_direction") or "inbound").lower()
 
     @staticmethod
-    def _build_processing_attrs(message: UcMessage) -> dict:
-        """Build a transcript.status=processing attrs dict for live dispatch.
+    async def _participant_identities(
+        db: AsyncSession, message: UcMessage, inbox: UcInbox
+    ) -> tuple[_Participant, _Participant]:
+        """Return ``(customer, operator)`` identities for transcript labels.
 
-        Intentionally NOT persisted: if the worker dies mid-transcription
-        (backend restart, OOM, network blip), a persisted "processing" row
-        would be stuck forever and the operator would see "transcripting"
-        on every relogin with no way to retry. Keeping processing as an
-        ephemeral websocket-only state means a fresh DB read after a crash
-        returns the prior state and the operator can re-trigger.
+        - **Customer** is resolved from the message's bound ``UcContact``
+          (if any) for the name, falling back to ``data.contact_phone`` /
+          ``data.from`` (inbound) / ``data.to`` (outbound) for the phone.
+        - **Operator** name comes from ``message.sender_name`` for outbound
+          calls (the user who placed the call), and the inbox label for
+          inbound calls (we don't know which operator answered). The
+          phone is the inbox's own number.
+
+        Either field may be empty — the dialogue formatter degrades
+        gracefully through ``name (phone)`` → ``name`` → ``phone`` →
+        ``Speaker N`` so missing metadata never blocks rendering.
         """
+        data = (message.content_attributes or {}).get("data") or {}
+        direction = (data.get("call_direction") or "inbound").lower()
+
+        contact: UcContact | None = None
+        if message.contact_id is not None:
+            contact = await UcContact.find(db, message.contact_id)
+
+        customer_name = (contact.name if contact else "") or ""
+        customer_phone = (
+            (contact.phone_number if contact else "")
+            or data.get("contact_phone")
+            or (data.get("from") if direction != "outbound" else data.get("to"))
+            or ""
+        )
+
+        if direction == "outbound":
+            operator_name = (message.sender_name or "").strip() or (inbox.name or "")
+        else:
+            operator_name = (inbox.name or "").strip()
+        operator_phone = inbox.phone_number or ""
+
+        return (
+            _Participant(name=customer_name, phone=customer_phone),
+            _Participant(name=operator_name, phone=operator_phone),
+        )
+
+    @staticmethod
+    def _build_processing_attrs(message: UcMessage) -> dict:
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         transcript = dict(data.get("transcript") or {})
@@ -184,13 +363,6 @@ class CallTranscriptionService:
     async def _mark_failed(
         self, call_sid: str, message: UcMessage, exc: Exception
     ) -> None:
-        """Persist transcript.status=failed so the UI can show an error and retry.
-
-        Re-fetches the message because Gemini calls take long enough that
-        CallStatusService may have written to content_attributes meanwhile.
-        On retry, the next successful ``process`` overwrites this row with
-        status="ready"; a new failure overwrites it with a fresh error.
-        """
         message = await self._find_message(call_sid) or message
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
@@ -222,147 +394,280 @@ class CallTranscriptionService:
             },
         )
 
-    async def _download_recording(
-        self, recording_url: str, message: UcMessage
-    ) -> bytes:
-        # Auth must match the Twilio account that owns the recording —
-        # custom inboxes use the carrier's sub-account creds, not platform's.
-        sid, secret = await resolve_recording_auth(self.db, message)
-        url = (
-            recording_url if recording_url.endswith(".wav") else f"{recording_url}.wav"
-        )
-        async with httpx.AsyncClient(timeout=_DOWNLOAD_TIMEOUT_SECONDS) as http:
-            resp = await http.get(url, auth=(sid, secret), follow_redirects=True)
-            resp.raise_for_status()
-            return resp.content
 
+class CallTranscriptCompletedService:
+    """Fetches a finished Voice Intelligence transcript and persists it.
 
-class _NotDualChannel(Exception):
-    """Raised when the recording isn't a 2-channel WAV — fall back to single transcription."""
-
-
-async def _transcribe_call_dialogue(wav_bytes: bytes, call_direction: str) -> str:
-    """Transcribe a stereo call recording into interleaved Customer/Agent dialogue.
-
-    Splits the stereo WAV into one mono stream per leg server-side and sends
-    both as separate audio inputs to Gemini. Role assignment is decided by
-    our code (from ``call_direction`` + Twilio's deterministic channel
-    mapping) and embedded in the prompt — Gemini doesn't have to infer who
-    is who from voice characteristics, it just transcribes each track and
-    interleaves them chronologically.
-
-    Returns the empty string when no speech is detected. Falls back to a
-    single-stream transcription if the recording isn't actually stereo
-    (e.g. a partial Twilio recording).
+    Triggered by the Twilio completion webhook (or a manual reprocess),
+    not by the operator. The webhook payload carries either ``CustomerKey``
+    (= our CallSid) or ``TranscriptSid``; we use whichever is present to
+    locate the message.
     """
-    try:
-        track_1, track_2 = await asyncio.to_thread(_split_dual_channel_wav, wav_bytes)
-    except _NotDualChannel:
-        return await _transcribe_single_channel(wav_bytes)
 
-    # record-from-answer-dual: track 1 = parent leg, track 2 = dialed leg.
-    # Inbound:  parent = PSTN customer, dialed = fleetmule operator.
-    # Outbound: parent = fleetmule operator, dialed = PSTN customer.
-    if call_direction == "outbound":
-        operator_audio, customer_audio = track_1, track_2
-    else:
-        customer_audio, operator_audio = track_1, track_2
+    def __init__(self, db: AsyncSession, dispatcher: UcEventDispatcher):
+        self.db = db
+        self.dispatcher = dispatcher
 
-    # Each audio is one speaker's track; the labels are neutral so role
-    # mismatches can't make the displayed transcript wrong. The mapping
-    # back to "who is the customer / who is the operator" stays in
-    # backend code and isn't shown in the dialogue.
-    prompt = (
-        "You will receive two mono audio recordings from a single phone call:\n"
-        "- The FIRST audio is one party of the call.\n"
-        "- The SECOND audio is the other party.\n"
-        "Transcribe both, then merge them into one chronological "
-        "turn-by-turn dialogue. Use the silences and the relative timing "
-        "within each track to order the turns correctly.\n"
-        "Each line MUST start with exactly 'Speaker 1:' (for words from the "
-        "FIRST audio) or 'Speaker 2:' (for words from the SECOND audio), "
-        "followed by what they said. Merge consecutive utterances from the "
-        "same speaker into one line. Do NOT include timestamps, audio "
-        "labels, JSON, markdown, or any other formatting — only the "
-        "dialogue lines.\n"
-        f"If neither audio contains audible speech, return exactly "
-        f"'{_NO_SPEECH_TOKEN}' and nothing else."
-    )
-
-    try:
-        result = await audio_agent.run(
-            [
-                prompt,
-                BinaryContent(data=customer_audio, media_type="audio/wav"),
-                BinaryContent(data=operator_audio, media_type="audio/wav"),
-            ],
-            output_type=str,
+    async def process(self, payload: dict) -> None:
+        # Twilio Voice Intelligence callback fields (form-encoded):
+        #   ``TranscriptSid`` (always), ``CustomerKey`` (if we set it),
+        #   ``ServiceSid``, ``EventType``.
+        transcript_sid = payload.get("TranscriptSid") or payload.get("transcript_sid")
+        call_sid = (
+            payload.get("CustomerKey")
+            or payload.get("customer_key")
+            or payload.get("CallSid")
         )
-    except Exception:
-        logger.exception("call_dialogue_transcription_failed")
-        raise
 
-    text = result.output.strip()
-    if text == _NO_SPEECH_TOKEN:
-        return ""
-    return text
+        if not transcript_sid:
+            logger.info(
+                "call_transcript_completion_missing_sid",
+                payload_keys=list(payload.keys()),
+            )
+            return
 
+        message = None
+        if call_sid:
+            message = await self._find_by_call_sid(call_sid)
+        if message is None:
+            message = await self._find_by_transcript_sid(transcript_sid)
+        if message is None:
+            logger.info(
+                "call_transcript_completion_no_message",
+                transcript_sid=transcript_sid,
+                call_sid=call_sid,
+            )
+            return
 
-async def _transcribe_single_channel(wav_bytes: bytes) -> str:
-    """Last-resort transcription for non-stereo recordings."""
-    prompt = (
-        "Transcribe this phone call recording as a turn-by-turn dialogue. "
-        "Identify two distinct speakers when possible. Each line must "
-        "start with 'Speaker 1:' or 'Speaker 2:' followed by what they "
-        "said. Merge consecutive utterances from the same speaker into "
-        "one line. Return only the dialogue lines.\n"
-        f"If no audible speech, return exactly '{_NO_SPEECH_TOKEN}'."
-    )
-    try:
-        result = await audio_agent.run(
-            [prompt, BinaryContent(data=wav_bytes, media_type="audio/wav")],
-            output_type=str,
+        if call_sid is None:
+            call_sid = message.source_id
+
+        try:
+            inbox = (
+                await UcInbox.find(self.db, message.inbox_id)
+                if message.inbox_id
+                else None
+            )
+            if inbox is None:
+                raise RuntimeError(
+                    f"Message {message.id} has no inbox; cannot resolve Twilio "
+                    "account for Voice Intelligence fetch."
+                )
+            client = build_twilio_client_for_inbox(inbox)
+            if client is None:
+                raise RuntimeError(
+                    "Twilio credentials are not configured for this inbox."
+                )
+
+            sentences = await asyncio.to_thread(
+                lambda: list(
+                    client.intelligence.v2.transcripts(transcript_sid).sentences.list()
+                )
+            )
+
+            customer, operator = await CallTranscriptionService._participant_identities(
+                self.db, message, inbox
+            )
+            call_direction = CallTranscriptionService._call_direction(message)
+            track_participants = _track_participant_map(
+                call_direction=call_direction,
+                customer=customer,
+                operator=operator,
+            )
+
+            dialogue = _format_sentences_with_phone_labels(
+                sentences, track_participants=track_participants
+            )
+
+            summary_blob: dict | None
+            if dialogue.strip():
+                try:
+                    summary_blob = await summarise_dialogue(dialogue)
+                except Exception as exc:
+                    logger.exception("call_summary_inline_failed", call_sid=call_sid)
+                    summary_blob = {
+                        "status": "failed",
+                        "error": f"{type(exc).__name__}: {exc}"[:500],
+                        "completed_at": datetime.now(UTC).isoformat(),
+                    }
+            else:
+                summary_blob = None
+
+            message = await self._find_by_call_sid(call_sid) or message
+            attrs = dict(message.content_attributes or {})
+            data = dict(attrs.get("data") or {})
+            transcript = dict(data.get("transcript") or {})
+            transcript.update(
+                status="ready",
+                dialogue=dialogue,
+                provider="twilio_voice_intelligence",
+                twilio_transcript_sid=transcript_sid,
+                completed_at=datetime.now(UTC).isoformat(),
+                # Stash the track→participant map so the UI can render
+                # speaker chips with name+phone even when the dialogue
+                # itself is empty (no-speech case).
+                track_participants={
+                    str(k): {"name": p.name, "phone": p.phone}
+                    for k, p in track_participants.items()
+                    if p.label
+                },
+            )
+            transcript.pop("error", None)
+            transcript.pop("customer", None)
+            transcript.pop("agent", None)
+            data["transcript"] = transcript
+            if summary_blob is not None:
+                data["summary"] = summary_blob
+            else:
+                data.pop("summary", None)
+            attrs["data"] = data
+            message.content_attributes = attrs
+            flag_modified(message, "content_attributes")
+            await message.save(self.db)
+
+            await self._dispatch_message_updated(message, attrs)
+
+            logger.info(
+                "call_transcript_attached",
+                call_sid=call_sid,
+                message_id=message.id,
+                twilio_transcript_sid=transcript_sid,
+                dialogue_chars=len(dialogue),
+                sentence_count=len(sentences),
+            )
+        except Exception as exc:
+            logger.exception(
+                "call_transcript_completion_error",
+                call_sid=call_sid,
+                transcript_sid=transcript_sid,
+            )
+            try:
+                await self._mark_failed(message, exc)
+            except Exception:
+                logger.exception(
+                    "call_transcript_completion_mark_failed_error",
+                    call_sid=call_sid,
+                )
+            raise
+
+    async def _find_by_call_sid(self, call_sid: str) -> UcMessage | None:
+        result = await self.db.exec(
+            select(UcMessage).where(UcMessage.source_id == call_sid)
         )
-    except Exception:
-        logger.exception("call_dialogue_transcription_failed")
-        raise
-    text = result.output.strip()
-    if text == _NO_SPEECH_TOKEN:
-        return ""
-    return text
+        return result.first()
+
+    async def _find_by_transcript_sid(self, transcript_sid: str) -> UcMessage | None:
+        # No indexed column for the transcript SID. Fallback path only —
+        # the happy-path lookup is by ``customer_key`` (= CallSid) which
+        # round-trips on the VI callback. We use a JSONB path expression
+        # so the scan stays in PostgreSQL rather than loading every row.
+        from sqlalchemy import cast
+        from sqlalchemy.dialects.postgresql import JSONB
+
+        try:
+            stmt = select(UcMessage).where(
+                cast(UcMessage.content_attributes, JSONB)["data"]["transcript"][
+                    "twilio_transcript_sid"
+                ].astext
+                == transcript_sid
+            )
+            result = await self.db.exec(stmt)
+            return result.first()
+        except Exception:
+            logger.debug(
+                "call_transcript_jsonb_lookup_unsupported",
+                transcript_sid=transcript_sid,
+            )
+            return None
+
+    async def _mark_failed(self, message: UcMessage, exc: Exception) -> None:
+        attrs = dict(message.content_attributes or {})
+        data = dict(attrs.get("data") or {})
+        transcript = dict(data.get("transcript") or {})
+        transcript.update(
+            status="failed",
+            error=f"{type(exc).__name__}: {exc}"[:500],
+            completed_at=datetime.now(UTC).isoformat(),
+        )
+        data["transcript"] = transcript
+        attrs["data"] = data
+        message.content_attributes = attrs
+        flag_modified(message, "content_attributes")
+        await message.save(self.db)
+        await self._dispatch_message_updated(message, attrs)
+
+    async def _dispatch_message_updated(
+        self, message: UcMessage, content_attributes: dict
+    ) -> None:
+        await self.dispatcher.dispatch(
+            UcEventType.MESSAGE_UPDATED,
+            {
+                "carrier_id": message.carrier_id,
+                "conversation_id": message.conversation_id,
+                "message_id": message.id,
+                "status": message.status,
+                "content_attributes": content_attributes,
+                "event": UcEventType.MESSAGE_UPDATED.value,
+            },
+        )
 
 
-def _split_dual_channel_wav(wav_bytes: bytes) -> tuple[bytes, bytes]:
-    """Split an interleaved stereo PCM WAV into two single-channel WAVs.
+def _format_sentences_with_phone_labels(
+    sentences, *, track_participants: dict[int, _Participant]
+) -> str:
+    """Render Voice Intelligence sentences as ``<label>: <text>`` lines.
 
-    Stdlib-only — Twilio's ``record-from-answer-dual`` produces standard
-    RIFF/WAVE containers with linear PCM frames, which the ``wave`` module
-    handles natively. Each output WAV preserves the source's sample width
-    and frame rate so Gemini sees the same audio quality per channel.
+    The label is ``Name (+phone)`` when both are known, ``Name`` or
+    ``+phone`` if only one is, and ``Speaker N`` as a final fallback.
+    Sentences are returned per-channel in time order; we re-sort them
+    across channels by ``start_time`` so the dialogue reads chronologically,
+    then collapse consecutive same-speaker lines so the output reads
+    naturally.
+
+    ``track_participants`` is keyed by **track index** (0=parent, 1=child).
+    Voice Intelligence's ``media_channel`` is 1-indexed for stereo
+    recordings (values are ``1`` and ``2``), so we normalize by subtracting
+    the minimum observed channel — that yields 0/1 regardless of whether
+    Twilio sends 0/1 or 1/2 in this account/version.
     """
-    with wave.open(io.BytesIO(wav_bytes), "rb") as src:
-        params = src.getparams()
-        if params.nchannels != 2:
-            raise _NotDualChannel(f"expected 2-channel WAV, got {params.nchannels}")
-        frames = src.readframes(params.nframes)
 
-    sw = params.sampwidth
-    frame_size = sw * 2
-    half = len(frames) // 2
-    left = bytearray(half)
-    right = bytearray(half)
-    for i in range(0, len(frames), frame_size):
-        dst = (i // frame_size) * sw
-        left[dst : dst + sw] = frames[i : i + sw]
-        right[dst : dst + sw] = frames[i + sw : i + frame_size]
+    def _start(s) -> float:
+        v = getattr(s, "start_time", None)
+        try:
+            return float(v) if v is not None else 0.0
+        except (TypeError, ValueError):
+            return 0.0
 
-    def _to_mono_wav(samples: bytes) -> bytes:
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as out:
-            out.setnchannels(1)
-            out.setsampwidth(sw)
-            out.setframerate(params.framerate)
-            out.writeframes(samples)
-        return buf.getvalue()
+    ordered = sorted(sentences, key=_start)
 
-    return _to_mono_wav(bytes(left)), _to_mono_wav(bytes(right))
+    raw_channels: list[int] = []
+    for s in ordered:
+        ch = getattr(s, "media_channel", None)
+        try:
+            if ch is not None:
+                raw_channels.append(int(ch))
+        except (TypeError, ValueError):
+            pass
+    base = min(raw_channels) if raw_channels else 0
+
+    lines: list[tuple[str, str]] = []
+    for s in ordered:
+        channel = getattr(s, "media_channel", None)
+        text = (getattr(s, "transcript", "") or "").strip()
+        if not text:
+            continue
+        try:
+            channel_int = int(channel) if channel is not None else None
+        except (TypeError, ValueError):
+            channel_int = None
+        track = (channel_int - base) if channel_int is not None else None
+        participant = track_participants.get(track) if track is not None else None
+        label = (participant.label if participant else "") or (
+            f"Speaker {channel_int}" if channel_int is not None else "Speaker"
+        )
+        if lines and lines[-1][0] == label:
+            lines[-1] = (label, f"{lines[-1][1]} {text}")
+        else:
+            lines.append((label, text))
+
+    return "\n".join(f"{label}: {text}" for label, text in lines)

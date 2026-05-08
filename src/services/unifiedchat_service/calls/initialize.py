@@ -53,8 +53,23 @@ logger = structlog.get_logger(__name__)
 # Webhook paths — must match router mounts in src/api/v1/api.py.
 _TWILIO_VOICE_WEBHOOK_PATH = "/api/v1/unifiedchat/webhooks/calls/voice"
 _TWILIO_VOICE_STATUS_WEBHOOK_PATH = "/api/v1/unifiedchat/webhooks/calls/status"
+_TWILIO_VI_TRANSCRIPT_WEBHOOK_PATH = (
+    "/api/v1/unifiedchat/webhooks/calls/voice/transcript-completed"
+)
 
 PRIMARY_FRIENDLY_NAME = "Fleetmule Platform Voice"
+PRIMARY_VOICE_INTELLIGENCE_FRIENDLY_NAME = "Fleetmule Platform Voice Intelligence"
+# unique_name is mandatory on Voice Intelligence services and must be stable
+# so re-runs resolve the same service even if the SID was lost.
+PRIMARY_VOICE_INTELLIGENCE_UNIQUE_NAME = "fleetmule-platform-voice-intelligence"
+
+
+def carrier_voice_intelligence_friendly_name(carrier_id: int) -> str:
+    return f"Fleetmule Carrier {carrier_id} Voice Intelligence"
+
+
+def carrier_voice_intelligence_unique_name(carrier_id: int) -> str:
+    return f"fleetmule-carrier-{carrier_id}-voice-intelligence"
 
 
 def carrier_friendly_name(carrier_id: int) -> str:
@@ -107,6 +122,131 @@ async def register_call_webhook(
             phone_number=phone_number,
         )
         return None
+
+
+async def register_voice_intelligence_service(
+    client: TwilioClient,
+    base_url: str,
+    friendly_name: str = PRIMARY_VOICE_INTELLIGENCE_FRIENDLY_NAME,
+    unique_name: str = PRIMARY_VOICE_INTELLIGENCE_UNIQUE_NAME,
+    known_service_sid: str | None = None,
+) -> str | None:
+    """Find-or-create a Twilio Voice Intelligence service and sync its webhook.
+
+    Voice Intelligence services own the speech-recognition pipeline and the
+    completion webhook URL. We provision one per Twilio account at startup
+    so transcripts can be created without Console wiring. Idempotent —
+    re-runs no-op when the resolved service already points at the right
+    webhook URL.
+
+    Args:
+        client: Authenticated Twilio REST client.
+        base_url: Publicly reachable API base URL.
+        friendly_name: Human-readable label (shown in Twilio Console).
+        unique_name: Stable account-scoped unique key used to re-find the
+            service across runs when the SID is lost.
+        known_service_sid: Prior-resolved SID used as the first lookup key
+            before falling back to find-by-unique-name.
+
+    Returns:
+        The resolved Voice Intelligence service SID, or ``None`` on failure.
+    """
+    webhook_url = _build_url(base_url, _TWILIO_VI_TRANSCRIPT_WEBHOOK_PATH)
+
+    def _sync_provision() -> str | None:
+        return _ensure_voice_intelligence_service(
+            client, webhook_url, friendly_name, unique_name, known_service_sid
+        )
+
+    try:
+        return await asyncio.to_thread(_sync_provision)
+    except Exception as exc:
+        logger.warning(
+            "twilio_voice_intelligence_provision_failed",
+            error=str(exc),
+            friendly_name=friendly_name,
+        )
+        return None
+
+
+def _ensure_voice_intelligence_service(
+    client,
+    webhook_url: str,
+    friendly_name: str,
+    unique_name: str,
+    known_sid: str | None,
+) -> str | None:
+    """Find or create the VI service for ``unique_name`` and sync the webhook.
+
+    Resolution order:
+      1. If ``known_sid`` is provided, fetch by SID.
+      2. Else, list services and match by ``unique_name``.
+      3. Else, create a new service.
+    """
+    services_resource = client.intelligence.v2.services
+
+    service = None
+    if known_sid:
+        try:
+            service = services_resource(known_sid).fetch()
+        except Exception as exc:
+            logger.warning(
+                "twilio_voice_intelligence_fetch_failed",
+                service_sid=known_sid,
+                error=str(exc),
+            )
+            service = None
+
+    if service is None:
+        for candidate in services_resource.list(limit=200):
+            if getattr(candidate, "unique_name", None) == unique_name:
+                service = candidate
+                break
+
+    if service is None:
+        created = services_resource.create(
+            unique_name=unique_name,
+            friendly_name=friendly_name,
+            webhook_url=webhook_url,
+            webhook_http_method="POST",
+            # Auto-create transcripts off; we kick them off explicitly per call.
+            auto_transcribe=False,
+            # Don't copy media into Twilio's data lake — we already store the
+            # recording on the call's account and don't want a second copy.
+            data_logging=False,
+        )
+        logger.info(
+            "twilio_voice_intelligence_created",
+            service_sid=created.sid,
+            friendly_name=friendly_name,
+            unique_name=unique_name,
+            webhook_url=webhook_url,
+        )
+        return created.sid
+
+    webhook_matches = (
+        getattr(service, "webhook_url", None) == webhook_url
+        and (getattr(service, "webhook_http_method", None) or "POST") == "POST"
+    )
+    if webhook_matches:
+        logger.info(
+            "twilio_voice_intelligence_exists",
+            service_sid=service.sid,
+            friendly_name=friendly_name,
+        )
+        return service.sid
+
+    updated = services_resource(service.sid).update(
+        webhook_url=webhook_url,
+        webhook_http_method="POST",
+    )
+    logger.info(
+        "twilio_voice_intelligence_updated",
+        service_sid=updated.sid,
+        friendly_name=friendly_name,
+        previous_webhook_url=getattr(service, "webhook_url", None) or None,
+    )
+    return updated.sid
 
 
 def _build_inbox_twilio_client(
@@ -186,8 +326,12 @@ async def provision_voice_for_inbox(
 
     if inbox.type == UcInboxType.primary:
         friendly_name = PRIMARY_FRIENDLY_NAME
+        vi_friendly_name = PRIMARY_VOICE_INTELLIGENCE_FRIENDLY_NAME
+        vi_unique_name = PRIMARY_VOICE_INTELLIGENCE_UNIQUE_NAME
     elif inbox.carrier_id is not None:
         friendly_name = carrier_friendly_name(inbox.carrier_id)
+        vi_friendly_name = carrier_voice_intelligence_friendly_name(inbox.carrier_id)
+        vi_unique_name = carrier_voice_intelligence_unique_name(inbox.carrier_id)
     else:
         logger.warning(
             "inbox_voice_provision_skipped",
@@ -219,6 +363,35 @@ async def provision_voice_for_inbox(
             "inbox_voice_provisioned",
             inbox_id=inbox.id,
             twiml_app_sid=sid,
+        )
+
+    # Provision a Voice Intelligence service on the same Twilio account that
+    # owns the recordings. VI services are account-scoped, so each carrier
+    # sub-account needs its own — using the platform service against a
+    # sub-account's RecordingSid would 404. The resolved SID rides on the
+    # inbox's additional_attributes so transcription.py can look it up.
+    known_vi_sid = (inbox.additional_attributes or {}).get(
+        "voice_intelligence_service_sid"
+    )
+    vi_sid = await register_voice_intelligence_service(
+        client=client,
+        base_url=base_url,
+        friendly_name=vi_friendly_name,
+        unique_name=vi_unique_name,
+        known_service_sid=known_vi_sid,
+    )
+    if vi_sid and vi_sid != known_vi_sid:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        attrs = dict(inbox.additional_attributes or {})
+        attrs["voice_intelligence_service_sid"] = vi_sid
+        inbox.additional_attributes = attrs
+        flag_modified(inbox, "additional_attributes")
+        await inbox.save(db)
+        logger.info(
+            "inbox_voice_intelligence_provisioned",
+            inbox_id=inbox.id,
+            voice_intelligence_service_sid=vi_sid,
         )
 
     # Point the same number's sms_url at the platform SMS webhook so

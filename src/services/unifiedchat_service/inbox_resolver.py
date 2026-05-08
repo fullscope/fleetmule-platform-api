@@ -85,6 +85,7 @@ async def upsert_primary_inbox(
     phone_number: str | None,
     twiml_app_sid: str | None,
     email: str | None,
+    voice_intelligence_service_sid: str | None = None,
 ) -> UcInbox:
     """Create or update the platform primary inbox from resolved values.
 
@@ -92,7 +93,15 @@ async def upsert_primary_inbox(
     from identity fields ``type`` / ``carrier_id`` which are always
     enforced). This preserves operator edits made in the admin UI across
     restarts — a cleared setting never clobbers a populated column.
+
+    ``voice_intelligence_service_sid`` is stored under
+    ``additional_attributes.voice_intelligence_service_sid`` rather than a
+    dedicated column so adding it doesn't need a schema migration in
+    fleetmule-core. It's resolved at startup by the Voice Intelligence
+    registrar.
     """
+    from sqlalchemy.orm.attributes import flag_modified
+
     derived = {
         "name": PRIMARY_INBOX_NAME,
         "type": UcInboxType.primary,
@@ -105,7 +114,12 @@ async def upsert_primary_inbox(
 
     inbox = await load_primary_inbox(db)
     if inbox is None:
-        inbox = UcInbox(**{k: v for k, v in derived.items() if v is not None})
+        init_kwargs = {k: v for k, v in derived.items() if v is not None}
+        if voice_intelligence_service_sid:
+            init_kwargs["additional_attributes"] = {
+                "voice_intelligence_service_sid": voice_intelligence_service_sid,
+            }
+        inbox = UcInbox(**init_kwargs)
         db.add(inbox)
         await db.commit()
         await db.refresh(inbox)
@@ -114,6 +128,7 @@ async def upsert_primary_inbox(
             inbox_id=inbox.id,
             phone_number=inbox.phone_number,
             twiml_app_sid=inbox.twiml_app_sid,
+            voice_intelligence_service_sid=voice_intelligence_service_sid,
             email=inbox.email,
             telegram_id=inbox.telegram_id,
         )
@@ -125,6 +140,17 @@ async def upsert_primary_inbox(
             if getattr(inbox, field) != value:
                 setattr(inbox, field, value)
                 changed[field] = value
+
+    if voice_intelligence_service_sid is not None:
+        attrs = dict(inbox.additional_attributes or {})
+        if (
+            attrs.get("voice_intelligence_service_sid")
+            != voice_intelligence_service_sid
+        ):
+            attrs["voice_intelligence_service_sid"] = voice_intelligence_service_sid
+            inbox.additional_attributes = attrs
+            flag_modified(inbox, "additional_attributes")
+            changed["voice_intelligence_service_sid"] = voice_intelligence_service_sid
 
     if not changed:
         logger.info("primary_inbox_unchanged", inbox_id=inbox.id)

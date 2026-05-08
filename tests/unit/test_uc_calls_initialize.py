@@ -688,6 +688,12 @@ class TestProvisionVoiceForInbox:
             patch(
                 f"{_MODULE}.register_call_webhook", new_callable=AsyncMock
             ) as mock_register,
+            patch(
+                f"{_MODULE}.register_voice_intelligence_service",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(f"{_MODULE}.register_sms_webhook", new_callable=AsyncMock),
         ):
             mock_register.return_value = "AP_NEW"
             await provision_voice_for_inbox(
@@ -715,6 +721,12 @@ class TestProvisionVoiceForInbox:
             patch(
                 f"{_MODULE}.register_call_webhook", new_callable=AsyncMock
             ) as mock_register,
+            patch(
+                f"{_MODULE}.register_voice_intelligence_service",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(f"{_MODULE}.register_sms_webhook", new_callable=AsyncMock),
         ):
             mock_register.return_value = "AP_SAME"
             await provision_voice_for_inbox(
@@ -739,6 +751,12 @@ class TestProvisionVoiceForInbox:
             patch(
                 f"{_MODULE}.register_call_webhook", new_callable=AsyncMock
             ) as mock_register,
+            patch(
+                f"{_MODULE}.register_voice_intelligence_service",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(f"{_MODULE}.register_sms_webhook", new_callable=AsyncMock),
         ):
             mock_register.return_value = None
             await provision_voice_for_inbox(

@@ -27,7 +27,11 @@ from src.services.unifiedchat_service.inbox_resolver import (
     find_inbox_ids_routing_through_primary_voice,
 )
 from src.settings import get_settings, settings
-from src.utils.twilio_sig import resolve_inbox_auth_token, validate_twilio_signature
+from src.utils.twilio_sig import (
+    resolve_inbox_auth_token,
+    resolve_voice_intelligence_auth_token,
+    validate_twilio_signature,
+)
 from src.workers.celery_app import app as celery_app
 
 logger = structlog.get_logger(__name__)
@@ -516,6 +520,99 @@ async def voice_call_recorded(
         recording_channels=payload.get("RecordingChannels"),
         recording_source=payload.get("RecordingSource"),
         recording_status=payload.get("RecordingStatus"),
+    )
+    return {"ok": True}
+
+
+@router.post("/voice/transcript-completed")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+async def voice_transcript_completed(
+    request: Request,
+    db: AsyncSession = Depends(get_uc_db),
+):
+    """Twilio Voice Intelligence completion callback.
+
+    Voice Intelligence posts a JSON body (not form-encoded), with snake_case
+    keys ``event_type`` / ``service_sid`` / ``transcript_sid`` / ``customer_key``.
+    We parse the body as JSON, fall back to form-encoded only for the
+    legacy/test path, and enqueue a worker that fetches sentences and
+    persists the dialogue — no Twilio calls happen inline.
+    """
+    import json
+
+    body_bytes = await request.body()
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    payload: dict[str, str] = {}
+    parsed_json: dict | None = None
+    if "application/json" in content_type or (
+        body_bytes and body_bytes.lstrip().startswith(b"{")
+    ):
+        try:
+            parsed_json = json.loads(body_bytes.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed_json = None
+    if parsed_json is not None and isinstance(parsed_json, dict):
+        # Stringify scalars so the celery payload (JSON-serialised) and the
+        # signature-validation form-equivalent both see consistent values.
+        payload = {k: ("" if v is None else str(v)) for k, v in parsed_json.items()}
+    else:
+        form = await request.form()
+        payload = {k: str(v) for k, v in form.items()}
+
+    signature = request.headers.get("X-Twilio-Signature")
+    url = str(request.url)
+    # Each inbox (primary + custom) has its own VI service on its owning
+    # Twilio account, so the signature for a custom-inbox callback is
+    # generated with the carrier's auth token, not the platform's. Reverse
+    # lookup the inbox by ``ServiceSid``; ``None`` falls through to the
+    # platform token (correct path for the primary inbox's callbacks).
+    inbox_token = await resolve_voice_intelligence_auth_token(db, payload)
+    # For JSON bodies Twilio appends ``bodySHA256`` to the URL and the
+    # validator checks that hash against the raw body string. Pass the
+    # raw body when present so the validator can take that path; for
+    # form-encoded bodies it ignores the body and validates the params dict.
+    sig_body = (
+        body_bytes.decode("utf-8", errors="replace")
+        if parsed_json is not None
+        else None
+    )
+    if not validate_twilio_signature(
+        url, payload, signature, token=inbox_token, body=sig_body
+    ):
+        logger.warning("twilio_voice_intelligence_invalid_signature", url=url)
+        raise HTTPException(status_code=403, detail="Invalid webhook signature")
+
+    event_type = payload.get("event_type") or payload.get("EventType")
+    transcript_sid = payload.get("transcript_sid") or payload.get("TranscriptSid")
+    customer_key = payload.get("customer_key") or payload.get("CustomerKey")
+
+    logger.info(
+        "twilio_voice_intelligence_callback",
+        event_type=event_type,
+        transcript_sid=transcript_sid,
+        call_sid=customer_key,
+    )
+
+    # Voice Intelligence emits multiple event types per transcript (queued,
+    # in_progress, available, etc.). Only the terminal "available" event
+    # (and explicit failure events) carry a finished transcript worth
+    # fetching — ignore the intermediates so we don't stomp the saved
+    # dialogue with empty data on early webhooks.
+    terminal_events = {
+        "voice_intelligence.transcript.available",
+        "voice_intelligence_transcript_available",
+        "transcript.available",
+        "voice_intelligence.transcript.failed",
+        "voice_intelligence_transcript_failed",
+        "transcript.failed",
+    }
+    if event_type and event_type not in terminal_events:
+        return {"ok": True, "ignored": True}
+
+    celery_app.send_task(
+        "src.workers.tasks.uc_calls.process_call_transcript_completed",
+        args=[payload],
     )
     return {"ok": True}
 
