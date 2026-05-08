@@ -83,6 +83,21 @@ def process_call_transcription(payload: dict):
     run_async(_process_call_transcription_async(payload))
 
 
+@app.task(
+    name="src.workers.tasks.uc_calls.process_call_transcript_completed",
+    soft_time_limit=300,
+    time_limit=600,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def process_call_transcript_completed(payload: dict):
+    run_async(_process_call_transcript_completed_async(payload))
+
+
 async def _process_incoming_call_async(payload: dict):
     to_number = payload.get("To")
     from_number = payload.get("From")
@@ -211,6 +226,7 @@ async def _process_call_recording_url_async(payload: dict):
     """
     call_sid = payload.get("CallSid")
     recording_url = payload.get("RecordingUrl")
+    recording_sid = payload.get("RecordingSid")
     recording_duration = payload.get("RecordingDuration")
 
     if not call_sid or not recording_url:
@@ -236,6 +252,10 @@ async def _process_call_recording_url_async(payload: dict):
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         data["call_recording_url"] = recording_url
+        # recording_sid is needed by Twilio Voice Intelligence to reference
+        # the audio without re-uploading; the URL is kept for direct playback.
+        if recording_sid:
+            data["call_recording_sid"] = recording_sid
         try:
             data["call_recording_duration"] = (
                 int(recording_duration) if recording_duration else None
@@ -303,6 +323,49 @@ async def _process_call_transcription_async(payload: dict):
             service = CallTranscriptionService(db=db, dispatcher=dispatcher)
             await service.process(payload)
             logger.info("call_transcript_task_completed", call_sid=call_sid)
+        finally:
+            await redis.aclose()
+
+
+async def _process_call_transcript_completed_async(payload: dict):
+    """Persist the dialogue from a finished Voice Intelligence transcript."""
+    transcript_sid = payload.get("TranscriptSid") or payload.get("transcript_sid")
+    call_sid = payload.get("CustomerKey") or payload.get("customer_key")
+
+    logger.info(
+        "call_transcript_completed_task_started",
+        call_sid=call_sid,
+        transcript_sid=transcript_sid,
+    )
+
+    if not transcript_sid:
+        logger.info("call_transcript_completed_task_skipped_no_sid")
+        return
+
+    from redis.asyncio import Redis
+
+    from src.events.dispatcher import UcEventDispatcher
+    from src.events.listeners import register_listeners
+    from src.services.unifiedchat_service.calls.transcription import (
+        CallTranscriptCompletedService,
+    )
+    from src.settings import settings
+
+    async with get_async_db_with_factory() as (db, session_factory):
+        redis = Redis.from_url(settings.REDIS_URL)
+        dispatcher = UcEventDispatcher(
+            redis=redis, db_session_factory=session_factory, celery=None
+        )
+        register_listeners(dispatcher)
+
+        try:
+            service = CallTranscriptCompletedService(db=db, dispatcher=dispatcher)
+            await service.process(payload)
+            logger.info(
+                "call_transcript_completed_task_done",
+                call_sid=call_sid,
+                transcript_sid=transcript_sid,
+            )
         finally:
             await redis.aclose()
 

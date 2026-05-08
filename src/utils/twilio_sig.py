@@ -19,6 +19,7 @@ def validate_twilio_signature(
     form: dict[str, str],
     signature: str | None,
     token: str | None = None,
+    body: str | None = None,
 ) -> bool:
     """Verify Twilio webhook signature using the Auth Token.
 
@@ -30,6 +31,11 @@ def validate_twilio_signature(
             to the platform settings token. Pass the carrier's auth
             token for custom-inbox webhooks; their signatures are
             generated with the carrier's account, not the platform's.
+        body: Raw request body string. Required for JSON-bodied webhooks
+            (Voice Intelligence) where Twilio appends ``bodySHA256`` to
+            the URL and signs URL+empty-params; the validator hashes
+            ``body`` and compares against that query parameter. Leave
+            ``None`` for form-encoded webhooks.
 
     Returns True when signature is valid or when validation is disabled
     (no auth token configured -- development mode).
@@ -41,7 +47,10 @@ def validate_twilio_signature(
     if not signature:
         return False
     validator = RequestValidator(token)
-    return validator.validate(url, form, signature)
+    # ``RequestValidator.validate`` accepts either a dict (form-encoded path)
+    # or a string (JSON path: it spots ``bodySHA256`` in the URL query and
+    # hashes the body). Pass whichever one we got.
+    return validator.validate(url, body if body is not None else form, signature)
 
 
 async def resolve_inbox_auth_token(
@@ -82,3 +91,51 @@ async def resolve_inbox_auth_token(
             continue
         return get_phone_credentials(inbox)["twilio_auth_token"] or None
     return None
+
+
+async def resolve_voice_intelligence_auth_token(
+    db: AsyncSession, payload: dict[str, str]
+) -> str | None:
+    """Return the auth token of the inbox that owns the VI ``ServiceSid``.
+
+    Voice Intelligence completion callbacks don't carry phone-number fields
+    (only ``ServiceSid``, ``TranscriptSid``, ``CustomerKey``), so the
+    standard phone-based resolver doesn't apply. Each inbox has a VI
+    service provisioned on its owning Twilio account and the resolved SID
+    is persisted on ``additional_attributes.voice_intelligence_service_sid``;
+    we reverse-look-up by that.
+
+    - Custom inbox match → returns the carrier's decrypted auth token
+      (empty string if not set; caller falls back to the platform token).
+    - Primary inbox match (or no match) → returns ``None`` so the caller
+      falls through to the platform settings token.
+    """
+    from sqlalchemy import cast
+    from sqlalchemy.dialects.postgresql import JSONB
+
+    from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
+
+    service_sid = payload.get("ServiceSid") or payload.get("service_sid")
+    if not service_sid:
+        return None
+
+    try:
+        stmt = select(UcInbox).where(
+            cast(UcInbox.additional_attributes, JSONB)[
+                "voice_intelligence_service_sid"
+            ].astext
+            == service_sid
+        )
+        result = await db.exec(stmt)
+        inbox = result.first()
+    except Exception:
+        # SQLite (tests) doesn't support JSONB cast — fall through to platform.
+        logger.debug(
+            "voice_intelligence_jsonb_lookup_unsupported",
+            service_sid=service_sid,
+        )
+        return None
+
+    if not inbox or inbox.type == UcInboxType.primary:
+        return None
+    return get_phone_credentials(inbox)["twilio_auth_token"] or None

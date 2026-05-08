@@ -27,6 +27,7 @@ from fleetmule_core.db.session import async_session_factory
 from src.services.unifiedchat_service.calls.initialize import (
     PRIMARY_FRIENDLY_NAME,
     register_call_webhook,
+    register_voice_intelligence_service,
 )
 from src.services.unifiedchat_service.email.initialize import (
     register_agentmail_webhook,
@@ -65,24 +66,38 @@ async def uc_initialize() -> None:
     twilio_client = build_twilio_client(settings)
     phone_number = settings.unifiedchat.twilio.phone_number
     known_twiml_app_sid = existing.twiml_app_sid if existing else None
+    known_vi_service_sid: str | None = (
+        settings.unifiedchat.twilio.voice_intelligence_service_sid or None
+    )
+    if not known_vi_service_sid and existing is not None:
+        known_vi_service_sid = (existing.additional_attributes or {}).get(
+            "voice_intelligence_service_sid"
+        )
 
-    twilio_tasks: list = []
+    sms_task = None
+    voice_task = None
+    vi_task = None
     if twilio_client is not None and phone_number:
-        twilio_tasks = [
-            register_sms_webhook(twilio_client, phone_number, base_url),
-            register_call_webhook(
-                client=twilio_client,
-                base_url=base_url,
-                phone_number=phone_number,
-                friendly_name=PRIMARY_FRIENDLY_NAME,
-                known_twiml_app_sid=known_twiml_app_sid,
-            ),
-        ]
+        sms_task = register_sms_webhook(twilio_client, phone_number, base_url)
+        voice_task = register_call_webhook(
+            client=twilio_client,
+            base_url=base_url,
+            phone_number=phone_number,
+            friendly_name=PRIMARY_FRIENDLY_NAME,
+            known_twiml_app_sid=known_twiml_app_sid,
+        )
+        vi_task = register_voice_intelligence_service(
+            client=twilio_client,
+            base_url=base_url,
+            known_service_sid=known_vi_service_sid,
+        )
     else:
         logger.info(
             "twilio_registration_skipped",
             reason="credentials or phone_number not set",
         )
+
+    twilio_tasks = [t for t in (sms_task, voice_task, vi_task) if t is not None]
 
     results = await asyncio.gather(
         register_agentmail_webhook(settings, base_url),
@@ -92,18 +107,37 @@ async def uc_initialize() -> None:
         *twilio_tasks,
         return_exceptions=True,
     )
-    # Voice registrar is the last Twilio task when present; returns SID or None.
-    voice_result = results[-1] if twilio_tasks else None
+    # Pull each Twilio result by name rather than positional index so adding
+    # / removing tasks above doesn't silently mis-route SIDs.
+    twilio_results = dict(
+        zip(
+            [
+                name
+                for name, t in (
+                    ("sms", sms_task),
+                    ("voice", voice_task),
+                    ("vi", vi_task),
+                )
+                if t is not None
+            ],
+            results[1:],  # results[0] is the agentmail registration
+            strict=True,
+        )
+    )
+    voice_result = twilio_results.get("voice")
+    vi_result = twilio_results.get("vi")
     twiml_app_sid = voice_result if isinstance(voice_result, str) else None
+    voice_intelligence_service_sid = vi_result if isinstance(vi_result, str) else None
 
-    # Persist the resolved SID on the primary inbox. This is the single
-    # source of truth for voice-token minting and outbound-call initiation —
-    # ``settings.TWILIO_TWIML_APP_SID`` no longer exists because a single
-    # global SID can't support multi-tenant carrier inboxes.
+    # Persist the resolved SIDs on the primary inbox. The TwiML app SID
+    # lives in its own column; the Voice Intelligence service SID rides
+    # in ``additional_attributes`` to avoid a schema migration in
+    # fleetmule-core.
     async with async_session_factory() as db:
         await upsert_primary_inbox(
             db,
             phone_number=settings.unifiedchat.twilio.phone_number or None,
             twiml_app_sid=twiml_app_sid,
             email=settings.unifiedchat.agentmail.inboxes or None,
+            voice_intelligence_service_sid=voice_intelligence_service_sid,
         )

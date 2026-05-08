@@ -71,6 +71,7 @@ class UnifiedChatTwilioConfig(BaseModel):
     phone_number: str = ""
     api_key_sid: str = ""
     api_key_secret: SecretStr = SecretStr("")
+    voice_intelligence_service_sid: str = ""
 
 
 class UnifiedChatConfig(BaseModel):
