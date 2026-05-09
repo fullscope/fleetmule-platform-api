@@ -65,7 +65,7 @@ jobs:
             exit 0
           fi
 
-          if git diff --name-only "$BEFORE" "${{ github.sha }}" | grep -qE '(Dockerfile\.clearinghouse|pyproject\.toml|uv\.lock|src/services/clearinghouse|src/workers/tasks/clearinghouse|src/workers/async_bridge\.py)'; then
+          if git diff --name-only "$BEFORE" "${{ github.sha }}" | grep -qE '(Dockerfile\.clearinghouse|pyproject\.toml|uv\.lock|src/services/clearinghouse|src/workers/tasks/clearinghouse|src/workers/tasks/permit|src/workers/async_bridge\.py)'; then
             echo "changed=true" >> $GITHUB_OUTPUT
             echo "Clearinghouse-related files changed"
           else
