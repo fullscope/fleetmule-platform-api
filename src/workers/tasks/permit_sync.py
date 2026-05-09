@@ -106,33 +106,39 @@ async def _sync_inventory(
         # 5. List vehicles from portal
         portal_vehicles = await portal_client.list_vehicles()
 
-        # 6. Match against local vehicles by VIN and upsert VehiclePermit records
+        # 6. Batch-load local vehicles and existing permits (avoids N+1 queries)
+        portal_vins = [pv.get("VIN", "") for pv in portal_vehicles]
+        portal_vins = [v for v in portal_vins if v]  # strip empty
+
+        # Batch: all carrier vehicles whose VIN is in the portal list
+        v_stmt = select(Vehicle).where(
+            Vehicle.client_id == carrier_id,
+            Vehicle.vin.in_(portal_vins),
+        )
+        v_result = await db.execute(v_stmt)
+        local_vehicles = {v.vin: v for v in v_result.scalars().all()}
+
+        # Batch: all existing permits for this carrier + permit_type
+        p_stmt = select(VehiclePermit).where(
+            VehiclePermit.client_id == carrier_id,
+            VehiclePermit.permit_type == permit_type,
+        )
+        p_result = await db.execute(p_stmt)
+        existing_permits = {p.vehicle_id: p for p in p_result.scalars().all()}
+
+        # 7. Match portal vehicles → local vehicles → upsert permits
         synced_count = 0
+        now = datetime.now(UTC)
         for pv in portal_vehicles:
             vin = pv.get("VIN", "")
             if not vin:
                 continue
 
-            # Find local vehicle
-            v_stmt = select(Vehicle).where(
-                Vehicle.client_id == carrier_id,
-                Vehicle.vin == vin,
-            )
-            v_result = await db.execute(v_stmt)
-            vehicle = v_result.scalars().first()
+            vehicle = local_vehicles.get(vin)
             if not vehicle:
                 continue  # Portal vehicle not yet in our system — skip
 
-            # Find or create VehiclePermit
-            p_stmt = select(VehiclePermit).where(
-                VehiclePermit.client_id == carrier_id,
-                VehiclePermit.vehicle_id == vehicle.id,
-                VehiclePermit.permit_type == permit_type,
-            )
-            p_result = await db.execute(p_stmt)
-            permit = p_result.scalars().first()
-
-            now = datetime.now(UTC)
+            permit = existing_permits.get(vehicle.id)
             if permit:
                 permit.status = PermitStatus.synced
                 permit.portal_vehicle_guid = pv.get("Guid")
@@ -151,7 +157,7 @@ async def _sync_inventory(
             await permit.save(db)
             synced_count += 1
 
-        # 7. Update config sync status
+        # 8. Update config sync status
         config.last_sync_at = datetime.now(UTC)
         config.last_sync_status = "success"
         config.last_sync_error = None

@@ -7,9 +7,12 @@ interactions only.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
+
+if TYPE_CHECKING:
+    from sqlmodel.ext.asyncio.session import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fleetmule_core.integrations.permits.registry import (
     PORTAL_REGISTRY,
@@ -176,6 +179,18 @@ async def update_permit_config(
             detail="Permit config not found",
         )
     update_data = config_in.model_dump(exclude_unset=True)
+
+    # Validate that the new credential_id belongs to this carrier
+    if "credential_id" in update_data and update_data["credential_id"] is not None:
+        from fleetmule_core.models.credential import ClientCredential
+
+        cred = await db.get(ClientCredential, update_data["credential_id"])
+        if not cred or cred.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Credential not found or does not belong to this carrier.",
+            )
+
     for field, value in update_data.items():
         setattr(config, field, value)
     await config.save(db)
@@ -520,7 +535,9 @@ async def verify_portal_credentials(
 # ── Private helpers ────────────────────────────────────────────────────────────
 
 
-async def _load_config_and_credential(db, client_id: int, permit_type: PermitType):
+async def _load_config_and_credential(
+    db: AsyncSession, client_id: int, permit_type: PermitType
+):
     """Load the active CarrierPermitConfig and its linked credential.
 
     Raises HTTP 404/422 when config or credential is missing.
@@ -551,7 +568,7 @@ async def _load_config_and_credential(db, client_id: int, permit_type: PermitTyp
             ),
         )
     credential = await db.get(ClientCredential, config.credential_id)
-    if not credential:
+    if not credential or credential.client_id != client_id:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Linked credential not found.",
