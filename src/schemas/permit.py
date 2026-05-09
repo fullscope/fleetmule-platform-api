@@ -127,3 +127,93 @@ class ClientPaymentCardRead(SQLModel):
     is_active: bool
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+# ── Portal interaction schemas ─────────────────────────────────────────────────
+
+
+class PortalInfoRead(SQLModel):
+    """Portal metadata returned by the registry."""
+
+    name: str
+    permit_type: PermitType
+    capabilities: list[str]
+    access_mode: str
+    cost_model: str
+    renewal_days: int | None = None
+    investigated: bool
+
+
+class PortalVehicleRead(SQLModel):
+    """Vehicle record returned by a portal's list_vehicles."""
+
+    vin: str | None = None
+    unit_number: str | None = None
+    plate_number: str | None = None
+    registered_state: str | None = None
+    model_year: str | None = None
+    make: str | None = None
+    combined_gross_weight: str | None = None
+    activity_date: str | None = None
+    portal_guid: str | None = None  # The portal's internal ID for this vehicle
+
+
+class SyncResultRead(SQLModel):
+    """Result of a portal sync operation."""
+
+    task_id: str
+    status: str  # "dispatched"
+    message: str
+
+
+class AddVehicleToPortalRequest(SQLModel):
+    """Request to add a vehicle to a state portal."""
+
+    vehicle_id: int
+    # Portal-specific overrides (optional — defaults from Vehicle model)
+    unit_number: str | None = None
+    plate_number: str | None = None
+    registered_state: str | None = None
+    combined_gross_weight: int | None = None
+
+
+class RemoveVehicleFromPortalRequest(SQLModel):
+    """Request to remove a vehicle from a state portal."""
+
+    vin: str
+    portal_vehicle_guid: str  # The portal's GUID for the vehicle
+
+
+class CarrierPermitConfigRead(SQLModel):
+    id: int
+    client_id: int
+    permit_type: PermitType
+    credential_id: int | None = None
+    config_data: dict
+    is_active: bool
+    auto_sync: bool
+    sync_interval_minutes: int
+    last_sync_at: datetime | None = None
+    last_sync_status: str | None = None
+    last_sync_error: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class CarrierPermitConfigCreate(SQLModel):
+    permit_type: PermitType
+    credential_id: int | None = None
+    config_data: dict = {}
+    is_active: bool = True
+    auto_sync: bool = False
+    sync_interval_minutes: int = 60
+
+
+class CarrierPermitConfigUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    credential_id: int | None = None
+    config_data: dict | None = None
+    is_active: bool | None = None
+    auto_sync: bool | None = None
+    sync_interval_minutes: int | None = None
