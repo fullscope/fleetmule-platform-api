@@ -21,6 +21,7 @@ from src.api.v1.endpoints import (
     notification_preferences,
     notifications,
     payment_cards,
+    permit_portal,
     permits,
     pev,
     public,
@@ -177,6 +178,12 @@ api_router.include_router(
 # permits: fleet manages vehicle permits
 api_router.include_router(
     permits.router,
+    prefix="/carriers/{client_id}/permits",
+    tags=["permits", "agent:fleet"],
+)
+# permit_portal: portal interaction endpoints (portal metadata, config, sync)
+api_router.include_router(
+    permit_portal.router,
     prefix="/carriers/{client_id}/permits",
     tags=["permits", "agent:fleet"],
 )
