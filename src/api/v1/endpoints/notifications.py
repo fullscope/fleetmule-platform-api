@@ -3,6 +3,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.notification import UserNotification
+from sqlalchemy import update
 from sqlmodel import func, select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
@@ -77,22 +78,23 @@ async def mark_all_as_read(
     db: AsyncSessionDep,
     current_user: CurrentUser,
 ) -> Any:
-    """Mark all notifications as read for the current user."""
+    """Mark all notifications as read for the current user.
+
+    Uses a single bulk UPDATE instead of loading every unread row into
+    Python.  For users with many unread notifications this reduces the
+    query from O(N) round-trips to O(1).
+    """
     now = datetime.now(UTC)
-    result = await db.exec(
-        select(UserNotification).where(
+    result = await db.execute(
+        update(UserNotification)
+        .where(
             UserNotification.user_id == current_user.id,
             UserNotification.is_read == False,  # noqa: E712
         )
+        .values(is_read=True, read_at=now)
     )
-    notifications = result.all()
-    for n in notifications:
-        n.is_read = True
-        n.read_at = now
-        db.add(n)
-
     await db.commit()
-    return {"updated": len(notifications)}
+    return {"updated": result.rowcount}
 
 
 @router.delete("/{notification_id}", status_code=status.HTTP_204_NO_CONTENT)
