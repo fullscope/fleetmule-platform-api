@@ -146,6 +146,7 @@ class TestRunPspAttachesDocument:
 
         mock_psp = MagicMock()
         mock_psp.order_psp = AsyncMock(return_value=_FAKE_ORDER)
+        mock_psp.download_report_pdf = AsyncMock(return_value=None)
 
         mock_s3 = MagicMock()
         mock_s3.upload_file = MagicMock(return_value=True)
@@ -232,6 +233,7 @@ class TestRunPspAttachesDocument:
 
         mock_psp = MagicMock()
         mock_psp.order_psp = AsyncMock(return_value=review_order)
+        mock_psp.download_report_pdf = AsyncMock(return_value=None)
 
         mock_s3 = MagicMock()
         mock_s3.upload_file = MagicMock(return_value=True)
@@ -286,6 +288,7 @@ class TestRunPspAttachesDocument:
 
         mock_psp = MagicMock()
         mock_psp.order_psp = AsyncMock(return_value=_FAKE_ORDER)
+        mock_psp.download_report_pdf = AsyncMock(return_value=None)
 
         mock_s3 = MagicMock()
         mock_s3.upload_file = MagicMock(side_effect=RuntimeError("S3 unavailable"))
@@ -482,3 +485,153 @@ class TestRunPspAttachesDocument:
         )
 
         assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_run_psp_prefers_fmcsa_pdf_download(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When FMCSA PDF download succeeds, use those bytes instead of building from template."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="PSP500001")
+        candidate = await _make_candidate(db, carrier.id, last_name="FmcsaPdf")
+
+        fmcsa_pdf = b"%PDF-1.4 official fmcsa pdf content"
+
+        mock_psp = MagicMock()
+        mock_psp.order_psp = AsyncMock(return_value=_FAKE_ORDER)
+        mock_psp.download_report_pdf = AsyncMock(return_value=fmcsa_pdf)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.services.psp_service.get_psp_service",
+                return_value=mock_psp,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+
+        # Verify download_report_pdf was called with the auth code
+        mock_psp.download_report_pdf.assert_called_once_with("TESTAUTH")
+
+        # Verify document was created
+        await db.refresh(candidate)
+        assert candidate.psp_report_document_id is not None
+
+    @pytest.mark.asyncio
+    async def test_run_psp_falls_back_to_template_when_download_returns_none(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When FMCSA PDF download returns None, fall back to build_psp_pdf."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="PSP600001")
+        candidate = await _make_candidate(db, carrier.id, last_name="Fallback")
+
+        mock_psp = MagicMock()
+        mock_psp.order_psp = AsyncMock(return_value=_FAKE_ORDER)
+        mock_psp.download_report_pdf = AsyncMock(return_value=None)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.services.psp_service.get_psp_service",
+                return_value=mock_psp,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        mock_psp.download_report_pdf.assert_called_once_with("TESTAUTH")
+
+        await db.refresh(candidate)
+        assert candidate.psp_report_document_id is not None
+
+    @pytest.mark.asyncio
+    async def test_run_psp_skips_download_when_no_auth_code(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When order has no auth_code, skip FMCSA download and use template."""
+        no_auth_order = PspOrderResult(
+            order_id="NO_AUTH_001",
+            status="clear",
+            report_url=None,
+            auth_code=None,
+            inspection_count=3,
+            violation_count=1,
+            crash_count=0,
+            oos_rate=5.0,
+            raw=_FAKE_RAW,
+        )
+
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="PSP700001")
+        candidate = await _make_candidate(db, carrier.id, last_name="NoAuth")
+
+        mock_psp = MagicMock()
+        mock_psp.order_psp = AsyncMock(return_value=no_auth_order)
+        mock_psp.download_report_pdf = AsyncMock(return_value=None)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.services.psp_service.get_psp_service",
+                return_value=mock_psp,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        # download_report_pdf should NOT have been called
+        mock_psp.download_report_pdf.assert_not_called()
+
+        await db.refresh(candidate)
+        assert candidate.psp_report_document_id is not None
