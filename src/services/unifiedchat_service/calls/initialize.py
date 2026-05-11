@@ -88,7 +88,9 @@ def primary_voice_intelligence_unique_name(env: str) -> str:
 
 
 def carrier_voice_intelligence_friendly_name(carrier_id: int, env: str) -> str:
-    return f"Fleetmule Carrier {carrier_id} Voice Intelligence{_env_friendly_suffix(env)}"
+    return (
+        f"Fleetmule Carrier {carrier_id} Voice Intelligence{_env_friendly_suffix(env)}"
+    )
 
 
 def carrier_voice_intelligence_unique_name(carrier_id: int, env: str) -> str:
@@ -221,10 +223,7 @@ def _ensure_voice_intelligence_service(
             service = None
         # Same defense as TwiML App lookup: a stale stored SID may point at a
         # service from another env. Reject if the unique_name doesn't match.
-        if (
-            service is not None
-            and getattr(service, "unique_name", None) != unique_name
-        ):
+        if service is not None and getattr(service, "unique_name", None) != unique_name:
             logger.warning(
                 "twilio_voice_intelligence_unique_name_mismatch",
                 service_sid=known_sid,
