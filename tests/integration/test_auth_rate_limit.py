@@ -12,10 +12,13 @@ Each test class resets the limiter storage before running to prevent
 cross-test pollution from shared in-process state.
 """
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
+from starlette.responses import RedirectResponse
 
 from src.api.v1.endpoints.auth import limiter
 from src.core.security import get_password_hash
@@ -122,7 +125,16 @@ class TestLoginRateLimit:
 
 
 class TestOAuthRateLimit:
-    """GET /google/login — 10 requests per minute per IP."""
+    """GET /google/login — 10 requests per minute per IP.
+
+    The real endpoint calls ``authorize_redirect`` which fetches Google's OIDC
+    discovery document over the network.  In CI/offline environments this
+    times out (~5 s per request × 10 = 50+ s) and raises
+    ``httpx.ConnectTimeout`` that propagates through the test client.
+
+    We mock ``authorize_redirect`` to return an instant 302 so the test only
+    exercises the slowapi rate-limiter, not the OAuth flow.
+    """
 
     @pytest.fixture(autouse=True)
     def reset_limiter(self):
@@ -131,16 +143,23 @@ class TestOAuthRateLimit:
         yield
         limiter.reset()
 
+    @pytest.fixture(autouse=True)
+    def _mock_google_authorize(self):
+        """Stub out the Google OIDC metadata fetch to avoid network calls."""
+        fake_redirect = AsyncMock(
+            return_value=RedirectResponse("https://accounts.google.com/fake")
+        )
+        with patch(
+            "src.api.v1.endpoints.auth.oauth.google.authorize_redirect",
+            fake_redirect,
+        ):
+            yield
+
     async def test_google_login_eleventh_attempt_returns_429(self, client: AsyncClient):
         """The 11th request to /google/login within a minute returns 429."""
-        # The endpoint tries to redirect to Google OAuth; in tests there is no
-        # real Google server, so the first 10 will fail with non-429 status
-        # codes (e.g. 500 / connection error) — that is fine, what matters is
-        # that the rate-limit counter is incremented and the 11th request is
-        # blocked before any upstream call is even attempted.
         for _ in range(10):
             r = await client.get("/api/v1/auth/google/login", follow_redirects=False)
-            # Allow any non-429 status (redirect, 500, etc.) within the limit.
+            # Within the limit the mocked endpoint returns 302.
             assert r.status_code != 429, (
                 f"Rate limit triggered too early at request {_ + 1}"
             )
