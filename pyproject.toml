@@ -44,7 +44,7 @@ dependencies = [
 db-sqlite = ["aiosqlite>=0.22.1"]
 db-all = ["aiosqlite>=0.22.1", "asyncpg>=0.31.0"]
 db-psql = ["asyncpg>=0.31.0"]
-clearinghouse = [
+browser-worker = [
     "playwright>=1.58.0",
     "pyotp>=2.9.0",
 ]
