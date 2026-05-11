@@ -26,9 +26,13 @@ def run_async(coro):
 
     Reuses a single event loop across tasks so that async resources
     (httpx clients inside pydantic_ai, etc.) don't break between calls.
+
+    Falls back to a fresh loop when the current loop is already running
+    (happens on Windows where Celery's solo pool uses a ProactorEventLoop
+    that may retain a ``running=True`` state from I/O callbacks).
     """
     global _worker_loop
-    if _worker_loop is None or _worker_loop.is_closed():
+    if _worker_loop is None or _worker_loop.is_closed() or _worker_loop.is_running():
         _worker_loop = asyncio.new_event_loop()
     return _worker_loop.run_until_complete(coro)
 

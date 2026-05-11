@@ -100,8 +100,17 @@ async def _sync_inventory(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
-        # 4. Establish session (login if needed)
-        await portal_client.ensure_session()
+        # 4. Establish session (use Redis cookie cache when available)
+        cache = await _get_cookie_cache()
+        try:
+            await portal_client.ensure_session(
+                cookie_cache=cache,
+                carrier_id=carrier_id,
+                portal_name=permit_type,
+            )
+        finally:
+            if cache:
+                await cache._redis.aclose()
 
         # 5. List vehicles from portal
         portal_vehicles = await portal_client.list_vehicles()
@@ -255,14 +264,25 @@ async def _add_vehicle(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
-        await portal_client.ensure_session()
+        cache = await _get_cookie_cache()
+        try:
+            await portal_client.ensure_session(
+                cookie_cache=cache,
+                carrier_id=carrier_id,
+                portal_name=permit_type,
+            )
+        finally:
+            if cache:
+                await cache._redis.aclose()
 
         # Build vehicle data using overrides or vehicle model fields
         vehicle_data = {
             "VIN": vehicle.vin,
             "UnitNumber": overrides.get("unit_number") or vehicle.unit_number or "",
             "PlateNumber": overrides.get("plate_number") or "",
-            "RegisteredState": overrides.get("registered_state") or "KY",
+            "RegisteredState": overrides.get("registered_state")
+            or vehicle.license_plate_state
+            or "",
             "CombinedGrossWeight": str(overrides.get("combined_gross_weight") or 80000),
             "Country": "US",
             "ModelYear": str(getattr(vehicle, "year", "") or ""),
@@ -356,7 +376,16 @@ async def _remove_vehicle(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
-        await portal_client.ensure_session()
+        cache = await _get_cookie_cache()
+        try:
+            await portal_client.ensure_session(
+                cookie_cache=cache,
+                carrier_id=carrier_id,
+                portal_name=permit_type,
+            )
+        finally:
+            if cache:
+                await cache._redis.aclose()
         op_result = await portal_client.remove_vehicle(vin, portal_vehicle_guid)
 
         logger.info(
@@ -437,8 +466,13 @@ async def _verify_credentials(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
+        cache = await _get_cookie_cache()
         try:
-            await portal_client.ensure_session()
+            await portal_client.ensure_session(
+                cookie_cache=cache,
+                carrier_id=carrier_id,
+                portal_name=permit_type,
+            )
             logger.info(
                 "permit_credential_verify_success",
                 carrier_id=carrier_id,
@@ -453,6 +487,9 @@ async def _verify_credentials(
                 error=str(exc),
             )
             return {"success": False, "error": str(exc)}
+        finally:
+            if cache:
+                await cache._redis.aclose()
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -495,4 +532,32 @@ def _get_portal_client(permit_type: str, credential, config):
             password=credential.password,
             config_data=config.config_data or {},
         )
+
+    from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
+
+    if permit_type == "oregon":
+        return OregonWMTClient(
+            username=credential.username,
+            password=credential.password,
+            config_data=config.config_data or {},
+        )
     return None
+
+
+async def _get_cookie_cache():
+    """Create a PortalCookieCache backed by the configured Redis instance.
+
+    Returns None when REDIS_URL is not configured so callers gracefully fall
+    back to a fresh browser login.
+    """
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        return None
+
+    from fleetmule_core.integrations.permits.cookie_cache import PortalCookieCache
+    from redis.asyncio import Redis
+
+    redis_client = Redis.from_url(settings.REDIS_URL)
+    return PortalCookieCache(redis_client)

@@ -151,9 +151,9 @@ class PortalVehicleRead(SQLModel):
     unit_number: str | None = None
     plate_number: str | None = None
     registered_state: str | None = None
-    model_year: str | None = None
+    model_year: str | int | None = None
     make: str | None = None
-    combined_gross_weight: str | None = None
+    combined_gross_weight: str | int | None = None
     activity_date: str | None = None
     portal_guid: str | None = None  # The portal's internal ID for this vehicle
 
@@ -182,6 +182,12 @@ class RemoveVehicleFromPortalRequest(SQLModel):
 
     vin: str
     portal_vehicle_guid: str  # The portal's GUID for the vehicle
+
+
+class GetPermitDocumentRequest(SQLModel):
+    """Request to fetch a permit document from a portal for a specific vehicle."""
+
+    vehicle_id: int
 
 
 class CarrierPermitConfigRead(SQLModel):

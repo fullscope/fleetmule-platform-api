@@ -1352,10 +1352,12 @@ dependencies = [
     { name = "mammoth" },
     { name = "openpyxl" },
     { name = "pillow" },
+    { name = "playwright" },
     { name = "pwdlib", extra = ["argon2"] },
     { name = "pydantic-ai-slim", extra = ["google"] },
     { name = "pydantic-settings" },
     { name = "pyjwt" },
+    { name = "pyotp" },
     { name = "pypdf" },
     { name = "python-dateutil" },
     { name = "redis" },
@@ -1370,10 +1372,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-clearinghouse = [
-    { name = "playwright" },
-    { name = "pyotp" },
-]
 db-all = [
     { name = "aiosqlite" },
     { name = "asyncpg" },
@@ -1421,12 +1419,12 @@ requires-dist = [
     { name = "mammoth", specifier = ">=1.8.0" },
     { name = "openpyxl", specifier = ">=3.1.0" },
     { name = "pillow", specifier = ">=12.1.1" },
-    { name = "playwright", marker = "extra == 'clearinghouse'", specifier = ">=1.58.0" },
+    { name = "playwright", specifier = ">=1.58.0" },
     { name = "pwdlib", extras = ["argon2"], specifier = ">=0.3.0" },
     { name = "pydantic-ai-slim", extras = ["google"], specifier = ">=1.62.0" },
     { name = "pydantic-settings", specifier = ">=2.13.0" },
     { name = "pyjwt", specifier = ">=2.12.0" },
-    { name = "pyotp", marker = "extra == 'clearinghouse'", specifier = ">=2.9.0" },
+    { name = "pyotp", specifier = ">=2.9.0" },
     { name = "pypdf", specifier = ">=5.0.0" },
     { name = "python-dateutil", specifier = ">=2.9.0" },
     { name = "redis", specifier = ">=5.0.0" },
@@ -1439,7 +1437,7 @@ requires-dist = [
     { name = "weasyprint", specifier = ">=65.1" },
     { name = "xhtml2pdf", specifier = ">=0.2.17" },
 ]
-provides-extras = ["db-sqlite", "db-all", "db-psql", "clearinghouse"]
+provides-extras = ["db-sqlite", "db-all", "db-psql"]
 
 [package.metadata.requires-dev]
 dev = [

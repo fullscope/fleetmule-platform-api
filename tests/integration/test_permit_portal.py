@@ -237,14 +237,14 @@ class TestGetPortalCapabilitiesEndpoint:
         assert "export_pdf" in data["capabilities"]
 
     @pytest.mark.asyncio
-    async def test_get_oregon_capabilities_empty(
+    async def test_get_oregon_capabilities(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Oregon is not investigated — returns empty capabilities list."""
+        """Oregon is investigated — returns its capabilities."""
         carrier = await _create_carrier(db, admin_user, "9200002")
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/permits/portals/oregon/capabilities",
@@ -253,8 +253,12 @@ class TestGetPortalCapabilitiesEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["permit_type"] == "oregon"
-        assert data["investigated"] is False
-        assert data["capabilities"] == []
+        assert data["investigated"] is True
+        assert set(data["capabilities"]) == {
+            "authenticate",
+            "add_vehicle",
+            "list_vehicles",
+        }
 
     @pytest.mark.asyncio
     async def test_get_capabilities_requires_permits_view(
@@ -609,7 +613,7 @@ class TestTriggerSyncEndpoint:
         assert response.status_code == 404
         detail = response.json()["detail"]
         assert "Oregon" in detail
-        assert "not yet investigated" in detail
+        assert "does not support" in detail
 
     @pytest.mark.asyncio
     async def test_trigger_sync_requires_manage_permission(
@@ -708,17 +712,17 @@ class TestAddVehicleToPortalEndpoint:
         assert len(dispatched) == 1
 
     @pytest.mark.asyncio
-    async def test_add_vehicle_oregon_returns_404(
+    async def test_add_vehicle_uninvestigated_portal_returns_404(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Oregon has no ADD_VEHICLE capability → 404."""
+        """Uninvestigated portal (New Mexico) has no ADD_VEHICLE capability → 404."""
         carrier = await _create_carrier(db, admin_user, "9700002")
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=oregon",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=new_mexico",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"vehicle_id": 1},
         )
@@ -874,17 +878,17 @@ class TestVerifyPortalCredentialsEndpoint:
         assert len(dispatched) == 1
 
     @pytest.mark.asyncio
-    async def test_verify_credentials_oregon_returns_404(
+    async def test_verify_credentials_uninvestigated_portal_returns_404(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Oregon has no AUTHENTICATE capability → 404."""
+        """Uninvestigated portal (New Mexico) has no AUTHENTICATE capability → 404."""
         carrier = await _create_carrier(db, admin_user, "9900002")
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/credentials/verify?permit_type=oregon",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/credentials/verify?permit_type=new_mexico",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
@@ -937,17 +941,17 @@ class TestPortalInventoryEndpoint:
     """GET /api/v1/carriers/{client_id}/permits/portal/inventory"""
 
     @pytest.mark.asyncio
-    async def test_inventory_oregon_returns_404(
+    async def test_inventory_uninvestigated_portal_returns_404(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Oregon has no LIST_VEHICLES capability → 404."""
+        """Uninvestigated portal (New Mexico) has no LIST_VEHICLES capability → 404."""
         carrier = await _create_carrier(db, admin_user, "9910001")
         response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory?permit_type=oregon",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory?permit_type=new_mexico",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
