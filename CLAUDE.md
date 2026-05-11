@@ -120,6 +120,7 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Schema changes: Alembic migrations only, never `create_all()` in app code. All migrations live in `fleetmule-core/alembic/` — do not create migrations in this repo.
 - All DB operations must be async
 - Session uses `expire_on_commit=False` — objects remain usable after commit
+- **SQLAlchemy boolean comparisons:** Use `.is_(True)` / `.is_(False)` instead of `== True` / `== False` in `.where()` clauses. For None checks, use `.is_(None)` / `.isnot(None)`. The `== True` pattern is suppressed with `# noqa: E712` in existing code but new code should use `.is_()` which generates the same SQL and is lint-clean.
 
 ### Endpoints
 - Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep`, `AsyncSessionDep`
