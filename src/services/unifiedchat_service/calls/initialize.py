@@ -64,16 +64,41 @@ PRIMARY_VOICE_INTELLIGENCE_FRIENDLY_NAME = "Fleetmule Platform Voice Intelligenc
 PRIMARY_VOICE_INTELLIGENCE_UNIQUE_NAME = "fleetmule-platform-voice-intelligence"
 
 
-def carrier_voice_intelligence_friendly_name(carrier_id: int) -> str:
-    return f"Fleetmule Carrier {carrier_id} Voice Intelligence"
+def _env_friendly_suffix(env: str) -> str:
+    # Scopes Twilio resource names so non-prod runs (with prod creds) carve
+    # out their own TwiML App / VI service instead of overwriting the prod
+    # one's webhook URLs.
+    return "" if env == "prod" else f" ({env})"
 
 
-def carrier_voice_intelligence_unique_name(carrier_id: int) -> str:
-    return f"fleetmule-carrier-{carrier_id}-voice-intelligence"
+def _env_unique_suffix(env: str) -> str:
+    return "" if env == "prod" else f"-{env}"
 
 
-def carrier_friendly_name(carrier_id: int) -> str:
-    return f"Fleetmule Carrier {carrier_id} Voice"
+def primary_friendly_name(env: str) -> str:
+    return f"{PRIMARY_FRIENDLY_NAME}{_env_friendly_suffix(env)}"
+
+
+def primary_voice_intelligence_friendly_name(env: str) -> str:
+    return f"{PRIMARY_VOICE_INTELLIGENCE_FRIENDLY_NAME}{_env_friendly_suffix(env)}"
+
+
+def primary_voice_intelligence_unique_name(env: str) -> str:
+    return f"{PRIMARY_VOICE_INTELLIGENCE_UNIQUE_NAME}{_env_unique_suffix(env)}"
+
+
+def carrier_voice_intelligence_friendly_name(carrier_id: int, env: str) -> str:
+    return (
+        f"Fleetmule Carrier {carrier_id} Voice Intelligence{_env_friendly_suffix(env)}"
+    )
+
+
+def carrier_voice_intelligence_unique_name(carrier_id: int, env: str) -> str:
+    return f"fleetmule-carrier-{carrier_id}-voice-intelligence{_env_unique_suffix(env)}"
+
+
+def carrier_friendly_name(carrier_id: int, env: str) -> str:
+    return f"Fleetmule Carrier {carrier_id} Voice{_env_friendly_suffix(env)}"
 
 
 def _build_url(base_url: str, path: str) -> str:
@@ -194,6 +219,16 @@ def _ensure_voice_intelligence_service(
                 "twilio_voice_intelligence_fetch_failed",
                 service_sid=known_sid,
                 error=str(exc),
+            )
+            service = None
+        # Same defense as TwiML App lookup: a stale stored SID may point at a
+        # service from another env. Reject if the unique_name doesn't match.
+        if service is not None and getattr(service, "unique_name", None) != unique_name:
+            logger.warning(
+                "twilio_voice_intelligence_unique_name_mismatch",
+                service_sid=known_sid,
+                expected=unique_name,
+                actual=getattr(service, "unique_name", None),
             )
             service = None
 
@@ -324,14 +359,18 @@ async def provision_voice_for_inbox(
         )
         return
 
+    env = settings.ENV
+
     if inbox.type == UcInboxType.primary:
-        friendly_name = PRIMARY_FRIENDLY_NAME
-        vi_friendly_name = PRIMARY_VOICE_INTELLIGENCE_FRIENDLY_NAME
-        vi_unique_name = PRIMARY_VOICE_INTELLIGENCE_UNIQUE_NAME
+        friendly_name = primary_friendly_name(env)
+        vi_friendly_name = primary_voice_intelligence_friendly_name(env)
+        vi_unique_name = primary_voice_intelligence_unique_name(env)
     elif inbox.carrier_id is not None:
-        friendly_name = carrier_friendly_name(inbox.carrier_id)
-        vi_friendly_name = carrier_voice_intelligence_friendly_name(inbox.carrier_id)
-        vi_unique_name = carrier_voice_intelligence_unique_name(inbox.carrier_id)
+        friendly_name = carrier_friendly_name(inbox.carrier_id, env)
+        vi_friendly_name = carrier_voice_intelligence_friendly_name(
+            inbox.carrier_id, env
+        )
+        vi_unique_name = carrier_voice_intelligence_unique_name(inbox.carrier_id, env)
     else:
         logger.warning(
             "inbox_voice_provision_skipped",
@@ -427,6 +466,18 @@ def _ensure_twiml_app(
                 "twilio_twiml_app_fetch_failed",
                 twiml_app_sid=known_sid,
                 error=str(exc),
+            )
+            app = None
+        # Defense in depth: a stored SID can outlive the env it was created
+        # in (e.g. prod DB cloned into dev). If the fetched app's name doesn't
+        # match the env-scoped friendly_name we expect, ignore it and let
+        # the find-by-name path resolve or create the right one.
+        if app is not None and app.friendly_name != friendly_name:
+            logger.warning(
+                "twilio_twiml_app_friendly_name_mismatch",
+                twiml_app_sid=known_sid,
+                expected=friendly_name,
+                actual=app.friendly_name,
             )
             app = None
 

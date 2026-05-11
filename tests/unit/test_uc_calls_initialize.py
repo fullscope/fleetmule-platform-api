@@ -76,10 +76,18 @@ class TestHelpers:
     """Tests for small pure helpers."""
 
     def test_carrier_friendly_name(self):
-        assert carrier_friendly_name(42) == "Fleetmule Carrier 42 Voice"
+        assert carrier_friendly_name(42, "prod") == "Fleetmule Carrier 42 Voice"
 
     def test_carrier_friendly_name_zero(self):
-        assert carrier_friendly_name(0) == "Fleetmule Carrier 0 Voice"
+        assert carrier_friendly_name(0, "prod") == "Fleetmule Carrier 0 Voice"
+
+    def test_carrier_friendly_name_non_prod_suffixes_env(self):
+        assert carrier_friendly_name(42, "dev") == "Fleetmule Carrier 42 Voice (dev)"
+
+    def test_carrier_friendly_name_staging(self):
+        assert (
+            carrier_friendly_name(7, "staging") == "Fleetmule Carrier 7 Voice (staging)"
+        )
 
     def test_build_url_strips_trailing_slash(self):
         result = _build_url("https://api.example.com/", "/api/v1/path")
@@ -109,7 +117,7 @@ class TestEnsureTwimlApp:
 
     def test_fetch_by_known_sid(self):
         """When known_sid is provided and fetch succeeds, returns existing app's SID."""
-        existing_app = _make_app(sid="AP_EXISTING")
+        existing_app = _make_app(sid="AP_EXISTING", friendly_name=FRIENDLY_NAME)
         client = MagicMock()
         client.applications.return_value.fetch.return_value = existing_app
         # Urls already match so no update path will trigger
@@ -126,6 +134,30 @@ class TestEnsureTwimlApp:
         client.applications.return_value.fetch.assert_called_once()
         # Should not have fallen back to list
         client.applications.list.assert_not_called()
+
+    def test_known_sid_friendly_name_mismatch_falls_back_to_list(self):
+        """A stale stored SID points at an app from another env (different
+        friendly_name) — must be ignored so we don't update prod's TwiML
+        URLs from a non-prod run."""
+        # Fetched app has prod's name; we expect the dev-suffixed name.
+        prod_app = _make_app(sid="AP_PROD", friendly_name=FRIENDLY_NAME)
+        dev_friendly = f"{FRIENDLY_NAME} (dev)"
+        dev_app = _make_app(
+            sid="AP_DEV",
+            friendly_name=dev_friendly,
+            voice_url=VOICE_URL,
+            status_callback=STATUS_URL,
+        )
+        client = MagicMock()
+        client.applications.return_value.fetch.return_value = prod_app
+        client.applications.list.return_value = [dev_app]
+
+        result = _ensure_twiml_app(
+            client, VOICE_URL, STATUS_URL, dev_friendly, known_sid="AP_PROD"
+        )
+
+        assert result == "AP_DEV"
+        client.applications.list.assert_called_once()
 
     def test_known_sid_fetch_fails_falls_back_to_list(self):
         """When fetch raises an exception, falls back to list search."""
@@ -549,6 +581,7 @@ class TestProvisionVoiceForInbox:
         inbox = _make_inbox(phone_number=None)
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
 
         with patch(f"{_MODULE}.build_twilio_client") as mock_build:
             await provision_voice_for_inbox(
@@ -567,6 +600,7 @@ class TestProvisionVoiceForInbox:
         inbox = _make_inbox(phone_number="")
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
 
         with patch(f"{_MODULE}.build_twilio_client") as mock_build:
             await provision_voice_for_inbox(
@@ -584,6 +618,7 @@ class TestProvisionVoiceForInbox:
         inbox = _make_inbox(inbox_type="custom", carrier_id=None)
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
 
         with patch(f"{_MODULE}.build_twilio_client") as mock_build:
             await provision_voice_for_inbox(
@@ -602,6 +637,7 @@ class TestProvisionVoiceForInbox:
         inbox = _make_inbox(inbox_type="primary", carrier_id=None)
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
 
         with (
             patch(f"{_MODULE}.build_twilio_client", return_value=None),
@@ -623,6 +659,7 @@ class TestProvisionVoiceForInbox:
         inbox = _make_inbox(inbox_type="primary", carrier_id=None, twiml_app_sid=None)
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
         mock_client = MagicMock()
         captured: dict = {}
 
@@ -649,6 +686,7 @@ class TestProvisionVoiceForInbox:
         inbox = _make_inbox(inbox_type="custom", carrier_id=42, twiml_app_sid=None)
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
         mock_client = MagicMock()
         captured: dict = {}
 
@@ -681,6 +719,7 @@ class TestProvisionVoiceForInbox:
         )
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
         mock_client = MagicMock()
 
         with (
@@ -714,6 +753,7 @@ class TestProvisionVoiceForInbox:
         )
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
         mock_client = MagicMock()
 
         with (
@@ -744,6 +784,7 @@ class TestProvisionVoiceForInbox:
         inbox = _make_inbox(inbox_type="primary", carrier_id=None, twiml_app_sid=None)
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
         mock_client = MagicMock()
 
         with (
@@ -776,6 +817,7 @@ class TestProvisionVoiceForInbox:
         )
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
         mock_client = MagicMock()
         captured: dict = {}
 
@@ -802,6 +844,7 @@ class TestProvisionVoiceForInbox:
         inbox = _make_inbox(inbox_type="primary", carrier_id=None)
         db = MagicMock()
         settings = MagicMock()
+        settings.ENV = "prod"
         mock_client = MagicMock()
         captured: dict = {}
 
@@ -821,3 +864,43 @@ class TestProvisionVoiceForInbox:
             )
 
         assert captured["base_url"] == "https://platform.example.com"
+
+    @pytest.mark.asyncio
+    async def test_non_prod_env_uses_suffixed_friendly_name(
+        self,
+    ):
+        """ENV=dev: friendly_name is env-suffixed. Env separation is via the
+        TwiML App's env-scoped friendly name; phone assignment and SMS
+        registration both run unconditionally."""
+        inbox = _make_inbox(inbox_type="primary", carrier_id=None, twiml_app_sid=None)
+        db = MagicMock()
+        settings = MagicMock()
+        settings.ENV = "dev"
+        mock_client = MagicMock()
+        captured: dict = {}
+
+        async def fake_register(**kwargs):
+            captured["friendly_name"] = kwargs["friendly_name"]
+            return None
+
+        with (
+            patch(f"{_MODULE}.build_twilio_client", return_value=mock_client),
+            patch(f"{_MODULE}.register_call_webhook", side_effect=fake_register),
+            patch(
+                f"{_MODULE}.register_voice_intelligence_service",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                f"{_MODULE}.register_sms_webhook", new_callable=AsyncMock
+            ) as mock_sms,
+        ):
+            await provision_voice_for_inbox(
+                db=db,
+                inbox=inbox,
+                settings=settings,
+                base_url="https://api.example.com",
+            )
+
+        assert captured["friendly_name"] == "Fleetmule Platform Voice (dev)"
+        mock_sms.assert_called_once()

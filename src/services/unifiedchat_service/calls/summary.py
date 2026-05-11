@@ -164,10 +164,13 @@ def _coerce_actions(actions: list[SuggestedAction]) -> list[dict]:
     return out
 
 
-async def summarise_dialogue(dialogue: str) -> dict:
-    """Run the summary LLM on a transcript and return the persistable blob.
+SUMMARY_MODEL_SPEC = "gemini-2.5-flash"
 
-    Returned dict matches the shape ``CallTranscriptionService`` writes to
+
+async def summarise_dialogue(dialogue: str) -> tuple[dict, dict]:
+    """Run the summary LLM on a transcript and return ``(blob, usage)``.
+
+    ``blob`` matches the shape ``CallTranscriptionService`` writes to
     ``content_attributes.data.summary`` so it can be inlined directly:
 
         {
@@ -177,6 +180,11 @@ async def summarise_dialogue(dialogue: str) -> dict:
             "suggested_actions": [{code, label, domain, rationale, score, parameters}],
             "completed_at": iso8601,
         }
+
+    ``usage`` is the token usage from the LLM call so the caller can record
+    a ``uc_call_summary`` usage row::
+
+        {"input_tokens": int, "output_tokens": int, "model_spec": str}
 
     Raises whatever the underlying agent call raises so the caller can
     decide whether to mark the summary as failed or fail the whole task.
@@ -191,10 +199,25 @@ async def summarise_dialogue(dialogue: str) -> dict:
     )
     result = await _summary_agent.run(prompt)
     output = result.output
-    return {
+
+    input_tokens = 0
+    output_tokens = 0
+    try:
+        usage = result.usage()
+        input_tokens = getattr(usage, "input_tokens", 0) or 0
+        output_tokens = getattr(usage, "output_tokens", 0) or 0
+    except Exception:
+        logger.warning("call_summary_usage_extract_failed", exc_info=True)
+
+    blob = {
         "status": "ready",
         "summary": output.summary,
         "key_points": list(output.key_points),
         "suggested_actions": _coerce_actions(output.suggested_actions),
         "completed_at": datetime.now(UTC).isoformat(),
+    }
+    return blob, {
+        "input_tokens": int(input_tokens),
+        "output_tokens": int(output_tokens),
+        "model_spec": SUMMARY_MODEL_SPEC,
     }

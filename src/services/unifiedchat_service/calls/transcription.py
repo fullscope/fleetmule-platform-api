@@ -35,8 +35,13 @@ from twilio.base.exceptions import TwilioRestException
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 from src.services.unifiedchat_service.calls.summary import summarise_dialogue
+from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 from src.services.unifiedchat_service.providers.twilio_provider import (
     build_twilio_client_for_inbox,
+)
+from src.services.unifiedchat_service.usage_tracking import (
+    track_call_summary_tokens,
+    track_call_transcription,
 )
 from src.settings import settings
 
@@ -197,13 +202,22 @@ class CallTranscriptionService:
                     "cannot resolve Twilio account for Voice Intelligence."
                 )
 
-            client = build_twilio_client_for_inbox(inbox)
+            # The recording lives on whichever Twilio account actually
+            # placed/received the call. A custom carrier inbox flagged
+            # ``channel_defaults.phone.use_system_default=True`` runs voice
+            # through the platform primary, so the VI client + service SID
+            # must come from the transport inbox, not the record inbox.
+            transport_inbox = await resolve_transport_inbox(self.db, inbox, "phone")
+
+            client = build_twilio_client_for_inbox(transport_inbox)
             if client is None:
                 raise RuntimeError(
                     "Twilio credentials are not configured for this inbox."
                 )
 
-            service_sid = await _voice_intelligence_service_sid(self.db, inbox)
+            service_sid = await _voice_intelligence_service_sid(
+                self.db, transport_inbox
+            )
 
             # Twilio rejects ``participants[]`` when the channel uses
             # ``source_sid`` (it's only valid for ``media_url`` mode), so
@@ -453,7 +467,12 @@ class CallTranscriptCompletedService:
                     f"Message {message.id} has no inbox; cannot resolve Twilio "
                     "account for Voice Intelligence fetch."
                 )
-            client = build_twilio_client_for_inbox(inbox)
+            # See note in CallTranscriptionService.process — when the record
+            # inbox is a carrier inbox flagged ``use_system_default`` for
+            # phone, the transcript was created on the platform account, so
+            # we must fetch its sentences with the platform client.
+            transport_inbox = await resolve_transport_inbox(self.db, inbox, "phone")
+            client = build_twilio_client_for_inbox(transport_inbox)
             if client is None:
                 raise RuntimeError(
                     "Twilio credentials are not configured for this inbox."
@@ -480,9 +499,10 @@ class CallTranscriptCompletedService:
             )
 
             summary_blob: dict | None
+            summary_usage: dict | None = None
             if dialogue.strip():
                 try:
-                    summary_blob = await summarise_dialogue(dialogue)
+                    summary_blob, summary_usage = await summarise_dialogue(dialogue)
                 except Exception as exc:
                     logger.exception("call_summary_inline_failed", call_sid=call_sid)
                     summary_blob = {
@@ -526,6 +546,37 @@ class CallTranscriptCompletedService:
             await message.save(self.db)
 
             await self._dispatch_message_updated(message, attrs)
+
+            # Usage tracking — duration covers the recording the transcript
+            # ran on (uses the call_duration captured by the status webhook),
+            # tokens come straight from the Gemini run.
+            duration_seconds = 0
+            try:
+                duration_seconds = int(data.get("call_duration") or 0)
+            except (TypeError, ValueError):
+                duration_seconds = 0
+            await track_call_transcription(
+                self.db,
+                carrier_id=message.carrier_id,
+                transport_inbox=inbox,
+                duration_seconds=duration_seconds,
+                inbox_id=inbox.id,
+                call_sid=call_sid,
+                user_id=message.sender_id,
+                message_id=message.id,
+            )
+            if summary_usage is not None:
+                await track_call_summary_tokens(
+                    self.db,
+                    carrier_id=message.carrier_id,
+                    input_tokens=summary_usage["input_tokens"],
+                    output_tokens=summary_usage["output_tokens"],
+                    model_spec=summary_usage["model_spec"],
+                    inbox_id=inbox.id,
+                    call_sid=call_sid,
+                    user_id=message.sender_id,
+                    message_id=message.id,
+                )
 
             logger.info(
                 "call_transcript_attached",
