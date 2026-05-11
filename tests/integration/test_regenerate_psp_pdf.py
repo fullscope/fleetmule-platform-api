@@ -13,8 +13,8 @@ RBAC v2: admin_user bypasses carrier-permission checks automatically.
 
 from __future__ import annotations
 
-from datetime import date
-from unittest.mock import MagicMock, patch
+from datetime import UTC, date, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.candidate import CandidateActivity
@@ -144,9 +144,16 @@ class TestRegeneratePspPdf:
         mock_s3 = MagicMock()
         mock_s3.upload_file = MagicMock(return_value=True)
 
-        with patch(
-            "fleetmule_core.integrations.s3.get_s3_service",
-            return_value=mock_s3,
+        with (
+            patch(
+                "fleetmule_core.services.psp_service.fmcsa_provider.extract_auth_code",
+                return_value=None,
+                create=True,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
@@ -216,9 +223,16 @@ class TestRegeneratePspPdf:
         mock_s3 = MagicMock()
         mock_s3.upload_file = MagicMock(return_value=True)
 
-        with patch(
-            "fleetmule_core.integrations.s3.get_s3_service",
-            return_value=mock_s3,
+        with (
+            patch(
+                "fleetmule_core.services.psp_service.fmcsa_provider.extract_auth_code",
+                return_value=None,
+                create=True,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
         ):
             resp = await client.post(
                 f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
@@ -289,3 +303,145 @@ class TestRegeneratePspPdf:
         )
 
         assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_regenerate_uses_fmcsa_pdf_when_within_window(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Within 5-day window + auth code in raw response → FMCSA PDF downloaded."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="RG200001")
+        candidate = await _make_candidate(db, carrier.id, last_name="FmcsaRegen")
+        # psp_raw_response already has authCode="REGENAUTH" via _FAKE_RAW
+        candidate.psp_ordered_at = datetime.now(UTC) - timedelta(hours=1)
+        await candidate.save(db)
+
+        fmcsa_pdf = b"%PDF-1.4 fmcsa content"
+
+        mock_psp = MagicMock()
+        mock_psp.download_report_pdf = AsyncMock(return_value=fmcsa_pdf)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.services.psp_service.fmcsa_provider.extract_auth_code",
+                return_value="REGENAUTH",
+                create=True,
+            ),
+            patch(
+                "fleetmule_core.services.psp_service.get_psp_service",
+                return_value=mock_psp,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        mock_psp.download_report_pdf.assert_called_once_with("REGENAUTH")
+
+        await db.refresh(candidate)
+        assert candidate.psp_report_document_id is not None
+
+    @pytest.mark.asyncio
+    async def test_regenerate_falls_back_when_report_expired(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When psp_ordered_at is 6 days ago, skip FMCSA download and use template."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="RG200002")
+        candidate = await _make_candidate(db, carrier.id, last_name="ExpiredRegen")
+        candidate.psp_ordered_at = datetime.now(UTC) - timedelta(days=6)
+        await candidate.save(db)
+
+        mock_psp = MagicMock()
+        mock_psp.download_report_pdf = AsyncMock(return_value=b"%PDF-1.4 should-not-be-called")
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.services.psp_service.fmcsa_provider.extract_auth_code",
+                return_value="REGENAUTH",
+                create=True,
+            ),
+            patch(
+                "fleetmule_core.services.psp_service.get_psp_service",
+                return_value=mock_psp,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        # download_report_pdf should NOT have been called (window expired)
+        mock_psp.download_report_pdf.assert_not_called()
+
+        await db.refresh(candidate)
+        assert candidate.psp_report_document_id is not None
+
+    @pytest.mark.asyncio
+    async def test_regenerate_falls_back_when_download_fails(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When FMCSA download returns None, fall back to template rebuild."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="RG200003")
+        candidate = await _make_candidate(db, carrier.id, last_name="DownloadFail")
+        candidate.psp_ordered_at = datetime.now(UTC) - timedelta(hours=1)
+        await candidate.save(db)
+
+        mock_psp = MagicMock()
+        mock_psp.download_report_pdf = AsyncMock(return_value=None)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.services.psp_service.fmcsa_provider.extract_auth_code",
+                return_value="REGENAUTH",
+                create=True,
+            ),
+            patch(
+                "fleetmule_core.services.psp_service.get_psp_service",
+                return_value=mock_psp,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/regenerate-psp-pdf",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        mock_psp.download_report_pdf.assert_called_once_with("REGENAUTH")
+
+        await db.refresh(candidate)
+        assert candidate.psp_report_document_id is not None
