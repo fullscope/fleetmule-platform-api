@@ -14,6 +14,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
+from src.services.unifiedchat_service.usage_tracking import track_email_incoming
 
 logger = structlog.get_logger(__name__)
 
@@ -88,6 +89,13 @@ class IncomingEmailService:
             contact_id=contact.id,
             content_attributes=content_attributes,
             channel_type=ChannelType.email,
+        )
+
+        await track_email_incoming(
+            self.db,
+            carrier_id=record_inbox.carrier_id,
+            inbox_id=record_inbox.id,
+            message_id=message.id,
         )
 
         # Step 4: dispatch events

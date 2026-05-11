@@ -1,12 +1,14 @@
 import structlog
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import MessageStatus, UcMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.unifiedchat_service.usage_tracking import track_call_completed
 
 logger = structlog.get_logger(__name__)
 
@@ -140,6 +142,30 @@ class CallStatusService:
                 UcEventType.INBOX_UPDATED,
                 inbox_updated_event,
             )
+
+        if call_status == "completed" and duration_int and message.inbox_id:
+            inbox = await UcInbox.find(self.db, message.inbox_id)
+            if inbox is not None:
+                # Status callbacks fire on the leg that owns the recording —
+                # the recording inbox's Twilio account is the one that paid
+                # for the call. Use the recording inbox both as transport
+                # check and as the inbox stamped on the usage record.
+                direction = (
+                    "outgoing"
+                    if (data.get("call_direction") or "").lower() == "outbound"
+                    else "incoming"
+                )
+                await track_call_completed(
+                    self.db,
+                    carrier_id=message.carrier_id,
+                    transport_inbox=inbox,
+                    direction=direction,
+                    duration_seconds=duration_int,
+                    inbox_id=inbox.id,
+                    call_sid=call_sid,
+                    user_id=message.sender_id,
+                    message_id=message.id,
+                )
 
     async def _find_message(self, call_sid: str) -> UcMessage | None:
         result = await self.db.exec(

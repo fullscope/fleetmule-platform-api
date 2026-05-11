@@ -368,7 +368,9 @@ class TestRegeneratePspPdf:
         await candidate.save(db)
 
         mock_psp = MagicMock()
-        mock_psp.download_report_pdf = AsyncMock(return_value=b"%PDF-1.4 should-not-be-called")
+        mock_psp.download_report_pdf = AsyncMock(
+            return_value=b"%PDF-1.4 should-not-be-called"
+        )
 
         mock_s3 = MagicMock()
         mock_s3.upload_file = MagicMock(return_value=True)
