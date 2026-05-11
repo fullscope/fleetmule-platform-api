@@ -43,6 +43,7 @@ from fleetmule_core.services.docs.esign import (
 )
 from fleetmule_core.services.docs.pdf.utils import format_field_label
 from sqlalchemy import delete as sa_delete
+from sqlalchemy import update as sa_update
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
 
@@ -3018,13 +3019,13 @@ async def archive_package(
     now = datetime.now(UTC)
     package.archived_at = now
     await package.save(db)
-    # Cascade archived_at to child agreements via direct query
-    child_result = await db.exec(
-        select(EsignAgreement).where(EsignAgreement.package_id == package_id)
+    # Cascade archived_at to child agreements via single bulk UPDATE
+    await db.execute(
+        sa_update(EsignAgreement)
+        .where(EsignAgreement.package_id == package_id)
+        .values(archived_at=now)
     )
-    for agreement in child_result.all():
-        agreement.archived_at = now
-        await agreement.save(db)
+    await db.commit()
     return {"detail": "Package archived"}
 
 
@@ -3056,13 +3057,13 @@ async def restore_package(
         )
     package.archived_at = None
     await package.save(db)
-    # Cascade archived_at clear to child agreements via direct query
-    child_result = await db.exec(
-        select(EsignAgreement).where(EsignAgreement.package_id == package_id)
+    # Cascade archived_at clear to child agreements via single bulk UPDATE
+    await db.execute(
+        sa_update(EsignAgreement)
+        .where(EsignAgreement.package_id == package_id)
+        .values(archived_at=None)
     )
-    for agreement in child_result.all():
-        agreement.archived_at = None
-        await agreement.save(db)
+    await db.commit()
     return {"detail": "Package restored"}
 
 
