@@ -52,7 +52,34 @@ _CATEGORY_DISPLAY_NAMES: dict[str, str] = {
     "clearinghouse_queries": "Clearinghouse Queries",
     "psp_checks": "PSP Checks",
     "agreements_signed": "Agreements Signed",
+    "uc_email_incoming": "Email Received",
+    "uc_email_outgoing": "Email Sent",
+    "uc_sms_incoming": "SMS Received",
+    "uc_sms_outgoing": "SMS Sent",
+    "uc_call_incoming": "Call Minutes (Incoming)",
+    "uc_call_outgoing": "Call Minutes (Outgoing)",
+    "uc_call_transcription": "Transcription Minutes",
+    "uc_call_summary": "AI Call Summary",
 }
+
+# Categories that report row-count usage (one row per event).
+_UC_COUNT_CATEGORIES: tuple[str, ...] = (
+    "uc_email_incoming",
+    "uc_email_outgoing",
+    "uc_sms_incoming",
+    "uc_sms_outgoing",
+)
+
+# Categories that record duration in seconds via the ``credits`` column —
+# the summary surfaces them as minutes by dividing by 60.
+_UC_MINUTE_CATEGORIES: tuple[str, ...] = (
+    "uc_call_incoming",
+    "uc_call_outgoing",
+    "uc_call_transcription",
+)
+
+# Categories whose credits are token-weighted (existing semantics).
+_UC_CREDIT_CATEGORIES: tuple[str, ...] = ("uc_call_summary",)
 
 
 def _resolve_category_source(category: str) -> tuple[str, str | None]:
@@ -172,6 +199,87 @@ async def get_usage_summary(
             usage_percent=bulk_intake_pct,
         )
     )
+
+    # UnifiedChat usage categories — count-based rows, duration rows
+    # (seconds in ``credits``), and token-weighted credits. ``categories_raw``
+    # already holds row counts and credit sums grouped by category.
+    _UC_COUNT_LIMIT_KEYS: dict[str, str] = {
+        "uc_email_incoming": "uc_email_incoming_limit",
+        "uc_email_outgoing": "uc_email_outgoing_limit",
+        "uc_sms_incoming": "uc_sms_incoming_limit",
+        "uc_sms_outgoing": "uc_sms_outgoing_limit",
+    }
+    _UC_MINUTE_LIMIT_KEYS: dict[str, str] = {
+        "uc_call_incoming": "uc_call_incoming_minutes_limit",
+        "uc_call_outgoing": "uc_call_outgoing_minutes_limit",
+        "uc_call_transcription": "uc_call_transcription_minutes_limit",
+    }
+
+    for cat_key in _UC_COUNT_CATEGORIES:
+        cat_data = categories_raw.get(cat_key, {"credits": 0, "count": 0})
+        used_count = cat_data["count"]
+        count_limit = limits.get(_UC_COUNT_LIMIT_KEYS[cat_key])
+        pct = (
+            round((used_count / count_limit) * 100, 2)
+            if count_limit and count_limit > 0
+            else 0.0
+        )
+        categories.append(
+            CategoryUsage(
+                category=cat_key,
+                display_name=_CATEGORY_DISPLAY_NAMES.get(cat_key, cat_key),
+                used_credits=0,
+                credit_limit=None,
+                used_count=used_count,
+                count_limit=count_limit,
+                usage_percent=pct,
+            )
+        )
+
+    for cat_key in _UC_MINUTE_CATEGORIES:
+        cat_data = categories_raw.get(cat_key, {"credits": 0, "count": 0})
+        # ``credits`` holds total seconds — round up so a 30-second call
+        # surfaces as 1 minute rather than 0.
+        total_seconds = cat_data["credits"]
+        used_minutes = (total_seconds + 59) // 60 if total_seconds > 0 else 0
+        count_limit = limits.get(_UC_MINUTE_LIMIT_KEYS[cat_key])
+        pct = (
+            round((used_minutes / count_limit) * 100, 2)
+            if count_limit and count_limit > 0
+            else 0.0
+        )
+        categories.append(
+            CategoryUsage(
+                category=cat_key,
+                display_name=_CATEGORY_DISPLAY_NAMES.get(cat_key, cat_key),
+                used_credits=0,
+                credit_limit=None,
+                used_count=used_minutes,
+                count_limit=count_limit,
+                usage_percent=pct,
+            )
+        )
+
+    for cat_key in _UC_CREDIT_CATEGORIES:
+        cat_data = categories_raw.get(cat_key, {"credits": 0, "count": 0})
+        used_credits = cat_data["credits"]
+        credit_limit = limits.get("uc_call_summary_credits_limit")
+        pct = (
+            round((used_credits / credit_limit) * 100, 2)
+            if credit_limit and credit_limit > 0
+            else 0.0
+        )
+        categories.append(
+            CategoryUsage(
+                category=cat_key,
+                display_name=_CATEGORY_DISPLAY_NAMES.get(cat_key, cat_key),
+                used_credits=used_credits,
+                credit_limit=credit_limit,
+                used_count=cat_data["count"],
+                count_limit=None,
+                usage_percent=pct,
+            )
+        )
 
     # Monthly statistics from domain tables (MVR, PSP, Clearinghouse, etc.)
     stats = await get_monthly_statistics(db, client.id, month_start)

@@ -53,6 +53,35 @@ def build_twilio_client(settings: Settings) -> TwilioClient | None:
     return _build_client(account_sid, auth_token, api_key_sid, api_key_secret)
 
 
+def has_phone_config(inbox: UcInbox) -> bool:
+    """Return True when a custom inbox has its own Twilio credentials.
+
+    Used to decide whether platform-paid SMS/voice usage should be tracked
+    against the carrier: a carrier inbox that brings its own Twilio account
+    is billed by Twilio directly, so we don't count it against platform
+    usage limits.
+    """
+    if inbox.type == UcInboxType.primary:
+        return False
+
+    from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
+
+    creds = get_phone_credentials(inbox)
+    account_sid = creds.get("twilio_account_sid") or ""
+    has_account_sid = bool(account_sid) and account_sid not in _PLACEHOLDER_VALUES
+    auth_token = creds.get("twilio_auth_token") or ""
+    api_key_sid = creds.get("twilio_api_key_sid") or ""
+    api_key_secret = creds.get("twilio_api_key_secret") or ""
+    has_api_key = (
+        bool(api_key_sid)
+        and api_key_sid not in _PLACEHOLDER_VALUES
+        and bool(api_key_secret)
+        and api_key_secret not in _PLACEHOLDER_VALUES
+    )
+    has_auth_token = bool(auth_token) and auth_token not in _PLACEHOLDER_VALUES
+    return has_account_sid and (has_api_key or has_auth_token)
+
+
 def build_twilio_client_for_inbox(inbox: UcInbox) -> TwilioClient | None:
     """Build a REST client for the inbox's owning Twilio account.
 

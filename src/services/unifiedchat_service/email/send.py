@@ -21,6 +21,7 @@ from src.services.unifiedchat_service.providers import (
     get_smtp_email_service,
     has_smtp_config,
 )
+from src.services.unifiedchat_service.usage_tracking import track_email_outgoing
 
 logger = structlog.get_logger(__name__)
 
@@ -141,6 +142,15 @@ class SendEmailService:
             sender_email=sender_email,
         )
 
+        await track_email_outgoing(
+            self.db,
+            carrier_id=self.conversation.carrier_id,
+            transport_inbox=self.transport_inbox,
+            inbox_id=self.inbox.id,
+            user_id=sender_id,
+            message_id=message.id,
+        )
+
         logger.info(
             "email_message_created",
             message_id=message.id,
@@ -259,6 +269,15 @@ class SendEmailService:
             status=MessageStatus.sent,
             sender_name=sender_name,
             sender_email=sender_email,
+        )
+
+        await track_email_outgoing(
+            self.db,
+            carrier_id=self.conversation.carrier_id,
+            transport_inbox=self.transport_inbox,
+            inbox_id=self.inbox.id,
+            user_id=sender_id,
+            message_id=message.id,
         )
 
         logger.info(

@@ -20,6 +20,7 @@ from src.services.unifiedchat_service.providers.twilio_provider import (
     TwilioInvalidNumberError,
     TwilioNotConfiguredError,
 )
+from src.services.unifiedchat_service.usage_tracking import track_sms_outgoing
 
 logger = structlog.get_logger(__name__)
 
@@ -108,6 +109,16 @@ class SendSmsService:
             sender_name=sender_name,
             sender_email=sender_email,
         )
+
+        await track_sms_outgoing(
+            self.db,
+            carrier_id=self.conversation.carrier_id,
+            transport_inbox=self.transport_inbox,
+            inbox_id=self.inbox.id,
+            user_id=sender_id,
+            message_id=message.id,
+        )
+
         return message
 
     async def _resolve_to_phone(self) -> str:
