@@ -505,7 +505,7 @@ async def patch_application(
         "drug_alcohol_policy_receipt",
     }
 
-    data = body.model_dump(exclude_none=True)
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         # Consents are irrevocable — once True, they cannot be set back to False
         if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
@@ -570,7 +570,7 @@ async def add_employment(
 
     driver, app = await _get_app_by_token(db, token)
     entry = EmploymentHistory(
-        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+        driver_application_id=app.id, **body.model_dump(exclude_unset=True)
     )
     await entry.save(db)
     await db.refresh(app, ["employment_history"])
@@ -603,7 +603,7 @@ async def update_employment(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    data = body.model_dump(exclude_none=True)
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(entry, field, value)
 
@@ -662,7 +662,7 @@ async def add_violation(
 
     driver, app = await _get_app_by_token(db, token)
     entry = Violation(
-        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+        driver_application_id=app.id, **body.model_dump(exclude_unset=True)
     )
     await entry.save(db)
     await db.refresh(app, ["violations"])
@@ -695,7 +695,7 @@ async def update_violation(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    data = body.model_dump(exclude_none=True)
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(entry, field, value)
 
@@ -753,7 +753,7 @@ async def add_accident(
     from fleetmule_core.models.driver_application import Accident
 
     driver, app = await _get_app_by_token(db, token)
-    entry = Accident(driver_application_id=app.id, **body.model_dump(exclude_none=True))
+    entry = Accident(driver_application_id=app.id, **body.model_dump(exclude_unset=True))
     await entry.save(db)
     await db.refresh(app, ["accidents"])
 
@@ -785,7 +785,7 @@ async def update_accident(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    data = body.model_dump(exclude_none=True)
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(entry, field, value)
 
@@ -844,7 +844,7 @@ async def add_address_history(
 
     driver, app = await _get_app_by_token(db, token)
     entry = AddressHistory(
-        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+        driver_application_id=app.id, **body.model_dump(exclude_unset=True)
     )
     await entry.save(db)
     await db.refresh(app, ["address_history"])
@@ -877,7 +877,7 @@ async def update_address_history(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    data = body.model_dump(exclude_none=True)
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(entry, field, value)
 
@@ -936,7 +936,7 @@ async def add_unemployment(
 
     driver, app = await _get_app_by_token(db, token)
     entry = UnemploymentPeriod(
-        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+        driver_application_id=app.id, **body.model_dump(exclude_unset=True)
     )
     await entry.save(db)
     await db.refresh(app, ["unemployment_periods"])
@@ -969,7 +969,7 @@ async def update_unemployment(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    data = body.model_dump(exclude_none=True)
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(entry, field, value)
 
@@ -1028,7 +1028,7 @@ async def add_driving_experience(
 
     driver, app = await _get_app_by_token(db, token)
     entry = DrivingExperience(
-        driver_application_id=app.id, **body.model_dump(exclude_none=True)
+        driver_application_id=app.id, **body.model_dump(exclude_unset=True)
     )
     await entry.save(db)
     await db.refresh(app, ["driving_experience"])
@@ -1061,7 +1061,7 @@ async def update_driving_experience(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    data = body.model_dump(exclude_none=True)
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(entry, field, value)
 
