@@ -22,32 +22,32 @@ permissions:
 env:
   AWS_REGION: us-west-2
   ECR_REPOSITORY: fleetmule-platform-api
-  ECR_REPOSITORY_CLEARINGHOUSE: fleetmule-platform-clearinghouse
+  ECR_REPOSITORY_BROWSER_WORKER: fleetmule-platform-browser-worker
 
 jobs:
   # ── Preflight ──────────────────────────────────────────────────────────────
-  # Fast: detect clearinghouse changes + ensure ECR repos exist (once, not 2x).
+  # Fast: detect browser-worker changes + ensure ECR repos exist (once, not 2x).
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
     outputs:
-      has_clearinghouse_changes: ${{ steps.check-clearinghouse.outputs.changed }}
+      has_browser_worker_changes: ${{ steps.check-browser-worker.outputs.changed }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 2
 
-      - name: Check for clearinghouse changes
-        id: check-clearinghouse
+      - name: Check for browser-worker changes
+        id: check-browser-worker
         run: |
           BEFORE="${{ github.event.before }}"
 
           # Zero SHA = first push to branch (no history to diff against)
           if [[ "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
             echo "changed=true" >> $GITHUB_OUTPUT
-            echo "First push to branch — building clearinghouse image"
+            echo "First push to branch — building browser-worker image"
             exit 0
           fi
 
@@ -61,16 +61,16 @@ jobs:
           # If still not resolvable after fetch (highly unusual), build to be safe
           if ! git cat-file -e "$BEFORE" 2>/dev/null; then
             echo "changed=true" >> $GITHUB_OUTPUT
-            echo "Cannot resolve previous commit even after fetch — building clearinghouse image"
+            echo "Cannot resolve previous commit even after fetch — building browser-worker image"
             exit 0
           fi
 
-          if git diff --name-only "$BEFORE" "${{ github.sha }}" | grep -qE '(Dockerfile\.clearinghouse|pyproject\.toml|uv\.lock|src/services/clearinghouse|src/workers/tasks/clearinghouse|src/workers/async_bridge\.py)'; then
+          if git diff --name-only "$BEFORE" "${{ github.sha }}" | grep -qE '(Dockerfile\.browser-worker|pyproject\.toml|uv\.lock|src/services/clearinghouse|src/workers/tasks/clearinghouse|src/workers/tasks/permit|src/workers/async_bridge\.py)'; then
             echo "changed=true" >> $GITHUB_OUTPUT
-            echo "Clearinghouse-related files changed"
+            echo "browser-worker-related files changed"
           else
             echo "changed=false" >> $GITHUB_OUTPUT
-            echo "No clearinghouse changes — skipping clearinghouse image build"
+            echo "No browser-worker changes — skipping browser-worker image build"
           fi
 
       - name: Configure AWS credentials
@@ -81,7 +81,7 @@ jobs:
 
       - name: Ensure ECR repositories exist
         run: |
-          for REPO in "${{ env.ECR_REPOSITORY }}" "${{ env.ECR_REPOSITORY_CLEARINGHOUSE }}"; do
+          for REPO in "${{ env.ECR_REPOSITORY }}" "${{ env.ECR_REPOSITORY_BROWSER_WORKER }}"; do
             aws ecr describe-repositories --repository-names "$REPO" 2>/dev/null || \
             aws ecr create-repository \
               --repository-name "$REPO" \
@@ -90,7 +90,7 @@ jobs:
           done
 
   # ── Build API image ────────────────────────────────────────────────────────
-  # Runs in parallel with build-clearinghouse.
+  # Runs in parallel with build-browser-worker.
   build-api:
     needs: check
     runs-on: ubuntu-24.04-arm
@@ -140,12 +140,12 @@ jobs:
           cache-from: type=gha,scope=fleetmule-platform-api
           cache-to: type=gha,mode=max,scope=fleetmule-platform-api
 
-  # ── Build Clearinghouse image ──────────────────────────────────────────────
-  # Runs in parallel with build-api. Skipped when no clearinghouse files changed
-  # or on staging (clearinghouse is production-only).
-  build-clearinghouse:
+  # ── Build browser-worker image ─────────────────────────────────────────────
+  # Runs in parallel with build-api. Skipped when no browser-worker files changed
+  # or on staging (browser-worker is production-only).
+  build-browser-worker:
     needs: check
-    if: needs.check.outputs.has_clearinghouse_changes == 'true' && github.ref_name == 'production'
+    if: needs.check.outputs.has_browser_worker_changes == 'true' && github.ref_name == 'production'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     environment: production
@@ -179,22 +179,22 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
 
-      - name: Build and push Clearinghouse image
+      - name: Build and push browser-worker image
         uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
         with:
           context: .
-          file: Dockerfile.clearinghouse
+          file: Dockerfile.browser-worker
           push: true
           secrets: |
             gh_token=${{ steps.deps-token.outputs.token }}
           tags: |
-            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_CLEARINGHOUSE }}:${{ github.sha }}
-            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_CLEARINGHOUSE }}:${{ github.ref_name }}
-          cache-from: type=gha,scope=fleetmule-platform-clearinghouse
-          cache-to: type=gha,mode=max,scope=fleetmule-platform-clearinghouse
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_BROWSER_WORKER }}:${{ github.sha }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_BROWSER_WORKER }}:${{ github.ref_name }}
+          cache-from: type=gha,scope=fleetmule-platform-browser-worker
+          cache-to: type=gha,mode=max,scope=fleetmule-platform-browser-worker
 
   # ── Run DB migrations ──────────────────────────────────────────────────────
-  # Starts as soon as the API image is ready — does not wait for clearinghouse.
+  # Starts as soon as the API image is ready — does not wait for browser-worker.
   migrate:
     needs: build-api
     runs-on: ubuntu-latest
@@ -295,15 +295,15 @@ jobs:
           echo "Migration completed successfully"
 
   # ── Deploy services ────────────────────────────────────────────────────────
-  # Waits for both builds and migrations. build-clearinghouse may be skipped
-  # (no clearinghouse changes or staging) — that is not a failure.
+  # Waits for both builds and migrations. build-browser-worker may be skipped
+  # (no browser-worker changes or staging) — that is not a failure.
   deploy:
-    needs: [build-api, build-clearinghouse, migrate]
+    needs: [build-api, build-browser-worker, migrate]
     if: >-
       always() &&
       needs.build-api.result == 'success' &&
       needs.migrate.result == 'success' &&
-      (needs.build-clearinghouse.result == 'success' || needs.build-clearinghouse.result == 'skipped')
+      (needs.build-browser-worker.result == 'success' || needs.build-browser-worker.result == 'skipped')
     runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
     timeout-minutes: 20
@@ -319,7 +319,7 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@19d944daaa35f0fa1d3f7f8af1d3f2e5de25c5b7 # v2
 
-      - name: Deploy API + Celery + Clearinghouse services (parallel)
+      - name: Deploy API + Celery + browser-worker services (parallel)
         run: |
           set -euo pipefail
 
@@ -328,11 +328,11 @@ jobs:
           API_SERVICE="fleetmule-platform-${DEPLOY_ENV}-api"
           CELERY_SERVICE="fleetmule-api-celery"
           CELERY_TASK_DEF="fleetmule-platform-${DEPLOY_ENV}-celery"
-          CLEARINGHOUSE_SERVICE="fleetmule-api-clearinghouse"
-          CLEARINGHOUSE_TASK_DEF="fleetmule-platform-${DEPLOY_ENV}-clearinghouse"
+          BROWSER_WORKER_SERVICE="fleetmule-api-browser-worker"
+          BROWSER_WORKER_TASK_DEF="fleetmule-platform-${DEPLOY_ENV}-browser-worker"
           REGISTRY=${{ steps.ecr-login.outputs.registry }}
           IMAGE="${REGISTRY}/fleetmule-platform-api:${{ github.sha }}"
-          CLEARINGHOUSE_IMAGE="${REGISTRY}/fleetmule-platform-clearinghouse:${{ github.sha }}"
+          BROWSER_WORKER_IMAGE="${REGISTRY}/fleetmule-platform-browser-worker:${{ github.sha }}"
 
           # --- Fetch canonical env var config from SSM (written by Terraform) ---
           aws ssm get-parameter \
@@ -379,30 +379,30 @@ jobs:
             --output text)
           echo "Celery task definition: ${CELERY_TASK_DEF_ARN}"
 
-          # --- Register Clearinghouse task definition (production only, and only if image was rebuilt) ---
-          HAS_CH_CHANGES="${{ needs.build-clearinghouse.result == 'success' && 'true' || 'false' }}"
-          if [ "$HAS_CH_CHANGES" == "true" ]; then
+          # --- Register browser-worker task definition (production only, and only if image was rebuilt) ---
+          HAS_BW_CHANGES="${{ needs.build-browser-worker.result == 'success' && 'true' || 'false' }}"
+          if [ "$HAS_BW_CHANGES" == "true" ]; then
             # Uses its own Docker image (Chromium) from a separate ECR repo.
             # Single container — no sidecars. CMD from Dockerfile, no command override.
             aws ecs describe-task-definition \
-              --task-definition $CLEARINGHOUSE_TASK_DEF \
-              --query taskDefinition > clearinghouse-task-def.json
+              --task-definition $BROWSER_WORKER_TASK_DEF \
+              --query taskDefinition > browser-worker-task-def.json
 
-            jq --arg IMAGE "$CLEARINGHOUSE_IMAGE" \
+            jq --arg IMAGE "$BROWSER_WORKER_IMAGE" \
                --slurpfile CONFIG container-config.json \
               '.containerDefinitions[0].image = $IMAGE |
                .containerDefinitions[0].secrets = $CONFIG[0].secrets |
                .containerDefinitions[0].environment = $CONFIG[0].environment |
                del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
-              clearinghouse-task-def.json > new-clearinghouse-task-def.json
+              browser-worker-task-def.json > new-browser-worker-task-def.json
 
-            CLEARINGHOUSE_TASK_DEF_ARN=$(aws ecs register-task-definition \
-              --cli-input-json file://new-clearinghouse-task-def.json \
+            BROWSER_WORKER_TASK_DEF_ARN=$(aws ecs register-task-definition \
+              --cli-input-json file://new-browser-worker-task-def.json \
               --query 'taskDefinition.taskDefinitionArn' \
               --output text)
-            echo "Clearinghouse task definition: ${CLEARINGHOUSE_TASK_DEF_ARN}"
+            echo "browser-worker task definition: ${BROWSER_WORKER_TASK_DEF_ARN}"
           else
-            echo "Skipping clearinghouse deploy — no changes"
+            echo "Skipping browser-worker deploy — no changes"
           fi
 
           # --- Fire service updates ---
@@ -419,11 +419,11 @@ jobs:
             --desired-count 1 \
             --force-new-deployment
 
-          if [ "$HAS_CH_CHANGES" == "true" ]; then
+          if [ "$HAS_BW_CHANGES" == "true" ]; then
             aws ecs update-service \
               --cluster $CLUSTER \
-              --service $CLEARINGHOUSE_SERVICE \
-              --task-definition "$CLEARINGHOUSE_TASK_DEF_ARN" \
+              --service $BROWSER_WORKER_SERVICE \
+              --task-definition "$BROWSER_WORKER_TASK_DEF_ARN" \
               --desired-count 1 \
               --force-new-deployment
           fi
@@ -442,17 +442,17 @@ jobs:
           wait $API_PID || API_OK=1
           wait $CELERY_PID || CELERY_OK=1
 
-          if [ "$HAS_CH_CHANGES" == "true" ]; then
-            aws ecs wait services-stable --cluster $CLUSTER --services $CLEARINGHOUSE_SERVICE &
-            CLEARINGHOUSE_PID=$!
-            CLEARINGHOUSE_OK=0
-            wait $CLEARINGHOUSE_PID || CLEARINGHOUSE_OK=1
-            if [ "$CLEARINGHOUSE_OK" -ne 0 ]; then echo "Clearinghouse service failed to stabilize"; fi
+          if [ "$HAS_BW_CHANGES" == "true" ]; then
+            aws ecs wait services-stable --cluster $CLUSTER --services $BROWSER_WORKER_SERVICE &
+            BROWSER_WORKER_PID=$!
+            BROWSER_WORKER_OK=0
+            wait $BROWSER_WORKER_PID || BROWSER_WORKER_OK=1
+            if [ "$BROWSER_WORKER_OK" -ne 0 ]; then echo "browser-worker service failed to stabilize"; fi
           fi
 
           if [ "$API_OK" -ne 0 ]; then echo "API service failed to stabilize"; fi
           if [ "$CELERY_OK" -ne 0 ]; then echo "Celery service failed to stabilize"; fi
           if [ "$API_OK" -ne 0 ] || [ "$CELERY_OK" -ne 0 ]; then exit 1; fi
-          if [ "$HAS_CH_CHANGES" == "true" ] && [ "${CLEARINGHOUSE_OK:-0}" -ne 0 ]; then exit 1; fi
+          if [ "$HAS_BW_CHANGES" == "true" ] && [ "${BROWSER_WORKER_OK:-0}" -ne 0 ]; then exit 1; fi
 
           echo "All services deployed successfully!"
