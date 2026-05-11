@@ -1350,10 +1350,54 @@ async def get_clearinghouse_check_status(
     candidate: DriverDep,
     task_id: str,
 ) -> Any:
-    """Poll the status of a dispatched Clearinghouse browser check task."""
+    """Poll the status of a dispatched Clearinghouse browser check task.
+
+    Security: validates that the Celery task was dispatched for this
+    specific candidate (driver_id check) to prevent cross-tenant
+    task enumeration.
+    """
+    import structlog
     from celery.result import AsyncResult
 
+    logger = structlog.get_logger(__name__)
+
+    # Validate task_id format — UUIDs only (Celery default)
+    import re
+
+    if not re.match(
+        r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        task_id,
+    ):
+        raise HTTPException(status_code=404, detail="Task not found")
+
     result = AsyncResult(task_id)
+
+    # Cross-tenant guard: verify this task belongs to the candidate.
+    # Celery stores task name + kwargs when result_extended=True or
+    # when the task has reported at least one state update (STARTED/etc).
+    # For PENDING tasks that haven't been picked up yet, Celery returns
+    # no metadata — we allow those through since the candidate was already
+    # validated via DriverDep (tenant-scoped).
+    if result.state != "PENDING":
+        task_kwargs = getattr(result, "kwargs", None) or {}
+        task_args = getattr(result, "args", None) or ()
+
+        # Check kwargs-style dispatch (our primary pattern)
+        dispatched_driver_id = task_kwargs.get("driver_id")
+        # Fallback: check positional args (driver_id is first arg)
+        if dispatched_driver_id is None and task_args:
+            dispatched_driver_id = task_args[0]
+
+        if dispatched_driver_id is not None:
+            if int(dispatched_driver_id) != candidate.id:
+                logger.warning(
+                    "clearinghouse_cross_tenant_attempt",
+                    task_id=task_id,
+                    candidate_id=candidate.id,
+                    user_id=current_user.id,
+                )
+                raise HTTPException(status_code=404, detail="Task not found")
+
     if result.state == "PENDING":
         return {"task_id": task_id, "status": "pending"}
     if result.state == "STARTED":
@@ -1361,7 +1405,13 @@ async def get_clearinghouse_check_status(
     if result.state == "SUCCESS":
         return {"task_id": task_id, "status": "completed"}
     if result.state == "FAILURE":
-        return {"task_id": task_id, "status": "failed", "error": str(result.result)}
+        # Never expose raw error details — may contain PII from other
+        # carriers' driver records (license numbers, DOB, names).
+        return {
+            "task_id": task_id,
+            "status": "failed",
+            "error": "Clearinghouse check failed. Please retry or contact support.",
+        }
     if result.state == "RETRY":
         return {"task_id": task_id, "status": "retrying"}
     return {"task_id": task_id, "status": result.state.lower()}
