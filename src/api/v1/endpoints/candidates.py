@@ -690,7 +690,7 @@ async def add_application_entry(
     current_user: CurrentUser,
     candidate: DriverDep,
     collection: CollectionName,
-    body: dict = Body(...),
+    body: dict[str, Any] = Body(...),
 ) -> Any:
     """Add a collection entry to the application."""
     model_cls, schema_cls, rel_attr = COLLECTION_MAP[collection]
@@ -702,7 +702,7 @@ async def add_application_entry(
 
     app = await candidate.get_application(db)
     entry = model_cls(
-        driver_application_id=app.id, **validated.model_dump(exclude_none=True)
+        driver_application_id=app.id, **validated.model_dump(exclude_unset=True)
     )
     await entry.save(db)
     await db.refresh(app, [rel_attr])
@@ -774,7 +774,7 @@ async def update_application_entry(
     candidate: DriverDep,
     collection: CollectionName,
     entry_id: int,
-    body: dict = Body(...),
+    body: dict[str, Any] = Body(...),
 ) -> Any:
     """Update a collection entry in the application."""
     model_cls, schema_cls, rel_attr = COLLECTION_MAP[collection]
