@@ -1825,11 +1825,38 @@ async def run_psp(
 
     try:
         if order.status in ("clear", "review", "not-found"):
-            # Offload synchronous PDF rendering (WeasyPrint / xhtml2pdf) to a
-            # thread pool so it does not block the event loop.
-            pdf_bytes = await asyncio.to_thread(
-                build_psp_pdf, candidate, order.raw or {}, order
-            )
+            pdf_bytes: bytes | None = None
+
+            # Prefer the original FMCSA PDF over the locally-built one.
+            if order.auth_code:
+                try:
+                    pdf_bytes = await psp_svc.download_report_pdf(order.auth_code)
+                    if pdf_bytes:
+                        logger.info(
+                            "psp_fmcsa_pdf_downloaded",
+                            candidate_id=candidate.id,
+                            size_bytes=len(pdf_bytes),
+                        )
+                except Exception:
+                    logger.warning(
+                        "psp_fmcsa_pdf_download_failed",
+                        candidate_id=candidate.id,
+                        exc_info=True,
+                    )
+
+            # Fallback: build PDF from the raw JSON response.
+            if not pdf_bytes:
+                logger.info(
+                    "psp_pdf_building_from_template",
+                    candidate_id=candidate.id,
+                    reason="fmcsa_download_unavailable"
+                    if order.auth_code
+                    else "no_auth_code",
+                )
+                pdf_bytes = await asyncio.to_thread(
+                    build_psp_pdf, candidate, order.raw or {}, order
+                )
+
             filename = f"PSP_{candidate.last_name or 'driver'}_{order.order_id}.pdf"
             _, doc_id = await attach_screening_report(
                 db,
@@ -1888,7 +1915,12 @@ async def regenerate_psp_pdf(
     client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
-    """Rebuild the PSP PDF from the stored FMCSA response (zero cost — no FMCSA call)."""
+    """Regenerate the PSP PDF report.
+
+    Attempts to download the original FMCSA PDF if the report is still
+    within the 5-day download window.  Falls back to rebuilding from
+    the stored JSON response when the download is unavailable or expired.
+    """
     from fleetmule_core.services.psp_service.base import PspOrderResult
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
@@ -1912,9 +1944,51 @@ async def regenerate_psp_pdf(
     )
 
     try:
-        pdf_bytes = await asyncio.to_thread(
-            build_psp_pdf, candidate, candidate.psp_raw_response, order
-        )
+        pdf_bytes: bytes | None = None
+
+        # Try downloading the original FMCSA PDF if within the 5-day window.
+        # FMCSA PSP reports expire 120 hours (5 days) after the /Records call.
+        _PSP_REPORT_EXPIRY_HOURS = 120
+        from fleetmule_core.services.psp_service.fmcsa_provider import extract_auth_code
+
+        auth_code = extract_auth_code(candidate.psp_raw_response)
+        if auth_code and candidate.psp_ordered_at:
+            ordered_at = candidate.psp_ordered_at
+            # SQLite returns naive datetimes; treat them as UTC.
+            if ordered_at.tzinfo is None:
+                ordered_at = ordered_at.replace(tzinfo=UTC)
+            expiry = ordered_at + timedelta(hours=_PSP_REPORT_EXPIRY_HOURS)
+            if datetime.now(UTC) < expiry:
+                from fleetmule_core.services.psp_service import (
+                    get_psp_service as _get_psp,
+                )
+
+                try:
+                    pdf_bytes = await _get_psp().download_report_pdf(auth_code)
+                    if pdf_bytes:
+                        logger.info(
+                            "psp_regenerate_fmcsa_pdf_downloaded",
+                            candidate_id=candidate.id,
+                            size_bytes=len(pdf_bytes),
+                        )
+                except Exception:
+                    logger.warning(
+                        "psp_regenerate_fmcsa_pdf_download_failed",
+                        candidate_id=candidate.id,
+                        exc_info=True,
+                    )
+            else:
+                logger.info(
+                    "psp_regenerate_report_expired",
+                    candidate_id=candidate.id,
+                )
+
+        # Fallback: build from the stored JSON response.
+        if not pdf_bytes:
+            pdf_bytes = await asyncio.to_thread(
+                build_psp_pdf, candidate, candidate.psp_raw_response, order
+            )
+
         filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
         _, doc_id = await attach_screening_report(
             db,
