@@ -290,6 +290,17 @@ async def create_carrier(
     await ensure_compliance_scan_task(db, carrier.id)
     await ensure_fmcsa_auto_sync_task(db, carrier.id)
 
+    from src.services.permit_credential_service import ensure_permit_portal_credentials
+
+    try:
+        await ensure_permit_portal_credentials(db, carrier.id)
+    except Exception:
+        log.warning(
+            "permit_credential_seeding_failed",
+            client_id=carrier.id,
+            exc_info=True,
+        )
+
     # Single commit — if anything above raised, the exception propagates and
     # FastAPI's session teardown rolls back the transaction automatically.
     await db.commit()

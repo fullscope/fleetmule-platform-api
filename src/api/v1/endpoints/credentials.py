@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 from sqlmodel import select
 
@@ -88,7 +88,9 @@ async def create_credential(
         client_id=client.id,
         user_id=current_user.id,
     )
-    return credential
+    response_data = ClientCredentialDetailRead.model_validate(credential)
+    response_data.has_totp_secret = bool(credential.totp_secret)
+    return response_data
 
 
 @router.get(
@@ -102,7 +104,9 @@ async def get_credential(
     credential: CredentialDep,
 ) -> Any:
     """Get a single credential with sensitive fields (password, mfa_backup_codes)."""
-    return credential
+    response_data = ClientCredentialDetailRead.model_validate(credential)
+    response_data.has_totp_secret = bool(credential.totp_secret)
+    return response_data
 
 
 @router.patch(
@@ -147,7 +151,9 @@ async def update_credential(
         client_id=credential.client_id,
         user_id=current_user.id,
     )
-    return credential
+    response_data = ClientCredentialDetailRead.model_validate(credential)
+    response_data.has_totp_secret = bool(credential.totp_secret)
+    return response_data
 
 
 @router.delete(
@@ -161,6 +167,11 @@ async def delete_credential(
     credential: CredentialDep,
 ) -> None:
     """Delete a credential."""
+    if credential.is_system:
+        raise HTTPException(
+            status_code=409,
+            detail="System credentials cannot be deleted. Update the username and password instead.",
+        )
     await credential.delete(db)
     logger.info(
         "credential_deleted",

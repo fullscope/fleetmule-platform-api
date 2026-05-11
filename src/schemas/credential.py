@@ -10,6 +10,7 @@ class ClientCredentialCreate(SQLModel):
     portal_url: str | None = None
     username: str
     password: str
+    totp_secret: str | None = None
     mfa_backup_codes: str | None = None
     notes: str | None = None
     status: CredentialStatus = CredentialStatus.missing
@@ -27,6 +28,7 @@ class ClientCredentialUpdate(SQLModel):
     portal_url: str | None = None
     username: str | None = None
     password: str | None = None
+    totp_secret: str | None = None
     mfa_backup_codes: str | None = None
     notes: str | None = None
     status: CredentialStatus | None = None
@@ -47,6 +49,7 @@ class ClientCredentialRead(SQLModel):
     username: str
     notes: str | None = None
     status: CredentialStatus
+    is_system: bool = False
     submitted_by: int | None = None
     submitted_at: datetime | None = None
     verified_by: int | None = None
@@ -60,4 +63,5 @@ class ClientCredentialDetailRead(ClientCredentialRead):
     """Detail response — includes sensitive fields."""
 
     password: str
+    has_totp_secret: bool = False
     mfa_backup_codes: str | None = None

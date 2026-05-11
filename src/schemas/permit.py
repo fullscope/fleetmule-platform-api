@@ -1,0 +1,225 @@
+from datetime import datetime
+from typing import Any
+
+from fleetmule_core.models.permit import PermitStatus, PermitType
+from pydantic import ConfigDict
+from sqlmodel import SQLModel
+
+
+class VehiclePermitCreate(SQLModel):
+    vehicle_id: int
+    permit_type: PermitType
+    state_code: str | None = None
+    notes: str | None = None
+
+
+class VehiclePermitUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    status: PermitStatus | None = None
+    permit_number: str | None = None
+    state_code: str | None = None
+    notes: str | None = None
+    cost_cents: int | None = None
+    error_message: str | None = None
+    acquired_at: datetime | None = None
+    expires_at: datetime | None = None
+    renewal_due_at: datetime | None = None
+    auto_renew: bool | None = None
+
+
+class VehiclePermitRead(SQLModel):
+    id: int
+    client_id: int
+    vehicle_id: int
+    permit_type: PermitType
+    state_code: str | None = None
+    status: PermitStatus
+    acquired_at: datetime | None = None
+    expires_at: datetime | None = None
+    renewal_due_at: datetime | None = None
+    cost_cents: int | None = None
+    error_message: str | None = None
+    retry_count: int
+    permit_number: str | None = None
+    notes: str | None = None
+    document_id: int | None = None
+    auto_renew: bool = False
+    renewed_from_id: int | None = None
+    renewal_triggered_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class PermitsSummary(SQLModel):
+    """Summary of permit statuses for a vehicle or carrier."""
+
+    pending: int = 0
+    triggered: int = 0
+    in_progress: int = 0
+    completed: int = 0
+    failed: int = 0
+    expired: int = 0
+
+
+class VehicleIrpDataRead(SQLModel):
+    id: int
+    client_id: int
+    vehicle_id: int
+    document_id: int | None = None
+    irp_account_number: str | None = None
+    registered_weight_lbs: int | None = None
+    registered_states: list[str] | None = None
+    cab_card_number: str | None = None
+    effective_date: datetime | None = None
+    expiry_date: datetime | None = None
+    fleet_number: str | None = None
+    usdot_number: str | None = None
+    extracted_at: datetime | None = None
+    extraction_confidence: float | None = None
+    raw_extracted_data: dict[str, Any] | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class VehicleIrpDataUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    irp_account_number: str | None = None
+    registered_weight_lbs: int | None = None
+    registered_states: list[str] | None = None
+    cab_card_number: str | None = None
+    effective_date: datetime | None = None
+    expiry_date: datetime | None = None
+    fleet_number: str | None = None
+    usdot_number: str | None = None
+
+
+class ClientPaymentCardCreate(SQLModel):
+    card_label: str
+    card_last_four: str
+    card_holder_name: str
+    card_number: str
+    card_expiry: str
+    card_cvv: str
+    billing_zip: str | None = None
+    is_default_backup: bool = False
+
+
+class ClientPaymentCardUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    card_label: str | None = None
+    card_holder_name: str | None = None
+    billing_zip: str | None = None
+    is_default_backup: bool | None = None
+    is_active: bool | None = None
+
+
+class ClientPaymentCardRead(SQLModel):
+    id: int
+    client_id: int
+    card_label: str
+    card_last_four: str
+    card_holder_name: str
+    billing_zip: str | None = None
+    is_default_backup: bool
+    is_active: bool
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+# ── Portal interaction schemas ─────────────────────────────────────────────────
+
+
+class PortalInfoRead(SQLModel):
+    """Portal metadata returned by the registry."""
+
+    name: str
+    permit_type: PermitType
+    capabilities: list[str]
+    access_mode: str
+    cost_model: str
+    renewal_days: int | None = None
+    investigated: bool
+
+
+class PortalVehicleRead(SQLModel):
+    """Vehicle record returned by a portal's list_vehicles."""
+
+    vin: str | None = None
+    unit_number: str | None = None
+    plate_number: str | None = None
+    registered_state: str | None = None
+    model_year: str | int | None = None
+    make: str | None = None
+    combined_gross_weight: str | int | None = None
+    activity_date: str | None = None
+    portal_guid: str | None = None  # The portal's internal ID for this vehicle
+
+
+class SyncResultRead(SQLModel):
+    """Result of a portal sync operation."""
+
+    task_id: str
+    status: str  # "dispatched"
+    message: str
+
+
+class AddVehicleToPortalRequest(SQLModel):
+    """Request to add a vehicle to a state portal."""
+
+    vehicle_id: int
+    # Portal-specific overrides (optional — defaults from Vehicle model)
+    unit_number: str | None = None
+    plate_number: str | None = None
+    registered_state: str | None = None
+    combined_gross_weight: int | None = None
+
+
+class RemoveVehicleFromPortalRequest(SQLModel):
+    """Request to remove a vehicle from a state portal."""
+
+    vin: str
+    portal_vehicle_guid: str  # The portal's GUID for the vehicle
+
+
+class GetPermitDocumentRequest(SQLModel):
+    """Request to fetch a permit document from a portal for a specific vehicle."""
+
+    vehicle_id: int
+
+
+class CarrierPermitConfigRead(SQLModel):
+    id: int
+    client_id: int
+    permit_type: PermitType
+    credential_id: int | None = None
+    config_data: dict
+    is_active: bool
+    auto_sync: bool
+    sync_interval_minutes: int
+    last_sync_at: datetime | None = None
+    last_sync_status: str | None = None
+    last_sync_error: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class CarrierPermitConfigCreate(SQLModel):
+    permit_type: PermitType
+    credential_id: int | None = None
+    config_data: dict = {}
+    is_active: bool = True
+    auto_sync: bool = False
+    sync_interval_minutes: int = 60
+
+
+class CarrierPermitConfigUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    credential_id: int | None = None
+    config_data: dict | None = None
+    is_active: bool | None = None
+    auto_sync: bool | None = None
+    sync_interval_minutes: int | None = None
