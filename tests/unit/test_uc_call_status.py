@@ -152,6 +152,15 @@ class TestCallStatusProcess:
                 new_callable=AsyncMock,
                 return_value=contact,
             ),
+            patch(
+                f"{_MODULE}.UcInbox.find",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                f"{_MODULE}.track_call_completed",
+                new_callable=AsyncMock,
+            ),
         ):
             await svc.process(
                 {
@@ -420,6 +429,15 @@ class TestCallStatusProcess:
             ),
             patch(
                 f"{_MODULE}.UcContact.find", new_callable=AsyncMock, return_value=None
+            ),
+            patch(
+                f"{_MODULE}.UcInbox.find",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                f"{_MODULE}.track_call_completed",
+                new_callable=AsyncMock,
             ),
         ):
             await svc.process(
