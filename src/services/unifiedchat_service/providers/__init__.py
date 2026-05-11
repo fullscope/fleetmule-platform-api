@@ -11,7 +11,10 @@ from src.services.unifiedchat_service.providers.smtp_provider import (
     SmtpEmailService,
     has_smtp_config,
 )
-from src.services.unifiedchat_service.providers.twilio_provider import TwilioService
+from src.services.unifiedchat_service.providers.twilio_provider import (
+    TwilioService,
+    has_phone_config,
+)
 
 _twilio_instance: TwilioService | None = None
 _agentmail_instance: AgentMailEmailService | None = None
@@ -60,5 +63,6 @@ __all__ = [
     "get_smtp_email_service",
     "get_twilio_service",
     "get_twilio_service_for_inbox",
+    "has_phone_config",
     "has_smtp_config",
 ]

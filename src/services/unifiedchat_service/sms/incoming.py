@@ -18,6 +18,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
+from src.services.unifiedchat_service.usage_tracking import track_sms_incoming
 
 logger = structlog.get_logger(__name__)
 
@@ -91,6 +92,14 @@ class SmsIncomingMessageService:
             channel_type=ChannelType.sms,
             content_attributes=content_attributes,
             sender_name=contact.name,
+        )
+
+        await track_sms_incoming(
+            self.db,
+            carrier_id=record_inbox.carrier_id,
+            transport_inbox=self.inbox,
+            inbox_id=record_inbox.id,
+            message_id=message.id,
         )
 
         preview_source = content or (

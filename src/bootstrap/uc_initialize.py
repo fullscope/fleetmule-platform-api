@@ -25,7 +25,9 @@ import structlog
 from fleetmule_core.db.session import async_session_factory
 
 from src.services.unifiedchat_service.calls.initialize import (
-    PRIMARY_FRIENDLY_NAME,
+    primary_friendly_name,
+    primary_voice_intelligence_friendly_name,
+    primary_voice_intelligence_unique_name,
     register_call_webhook,
     register_voice_intelligence_service,
 )
@@ -58,6 +60,8 @@ async def uc_initialize() -> None:
         logger.info("uc_initialize_skipped", reason="API_BASE_URL not set")
         return
 
+    env = settings.ENV
+
     async with async_session_factory() as db:
         existing = await load_primary_inbox(db)
 
@@ -83,12 +87,14 @@ async def uc_initialize() -> None:
             client=twilio_client,
             base_url=base_url,
             phone_number=phone_number,
-            friendly_name=PRIMARY_FRIENDLY_NAME,
+            friendly_name=primary_friendly_name(env),
             known_twiml_app_sid=known_twiml_app_sid,
         )
         vi_task = register_voice_intelligence_service(
             client=twilio_client,
             base_url=base_url,
+            friendly_name=primary_voice_intelligence_friendly_name(env),
+            unique_name=primary_voice_intelligence_unique_name(env),
             known_service_sid=known_vi_service_sid,
         )
     else:
