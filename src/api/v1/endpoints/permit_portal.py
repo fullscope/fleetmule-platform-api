@@ -31,11 +31,13 @@ from src.api.deps import (
     CurrentUser,
 )
 from src.deps.rbac import require_carrier_permission
+from src.schemas.document import EntityDocumentRead
 from src.schemas.permit import (
     AddVehicleToPortalRequest,
     CarrierPermitConfigCreate,
     CarrierPermitConfigRead,
     CarrierPermitConfigUpdate,
+    GetPermitDocumentRequest,
     PortalInfoRead,
     PortalVehicleRead,
     RemoveVehicleFromPortalRequest,
@@ -283,7 +285,14 @@ async def get_portal_inventory(
     config, credential = await _load_config_and_credential(db, client.id, permit_type)
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
-    await portal_client.ensure_session()
+    cache = await _get_cookie_cache()
+    await portal_client.ensure_session(
+        cookie_cache=cache,
+        carrier_id=client.id,
+        portal_name=permit_type.value,
+    )
+    if cache:
+        await cache._redis.aclose()
     raw_vehicles = await portal_client.list_vehicles()
 
     return [
@@ -304,8 +313,6 @@ async def get_portal_inventory(
 
 @router.post(
     "/portal/add-vehicle",
-    response_model=SyncResultRead,
-    status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
 )
 async def add_vehicle_to_portal(
@@ -313,11 +320,13 @@ async def add_vehicle_to_portal(
     current_user: CurrentUser,
     client: ClientDep,
     request_body: AddVehicleToPortalRequest,
+    response: Response,
     permit_type: PermitType = PermitType.kentucky,
 ) -> Any:
-    """Add a vehicle to the portal inventory (async via Celery).
+    """Add a vehicle to the portal inventory.
 
-    Returns HTTP 202 immediately; the add operation runs asynchronously.
+    For HTTP-only portals (e.g. Oregon): runs synchronously, returns 200.
+    For browser/hybrid portals (e.g. Kentucky): dispatches Celery task, returns 202.
     Returns HTTP 404 if the portal does not support ADD_VEHICLE.
     """
     if not has_capability(permit_type, PortalCapability.ADD_VEHICLE):
@@ -327,6 +336,71 @@ async def add_vehicle_to_portal(
             detail += " (portal not yet investigated)"
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
+    portal_info = get_portal(permit_type)
+
+    # HTTP-only portals: run synchronously (fast, no browser needed)
+    if portal_info.access_mode == "http":
+        from fleetmule_core.models.driver import Vehicle
+
+        vehicle = await db.get(Vehicle, request_body.vehicle_id)
+        if not vehicle or vehicle.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Vehicle not found",
+            )
+
+        config, credential = await _load_config_and_credential(
+            db, client.id, permit_type
+        )
+        portal_client = _instantiate_portal_client(permit_type, credential, config)
+        cache = await _get_cookie_cache()
+        try:
+            await portal_client.ensure_session(
+                cookie_cache=cache,
+                carrier_id=client.id,
+                portal_name=permit_type.value,
+            )
+        finally:
+            if cache and hasattr(cache, "_redis"):
+                await cache._redis.aclose()
+
+        overrides = request_body.model_dump(exclude_unset=True)
+        vehicle_data = {
+            "VIN": vehicle.vin,
+            "UnitNumber": overrides.get("unit_number") or vehicle.unit_number or "",
+            "PlateNumber": overrides.get("plate_number") or "",
+            "RegisteredState": overrides.get("registered_state")
+            or vehicle.license_plate_state
+            or "",
+            "CombinedGrossWeight": str(overrides.get("combined_gross_weight") or 80000),
+            "Country": "US",
+            "ModelYear": str(getattr(vehicle, "year", "") or ""),
+            "Make": getattr(vehicle, "make", "") or "",
+        }
+
+        op_result = await portal_client.add_vehicle(vehicle_data)
+        logger.info(
+            "permit_add_vehicle_result",
+            client_id=client.id,
+            permit_type=permit_type,
+            vehicle_id=request_body.vehicle_id,
+            success=op_result.success,
+            message=op_result.message,
+            user_id=current_user.id,
+        )
+        if not op_result.success:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=op_result.error or op_result.message,
+            )
+        response.status_code = status.HTTP_200_OK
+        return SyncResultRead(
+            task_id="inline",
+            status="success",
+            message=op_result.message or "Vehicle added successfully",
+        )
+
+    # Browser/hybrid portals: dispatch to Celery (slow, needs Playwright)
     from src.workers.celery_app import app as celery_app
 
     task = celery_app.send_task(
@@ -349,6 +423,7 @@ async def add_vehicle_to_portal(
         task_id=task_id,
         user_id=current_user.id,
     )
+    response.status_code = status.HTTP_202_ACCEPTED
     return SyncResultRead(
         task_id=task_id,
         status="dispatched",
@@ -434,7 +509,14 @@ async def export_portal_csv(
     config, credential = await _load_config_and_credential(db, client.id, permit_type)
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
-    await portal_client.ensure_session()
+    cache = await _get_cookie_cache()
+    await portal_client.ensure_session(
+        cookie_cache=cache,
+        carrier_id=client.id,
+        portal_name=permit_type.value,
+    )
+    if cache:
+        await cache._redis.aclose()
     csv_bytes = await portal_client.export_csv()
 
     return Response(
@@ -472,7 +554,14 @@ async def export_portal_pdf(
     config, credential = await _load_config_and_credential(db, client.id, permit_type)
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
-    await portal_client.ensure_session()
+    cache = await _get_cookie_cache()
+    await portal_client.ensure_session(
+        cookie_cache=cache,
+        carrier_id=client.id,
+        portal_name=permit_type.value,
+    )
+    if cache:
+        await cache._redis.aclose()
     pdf_bytes = await portal_client.export_pdf()
 
     return Response(
@@ -487,20 +576,150 @@ async def export_portal_pdf(
 
 
 @router.post(
+    "/portal/get-document",
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    response_model=EntityDocumentRead,
+)
+async def get_permit_document(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    request_body: GetPermitDocumentRequest,
+    permit_type: PermitType = PermitType.kentucky,
+) -> Any:
+    """Fetch a permit document PDF from the portal and save it as a vehicle document.
+
+    Calls the portal's get_permit_document() method using the vehicle's VIN,
+    uploads the resulting PDF to S3, and creates EntityDocument + EntityDocumentFile
+    records in the database.
+
+    Returns HTTP 404 if the portal does not support GET_DOCUMENT.
+    Returns HTTP 422 if the vehicle is not found, does not belong to this carrier,
+    or has no VIN.
+    """
+    if not has_capability(permit_type, PortalCapability.GET_DOCUMENT):
+        info = get_portal(permit_type)
+        detail = f"{info.name} does not support fetching permit documents"
+        if not info.investigated:
+            detail += " (portal not yet investigated)"
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+    from datetime import date
+
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.models.document import (
+        EntityDocument,
+        EntityDocumentFile,
+        EntityType,
+    )
+    from fleetmule_core.models.driver import Vehicle
+    from sqlalchemy.orm import selectinload
+
+    # Load and validate the vehicle
+    vehicle = await db.get(Vehicle, request_body.vehicle_id)
+    if not vehicle or vehicle.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vehicle not found",
+        )
+    if not vehicle.vin:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Vehicle does not have a VIN — cannot fetch permit document",
+        )
+
+    # Load config + credential and instantiate portal client
+    config, credential = await _load_config_and_credential(db, client.id, permit_type)
+    portal_client = _instantiate_portal_client(permit_type, credential, config)
+
+    # Authenticate with cookie cache
+    cache = await _get_cookie_cache()
+    try:
+        await portal_client.ensure_session(
+            cookie_cache=cache,
+            carrier_id=client.id,
+            portal_name=permit_type.value,
+        )
+    finally:
+        if cache:
+            await cache._redis.aclose()
+
+    # Fetch the permit document PDF from the portal
+    pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+
+    # Build S3 key and upload
+    portal_info = get_portal(permit_type)
+    doc_type = f"{portal_info.name} Permit"
+    filename = f"{permit_type.value}_permit_{date.today().isoformat()}.pdf"
+    s3_key = f"clients/{client.id}/vehicle/{request_body.vehicle_id}/Permit/{filename}"
+
+    s3_service = get_s3_service()
+    success = s3_service.upload_file(
+        file_content=pdf_bytes,
+        object_name=s3_key,
+        content_type="application/pdf",
+    )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to upload file to storage",
+        )
+
+    # Create document record
+    document = EntityDocument(
+        client_id=client.id,
+        entity_type=EntityType.vehicle,
+        entity_id=request_body.vehicle_id,
+        document_type=doc_type,
+        notes=f"Fetched from {portal_info.name} portal",
+    )
+    await document.save(db)
+
+    # Create file record
+    file_record = EntityDocumentFile(
+        document_id=document.id,
+        s3_key=s3_key,
+        filename=filename,
+        mime_type="application/pdf",
+        size_bytes=len(pdf_bytes),
+        uploaded_by_id=str(current_user.id),
+    )
+    await file_record.save(db)
+
+    logger.info(
+        "permit_document_fetched",
+        client_id=client.id,
+        permit_type=permit_type,
+        vehicle_id=request_body.vehicle_id,
+        vin=vehicle.vin,
+        document_id=document.id,
+        user_id=current_user.id,
+    )
+
+    # Reload with files relationship
+    result = await db.exec(
+        select(EntityDocument)
+        .where(EntityDocument.id == document.id)
+        .options(selectinload(EntityDocument.files))
+    )
+    return result.one()
+
+
+@router.post(
     "/portal/credentials/verify",
-    response_model=SyncResultRead,
-    status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
 )
 async def verify_portal_credentials(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    response: Response,
     permit_type: PermitType = PermitType.kentucky,
 ) -> Any:
-    """Test portal credentials by dispatching a verification task.
+    """Test portal credentials.
 
-    Returns HTTP 202 immediately; verification runs asynchronously.
+    For HTTP-only portals (e.g. Oregon): runs synchronously, returns 200.
+    For browser/hybrid portals (e.g. Kentucky): dispatches Celery task, returns 202.
     Returns HTTP 404 if the portal does not support AUTHENTICATE.
     """
     if not has_capability(permit_type, PortalCapability.AUTHENTICATE):
@@ -510,6 +729,49 @@ async def verify_portal_credentials(
             detail += " (portal not yet investigated)"
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
+    portal_info = get_portal(permit_type)
+
+    # HTTP-only portals: verify synchronously (fast, no browser needed)
+    if portal_info.access_mode == "http":
+        config, credential = await _load_config_and_credential(
+            db, client.id, permit_type
+        )
+        portal_client = _instantiate_portal_client(permit_type, credential, config)
+        cache = await _get_cookie_cache()
+        try:
+            await portal_client.ensure_session(
+                cookie_cache=cache,
+                carrier_id=client.id,
+                portal_name=permit_type.value,
+            )
+            logger.info(
+                "permit_credential_verify_success",
+                client_id=client.id,
+                permit_type=permit_type,
+                user_id=current_user.id,
+            )
+            response.status_code = status.HTTP_200_OK
+            return SyncResultRead(
+                task_id="inline",
+                status="success",
+                message="Credentials verified successfully",
+            )
+        except Exception as exc:
+            logger.warning(
+                "permit_credential_verify_failed",
+                client_id=client.id,
+                permit_type=permit_type,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Credential verification failed: {exc}",
+            ) from None
+        finally:
+            if cache and hasattr(cache, "_redis"):
+                await cache._redis.aclose()
+
+    # Browser/hybrid portals: dispatch to Celery (slow, needs Playwright)
     from src.workers.celery_app import app as celery_app
 
     task = celery_app.send_task(
@@ -525,6 +787,7 @@ async def verify_portal_credentials(
         task_id=task_id,
         user_id=current_user.id,
     )
+    response.status_code = status.HTTP_202_ACCEPTED
     return SyncResultRead(
         task_id=task_id,
         status="dispatched",
@@ -533,6 +796,24 @@ async def verify_portal_credentials(
 
 
 # ── Private helpers ────────────────────────────────────────────────────────────
+
+
+async def _get_cookie_cache():
+    """Create a PortalCookieCache backed by the configured Redis instance.
+
+    Returns None when REDIS_URL is not configured so callers gracefully fall
+    back to a fresh browser login.
+    """
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        return None
+    from fleetmule_core.integrations.permits.cookie_cache import PortalCookieCache
+    from redis.asyncio import Redis
+
+    redis_client = Redis.from_url(settings.REDIS_URL)
+    return PortalCookieCache(redis_client)
 
 
 async def _load_config_and_credential(
@@ -582,6 +863,15 @@ def _instantiate_portal_client(permit_type: PermitType, credential, config):
 
     if permit_type == PermitType.kentucky:
         return KentuckyKYUClient(
+            username=credential.username,
+            password=credential.password,
+            config_data=config.config_data or {},
+        )
+
+    from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
+
+    if permit_type == PermitType.oregon:
+        return OregonWMTClient(
             username=credential.username,
             password=credential.password,
             config_data=config.config_data or {},

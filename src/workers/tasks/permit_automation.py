@@ -262,9 +262,6 @@ def _get_automation_class(permit_type: str):
         from fleetmule_core.integrations.permits.california_ctc import (
             CaliforniaCTCPermitAutomation,
         )
-        from fleetmule_core.integrations.permits.kentucky import (
-            KentuckyPermitAutomation,
-        )
         from fleetmule_core.integrations.permits.lease_agreement import (
             LeaseAgreementAutomation,
         )
@@ -276,11 +273,12 @@ def _get_automation_class(permit_type: str):
         )
         from fleetmule_core.integrations.permits.oregon import OregonPermitAutomation
 
+        # Kentucky and Oregon WMT use HTTP-first clients via permit_portal.py,
+        # not the Playwright-based automation path.
         _REGISTRY = {
             "oregon": OregonPermitAutomation,
             "new_mexico": NewMexicoPermitAutomation,
             "new_york": NewYorkPermitAutomation,
-            "kentucky": KentuckyPermitAutomation,
             "california_ctc": CaliforniaCTCPermitAutomation,
             "lease_agreement": LeaseAgreementAutomation,
         }
