@@ -29,7 +29,10 @@ WORKDIR /application
 # celery user can find them at runtime.  This is the slowest step (~5 min);
 # placing it before Python deps keeps it cached across uv.lock changes.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-RUN pip install --no-cache-dir playwright && \
+# Pin playwright to the SAME version in uv.lock so the downloaded Chromium binary
+# matches the version uv sync installs.  If you bump playwright in pyproject.toml,
+# update this pin too.
+RUN pip install --no-cache-dir playwright==1.58.0 && \
   playwright install --with-deps chromium && \
   pip uninstall -y playwright pip && \
   chmod -R 755 /opt/ms-playwright
