@@ -235,11 +235,26 @@ async def _get_app_by_token(db: AsyncSessionDep, token):
     return driver, app
 
 
+def _mask_ssn(ssn: str) -> str:
+    """Mask SSN to show only last 4 digits: '123-45-6789' -> '***-**-6789'."""
+    digits = ssn.replace("-", "").replace(" ", "")
+    if len(digits) >= 4:
+        return f"***-**-{digits[-4:]}"
+    return "***-**-****"
+
+
 def _build_app_response(driver, app):
     progress, _, missing_fields = app.get_progress()
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
     if app.ssn_decrypted:
-        res["ssn"] = app.ssn_decrypted
+        # Never send full SSN to the browser — mask to last 4 digits.
+        # The candidate must re-enter SSN to update it. The frontend
+        # detects a masked SSN (starts with '***') and shows the field
+        # as "SSN on file: ***-**-6789".
+        res["ssn"] = _mask_ssn(app.ssn_decrypted)
+        res["ssn_provided"] = True
+    else:
+        res["ssn_provided"] = False
     res["application_progress"] = progress
     res["missing_fields"] = missing_fields
     # Only send the last 5 messages, and strip internal pydantic_ai data
@@ -511,7 +526,11 @@ async def patch_application(
         if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
             continue
         if field == "ssn":
-            app.ssn_decrypted = value
+            # Ignore masked SSN values sent back from the browser (e.g.
+            # "***-**-6789") — only update when a new plaintext SSN is entered.
+            if value and not value.startswith("***"):
+                app.ssn_decrypted = value
+            continue
         else:
             setattr(app, field, value)
 
