@@ -2,6 +2,7 @@
 Integration tests for the candidate advance endpoint.
 """
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -14,11 +15,16 @@ from fleetmule_core.models.driver_application import (
     DriverApplication,
     EmploymentHistory,
 )
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
+
+from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1492,3 +1498,182 @@ class TestGetCandidateApplicationSsnLastFour:
         data = resp.json()
         assert data["ssn_last_four"] is None
         assert "ssn" not in data
+
+
+# ---------------------------------------------------------------------------
+# Permission-gate tests for list_candidates and get_candidate (issue #218)
+# ---------------------------------------------------------------------------
+
+
+async def _make_carrier_perm(db: AsyncSession, *, usdot: str) -> Client:
+    carrier = Client(
+        name="Candidate Perm Test Carrier",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await carrier.save(db)
+    return carrier
+
+
+async def _make_user_with_carrier_role_cand(
+    db: AsyncSession,
+    *,
+    email: str,
+    carrier: Client,
+    carrier_role: str,
+    actor: User,
+) -> tuple[User, str]:
+    """Create an active user, add carrier membership, assign *carrier_role*.
+
+    Returns *(user, jwt_token)*.
+    """
+    user = User(
+        email=email,
+        first_name="Perm",
+        last_name="Tester",
+        hashed_password=get_password_hash("password"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+
+    await assign_carrier_role(
+        db,
+        user=user,
+        carrier_id=carrier.id,
+        role_name=carrier_role,
+        actor=actor,
+    )
+
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    return user, token
+
+
+class TestCandidatesListPermissionGate:
+    """GET /api/v1/carriers/{client_id}/candidates/ — permission gate (issue #218)."""
+
+    @pytest.mark.asyncio
+    async def test_list_candidates_billing_manager_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """billing_manager lacks hiring.view and must receive 403 on list."""
+        carrier = await _make_carrier_perm(db, usdot="CPM1000001")
+        _, bm_token = await _make_user_with_carrier_role_cand(
+            db,
+            email="bm_list_cands@example.com",
+            carrier=carrier,
+            carrier_role="billing_manager",
+            actor=admin_user,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/",
+            headers={"Authorization": f"Bearer {bm_token}"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_list_candidates_viewer_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """viewer holds hiring.view (via _READ_ONLY_KEYS) and must receive 200."""
+        carrier = await _make_carrier_perm(db, usdot="CPM1000002")
+        _, viewer_token = await _make_user_with_carrier_role_cand(
+            db,
+            email="viewer_list_cands@example.com",
+            carrier=carrier,
+            carrier_role="viewer",
+            actor=admin_user,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+
+        assert response.status_code == 200
+
+
+class TestCandidateGetPermissionGate:
+    """GET /api/v1/carriers/{client_id}/candidates/{candidate_id} — permission gate (issue #218)."""
+
+    @pytest.mark.asyncio
+    async def test_get_candidate_billing_manager_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """billing_manager lacks hiring.view and must receive 403 on get."""
+        carrier = await _make_carrier_perm(db, usdot="CPM1000003")
+
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Gate",
+            last_name="Candidate",
+            lifecycle_stage=LifecycleStage.lead,
+        )
+        await candidate.save(db)
+
+        _, bm_token = await _make_user_with_carrier_role_cand(
+            db,
+            email="bm_get_cand@example.com",
+            carrier=carrier,
+            carrier_role="billing_manager",
+            actor=admin_user,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {bm_token}"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_get_candidate_viewer_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """viewer holds hiring.view and must receive 200 on get."""
+        carrier = await _make_carrier_perm(db, usdot="CPM1000004")
+
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Gate",
+            last_name="ViewerCand",
+            lifecycle_stage=LifecycleStage.lead,
+        )
+        await candidate.save(db)
+
+        _, viewer_token = await _make_user_with_carrier_role_cand(
+            db,
+            email="viewer_get_cand@example.com",
+            carrier=carrier,
+            carrier_role="viewer",
+            actor=admin_user,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+
+        assert response.status_code == 200

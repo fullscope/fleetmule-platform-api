@@ -2,7 +2,7 @@
 Integration tests for Driver CRUD endpoints under clients.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -19,10 +19,15 @@ from fleetmule_core.models.driver import (
     VehicleStatus,
     VehicleType,
 )
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import create_access_token, get_password_hash
 
 
 class TestDriversListEndpoint:
@@ -1316,3 +1321,192 @@ class TestDriverIsReviewedToggle:
         data = response.json()
         assert data["is_reviewed"] is True
         assert data["reviewed_at"] is not None
+
+
+# ---------------------------------------------------------------------------
+# Permission-gate tests for list_drivers and get_driver (issue #218)
+# ---------------------------------------------------------------------------
+
+
+async def _make_carrier_for_perm_test(db: AsyncSession, *, usdot: str) -> Client:
+    carrier = Client(
+        name="Perm Test Carrier",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await carrier.save(db)
+    return carrier
+
+
+async def _make_user_with_carrier_role(
+    db: AsyncSession,
+    *,
+    email: str,
+    carrier: Client,
+    carrier_role: str,
+    actor: User,
+) -> tuple[User, str]:
+    """Create an active user, add carrier membership, assign *carrier_role*.
+
+    Returns *(user, jwt_token)*.  *actor* must hold ``system.users.manage``
+    (i.e. be an admin/super_admin) so that ``assign_carrier_role`` passes its
+    permission gate.
+    """
+    user = User(
+        email=email,
+        first_name="Perm",
+        last_name="Tester",
+        hashed_password=get_password_hash("password"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+
+    await assign_carrier_role(
+        db,
+        user=user,
+        carrier_id=carrier.id,
+        role_name=carrier_role,
+        actor=actor,
+    )
+
+    token = create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+    return user, token
+
+
+class TestDriversListPermissionGate:
+    """GET /api/v1/carriers/{client_id}/drivers/ — permission gate (issue #218)."""
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_billing_manager_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """billing_manager lacks drivers.read and must receive 403 on list."""
+        carrier = await _make_carrier_for_perm_test(db, usdot="PM1000001")
+        _, bm_token = await _make_user_with_carrier_role(
+            db,
+            email="bm_list_drivers@example.com",
+            carrier=carrier,
+            carrier_role="billing_manager",
+            actor=admin_user,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {bm_token}"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_viewer_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """viewer holds drivers.read (via _READ_ONLY_KEYS) and must receive 200."""
+        carrier = await _make_carrier_for_perm_test(db, usdot="PM1000002")
+        _, viewer_token = await _make_user_with_carrier_role(
+            db,
+            email="viewer_list_drivers@example.com",
+            carrier=carrier,
+            carrier_role="viewer",
+            actor=admin_user,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+
+        assert response.status_code == 200
+
+
+class TestDriverGetPermissionGate:
+    """GET /api/v1/carriers/{client_id}/drivers/{driver_id} — permission gate (issue #218)."""
+
+    @pytest.mark.asyncio
+    async def test_get_driver_billing_manager_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """billing_manager lacks drivers.read and must receive 403 on get."""
+        carrier = await _make_carrier_for_perm_test(db, usdot="PM1000003")
+
+        # Create a driver to target
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Gate",
+            last_name="Test",
+            email="gatetest_driver@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        _, bm_token = await _make_user_with_carrier_role(
+            db,
+            email="bm_get_driver@example.com",
+            carrier=carrier,
+            carrier_role="billing_manager",
+            actor=admin_user,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {bm_token}"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_get_driver_viewer_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """viewer holds drivers.read and must receive 200 on get."""
+        carrier = await _make_carrier_for_perm_test(db, usdot="PM1000004")
+
+        # Create a driver to target
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Gate",
+            last_name="Viewer",
+            email="viewer_get_driver@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        _, viewer_token = await _make_user_with_carrier_role(
+            db,
+            email="viewer_get_driver_user@example.com",
+            carrier=carrier,
+            carrier_role="viewer",
+            actor=admin_user,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+
+        assert response.status_code == 200

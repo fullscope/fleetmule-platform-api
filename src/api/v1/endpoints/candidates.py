@@ -190,7 +190,11 @@ def format_remaining_time(seconds: int) -> str:
     return f"{secs} second{'s' if secs > 1 else ''}"
 
 
-@router.get("/", response_model=FleetPage[CandidateListItem])
+@router.get(
+    "/",
+    response_model=FleetPage[CandidateListItem],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+)
 async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -249,7 +253,11 @@ async def create_candidate(
     )
 
 
-@router.get("/{candidate_id}", response_model=CandidateDetailRead)
+@router.get(
+    "/{candidate_id}",
+    response_model=CandidateDetailRead,
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+)
 async def get_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,

@@ -32,7 +32,11 @@ router = APIRouter()
 MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
-@router.get("/", response_model=FleetPage[DriverListItem])
+@router.get(
+    "/",
+    response_model=FleetPage[DriverListItem],
+    dependencies=[Depends(require_carrier_permission("drivers.read"))],
+)
 async def list_drivers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -107,7 +111,11 @@ async def create_driver(
     )
 
 
-@router.get("/{driver_id}", response_model=DriverRead)
+@router.get(
+    "/{driver_id}",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("drivers.read"))],
+)
 async def get_driver(
     db: AsyncSessionDep,
     current_user: CurrentUser,
