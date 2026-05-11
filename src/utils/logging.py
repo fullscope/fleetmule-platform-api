@@ -41,11 +41,22 @@ def setup_global_logging():
     numeric_level = getattr(logging, log_level_str, logging.INFO)
 
     # ── Shared processors (applied to ALL log entries) ──
+    # ExceptionRenderer converts exc_info tuples to formatted strings.
+    # ConsoleRenderer handles exc_info natively and emits a UserWarning when
+    # ExceptionRenderer has already consumed the exception.  So we only include
+    # ExceptionRenderer in the chain when JSONRenderer is the final renderer
+    # (i.e. production / non-debug mode).
+    _exception_processors: list = (
+        []
+        if settings.DEBUG
+        else [structlog.processors.ExceptionRenderer()]
+    )
+
     shared_processors: list = [
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
         structlog.processors.StackInfoRenderer(),
-        structlog.processors.ExceptionRenderer(),
+        *_exception_processors,
         structlog.processors.CallsiteParameterAdder(
             {
                 structlog.processors.CallsiteParameter.FILENAME,

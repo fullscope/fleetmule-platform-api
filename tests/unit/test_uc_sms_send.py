@@ -51,6 +51,8 @@ def mock_inbox(phone_number: str | None = "+15550000000") -> MagicMock:
 def _service(inbox=None, conversation=None) -> SendSmsService:
     db = AsyncMock()
     db.exec = AsyncMock()
+    # session.add() is synchronous in SQLAlchemy — prevent unawaited-coroutine warning
+    db.add = MagicMock()
     return SendSmsService(
         db=db,
         inbox=inbox or mock_inbox(),

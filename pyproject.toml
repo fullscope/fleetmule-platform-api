@@ -118,6 +118,18 @@ filterwarnings = [
     # have already been migrated to session.exec(); remaining execute() calls are
     # legitimate.  Suppress all DeprecationWarning to eliminate the noise.
     "ignore::DeprecationWarning",
+    # structlog ConsoleRenderer warns when ExceptionRenderer already consumed exc_info.
+    # This only fires if setup_global_logging() runs before test settings override DEBUG.
+    # Root cause is fixed in src/utils/logging.py; filter kept as belt-and-suspenders.
+    "ignore:Remove `format_exc_info` from your processor chain:UserWarning",
+    # GC-timing artefact: unawaited _run_check coroutine gets finalized between tests
+    # when clearinghouse tasks are imported.  The coroutine is explicitly closed in the
+    # test; the warning fires during CPython GC sweep in an adjacent test's mock setup.
+    "ignore:coroutine '_run_check' was never awaited:RuntimeWarning",
+    # CRUDMixin.save() calls session.add(self) which is synchronous; AsyncMock turns
+    # it async.  Affected mock_db() helpers now set db.add = MagicMock(); filter kept
+    # for any remaining paths through third-party code.
+    "ignore:coroutine 'AsyncMockMixin._execute_mock_call' was never awaited:RuntimeWarning",
 ]
 
 [tool.pyright]

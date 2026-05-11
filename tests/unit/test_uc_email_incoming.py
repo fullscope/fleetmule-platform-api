@@ -45,6 +45,8 @@ def make_message() -> MagicMock:
 def mock_db() -> AsyncMock:
     db = AsyncMock()
     db.exec = AsyncMock()
+    # session.add() is synchronous in SQLAlchemy — prevent unawaited-coroutine warning
+    db.add = MagicMock()
     return db
 
 
