@@ -42,6 +42,7 @@ class TestAttachPermitDocument:
     async def test_attach_permit_document_creates_entity_document(self, db):
         """attach_permit_document must create an EntityDocument with correct fields."""
         from fleetmule_core.models.document import EntityDocument, EntityType
+
         from src.services.permit_document_service import attach_permit_document
 
         permit = _make_permit()
@@ -59,15 +60,14 @@ class TestAttachPermitDocument:
         """attach_permit_document must create an EntityDocumentFile linked to the document."""
         from fleetmule_core.models.document import EntityDocumentFile
         from sqlmodel import select
+
         from src.services.permit_document_service import attach_permit_document
 
         permit = _make_permit()
         doc_bytes = b"Some PDF bytes"
         filename = "my_permit.pdf"
 
-        doc = await attach_permit_document(
-            db, permit, doc_bytes, filename=filename
-        )
+        doc = await attach_permit_document(db, permit, doc_bytes, filename=filename)
 
         stmt = select(EntityDocumentFile).where(
             EntityDocumentFile.document_id == doc.id
@@ -97,6 +97,7 @@ class TestAttachPermitDocument:
         """S3 key must encode client_id / vehicle_id / permit_id."""
         from fleetmule_core.models.document import EntityDocumentFile
         from sqlmodel import select
+
         from src.services.permit_document_service import attach_permit_document
 
         permit = _make_permit(client_id=99, vehicle_id=88, id=77)
@@ -118,6 +119,7 @@ class TestAttachPermitDocument:
         """attach_permit_document must honour the content_type argument."""
         from fleetmule_core.models.document import EntityDocumentFile
         from sqlmodel import select
+
         from src.services.permit_document_service import attach_permit_document
 
         permit = _make_permit()
