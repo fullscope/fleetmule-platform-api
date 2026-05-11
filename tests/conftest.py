@@ -80,6 +80,8 @@ def test_settings():
     os.environ["APP_SECRET_KEY"] = (
         "test-secret-key-32-bytes-minimum-length-1234567890abcdef"
     )
+    # Provide a valid Fernet key for encryption tests
+    os.environ["APP_ENCRYPTION_KEY"] = "VuJ6W_LBvpPNDEKMirRiq2hjvj4bHsYEbToS-wIOOO4="
 
     get_settings.cache_clear()
 
@@ -131,6 +133,12 @@ def mock_get_settings(test_settings):
     # Clear core's lru_cache so it picks up the test env vars (e.g.
     # APP_DEBUG_MOCK_EMAIL_SERVICE, APP_DATABASE_URL set by test_settings).
     fleetmule_core.settings.get_settings.cache_clear()
+
+    # Reset the encryption service singleton so it re-initialises from test
+    # settings (which include APP_ENCRYPTION_KEY).
+    import fleetmule_core.db.encryption as _enc_mod
+
+    _enc_mod._encryption_service = None
 
     # fleetmule_core.integrations.email.base may or may not have a module-level
     # ``settings`` attribute depending on the installed core version.  Patch it
