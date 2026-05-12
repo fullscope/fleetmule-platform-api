@@ -49,12 +49,9 @@ class TestScanUpcomingRenewals:
 
     async def test_scan_returns_permits_within_window(self, db):
         """Permits with renewal_due_at within days_ahead must be returned."""
-        from src.services.permit_renewal_service import scan_upcoming_renewals
-
-        carrier_id = 100
-        vehicle_id = 200
-
         from fleetmule_core.models.carrier import Carrier as Client
+
+        from src.services.permit_renewal_service import scan_upcoming_renewals
 
         carrier = Client(name="Scan Carrier", usdot_number="SCAN001", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -81,10 +78,10 @@ class TestScanUpcomingRenewals:
 
     async def test_scan_excludes_permits_outside_window(self, db):
         """Permits with renewal_due_at beyond days_ahead must NOT be returned."""
-        from src.services.permit_renewal_service import scan_upcoming_renewals
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_renewal_service import scan_upcoming_renewals
 
         carrier = Client(name="Scan Carrier2", usdot_number="SCAN002", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -108,10 +105,10 @@ class TestScanUpcomingRenewals:
 
     async def test_scan_excludes_non_completed_permits(self, db):
         """Only permits with status=completed should be returned."""
-        from src.services.permit_renewal_service import scan_upcoming_renewals
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_renewal_service import scan_upcoming_renewals
 
         carrier = Client(name="Scan Carrier3", usdot_number="SCAN003", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -146,10 +143,10 @@ class TestScanUpcomingRenewals:
 
     async def test_scan_excludes_permits_without_renewal_due_at(self, db):
         """Permits with renewal_due_at=None must never be returned."""
-        from src.services.permit_renewal_service import scan_upcoming_renewals
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_renewal_service import scan_upcoming_renewals
 
         carrier = Client(name="Scan Carrier4", usdot_number="SCAN004", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -181,10 +178,10 @@ class TestTriggerRenewal:
 
     async def test_trigger_renewal_creates_new_permit_with_correct_fields(self, db):
         """trigger_renewal must create a new permit copying type/client/vehicle/state."""
-        from src.services.permit_renewal_service import trigger_renewal
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_renewal_service import trigger_renewal
 
         carrier = Client(name="Renew Carrier1", usdot_number="RENEW001", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -201,7 +198,7 @@ class TestTriggerRenewal:
         )
         await original.save(db)
 
-        with patch("src.workers.celery_app.app.send_task") as mock_send:
+        with patch("src.workers.celery_app.app.send_task"):
             new_permit = await trigger_renewal(db, original)
 
         assert new_permit.id is not None
@@ -214,10 +211,10 @@ class TestTriggerRenewal:
 
     async def test_trigger_renewal_sets_renewed_from_id(self, db):
         """trigger_renewal must set renewed_from_id to the original permit's id."""
-        from src.services.permit_renewal_service import trigger_renewal
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_renewal_service import trigger_renewal
 
         carrier = Client(name="Renew Carrier2", usdot_number="RENEW002", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -233,17 +230,17 @@ class TestTriggerRenewal:
         )
         await original.save(db)
 
-        with patch("src.workers.celery_app.app.send_task") as mock_send:
+        with patch("src.workers.celery_app.app.send_task"):
             new_permit = await trigger_renewal(db, original)
 
         assert new_permit.renewed_from_id == original.id
 
     async def test_trigger_renewal_sets_renewal_triggered_at(self, db):
         """trigger_renewal must set renewal_triggered_at to approximately now."""
-        from src.services.permit_renewal_service import trigger_renewal
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_renewal_service import trigger_renewal
 
         carrier = Client(name="Renew Carrier3", usdot_number="RENEW003", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -273,10 +270,10 @@ class TestTriggerRenewal:
 
     async def test_trigger_renewal_dispatches_celery_task(self, db):
         """trigger_renewal must dispatch run_permit_automation for the new permit."""
-        from src.services.permit_renewal_service import trigger_renewal
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_renewal_service import trigger_renewal
 
         carrier = Client(name="Renew Carrier4", usdot_number="RENEW004", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -315,10 +312,10 @@ class TestProcessAutoRenewals:
 
     async def test_process_auto_renewals_auto_renews_when_flag_is_true(self, db):
         """Permits with auto_renew=True must have trigger_renewal called."""
-        from src.services.permit_renewal_service import process_auto_renewals
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_renewal_service import process_auto_renewals
 
         carrier = Client(name="Auto Carrier1", usdot_number="AUTO001", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -344,11 +341,11 @@ class TestProcessAutoRenewals:
 
     async def test_process_auto_renewals_creates_task_when_flag_is_false(self, db):
         """Permits with auto_renew=False must create an ops task instead."""
-        from src.services.permit_renewal_service import process_auto_renewals
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
         from fleetmule_core.models.task import Task
+
+        from src.services.permit_renewal_service import process_auto_renewals
 
         carrier = Client(name="Auto Carrier2", usdot_number="AUTO002", driver_count=1, vehicle_count=1)
         await carrier.save(db)
@@ -373,10 +370,10 @@ class TestProcessAutoRenewals:
 
     async def test_process_auto_renewals_returns_correct_summary_counts(self, db):
         """process_auto_renewals must return accurate counts in the summary dict."""
-        from src.services.permit_renewal_service import process_auto_renewals
-
         from fleetmule_core.models.carrier import Carrier as Client
         from fleetmule_core.models.driver import Vehicle
+
+        from src.services.permit_renewal_service import process_auto_renewals
 
         carrier = Client(name="Auto Carrier3", usdot_number="AUTO003", driver_count=1, vehicle_count=1)
         await carrier.save(db)
