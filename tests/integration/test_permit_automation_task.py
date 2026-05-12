@@ -128,9 +128,7 @@ class TestMarkPermitFailed:
 
         carrier = await _create_carrier(db, usdot="8999002")
         vehicle = await _create_vehicle(db, carrier.id)
-        permit = await _create_permit(
-            db, carrier.id, vehicle.id, retry_count=2
-        )
+        permit = await _create_permit(db, carrier.id, vehicle.id, retry_count=2)
         original_id = permit.id
 
         @asynccontextmanager

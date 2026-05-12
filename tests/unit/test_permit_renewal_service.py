@@ -53,13 +53,17 @@ class TestScanUpcomingRenewals:
 
         from src.services.permit_renewal_service import scan_upcoming_renewals
 
-        carrier = Client(name="Scan Carrier", usdot_number="SCAN001", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Scan Carrier", usdot_number="SCAN001", driver_count=1, vehicle_count=1
+        )
         await carrier.save(db)
         carrier_id = carrier.id
 
         from fleetmule_core.models.driver import Vehicle
 
-        vehicle = Vehicle(client_id=carrier_id, unit_number="S-001", vin="SCAN0001234567890")
+        vehicle = Vehicle(
+            client_id=carrier_id, unit_number="S-001", vin="SCAN0001234567890"
+        )
         await vehicle.save(db)
 
         # Permit due in 10 days (within default 30-day window)
@@ -83,10 +87,17 @@ class TestScanUpcomingRenewals:
 
         from src.services.permit_renewal_service import scan_upcoming_renewals
 
-        carrier = Client(name="Scan Carrier2", usdot_number="SCAN002", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Scan Carrier2",
+            usdot_number="SCAN002",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="S-002", vin="SCAN0021234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="S-002", vin="SCAN0021234567890"
+        )
         await vehicle.save(db)
 
         # Permit due in 60 days (outside 30-day window)
@@ -110,10 +121,17 @@ class TestScanUpcomingRenewals:
 
         from src.services.permit_renewal_service import scan_upcoming_renewals
 
-        carrier = Client(name="Scan Carrier3", usdot_number="SCAN003", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Scan Carrier3",
+            usdot_number="SCAN003",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="S-003", vin="SCAN0031234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="S-003", vin="SCAN0031234567890"
+        )
         await vehicle.save(db)
 
         # Pending permit with near renewal_due_at
@@ -148,10 +166,17 @@ class TestScanUpcomingRenewals:
 
         from src.services.permit_renewal_service import scan_upcoming_renewals
 
-        carrier = Client(name="Scan Carrier4", usdot_number="SCAN004", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Scan Carrier4",
+            usdot_number="SCAN004",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="S-004", vin="SCAN0041234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="S-004", vin="SCAN0041234567890"
+        )
         await vehicle.save(db)
 
         permit_no_renewal = VehiclePermit(
@@ -183,10 +208,17 @@ class TestTriggerRenewal:
 
         from src.services.permit_renewal_service import trigger_renewal
 
-        carrier = Client(name="Renew Carrier1", usdot_number="RENEW001", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Renew Carrier1",
+            usdot_number="RENEW001",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="R-001", vin="RENEW0011234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="R-001", vin="RENEW0011234567890"
+        )
         await vehicle.save(db)
 
         original = VehiclePermit(
@@ -216,10 +248,17 @@ class TestTriggerRenewal:
 
         from src.services.permit_renewal_service import trigger_renewal
 
-        carrier = Client(name="Renew Carrier2", usdot_number="RENEW002", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Renew Carrier2",
+            usdot_number="RENEW002",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="R-002", vin="RENEW0021234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="R-002", vin="RENEW0021234567890"
+        )
         await vehicle.save(db)
 
         original = VehiclePermit(
@@ -242,10 +281,17 @@ class TestTriggerRenewal:
 
         from src.services.permit_renewal_service import trigger_renewal
 
-        carrier = Client(name="Renew Carrier3", usdot_number="RENEW003", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Renew Carrier3",
+            usdot_number="RENEW003",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="R-003", vin="RENEW0031234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="R-003", vin="RENEW0031234567890"
+        )
         await vehicle.save(db)
 
         original = VehiclePermit(
@@ -275,10 +321,17 @@ class TestTriggerRenewal:
 
         from src.services.permit_renewal_service import trigger_renewal
 
-        carrier = Client(name="Renew Carrier4", usdot_number="RENEW004", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Renew Carrier4",
+            usdot_number="RENEW004",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="R-004", vin="RENEW0041234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="R-004", vin="RENEW0041234567890"
+        )
         await vehicle.save(db)
 
         original = VehiclePermit(
@@ -317,10 +370,17 @@ class TestProcessAutoRenewals:
 
         from src.services.permit_renewal_service import process_auto_renewals
 
-        carrier = Client(name="Auto Carrier1", usdot_number="AUTO001", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Auto Carrier1",
+            usdot_number="AUTO001",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="A-001", vin="AUTO0011234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="A-001", vin="AUTO0011234567890"
+        )
         await vehicle.save(db)
 
         permit = VehiclePermit(
@@ -347,10 +407,17 @@ class TestProcessAutoRenewals:
 
         from src.services.permit_renewal_service import process_auto_renewals
 
-        carrier = Client(name="Auto Carrier2", usdot_number="AUTO002", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Auto Carrier2",
+            usdot_number="AUTO002",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="A-002", vin="AUTO0021234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="A-002", vin="AUTO0021234567890"
+        )
         await vehicle.save(db)
 
         permit = VehiclePermit(
@@ -375,10 +442,17 @@ class TestProcessAutoRenewals:
 
         from src.services.permit_renewal_service import process_auto_renewals
 
-        carrier = Client(name="Auto Carrier3", usdot_number="AUTO003", driver_count=1, vehicle_count=1)
+        carrier = Client(
+            name="Auto Carrier3",
+            usdot_number="AUTO003",
+            driver_count=1,
+            vehicle_count=1,
+        )
         await carrier.save(db)
 
-        vehicle = Vehicle(client_id=carrier.id, unit_number="A-003", vin="AUTO0031234567890")
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="A-003", vin="AUTO0031234567890"
+        )
         await vehicle.save(db)
 
         # 2 auto-renew, 1 manual
