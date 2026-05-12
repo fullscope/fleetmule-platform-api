@@ -1,6 +1,6 @@
 import html as html_module
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
@@ -235,6 +235,154 @@ async def _get_app_by_token(db: AsyncSessionDep, token):
     return driver, app
 
 
+def _employment_effective_end(entry, today: date) -> date | None:
+    """Return the effective end date of an employment entry.
+
+    Returns end_date if set, today if is_current is True, or None if
+    the entry has an incomplete date range (used to skip validation).
+    """
+    if entry.end_date:
+        return entry.end_date
+    if entry.is_current:
+        return today
+    return None
+
+
+def _date_years_ago(today: date, years: int) -> date:
+    """Return the date ``years`` years before ``today``, leap-year safe."""
+    try:
+        return today.replace(year=today.year - years)
+    except ValueError:
+        # Feb 29 in a leap year — fall back to Feb 28.
+        return today.replace(year=today.year - years, day=today.day - 1)
+
+
+def _validate_employment_no_overlap(all_entries, entry_being_saved) -> None:
+    """Validate that the entry being saved does not overlap any other entry.
+
+    Checks both end_date >= start_date sanity and pairwise overlap against all
+    other entries that have complete date ranges.  Raises HTTPException(422) on
+    any violation so the caller can short-circuit before persisting.
+
+    Only entries with BOTH start_date AND (end_date OR is_current=True) are
+    considered — incomplete entries are skipped to avoid false positives during
+    incremental form saves.
+    """
+    today = date.today()
+
+    # Validate the entry itself first: end_date must not precede start_date.
+    if entry_being_saved.start_date and entry_being_saved.end_date:
+        if entry_being_saved.end_date < entry_being_saved.start_date:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Employment entry for '{entry_being_saved.employer_name or 'unknown'}': "
+                    f"end_date ({entry_being_saved.end_date}) cannot be before "
+                    f"start_date ({entry_being_saved.start_date})"
+                ),
+            )
+
+    # The entry being saved must have a complete range to check overlaps.
+    saved_start = entry_being_saved.start_date
+    saved_end = _employment_effective_end(entry_being_saved, today)
+    if not saved_start or not saved_end:
+        return  # Incomplete entry — nothing to check yet.
+
+    for other in all_entries:
+        # Skip the entry itself (identified by id, if already persisted).
+        if entry_being_saved.id is not None and other.id == entry_being_saved.id:
+            continue
+
+        other_start = other.start_date
+        other_end = _employment_effective_end(other, today)
+        if not other_start or not other_end:
+            continue  # Other entry is incomplete — skip.
+
+        # Two ranges [a, b] and [c, d] overlap when a <= d AND c <= b.
+        if saved_start <= other_end and other_start <= saved_end:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Employment date ranges overlap: "
+                    f"'{entry_being_saved.employer_name or 'unknown'}' "
+                    f"({saved_start} – {saved_end}) overlaps with "
+                    f"'{other.employer_name or 'unknown'}' "
+                    f"({other_start} – {other_end})"
+                ),
+            )
+
+
+def _compute_employment_validation(app) -> dict:
+    """Compute employment coverage stats and overlap pairs for the response.
+
+    Returns a dict with:
+    - total_months_covered: int
+    - months_required: 36
+    - is_sufficient: bool
+    - earliest_required_date: ISO date string
+    - overlapping_entry_ids: list of [id_a, id_b] pairs
+    """
+    today = date.today()
+    earliest_required = _date_years_ago(today, 3)
+
+    # Collect all valid date ranges from employment_history and unemployment_periods.
+    ranges: list[tuple[date, date]] = []
+
+    for emp in app.employment_history:
+        if emp.start_date:
+            eff_end = _employment_effective_end(emp, today)
+            if eff_end:
+                ranges.append((emp.start_date, eff_end))
+
+    for unemp in app.unemployment_periods:
+        if unemp.from_date and unemp.to_date:
+            ranges.append((unemp.from_date, unemp.to_date))
+
+    # Merge overlapping/adjacent ranges to avoid double-counting.
+    ranges.sort(key=lambda r: r[0])
+    merged: list[tuple[date, date]] = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1]:
+            # Overlaps with the last merged range — extend it if needed.
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+
+    # Sum total days across all merged ranges.
+    total_days = 0
+    for start, end in merged:
+        total_days += (end - start).days
+
+    total_months_covered = total_days // 30
+    months_required = 36
+
+    # Detect pairwise overlaps among employment_history entries.
+    overlapping_entry_ids: list[list[int]] = []
+    emp_entries = [
+        e
+        for e in app.employment_history
+        if e.start_date
+        and _employment_effective_end(e, today) is not None
+        and e.id is not None
+    ]
+    for i in range(len(emp_entries)):
+        for j in range(i + 1, len(emp_entries)):
+            a = emp_entries[i]
+            b = emp_entries[j]
+            a_end = _employment_effective_end(a, today)
+            b_end = _employment_effective_end(b, today)
+            if a.start_date <= b_end and b.start_date <= a_end:
+                overlapping_entry_ids.append([a.id, b.id])
+
+    return {
+        "total_months_covered": total_months_covered,
+        "months_required": months_required,
+        "is_sufficient": total_months_covered >= months_required,
+        "earliest_required_date": earliest_required.isoformat(),
+        "overlapping_entry_ids": overlapping_entry_ids,
+    }
+
+
 def _build_app_response(driver, app):
     progress, _, missing_fields = app.get_progress()
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
@@ -253,6 +401,7 @@ def _build_app_response(driver, app):
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
     res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
+    res["employment_validation"] = _compute_employment_validation(app)
     return res
 
 
@@ -569,9 +718,11 @@ async def add_employment(
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
+    await db.refresh(app, ["employment_history"])
     entry = EmploymentHistory(
         driver_application_id=app.id, **body.model_dump(exclude_none=True)
     )
+    _validate_employment_no_overlap(app.employment_history, entry)
     await entry.save(db)
     await db.refresh(app, ["employment_history"])
 
@@ -607,6 +758,8 @@ async def update_employment(
     for field, value in data.items():
         setattr(entry, field, value)
 
+    await db.refresh(app, ["employment_history"])
+    _validate_employment_no_overlap(app.employment_history, entry)
     await entry.save(db)
     await db.refresh(app, ["employment_history"])
 
