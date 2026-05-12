@@ -8,7 +8,6 @@ from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -96,8 +95,8 @@ class TestMarkPermitFailed:
 
     async def test_mark_permit_failed_sets_status_to_failed(self, db):
         """_mark_permit_failed must set permit.status = failed."""
-        from unittest.mock import patch, AsyncMock
         from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock, patch
 
         carrier = await _create_carrier(db)
         vehicle = await _create_vehicle(db, carrier.id)
@@ -124,14 +123,12 @@ class TestMarkPermitFailed:
 
     async def test_mark_permit_failed_increments_retry_count(self, db):
         """_mark_permit_failed must increment permit.retry_count."""
-        from unittest.mock import patch
         from contextlib import asynccontextmanager
+        from unittest.mock import patch
 
         carrier = await _create_carrier(db, usdot="8999002")
         vehicle = await _create_vehicle(db, carrier.id)
-        permit = await _create_permit(
-            db, carrier.id, vehicle.id, retry_count=2
-        )
+        permit = await _create_permit(db, carrier.id, vehicle.id, retry_count=2)
         original_id = permit.id
 
         @asynccontextmanager
@@ -150,8 +147,8 @@ class TestMarkPermitFailed:
 
     async def test_mark_permit_failed_handles_missing_permit_gracefully(self, db):
         """_mark_permit_failed must not raise when the permit no longer exists."""
-        from unittest.mock import patch
         from contextlib import asynccontextmanager
+        from unittest.mock import patch
 
         @asynccontextmanager
         async def mock_get_async_db():

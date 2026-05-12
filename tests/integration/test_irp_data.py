@@ -214,7 +214,9 @@ class TestGetVehicleIrpData:
         carrier = await _create_carrier(db, admin_user, "9100004")
         vehicle = await _create_vehicle(db, carrier.id, "IRP-V-4")
         await _create_irp_data(db, carrier.id, vehicle.id)
-        viewer = await _create_viewer_user(db, carrier, admin_user, "viewer_irp_read@example.com")
+        viewer = await _create_viewer_user(
+            db, carrier, admin_user, "viewer_irp_read@example.com"
+        )
         viewer_token = _token(viewer)
 
         response = await client.get(

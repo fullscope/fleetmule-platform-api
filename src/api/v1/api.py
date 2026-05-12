@@ -12,6 +12,7 @@ from src.api.v1.endpoints import (
     carriers,
     client_users,
     compliance,
+    compliance_disputes,
     credentials,
     document_templates,
     documents,
@@ -172,6 +173,12 @@ api_router.include_router(
 # compliance: self-evident
 api_router.include_router(
     compliance.router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["compliance", "agent:compliance"],
+)
+# compliance disputes: violation dispute tracker + lawyer escalation
+api_router.include_router(
+    compliance_disputes.router,
     prefix="/carriers/{client_id}/compliance",
     tags=["compliance", "agent:compliance"],
 )
