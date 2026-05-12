@@ -11,6 +11,7 @@ from fleetmule_core.schemas.candidate import (  # noqa: F401
     DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
+    InsuranceNotificationResponseRequest,
     MarkStepCompleteRequest,
     OrientationResultRequest,
     OrientationScheduleRequest,

@@ -56,6 +56,7 @@ from src.schemas.client import (
     ClientSettingsUpdate,
     ClientUpdate,
     HiringPipelineSettings,
+    InsuranceNotificationSettings,
     RequiredDocumentsSettings,
     TelegramBotSettings,
 )
@@ -430,11 +431,17 @@ async def get_carrier_settings(
         if "hiring_pipeline" in raw
         else None
     )
+    ins = (
+        InsuranceNotificationSettings.model_validate(raw["insurance_notification"])
+        if "insurance_notification" in raw
+        else None
+    )
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
         hiring_pipeline=hp,
         hiring_requirements=raw.get("hiring_requirements"),
+        insurance_notification=ins,
     )
 
 
@@ -485,6 +492,13 @@ async def update_carrier_settings(
         else:
             current_settings["hiring_requirements"] = hr_update
 
+    if "insurance_notification" in update_data:
+        ins_update = update_data["insurance_notification"]
+        if ins_update is None:
+            current_settings.pop("insurance_notification", None)
+        else:
+            current_settings["insurance_notification"] = ins_update
+
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
     await carrier.save(db)
@@ -505,11 +519,17 @@ async def update_carrier_settings(
         if "hiring_pipeline" in raw
         else None
     )
+    ins = (
+        InsuranceNotificationSettings.model_validate(raw["insurance_notification"])
+        if "insurance_notification" in raw
+        else None
+    )
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
         hiring_pipeline=hp,
         hiring_requirements=raw.get("hiring_requirements"),
+        insurance_notification=ins,
     )
 
 

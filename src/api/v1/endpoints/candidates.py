@@ -65,6 +65,7 @@ from src.schemas.candidate import (
     DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
+    InsuranceNotificationResponseRequest,
     MarkStepCompleteRequest,
     OrientationResultRequest,
     OrientationScheduleRequest,
@@ -1719,6 +1720,72 @@ async def cdl_review(
         status=body.status,
         notes=body.notes,
     )
+
+
+# ──────────────────────────────────────────────
+# Insurance Notification
+# ──────────────────────────────────────────────
+
+
+@router.post(
+    "/{candidate_id}/send-insurance-notification",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def send_insurance_notification(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Send insurance notification emails for a candidate."""
+    try:
+        result = await hiring_service.send_insurance_notification(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
+    await db.commit()
+    return result
+
+
+@router.post(
+    "/{candidate_id}/record-insurance-response",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+)
+async def record_insurance_response(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: InsuranceNotificationResponseRequest,
+) -> Any:
+    """Record insurance company's response for a candidate."""
+    try:
+        result = await hiring_service.record_insurance_response(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            result=body.result,
+            notes=body.notes,
+        )
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
+    await db.commit()
+    return result
 
 
 # ──────────────────────────────────────────────
