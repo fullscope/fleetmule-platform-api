@@ -54,16 +54,12 @@ class TestCreatePermitFailureTask:
         with pytest.MonkeyPatch.context() as mp:
             from fleetmule_core.models import task as task_module
 
-            original_save = task_module.Task.save
-
             async def patched_save(self, session):
                 saved_tasks.append(self)
 
             mp.setattr(task_module.Task, "save", patched_save)
 
-            task = await create_permit_failure_task(
-                db, permit, "Portal timed out"
-            )
+            task = await create_permit_failure_task(db, permit, "Portal timed out")
 
         assert task.client_id == permit.client_id
         assert task.module == "permits"
