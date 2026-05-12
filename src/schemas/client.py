@@ -1,9 +1,10 @@
 from datetime import datetime
+from typing import Literal
 
 from fleetmule_core.models.carrier import AuthorityStatus
 from fleetmule_core.schemas.pipeline import VALID_STEP_IDS, HiringPipelineStepConfig
 from pydantic import ConfigDict, field_validator
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 
 class ClientCreate(SQLModel):
@@ -81,6 +82,17 @@ class TelegramBotSettings(SQLModel):
     read_all_messages: bool = False
 
 
+class InsuranceNotificationSettings(SQLModel):
+    """Per-carrier insurance notification configuration."""
+
+    trigger_point: Literal["after_mvr", "after_cdl"] = "after_mvr"
+    requirement_level: Literal["required", "optional", "disabled"] = "optional"
+    auto_send: bool = False
+    include_mvr_report: bool = True
+    include_cdl_info: bool = True
+    custom_message: str | None = Field(default=None, max_length=2000)
+
+
 class HiringPipelineSettings(SQLModel):
     """Per-carrier hiring pipeline configuration for the settings API.
 
@@ -111,7 +123,13 @@ class HiringPipelineSettings(SQLModel):
         return v
 
 
-_VALID_HIRING_STEP_IDS = {"cdl_review", "mvr", "clearinghouse", "psp"}
+_VALID_HIRING_STEP_IDS = {
+    "cdl_review",
+    "mvr",
+    "clearinghouse",
+    "psp",
+    "insurance_notification",
+}
 
 
 class ClientSettingsRead(SQLModel):
@@ -121,6 +139,7 @@ class ClientSettingsRead(SQLModel):
     telegram_bot: TelegramBotSettings | None = None
     hiring_pipeline: HiringPipelineSettings | None = None
     hiring_requirements: dict[str, str] | None = None
+    insurance_notification: InsuranceNotificationSettings | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -131,6 +150,7 @@ class ClientSettingsUpdate(SQLModel):
     telegram_bot: TelegramBotSettings | None = None
     hiring_pipeline: HiringPipelineSettings | None = None
     hiring_requirements: dict[str, str] | None = None
+    insurance_notification: InsuranceNotificationSettings | None = None
 
     @field_validator("hiring_requirements")
     @classmethod

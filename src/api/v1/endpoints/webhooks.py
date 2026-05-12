@@ -401,6 +401,23 @@ async def _process_tazworks_order_completed(
                 db=db,
             )
 
+        # Auto-trigger insurance notification if configured
+        if normalized_status in ("clear", "review"):
+            try:
+                from fleetmule_core.services import hiring_service
+
+                await hiring_service.maybe_auto_send_insurance_notification(
+                    db,
+                    candidate=driver,
+                    trigger_step="mvr",
+                )
+            except Exception:
+                logger.warning(
+                    "insurance_auto_send_failed_after_mvr",
+                    driver_id=driver.id,
+                    exc_info=True,
+                )
+
         logger.info(
             "tazworks_bg_order_processed",
             driver_id=driver.id,
