@@ -3,6 +3,8 @@ from fastapi import APIRouter, Depends
 from src.api.v1.endpoints import (
     activity_log,
     admin,
+    admin_carriers,
+    admin_usage,
     auth,
     bot_dms,
     bot_groups,
@@ -81,6 +83,16 @@ api_router.include_router(
     tags=["users", "mcp_exclude"],
 )
 api_router.include_router(admin.router, prefix="/admin", tags=["admin", "mcp_exclude"])
+api_router.include_router(
+    admin_carriers.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+)
+api_router.include_router(
+    admin_usage.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+)
 
 # Core Entities
 # ── Carriers router (RBV2.7: BC /clients shim removed) ───────────────────────
