@@ -485,6 +485,7 @@ class TestClientSettingsEndpoints:
             "telegram_bot": None,
             "hiring_pipeline": None,
             "hiring_requirements": None,
+            "insurance_notification": None,
         }
 
     @pytest.mark.asyncio
@@ -582,6 +583,7 @@ class TestClientSettingsEndpoints:
             "telegram_bot": None,
             "hiring_pipeline": None,
             "hiring_requirements": None,
+            "insurance_notification": None,
         }
 
         # Confirm GET also returns null
@@ -595,6 +597,7 @@ class TestClientSettingsEndpoints:
             "telegram_bot": None,
             "hiring_pipeline": None,
             "hiring_requirements": None,
+            "insurance_notification": None,
         }
 
     @pytest.mark.asyncio
@@ -634,6 +637,7 @@ class TestClientSettingsEndpoints:
             "telegram_bot": None,
             "hiring_pipeline": None,
             "hiring_requirements": None,
+            "insurance_notification": None,
         }
 
     @pytest.mark.asyncio
