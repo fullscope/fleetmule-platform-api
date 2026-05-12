@@ -71,8 +71,15 @@ class SendEmailService:
         private: bool = False,
         sender_name: str | None = None,
         sender_email: str | None = None,
+        attachments: list[dict] | None = None,
     ) -> UcMessage:
-        """Send an email and persist the outgoing message."""
+        """Send an email and persist the outgoing message.
+
+        ``attachments`` is an optional list of ``{"content": b64, "filename":
+        str, "content_type": str}`` dicts matching the provider payload
+        produced by :meth:`send_files`. When provided, the attachments ride
+        along with the text body in a single outbound message.
+        """
         to_email = await self._resolve_to_email()
 
         request_attrs = content_attributes or {}
@@ -92,11 +99,11 @@ class SendEmailService:
         )
 
         try:
-            result, _, transport_attrs = await self._dispatch_send(
+            result, sent_attachments, transport_attrs = await self._dispatch_send(
                 to=to_email,
                 subject=subject,
                 body_html=body_html,
-                attachments=None,
+                attachments=attachments,
                 in_reply_to=in_reply_to,
             )
             source_id = getattr(result, "message_id", None) or getattr(
@@ -115,12 +122,26 @@ class SendEmailService:
                 "Failed to send email",
             ) from None
 
+        attachments_meta: list[dict] | None = None
+        if sent_attachments:
+            attachments_meta = sent_attachments
+        elif attachments:
+            attachments_meta = [
+                {
+                    "filename": a.get("filename"),
+                    "content_type": a.get("content_type"),
+                }
+                for a in attachments
+            ]
+
         merged_attributes = {
             **request_attrs,
             "subject": subject,
             "body_html": body_html,
             **transport_attrs,
         }
+        if attachments_meta:
+            merged_attributes["attachments"] = attachments_meta
 
         builder = MessageBuilder(
             db=self.db,
