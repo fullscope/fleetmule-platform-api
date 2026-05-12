@@ -84,6 +84,12 @@ class CarrierMemberInvite(BaseModel):
     carrier_role_name: str
 
 
+class AdminCarrierRead(CarrierRead):
+    """Extended carrier schema for admin listing with member count."""
+
+    member_count: int = 0
+
+
 # ---------------------------------------------------------------------------
 # Backward-compat aliases (remove in RBV2.7 — policy §5)
 # ---------------------------------------------------------------------------

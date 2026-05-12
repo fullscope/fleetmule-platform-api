@@ -90,3 +90,12 @@ class UserClientMembershipRead(SQLModel):
     client_id: int
     access_scope: str
     created_at: datetime
+
+
+class PlatformStatistics(SQLModel):
+    """Aggregate platform-wide statistics for the super admin panel."""
+
+    total_carriers: int
+    total_users: int
+    total_active_drivers: int
+    total_active_vehicles: int

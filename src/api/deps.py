@@ -429,6 +429,19 @@ async def get_admin_user(current_user: CurrentUser, db: AsyncSessionDep) -> User
 AdminUser = Annotated[User, Depends(get_admin_user)]
 
 
+async def get_super_admin_user(current_user: CurrentUser) -> User:
+    """Dependency that ensures the user is a super_admin."""
+    if current_user.role != SystemRoleEnum.super_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super admin access required",
+        )
+    return current_user
+
+
+SuperAdminUser = Annotated[User, Depends(get_super_admin_user)]
+
+
 def require_signed_bot_token(surface: str) -> Callable:
     """Returns a FastAPI dependency that enforces a valid MCP JWT with the given surface.
 
