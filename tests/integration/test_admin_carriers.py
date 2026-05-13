@@ -433,9 +433,7 @@ class TestAdminUsageDailyEndpoint:
     ):
         """Daily without a Bearer token returns 401."""
         carrier = await _make_carrier(db, usdot="ADMD0001")
-        response = await client.get(
-            f"/api/v1/admin/carriers/{carrier.id}/usage/daily"
-        )
+        response = await client.get(f"/api/v1/admin/carriers/{carrier.id}/usage/daily")
         assert response.status_code == 401
 
     @pytest.mark.asyncio

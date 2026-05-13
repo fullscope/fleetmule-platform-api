@@ -12,6 +12,7 @@ from fleetmule_core.integrations.fmcsa import (
 )
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.models.carrier import Alert, AlertSeverity, AlertStatus
+from fleetmule_core.models.dispute import Dispute
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
     FmcsaCarrierProfile,
@@ -294,6 +295,7 @@ def _enrich_inspection(
     first_name: str | None = None,
     last_name: str | None = None,
     unit_number: str | None = None,
+    has_dispute: bool = False,
 ) -> InspectionRead:
     """Build an enriched InspectionRead from a model + optional JOIN columns."""
     data = InspectionRead.model_validate(insp, from_attributes=True)
@@ -364,6 +366,7 @@ def _enrich_inspection(
     # Denormalized driver/vehicle names from JOIN
     data.driver_name = f"{first_name} {last_name}".strip() if first_name else None
     data.vehicle_unit_number = unit_number
+    data.has_dispute = has_dispute
 
     return data
 
@@ -387,12 +390,22 @@ async def get_inspections(
             detail="Client has no DOT number configured",
         )
 
+    has_dispute_expr = (
+        select(1)
+        .select_from(Dispute)
+        .join(FmcsaViolation, Dispute.violation_id == FmcsaViolation.id)
+        .where(FmcsaViolation.inspection_id == FmcsaInspection.id)
+        .exists()
+        .label("has_dispute")
+    )
+
     stmt = (
         select(
             FmcsaInspection,
             Driver.first_name,
             Driver.last_name,
             Vehicle.unit_number,
+            has_dispute_expr,
         )
         .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
         .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
@@ -409,8 +422,12 @@ async def get_inspections(
     rows = result.all()
 
     enriched: list[InspectionRead] = []
-    for insp, first_name, last_name, unit_number in rows:
-        enriched.append(_enrich_inspection(insp, first_name, last_name, unit_number))
+    for insp, first_name, last_name, unit_number, has_dispute in rows:
+        enriched.append(
+            _enrich_inspection(
+                insp, first_name, last_name, unit_number, bool(has_dispute)
+            )
+        )
 
     return enriched
 
@@ -427,12 +444,21 @@ async def get_inspection_detail(
     client: ClientDep,
 ) -> Any:
     """Get a single inspection record with driver/vehicle denormalization."""
+    has_dispute_expr = (
+        select(1)
+        .select_from(Dispute)
+        .join(FmcsaViolation, Dispute.violation_id == FmcsaViolation.id)
+        .where(FmcsaViolation.inspection_id == FmcsaInspection.id)
+        .exists()
+        .label("has_dispute")
+    )
     stmt = (
         select(
             FmcsaInspection,
             Driver.first_name,
             Driver.last_name,
             Vehicle.unit_number,
+            has_dispute_expr,
         )
         .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
         .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
@@ -447,8 +473,10 @@ async def get_inspection_detail(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
-    insp, first_name, last_name, unit_number = row
-    return _enrich_inspection(insp, first_name, last_name, unit_number)
+    insp, first_name, last_name, unit_number, has_dispute = row
+    return _enrich_inspection(
+        insp, first_name, last_name, unit_number, bool(has_dispute)
+    )
 
 
 @router.patch(

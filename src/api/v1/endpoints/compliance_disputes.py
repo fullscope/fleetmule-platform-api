@@ -9,12 +9,19 @@ existing compliance routes. Covers:
 - Dispute event/audit trail
 """
 
-import re
 import uuid
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    status,
+)
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.dispute import (
     Dispute,
@@ -27,9 +34,7 @@ from fleetmule_core.models.fmcsa import FmcsaInspection, FmcsaViolation
 from fleetmule_core.schemas.dispute import (
     DisputeCreate,
     DisputeDetailRead,
-    DisputeDocumentPresignRequest,
     DisputeDocumentRead,
-    DisputeDocumentRecordRequest,
     DisputeEscalateRequest,
     DisputeEventRead,
     DisputeRead,
@@ -51,7 +56,9 @@ from src.schemas.document import _ALLOWED_CONTENT_TYPES
 from src.services.dispute_lawyer_notification import (
     notify_lawyer_after_escalation,
 )
-from src.utils.filenames import sanitize_filename
+from src.utils.filenames import resolve_content_type, sanitize_filename
+
+_MAX_DISPUTE_DOC_BYTES = 25 * 1024 * 1024  # 25 MB
 
 logger = structlog.get_logger(__name__)
 
@@ -254,7 +261,43 @@ async def list_disputes(
         },
         default_column=Dispute.opened_at,
     )
-    return await paginate(db, stmt)
+
+    async def transform(items: list[Dispute]) -> list[DisputeRead]:
+        if not items:
+            return []
+        violation_ids = {d.violation_id for d in items}
+        violations_result = await db.exec(
+            select(
+                FmcsaViolation.id,
+                FmcsaViolation.violation_code,
+                FmcsaViolation.inspection_id,
+            ).where(FmcsaViolation.id.in_(violation_ids))
+        )
+        violation_map: dict[int, tuple[str, int]] = {
+            v_id: (v_code, insp_id) for v_id, v_code, insp_id in violations_result.all()
+        }
+
+        inspection_ids = {insp_id for _, insp_id in violation_map.values()}
+        inspections_result = await db.exec(
+            select(FmcsaInspection.id, FmcsaInspection.report_number).where(
+                FmcsaInspection.id.in_(inspection_ids)
+            )
+        )
+        inspection_map: dict[int, str] = dict(inspections_result.all())
+
+        enriched: list[DisputeRead] = []
+        for d in items:
+            data = DisputeRead.model_validate(d, from_attributes=True).model_dump()
+            v = violation_map.get(d.violation_id)
+            if v is not None:
+                violation_code, inspection_id = v
+                data["violation_code"] = violation_code
+                data["inspection_id"] = inspection_id
+                data["inspection_report_number"] = inspection_map.get(inspection_id)
+            enriched.append(DisputeRead.model_validate(data))
+        return enriched
+
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post(
@@ -414,7 +457,7 @@ async def escalate_dispute(
     await notify_lawyer_after_escalation(
         db,
         dispatcher,
-        carrier_id=client.id,
+        carrier=client,
         current_user=current_user,
         dispute=dispute,
         lawyer=lawyer,
@@ -476,98 +519,77 @@ async def list_dispute_documents(
 
 
 @router.post(
-    "/disputes/{dispute_id}/documents/presign",
+    "/disputes/{dispute_id}/documents/upload",
+    response_model=DisputeDocumentRead,
+    status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
+    tags=["mcp_exclude"],
 )
-async def presign_dispute_document(
+async def upload_dispute_document(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
     dispute_id: int,
-    body: DisputeDocumentPresignRequest,
+    file: UploadFile = File(...),
+    is_lawyer_doc: bool = Form(False),
 ) -> Any:
+    """Upload a dispute document file directly through the backend.
+
+    The backend streams the file to S3 server-side and persists the
+    DisputeDocument record. Replaces the prior browser→S3 presigned-POST
+    flow so the upload doesn't depend on S3 bucket CORS.
+    """
     dispute = await _get_dispute_or_404(db, client.id, dispute_id)
-    if body.content_type not in _ALLOWED_CONTENT_TYPES:
+
+    file_content = await file.read()
+    file_size = len(file_content)
+    if file_size > _MAX_DISPUTE_DOC_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=(
+                f"File size exceeds maximum allowed size of "
+                f"{_MAX_DISPUTE_DOC_BYTES // (1024 * 1024)}MB"
+            ),
+        )
+
+    content_type = resolve_content_type(
+        file_content, file.content_type or "application/octet-stream"
+    )
+    if content_type not in _ALLOWED_CONTENT_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Unsupported file type",
         )
-    safe_name = sanitize_filename(body.filename)
+
+    safe_name = sanitize_filename(file.filename or "")
     uid = uuid.uuid4().hex[:12]
     s3_key = f"clients/{client.id}/disputes/{dispute.id}/documents/{uid}/{safe_name}"
 
     s3 = get_s3_service()
-    result = s3.generate_presigned_url(s3_key, body.content_type)
-    if not result:
+    if not s3.upload_file(
+        file_content=file_content,
+        object_name=s3_key,
+        content_type=content_type,
+    ):
         logger.error(
-            "dispute_document_presign_failed",
+            "dispute_document_upload_failed",
             dispute_id=dispute.id,
             s3_key=s3_key,
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to generate presigned URL",
-        )
-    return {
-        "upload_url": result["url"],
-        "fields": result["fields"],
-        "key": s3_key,
-        "filename": safe_name,
-    }
-
-
-@router.post(
-    "/disputes/{dispute_id}/documents",
-    response_model=DisputeDocumentRead,
-    status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
-)
-async def record_dispute_document(
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-    dispute_id: int,
-    body: DisputeDocumentRecordRequest,
-) -> Any:
-    dispute = await _get_dispute_or_404(db, client.id, dispute_id)
-    expected_prefix = f"clients/{client.id}/disputes/{dispute.id}/documents/"
-    if not body.s3_key.startswith(expected_prefix):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid s3_key — must match the presigned upload path",
-        )
-
-    raw_suffix = body.s3_key[len(expected_prefix) :]
-    parts = raw_suffix.split("/", 1)
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid s3_key format — expected {prefix}{uid}/{filename}",
-        )
-    uid_segment = parts[0]
-    if not re.fullmatch(r"[a-f0-9]{8,32}", uid_segment):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid s3_key format — uid segment is not valid",
-        )
-    safe_filename = sanitize_filename(parts[1])
-    canonical_s3_key = f"{expected_prefix}{uid_segment}/{safe_filename}"
-
-    if body.mime_type not in _ALLOWED_CONTENT_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unsupported file type",
+            detail="Failed to upload file to storage",
         )
 
     doc = await dispute_service.add_document(
         db,
         dispute=dispute,
         actor=current_user,
-        s3_key=canonical_s3_key,
-        filename=sanitize_filename(body.filename),
-        mime_type=body.mime_type,
-        size_bytes=body.size_bytes,
-        is_lawyer_doc=body.is_lawyer_doc,
+        s3_key=s3_key,
+        filename=safe_name,
+        mime_type=content_type,
+        size_bytes=file_size,
+        is_lawyer_doc=is_lawyer_doc,
     )
     return doc
 
