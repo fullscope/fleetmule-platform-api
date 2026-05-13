@@ -35,6 +35,7 @@ from dataclasses import dataclass
 import sqlalchemy as sa
 import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.dispute import Dispute, Lawyer
 from fleetmule_core.models.fmcsa import FmcsaInspection, FmcsaViolation
 from fleetmule_core.models.uc_contact import UcContact
@@ -77,7 +78,7 @@ async def notify_lawyer_after_escalation(
     db: AsyncSession,
     dispatcher,
     *,
-    carrier_id: int,
+    carrier: Carrier,
     current_user: User,
     dispute: Dispute,
     lawyer: Lawyer,
@@ -103,7 +104,7 @@ async def notify_lawyer_after_escalation(
     # — using the carrier inbox here keeps both flows pointed at the same
     # conversation row.
     try:
-        inbox = await _resolve_carrier_inbox(db, carrier_id)
+        inbox = await _resolve_carrier_inbox(db, carrier.id)
     except Exception as exc:
         logger.exception(
             "dispute_lawyer_notify_inbox_resolve_failed",
@@ -116,7 +117,7 @@ async def notify_lawyer_after_escalation(
 
     try:
         contact = await _find_or_upsert_lawyer_contact(
-            db, carrier_id=carrier_id, lawyer=lawyer
+            db, carrier_id=carrier.id, lawyer=lawyer
         )
     except Exception as exc:
         logger.exception(
@@ -169,6 +170,7 @@ async def notify_lawyer_after_escalation(
                 inbox=inbox,
                 conversation=conversation,
                 current_user=current_user,
+                carrier=carrier,
                 dispute=dispute,
                 lawyer=lawyer,
                 message=message_to_lawyer,
@@ -194,6 +196,7 @@ async def notify_lawyer_after_escalation(
                 inbox=inbox,
                 conversation=conversation,
                 current_user=current_user,
+                carrier=carrier,
                 dispute=dispute,
                 lawyer=lawyer,
                 message=message_to_lawyer,
@@ -225,6 +228,7 @@ async def _send_email(
     inbox: UcInbox,
     conversation: UcConversation,
     current_user: User,
+    carrier: Carrier,
     dispute: Dispute,
     lawyer: Lawyer,
     message: str | None,
@@ -257,7 +261,7 @@ async def _send_email(
         sender_name=sender_name,
         sender_email=sender_email,
         content_attributes={
-            "subject": f"Fleetmule — Dispute #{dispute.id} assigned",
+            "subject": f"Fleetmule — {carrier.name} — Dispute #{dispute.id} assigned",
             "body_html": body_html,
             "dispute_id": dispute.id,
             "channel": ChannelType.email,
@@ -275,6 +279,7 @@ async def _send_sms(
     inbox: UcInbox,
     conversation: UcConversation,
     current_user: User,
+    carrier: Carrier,
     dispute: Dispute,
     lawyer: Lawyer,
     message: str | None,
@@ -287,6 +292,7 @@ async def _send_sms(
         raise RuntimeError("Inbox not configured for SMS")
 
     body = _build_sms_body(
+        carrier=carrier,
         lawyer=lawyer,
         dispute=dispute,
         message=message,
@@ -567,6 +573,7 @@ async def _build_evidence_attachments(
 
 def _build_sms_body(
     *,
+    carrier: Carrier,
     lawyer: Lawyer,
     dispute: Dispute,
     message: str | None,
@@ -586,7 +593,7 @@ def _build_sms_body(
 
     lines = [
         f"Fleetmule: Hello {greeting_name},",
-        f"You have been assigned to FMCSA dispute #{dispute.id}.",
+        f"You have been assigned to FMCSA dispute #{dispute.id} for {carrier.name}.",
         f"Summary: {summary}",
     ]
     if message:

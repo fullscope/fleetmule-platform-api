@@ -139,6 +139,8 @@ class InspectionRead(SQLModel):
     # Denormalized display fields (populated via JOIN)
     driver_name: str | None = None
     vehicle_unit_number: str | None = None
+    # True if any violation under this inspection has an associated dispute.
+    has_dispute: bool = False
 
 
 class InspectionUpdate(SQLModel):
