@@ -3,6 +3,9 @@ from fastapi import APIRouter, Depends
 from src.api.v1.endpoints import (
     activity_log,
     admin,
+    admin_analytics,
+    admin_audit_log,
+    admin_carrier_limits,
     admin_carriers,
     admin_usage,
     auth,
@@ -91,6 +94,21 @@ api_router.include_router(
 )
 api_router.include_router(
     admin_usage.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+)
+api_router.include_router(
+    admin_carrier_limits.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+)
+api_router.include_router(
+    admin_audit_log.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+)
+api_router.include_router(
+    admin_analytics.router,
     prefix="/admin",
     tags=["admin", "mcp_exclude"],
 )
