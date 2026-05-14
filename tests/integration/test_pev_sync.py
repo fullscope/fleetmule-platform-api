@@ -1,16 +1,15 @@
-"""Integration tests for PEV employer-name/email sync behaviour and DELETE endpoint.
+"""Integration tests for PEV decoupled sync behaviour and DELETE endpoint.
 
-Covers:
-  1. Rename propagates — updating employer_name/email on a pending PevRequest via
-     PUT /candidates/{id}/application/employment/{entry_id} syncs the PevRequest.
-  2. Sent rows are frozen — PevRequests that are in 'sent' status are not mutated
-     when the employment entry is updated.
-  3. Legacy backfill — PevRequests created before the rename feature (no row yet)
-     are created by sync_pev_request_for_entry.
-  4. Lazy-sync repairs drifted pending rows — the GET /pev/ list endpoint
-     (_sync_pev_with_employment) fixes drifted employer_name/email on pending rows.
-  5. Lazy-sync leaves sent rows alone — the list endpoint does not touch rows
-     whose status is 'sent', 'completed', or 'voided'.
+After the PEV-decoupling enhancement, PEV records are independent of the
+Driver Application once created.  Covers:
+  1. Decoupled updates — updating employer_name/email on an employment entry
+     does NOT propagate to the linked PevRequest (any status).
+  2. Lazy-sync create-only — the GET /pev/ list endpoint creates missing
+     PevRequests for new employment entries but does NOT repair drifted rows
+     or prune orphaned rows.
+  3. Employment entry deletion unlinks — deleting an employment entry sets
+     PevRequest.employment_history_id = NULL instead of deleting the PEV.
+  4. DELETE /pev/{id} endpoint still works independently.
 
 Implementation note: tests that exercise code paths triggered by HTTP requests
 to the list endpoint need to flush the session and expunge the DriverApplication
@@ -163,19 +162,19 @@ async def _flush_and_expunge_app(db: AsyncSession, app: DriverApplication) -> No
 # ---------------------------------------------------------------------------
 
 
-class TestPevSyncOnEmployerRename:
-    """Scenario 1 & 2: update_application_entry propagates renames to pending PevRequests
-    but leaves non-pending rows untouched."""
+class TestPevDecoupledUpdates:
+    """Scenario 1: update_application_entry does NOT propagate changes to PevRequests.
+    PEVs are decoupled from the Driver Application after creation."""
 
     @pytest.mark.asyncio
-    async def test_rename_propagates_to_pending_pev_request(
+    async def test_rename_does_not_propagate_to_pending_pev_request(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """PUT on an employment entry syncs employer_name/email to the pending PevRequest."""
+        """PUT on an employment entry does NOT sync employer_name/email to the pending PevRequest."""
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, app = await _make_driver_with_application(db, carrier.id)
         entry = await _make_employment_history(
@@ -207,13 +206,13 @@ class TestPevSyncOnEmployerRename:
 
         assert resp.status_code == 200
 
-        # Reload from DB to check updated values
+        # PEV must remain unchanged — no sync propagation
         await db.flush()
         db.expunge(pev)
         refreshed_pev = await PevRequest.find(db, pev.id)
         assert refreshed_pev is not None
-        assert refreshed_pev.employer_name == "Renamed Co"
-        assert refreshed_pev.employer_email == "renamed@example.com"
+        assert refreshed_pev.employer_name == "Original Co"
+        assert refreshed_pev.employer_email == "original@example.com"
         assert refreshed_pev.status == PevRequestStatus.pending
 
     @pytest.mark.asyncio
@@ -315,68 +314,14 @@ class TestPevSyncOnEmployerRename:
 
 
 # ---------------------------------------------------------------------------
-# TestPevSyncLegacyBackfill
+# TestPevLazySyncCreateOnly
 # ---------------------------------------------------------------------------
 
 
-class TestPevSyncLegacyBackfill:
-    """Scenario 3: sync_pev_request_for_entry creates a new row when none exists."""
-
-    @pytest.mark.asyncio
-    async def test_backfill_creates_pev_request_when_none_exists(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """PUT on an employment entry with no PevRequest causes one to be created."""
-        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
-        driver, app = await _make_driver_with_application(db, carrier.id)
-        entry = await _make_employment_history(
-            db,
-            app.id,
-            employer_name="Legacy Co",
-            employer_email=None,  # No email — prevents auto-send that would change status
-        )
-        # Deliberately do NOT create a PevRequest — simulates legacy data
-
-        resp = await client.put(
-            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/application/employment/{entry.id}",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={
-                "employer_name": "Legacy Co Updated",
-                "employer_city": "Dallas",
-                "employer_state": "TX",
-            },
-        )
-
-        assert resp.status_code == 200
-
-        # A new PevRequest should have been created for this entry
-        await db.flush()
-        result = await db.exec(
-            select(PevRequest).where(
-                PevRequest.employment_history_id == entry.id,
-                PevRequest.driver_id == driver.id,
-            )
-        )
-        created_pev = result.first()
-        assert created_pev is not None
-        # Status stays pending (no email to auto-send to)
-        assert created_pev.status == PevRequestStatus.pending
-        # The new row gets values from the entry as updated by the endpoint
-        assert created_pev.employer_name == "Legacy Co Updated"
-
-
-# ---------------------------------------------------------------------------
-# TestPevLazySyncRepair
-# ---------------------------------------------------------------------------
-
-
-class TestPevLazySyncRepair:
-    """Scenario 4 & 5: _sync_pev_with_employment (lazy-sync on GET /pev/) repairs
-    drifted pending rows but leaves non-pending rows untouched.
+class TestPevLazySyncCreateOnly:
+    """Scenario 2: _sync_pev_with_employment (lazy-sync on GET /pev/) creates
+    missing PevRequests for new employment entries but does NOT repair drifted
+    rows or prune orphaned rows.
 
     These tests flush the session and expunge the DriverApplication and its
     employment_history entries from the session identity map before the HTTP
@@ -385,18 +330,18 @@ class TestPevLazySyncRepair:
     """
 
     @pytest.mark.asyncio
-    async def test_lazy_sync_repairs_drifted_pending_row(
+    async def test_lazy_sync_does_not_repair_drifted_pending_row(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """GET /pev/ repairs a pending PevRequest whose employer fields have drifted."""
+        """GET /pev/ does NOT repair a pending PevRequest whose employer fields have drifted."""
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, app = await _make_driver_with_application(db, carrier.id)
 
-        # EmploymentHistory has the authoritative (new) values
+        # EmploymentHistory has updated values
         entry = await _make_employment_history(
             db,
             app.id,
@@ -404,7 +349,7 @@ class TestPevLazySyncRepair:
             employer_email="current@example.com",
         )
 
-        # PevRequest has the stale (old) values — simulates drift
+        # PevRequest has stale values — lazy-sync should NOT repair them
         pev = await _make_pev_request(
             db,
             driver.id,
@@ -415,13 +360,9 @@ class TestPevLazySyncRepair:
             status=PevRequestStatus.pending,
         )
 
-        # Expunge the DriverApplication and its entries so the HTTP handler's
-        # selectinload re-fetches from DB (otherwise the empty in-memory list
-        # is returned as "already loaded").
         await _flush_and_expunge_app(db, app)
         db.expunge(pev)
 
-        # Calling the list endpoint triggers _sync_pev_with_employment
         resp = await client.get(
             f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -431,17 +372,17 @@ class TestPevLazySyncRepair:
         data = resp.json()
         assert len(data) == 1
 
-        # The returned data should reflect the repaired values
-        assert data[0]["employer_name"] == "Current Name Co"
-        assert data[0]["employer_email"] == "current@example.com"
+        # PEV must keep its own (stale) values — no repair
+        assert data[0]["employer_name"] == "Stale Name Co"
+        assert data[0]["employer_email"] == "stale@example.com"
 
-        # Verify the DB row was also updated
+        # Verify the DB row was NOT updated
         await db.flush()
         result = await db.exec(select(PevRequest).where(PevRequest.id == pev.id))
         refreshed_pev = result.first()
         assert refreshed_pev is not None
-        assert refreshed_pev.employer_name == "Current Name Co"
-        assert refreshed_pev.employer_email == "current@example.com"
+        assert refreshed_pev.employer_name == "Stale Name Co"
+        assert refreshed_pev.employer_email == "stale@example.com"
 
     @pytest.mark.asyncio
     async def test_lazy_sync_leaves_sent_rows_alone(
@@ -588,34 +529,34 @@ class TestPevLazySyncRepair:
 # ---------------------------------------------------------------------------
 
 
-class TestPevDeleteOnEntryRemoval:
-    """Scenario: deleting an employment entry removes pending PevRequests but
-    leaves sent/completed/voided rows intact (they become orphans via SET NULL)."""
+class TestPevUnlinkOnEntryRemoval:
+    """Scenario: deleting an employment entry unlinks (sets employment_history_id=NULL)
+    on all PevRequests regardless of status, preserving them as standalone PEVs."""
 
     @pytest.mark.asyncio
-    async def test_delete_employment_entry_removes_pending_pev(
+    async def test_delete_employment_entry_unlinks_pending_pev(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """DELETE /application/employment/{id} deletes a linked pending PevRequest."""
+        """DELETE /application/employment/{id} unlinks a pending PevRequest (sets FK to NULL)."""
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, app = await _make_driver_with_application(db, carrier.id)
         entry = await _make_employment_history(
             db,
             app.id,
-            employer_name="To Be Deleted Co",
-            employer_email="tbd@example.com",
+            employer_name="To Be Unlinked Co",
+            employer_email="unlink@example.com",
         )
         pev = await _make_pev_request(
             db,
             driver.id,
             carrier.id,
             entry.id,
-            employer_name="To Be Deleted Co",
-            employer_email="tbd@example.com",
+            employer_name="To Be Unlinked Co",
+            employer_email="unlink@example.com",
             status=PevRequestStatus.pending,
         )
         pev_id = pev.id
@@ -627,10 +568,14 @@ class TestPevDeleteOnEntryRemoval:
 
         assert resp.status_code == 200
 
-        # The pending PevRequest must be gone
+        # The pending PevRequest must still exist but with employment_history_id = NULL
         await db.flush()
+        db.expunge(pev)
         result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
-        assert result.first() is None
+        refreshed = result.first()
+        assert refreshed is not None
+        assert refreshed.employment_history_id is None
+        assert refreshed.status == PevRequestStatus.pending
 
     @pytest.mark.asyncio
     async def test_delete_employment_entry_leaves_sent_pev_intact(
@@ -640,7 +585,7 @@ class TestPevDeleteOnEntryRemoval:
         admin_user: User,
         admin_token: str,
     ):
-        """DELETE /application/employment/{id} does NOT delete a PevRequest in 'sent' status."""
+        """DELETE /application/employment/{id} unlinks a sent PevRequest (sets FK to NULL)."""
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, app = await _make_driver_with_application(db, carrier.id)
         entry = await _make_employment_history(
@@ -667,14 +612,13 @@ class TestPevDeleteOnEntryRemoval:
 
         assert resp.status_code == 200
 
-        # The sent PevRequest must still exist and retain its status.
-        # (The ondelete="SET NULL" FK cascade that sets employment_history_id to NULL
-        # is enforced at the DB level; SQLite in tests does not run FK cascades by
-        # default, so we only assert the row survives and the status is unchanged.)
+        # The sent PevRequest must still exist with employment_history_id unlinked.
         await db.flush()
+        db.expunge(pev)
         result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
         refreshed = result.first()
         assert refreshed is not None
+        assert refreshed.employment_history_id is None
         assert refreshed.status == PevRequestStatus.sent
 
     @pytest.mark.asyncio
@@ -685,7 +629,7 @@ class TestPevDeleteOnEntryRemoval:
         admin_user: User,
         admin_token: str,
     ):
-        """DELETE /application/employment/{id} does NOT delete a completed PevRequest."""
+        """DELETE /application/employment/{id} unlinks a completed PevRequest (sets FK to NULL)."""
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, app = await _make_driver_with_application(db, carrier.id)
         entry = await _make_employment_history(
@@ -712,13 +656,13 @@ class TestPevDeleteOnEntryRemoval:
 
         assert resp.status_code == 200
 
-        # The completed PevRequest must still exist and retain its status.
-        # (The ondelete="SET NULL" FK cascade is enforced at the DB level;
-        # SQLite in tests does not run FK cascades by default.)
+        # The completed PevRequest must still exist with employment_history_id unlinked.
         await db.flush()
+        db.expunge(pev)
         result = await db.exec(select(PevRequest).where(PevRequest.id == pev_id))
         refreshed = result.first()
         assert refreshed is not None
+        assert refreshed.employment_history_id is None
         assert refreshed.status == PevRequestStatus.completed
 
     @pytest.mark.asyncio
@@ -761,37 +705,36 @@ class TestPevDeleteOnEntryRemoval:
 # ---------------------------------------------------------------------------
 
 
-class TestPevOrphanPrune:
-    """Scenario: _sync_pev_with_employment prunes orphaned pending PevRequests
-    (employment_history_id IS NULL, status=pending) while leaving non-pending
-    orphans untouched."""
+class TestPevStandalonePevKept:
+    """Scenario: _sync_pev_with_employment does NOT prune standalone PevRequests
+    (employment_history_id IS NULL). These are now legitimate independently-created PEVs."""
 
     @pytest.mark.asyncio
-    async def test_lazy_sync_prunes_orphaned_pending_pev(
+    async def test_lazy_sync_keeps_standalone_pending_pev(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """GET /pev/ removes an orphaned pending PevRequest (NULL employment_history_id)."""
+        """GET /pev/ does NOT prune a standalone pending PevRequest (NULL employment_history_id)."""
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, app = await _make_driver_with_application(db, carrier.id)
 
-        # Create a PevRequest with no employment_history_id (simulates pre-existing bad data)
-        orphan = PevRequest(
+        # Create a standalone PevRequest — legitimate independently-created PEV
+        standalone = PevRequest(
             driver_id=driver.id,
             client_id=carrier.id,
             employment_history_id=None,
-            employer_name="Ghost Co",
-            employer_email="ghost@example.com",
+            employer_name="Standalone Co",
+            employer_email="standalone@example.com",
             status=PevRequestStatus.pending,
         )
-        await orphan.save(db)
-        orphan_id = orphan.id
+        await standalone.save(db)
+        standalone_id = standalone.id
 
         await _flush_and_expunge_app(db, app)
-        db.expunge(orphan)
+        db.expunge(standalone)
 
         resp = await client.get(
             f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
@@ -800,10 +743,13 @@ class TestPevOrphanPrune:
 
         assert resp.status_code == 200
 
-        # The orphaned pending PevRequest must have been pruned
+        # The standalone pending PevRequest must still exist
         await db.flush()
-        result = await db.exec(select(PevRequest).where(PevRequest.id == orphan_id))
-        assert result.first() is None
+        result = await db.exec(select(PevRequest).where(PevRequest.id == standalone_id))
+        kept = result.first()
+        assert kept is not None
+        assert kept.employer_name == "Standalone Co"
+        assert kept.status == PevRequestStatus.pending
 
     @pytest.mark.asyncio
     async def test_lazy_sync_does_not_prune_orphaned_sent_pev(
