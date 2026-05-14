@@ -106,131 +106,121 @@ async def _run_screening_ai_review_async(
 
         screening_data = _assemble_screening_data(driver, screening_type)
         candidate_name = f"{driver.first_name} {driver.last_name}"
+        has_screening_data = bool(
+            screening_data and not all(v is None for v in screening_data.values())
+        )
 
         ai_summary: str | None = None
         ai_decision: str | None = None
 
-        # Skip AI call if no meaningful screening data exists
-        if not screening_data or all(v is None for v in screening_data.values()):
-            # Fallback: try document-based review if a document_id was provided
-            if document_id:
-                doc_bytes, doc_media_types = await _download_document_files(
-                    db, document_id, client_id=driver.client_id
-                )
-                if doc_bytes:
-                    # Same exception strategy as the provider-data branch
-                    # (L269-283): if Gemini fails, the notification still
-                    # fires without a summary.  Partial-commit risk: if
-                    # driver.save() succeeds but record_usage() raises,
-                    # we have a committed review but unrecorded usage —
-                    # accepted trade-off, same as provider-data path.
-                    try:
-                        (
-                            review_result,
-                            input_tokens,
-                            output_tokens,
-                        ) = await review_screening_document(
-                            google_api_key=google_api_key,
-                            candidate_name=candidate_name,
-                            screening_type=screening_type,
-                            document_bytes=doc_bytes,
-                            document_media_types=doc_media_types,
-                            carrier_requirements=carrier_requirements,
-                        )
+        # Auto-resolve document_id from driver FK if not explicitly passed
+        if not document_id:
+            document_id = _resolve_document_id(driver, screening_type)
 
-                        reviews = dict(driver.ai_screening_reviews or {})
-                        reviews[screening_type] = {
-                            "summary": review_result.summary,
-                            "decision": review_result.decision,
-                            "key_findings": review_result.key_findings,
-                            "risk_factors": review_result.risk_factors,
-                            "reviewed_at": datetime.now(UTC).strftime(
-                                "%Y-%m-%dT%H:%M:%SZ"
-                            ),
-                            "model": MODEL_NAME,
-                        }
-                        driver.ai_screening_reviews = reviews
-                        flag_modified(driver, "ai_screening_reviews")
+        # ------------------------------------------------------------------
+        # Review path selection: prefer document (PDF) when available so
+        # the AI sees the actual violations/accidents rather than metadata.
+        # Fall back to text-only review if the document is unavailable.
+        # ------------------------------------------------------------------
+        used_document = False
+        review_result = None
+        input_tokens = 0
+        output_tokens = 0
 
-                        if review_result.decision == "flag_for_review":
-                            _apply_ai_flag(driver, screening_type)
-                        elif review_result.decision == "pass":
-                            _apply_ai_pass(driver, screening_type)
-
-                        await driver.save(db)
-
-                        ai_summary = review_result.summary
-                        ai_decision = review_result.decision
-
-                        await record_usage(
-                            db=db,
-                            carrier_id=driver.client_id,
-                            user_id=None,
-                            category=CATEGORY_DOCUMENT_AI,
-                            source=SOURCE_SCREENING_REVIEW,
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            model_spec=MODEL_NAME,
-                        )
-
-                        logger.info(
-                            "screening_document_review_completed",
-                            driver_id=driver_id,
-                            screening_type=screening_type,
-                            decision=ai_decision,
-                            document_id=document_id,
-                        )
-                    except SoftTimeLimitExceeded:
-                        raise
-                    except Exception:
-                        logger.error(
-                            "screening_document_review_failed",
-                            driver_id=driver_id,
-                            screening_type=screening_type,
-                            document_id=document_id,
-                            exc_info=True,
-                        )
-                else:
-                    logger.warning(
-                        "screening_ai_review_document_download_failed",
+        if document_id:
+            doc_bytes, doc_media_types = await _download_document_files(
+                db, document_id, client_id=driver.client_id
+            )
+            if doc_bytes:
+                try:
+                    (
+                        review_result,
+                        input_tokens,
+                        output_tokens,
+                    ) = await review_screening_document(
+                        google_api_key=google_api_key,
+                        candidate_name=candidate_name,
+                        screening_type=screening_type,
+                        document_bytes=doc_bytes,
+                        document_media_types=doc_media_types,
+                        carrier_requirements=carrier_requirements,
+                    )
+                    used_document = True
+                except SoftTimeLimitExceeded:
+                    raise
+                except Exception:
+                    logger.error(
+                        "screening_document_review_failed",
                         driver_id=driver_id,
+                        screening_type=screening_type,
                         document_id=document_id,
+                        exc_info=True,
                     )
             else:
+                logger.warning(
+                    "screening_ai_review_document_download_failed",
+                    driver_id=driver_id,
+                    document_id=document_id,
+                )
+
+        # Fall back to text-only review when document path was not used
+        if not used_document:
+            if not has_screening_data:
                 logger.warning(
                     "screening_ai_review_no_data",
                     driver_id=driver_id,
                     screening_type=screening_type,
                 )
+                if send_notification:
+                    from fleetmule_core.services.notification_service import (
+                        notify_screening_complete,
+                    )
 
-            # Send notification if requested (with or without AI summary)
-            if send_notification:
-                from fleetmule_core.services.notification_service import (
-                    notify_screening_complete,
-                )
+                    passed = _determine_passed(driver, screening_type)
+                    await notify_screening_complete(
+                        client_id=driver.client_id,
+                        candidate_id=driver.id,
+                        candidate_name=candidate_name,
+                        screening_type=_screening_type_label(screening_type),
+                        passed=passed,
+                        db=db,
+                        ai_summary=None,
+                    )
+                    await db.commit()
+                return
 
-                passed = _determine_passed(driver, screening_type)
-                await notify_screening_complete(
-                    client_id=driver.client_id,
-                    candidate_id=driver.id,
+            try:
+                (
+                    review_result,
+                    input_tokens,
+                    output_tokens,
+                ) = await review_screening(
+                    google_api_key=google_api_key,
                     candidate_name=candidate_name,
-                    screening_type=_screening_type_label(screening_type),
-                    passed=passed,
-                    db=db,
-                    ai_summary=ai_summary,
+                    screening_type=screening_type,
+                    screening_data=screening_data,
+                    carrier_requirements=carrier_requirements,
                 )
-                await db.commit()
-            return
+            except SoftTimeLimitExceeded:
+                raise  # Let Celery's retry machinery handle timeouts
+            except Exception:
+                # Intentionally swallowed: notification MUST fire even when AI
+                # fails.  The task-level autoretry_for handles infrastructure
+                # errors (DB down, import errors) that occur *outside* this
+                # try block; AI transient errors are accepted as graceful
+                # degradation — the notification still goes out without a
+                # summary.
+                logger.error(
+                    "screening_ai_review_failed",
+                    driver_id=driver_id,
+                    screening_type=screening_type,
+                    exc_info=True,
+                )
 
-        try:
-            review_result, input_tokens, output_tokens = await review_screening(
-                google_api_key=google_api_key,
-                candidate_name=candidate_name,
-                screening_type=screening_type,
-                screening_data=screening_data,
-                carrier_requirements=carrier_requirements,
-            )
-
+        # ------------------------------------------------------------------
+        # Common result-storage path (document or text-only review)
+        # ------------------------------------------------------------------
+        if review_result is not None:
             reviews = dict(driver.ai_screening_reviews or {})
             reviews[screening_type] = {
                 "summary": review_result.summary,
@@ -243,7 +233,6 @@ async def _run_screening_ai_review_async(
             driver.ai_screening_reviews = reviews
             flag_modified(driver, "ai_screening_reviews")
 
-            # Auto-update step status based on AI decision
             if review_result.decision == "flag_for_review":
                 _apply_ai_flag(driver, screening_type)
             elif review_result.decision == "pass":
@@ -270,22 +259,8 @@ async def _run_screening_ai_review_async(
                 driver_id=driver_id,
                 screening_type=screening_type,
                 decision=ai_decision,
-            )
-
-        except SoftTimeLimitExceeded:
-            raise  # Let Celery's retry machinery handle timeouts
-        except Exception:
-            # Intentionally swallowed: notification MUST fire even when AI
-            # fails.  The task-level autoretry_for handles infrastructure
-            # errors (DB down, import errors) that occur *outside* this
-            # try block; AI transient errors are accepted as graceful
-            # degradation — the notification still goes out without a
-            # summary.
-            logger.error(
-                "screening_ai_review_failed",
-                driver_id=driver_id,
-                screening_type=screening_type,
-                exc_info=True,
+                used_document=used_document,
+                document_id=document_id,
             )
 
         if send_notification:
@@ -503,3 +478,16 @@ def _assemble_screening_data(driver: Any, screening_type: str) -> dict:
             "oos_rate": str(driver.psp_oos_rate) if driver.psp_oos_rate else None,
         }
     return {}
+
+
+# FK shortcuts: screening_type → driver model field holding entity_document.id
+_STEP_DOC_FK: dict[str, str] = {
+    "mvr": "mvr_report_document_id",
+    "psp": "psp_report_document_id",
+}
+
+
+def _resolve_document_id(driver: Any, screening_type: str) -> int | None:
+    """Try to find a document_id from the driver's FK field."""
+    fk_field = _STEP_DOC_FK.get(screening_type)
+    return getattr(driver, fk_field, None) if fk_field else None

@@ -648,6 +648,102 @@ class TestAiReviewStep:
         mock_task.delay.assert_called_once()
         assert mock_task.delay.call_args.kwargs["document_id"] == doc.id
 
+    @pytest.mark.asyncio
+    async def test_screening_data_with_mvr_document_passes_document_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When BOTH MVR screening data AND document exist, document_id is passed to the task."""
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP010")
+        candidate = await _make_candidate(db, carrier.id)
+        candidate.mvr_status = "clear"
+
+        # Create an MVR report document and link via FK
+        doc = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.candidate,
+            entity_id=candidate.id,
+            document_type="MVR Report",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            filename="mvr_report.pdf",
+            s3_key="test/mvr_report.pdf",
+            size_bytes=2048,
+            mime_type="application/pdf",
+            is_primary=True,
+        )
+        await f.save(db)
+        candidate.mvr_report_document_id = doc.id
+        await candidate.save(db)
+
+        with patch(
+            "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+        ) as mock_task:
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/mvr",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 202
+        mock_task.delay.assert_called_once()
+        # KEY ASSERTION: document_id is passed even though screening data exists
+        assert mock_task.delay.call_args.kwargs["document_id"] == doc.id
+
+    @pytest.mark.asyncio
+    async def test_screening_data_with_psp_document_passes_document_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When BOTH PSP screening data AND document exist, document_id is passed to the task."""
+        carrier = await _make_carrier(db, admin_user, usdot="AISTEP011")
+        candidate = await _make_candidate(db, carrier.id)
+        candidate.psp_status = "clear"
+
+        # Create a PSP report document and link via FK
+        doc = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.candidate,
+            entity_id=candidate.id,
+            document_type="PSP Report",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            filename="psp_report.pdf",
+            s3_key="test/psp_report.pdf",
+            size_bytes=3072,
+            mime_type="application/pdf",
+            is_primary=True,
+        )
+        await f.save(db)
+        candidate.psp_report_document_id = doc.id
+        await candidate.save(db)
+
+        with patch(
+            "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+        ) as mock_task:
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"{BASE.format(client_id=carrier.id)}/{candidate.id}/ai-review/psp",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 202
+        mock_task.delay.assert_called_once()
+        # KEY ASSERTION: document_id is passed even though screening data exists
+        assert mock_task.delay.call_args.kwargs["document_id"] == doc.id
+
 
 # ---------------------------------------------------------------------------
 # Carrier settings: hiring_requirements
