@@ -1,10 +1,9 @@
 """Unit tests for Clearinghouse Celery tasks.
 
 Tests Celery task metadata (retry config, time limits, queue routing)
-and constants for the three Clearinghouse worker tasks:
+and constants for the two Clearinghouse worker tasks:
 - clearinghouse_browser.run_clearinghouse_check
 - clearinghouse_consent_poll.poll_clearinghouse_consents
-- clearinghouse_screenshot.take_clearinghouse_result_screenshot
 """
 
 from __future__ import annotations
@@ -241,94 +240,6 @@ class TestConsentPollEarlyReturns:
 
 
 # ---------------------------------------------------------------------------
-# clearinghouse_screenshot — take_clearinghouse_result_screenshot
-# ---------------------------------------------------------------------------
-
-
-class TestTakeClearinghouseScreenshotMetadata:
-    def test_has_max_retries(self):
-        from src.workers.tasks.clearinghouse_screenshot import (
-            take_clearinghouse_result_screenshot,
-        )
-
-        assert getattr(take_clearinghouse_result_screenshot, "max_retries", None) == 3
-
-    def test_soft_time_limit(self):
-        from src.workers.tasks.clearinghouse_screenshot import (
-            take_clearinghouse_result_screenshot,
-        )
-
-        assert (
-            getattr(take_clearinghouse_result_screenshot, "soft_time_limit", None)
-            == 540
-        )
-
-    def test_time_limit(self):
-        from src.workers.tasks.clearinghouse_screenshot import (
-            take_clearinghouse_result_screenshot,
-        )
-
-        assert getattr(take_clearinghouse_result_screenshot, "time_limit", None) == 600
-
-    def test_runs_on_clearinghouse_queue(self):
-        from src.workers.tasks.clearinghouse_screenshot import (
-            take_clearinghouse_result_screenshot,
-        )
-
-        assert take_clearinghouse_result_screenshot.queue == "clearinghouse"
-
-    def test_has_retry_backoff(self):
-        from src.workers.tasks.clearinghouse_screenshot import (
-            take_clearinghouse_result_screenshot,
-        )
-
-        assert (
-            getattr(take_clearinghouse_result_screenshot, "retry_backoff", False)
-            is True
-        )
-
-    def test_does_not_retry_system_exit(self):
-        from src.workers.tasks.clearinghouse_screenshot import (
-            take_clearinghouse_result_screenshot,
-        )
-
-        dont_retry = getattr(
-            take_clearinghouse_result_screenshot, "dont_autoretry_for", ()
-        )
-        assert SystemExit in dont_retry
-        assert KeyboardInterrupt in dont_retry
-
-    def test_task_name(self):
-        from src.workers.tasks.clearinghouse_screenshot import (
-            take_clearinghouse_result_screenshot,
-        )
-
-        assert (
-            take_clearinghouse_result_screenshot.name
-            == "src.workers.tasks.clearinghouse_screenshot.take_clearinghouse_result_screenshot"
-        )
-
-    def test_entry_point_delegates_to_run_async(self):
-        def _close_coro(coro):
-            coro.close()
-
-        with patch(
-            "src.workers.tasks.clearinghouse_screenshot.run_async",
-            side_effect=_close_coro,
-        ) as mock_run_async:
-            from src.workers.tasks.clearinghouse_screenshot import (
-                take_clearinghouse_result_screenshot,
-            )
-
-            try:
-                take_clearinghouse_result_screenshot(driver_id=1)
-            except Exception:
-                pass
-
-        mock_run_async.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
 # _run_check — result.success=False guard (non-retryable failure path)
 # ---------------------------------------------------------------------------
 
@@ -360,6 +271,7 @@ class TestRunCheckNonRetryableFailure:
         mock_result.submission_status = None
         mock_result.result = None
         mock_result.screenshot_bytes = None
+        mock_result.pdf_bytes = None
 
         mock_service = MagicMock()
         mock_service.is_configured.return_value = True
@@ -475,3 +387,192 @@ class TestRunCheckNonRetryableFailure:
 
         assert result == failure_dict
         mock_self.retry.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# _run_check — PDF upload on success path
+# ---------------------------------------------------------------------------
+
+
+class TestRunCheckPdfUpload:
+    """Tests for the PDF upload path in _run_check() when result.success=True."""
+
+    def _make_driver_mock(self):
+        mock_driver = MagicMock()
+        mock_driver.license_number = "CDL123"
+        mock_driver.license_state = "CA"
+        mock_driver.date_of_birth = MagicMock(month=1, day=15, year=1985)
+        mock_driver.first_name = "John"
+        mock_driver.last_name = "Doe"
+        mock_driver.id = 1
+        mock_driver.client_id = 10
+        mock_driver.save = AsyncMock()
+        return mock_driver
+
+    def _make_success_mocks(self, *, pdf_bytes=None, screenshot_bytes=None):
+        """Build mocks for a successful Clearinghouse check with optional PDF."""
+        mock_result = MagicMock()
+        mock_result.success = True
+        mock_result.message = "Limited query completed."
+        mock_result.submission_status = "completed"
+        mock_result.result = "not_prohibited"
+        mock_result.query_id = "abc-123"
+        mock_result.screenshot_bytes = screenshot_bytes
+        mock_result.pdf_bytes = pdf_bytes
+
+        mock_service = MagicMock()
+        mock_service.is_configured.return_value = True
+        mock_service.run_check = AsyncMock(return_value=mock_result)
+
+        mock_db = MagicMock()
+        mock_db_ctx = MagicMock()
+        mock_db_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_db_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        mock_activity = MagicMock()
+        mock_activity.save = AsyncMock()
+
+        return mock_service, mock_db, mock_db_ctx, mock_activity
+
+    async def test_uploads_pdf_when_pdf_bytes_present(self):
+        """When result.pdf_bytes is set, upload_clearinghouse_pdf must be called."""
+        from src.workers.tasks.clearinghouse_browser import _run_check
+
+        mock_driver = self._make_driver_mock()
+        pdf_data = b"%PDF-1.4 test"
+        mock_service, _, mock_db_ctx, mock_activity = self._make_success_mocks(
+            pdf_bytes=pdf_data,
+        )
+        mock_upload_pdf = AsyncMock(return_value="s3://fake-key.pdf")
+
+        with (
+            patch(
+                "fleetmule_core.models.driver.Driver.find",
+                new=AsyncMock(return_value=mock_driver),
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.DriverInfo",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.workers.async_bridge.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.models.candidate.CandidateActivity",
+                return_value=mock_activity,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.screenshot.upload_clearinghouse_pdf",
+                new=mock_upload_pdf,
+                create=True,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.screenshot.upload_clearinghouse_screenshot",
+                new=AsyncMock(return_value="s3://fake-key.png"),
+            ),
+        ):
+            result = await _run_check(driver_id=1, query_type="limited", user_id="42")
+
+        assert result["success"] is True
+        mock_upload_pdf.assert_awaited_once()
+        call_kwargs = mock_upload_pdf.call_args
+        assert call_kwargs.kwargs["pdf_bytes"] == pdf_data
+        assert call_kwargs.kwargs["uploaded_by_id"] == "42"
+
+    async def test_skips_pdf_upload_when_no_pdf_bytes(self):
+        """When result.pdf_bytes is None, upload_clearinghouse_pdf must NOT be called."""
+        from src.workers.tasks.clearinghouse_browser import _run_check
+
+        mock_driver = self._make_driver_mock()
+        mock_service, _, mock_db_ctx, mock_activity = self._make_success_mocks(
+            pdf_bytes=None,
+        )
+        mock_upload_pdf = AsyncMock()
+
+        with (
+            patch(
+                "fleetmule_core.models.driver.Driver.find",
+                new=AsyncMock(return_value=mock_driver),
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.DriverInfo",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.workers.async_bridge.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.models.candidate.CandidateActivity",
+                return_value=mock_activity,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.screenshot.upload_clearinghouse_pdf",
+                new=mock_upload_pdf,
+                create=True,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.screenshot.upload_clearinghouse_screenshot",
+                new=AsyncMock(return_value="s3://fake-key.png"),
+            ),
+        ):
+            result = await _run_check(driver_id=1, query_type="limited", user_id="42")
+
+        assert result["success"] is True
+        mock_upload_pdf.assert_not_awaited()
+
+    async def test_pdf_upload_failure_does_not_block_task(self):
+        """If upload_clearinghouse_pdf raises, the task must still succeed."""
+        from src.workers.tasks.clearinghouse_browser import _run_check
+
+        mock_driver = self._make_driver_mock()
+        mock_service, _, mock_db_ctx, mock_activity = self._make_success_mocks(
+            pdf_bytes=b"%PDF-1.4 test",
+        )
+        mock_upload_pdf = AsyncMock(side_effect=RuntimeError("S3 upload failed"))
+
+        with (
+            patch(
+                "fleetmule_core.models.driver.Driver.find",
+                new=AsyncMock(return_value=mock_driver),
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.DriverInfo",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.workers.async_bridge.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.models.candidate.CandidateActivity",
+                return_value=mock_activity,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.screenshot.upload_clearinghouse_pdf",
+                new=mock_upload_pdf,
+                create=True,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.screenshot.upload_clearinghouse_screenshot",
+                new=AsyncMock(return_value="s3://fake-key.png"),
+            ),
+        ):
+            result = await _run_check(driver_id=1, query_type="limited", user_id="42")
+
+        # Task succeeds despite PDF upload failure
+        assert result["success"] is True
+        mock_upload_pdf.assert_awaited_once()

@@ -200,6 +200,27 @@ async def _poll_clearinghouse_consents() -> None:
                                     error=str(exc),
                                 )
 
+                        # Upload PDF of detail page if available
+                        if pending_result.pdf_bytes:
+                            try:
+                                from fleetmule_core.integrations.clearinghouse.screenshot import (
+                                    upload_clearinghouse_pdf,
+                                )
+
+                                await upload_clearinghouse_pdf(
+                                    db=db,
+                                    driver=driver,
+                                    pdf_bytes=pending_result.pdf_bytes,
+                                    uploaded_by_id=None,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "clearinghouse_consent_poll_pdf_upload_failed",
+                                    driver_id=driver.id,
+                                    query_id=query_id,
+                                    error=str(exc),
+                                )
+
                         # Audit trail
                         activity = CandidateActivity(
                             driver_id=driver.id,

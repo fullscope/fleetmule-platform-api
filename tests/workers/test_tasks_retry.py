@@ -89,14 +89,6 @@ class TestTaskRetryConfig:
 
         assert _get_max_retries(run_clearinghouse_check) is not None
 
-    def test_clearinghouse_screenshot_has_retry_config(self):
-        """clearinghouse_screenshot already had manual retry — verify it still has max_retries."""
-        from src.workers.tasks.clearinghouse_screenshot import (
-            take_clearinghouse_result_screenshot,
-        )
-
-        assert _get_max_retries(take_clearinghouse_result_screenshot) is not None
-
 
 # ---------------------------------------------------------------------------
 # 2. poll_due_tasks Redis lock — short-circuit when lock unavailable

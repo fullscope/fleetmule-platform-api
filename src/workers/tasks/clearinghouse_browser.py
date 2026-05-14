@@ -232,6 +232,26 @@ async def _run_check(
                     error=str(exc),
                 )
 
+        # Upload PDF of detail page if available (completed queries only)
+        if result.pdf_bytes:
+            try:
+                from fleetmule_core.integrations.clearinghouse.screenshot import (
+                    upload_clearinghouse_pdf,
+                )
+
+                await upload_clearinghouse_pdf(
+                    db=db,
+                    driver=driver,
+                    pdf_bytes=result.pdf_bytes,
+                    uploaded_by_id=user_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "clearinghouse_pdf_upload_failed",
+                    driver_id=driver.id,
+                    error=str(exc),
+                )
+
         # Log activity
         activity = CandidateActivity(
             driver_id=driver.id,
