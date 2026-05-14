@@ -386,6 +386,7 @@ async def _process_tazworks_order_completed(
                 driver_id=driver.id,
                 screening_type="mvr",
                 send_notification=True,
+                document_id=driver.mvr_report_document_id,
             )
         elif normalized_status in ("cancelled", "error"):
             from fleetmule_core.services.notification_service import (

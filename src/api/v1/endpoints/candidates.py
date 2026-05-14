@@ -1948,6 +1948,7 @@ async def run_psp(
             driver_id=candidate.id,
             screening_type="psp",
             send_notification=True,
+            document_id=getattr(candidate, "psp_report_document_id", None),
         )
 
     return candidate
@@ -2772,47 +2773,49 @@ async def ai_review_step(
         status_field and getattr(candidate, status_field, None) is not None
     )
 
-    # If no provider data, try to find an uploaded document for this step
+    # Always look up a document for this step — pass it to the task so the
+    # AI can review the actual PDF when one is available.
     document_id: int | None = None
-    if not has_screening_data:
-        # Check FK shortcut first (MVR/PSP have direct document FKs)
-        fk_field = _STEP_DOC_FK.get(step_id)
-        if fk_field:
-            document_id = getattr(candidate, fk_field, None)
 
-        # Fallback: query EntityDocument by document type
-        if not document_id:
-            doc_types = _STEP_DOC_TYPES.get(step_id, [])
-            if doc_types:
-                from fleetmule_core.models.document import EntityDocument
+    # Check FK shortcut first (MVR/PSP have direct document FKs)
+    fk_field = _STEP_DOC_FK.get(step_id)
+    if fk_field:
+        document_id = getattr(candidate, fk_field, None)
 
-                entity_type = (
-                    "candidate"
-                    if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
-                    else "driver"
-                )
-                stmt = (
-                    select(EntityDocument)
-                    .where(
-                        EntityDocument.client_id == client.id,
-                        EntityDocument.entity_type == entity_type,
-                        EntityDocument.entity_id == candidate.id,
-                        EntityDocument.document_type.in_(doc_types),
-                    )
-                    .order_by(EntityDocument.created_at.desc())
-                    .limit(1)
-                )
-                result = await db.execute(stmt)
-                doc = result.scalar_one_or_none()
-                if doc:
-                    document_id = doc.id
+    # Fallback: query EntityDocument by document type
+    if not document_id:
+        doc_types = _STEP_DOC_TYPES.get(step_id, [])
+        if doc_types:
+            from fleetmule_core.models.document import EntityDocument
 
-        if not document_id:
-            raise HTTPException(
-                status_code=400,
-                detail=f"No {step_id.upper()} screening data or uploaded report found. "
-                f"Run the {step_id.upper()} screening or upload a report document first.",
+            entity_type = (
+                "candidate"
+                if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
+                else "driver"
             )
+            stmt = (
+                select(EntityDocument)
+                .where(
+                    EntityDocument.client_id == client.id,
+                    EntityDocument.entity_type == entity_type,
+                    EntityDocument.entity_id == candidate.id,
+                    EntityDocument.document_type.in_(doc_types),
+                )
+                .order_by(EntityDocument.created_at.desc())
+                .limit(1)
+            )
+            result = await db.execute(stmt)
+            doc = result.scalar_one_or_none()
+            if doc:
+                document_id = doc.id
+
+    # Only raise 400 when NEITHER screening data NOR a document is available
+    if not has_screening_data and not document_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No {step_id.upper()} screening data or uploaded report found. "
+            f"Run the {step_id.upper()} screening or upload a report document first.",
+        )
 
     from src.workers.tasks.screening_ai_review import run_screening_ai_review
 
