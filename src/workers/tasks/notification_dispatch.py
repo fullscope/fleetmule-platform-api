@@ -242,9 +242,12 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
         title = payload.get("title", "")
         message = payload.get("message", "")
         action_url = payload.get("action_url")
+        ai_summary = payload.get("ai_summary")
 
         # Build Telegram Markdown message
         text = f"*{title}*\n\n{message}"
+        if ai_summary:
+            text += f"\n\n🤖 *Molly Summary:*\n{ai_summary}"
         if action_url:
             base_url = settings.FRONTEND_BASE_URL.rstrip("/")
             text += f"\n\n{base_url}{action_url}"
