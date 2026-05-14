@@ -1,12 +1,14 @@
 """Integration tests for PEV (Previous Employment Verification) endpoints.
 
 Covers:
+  POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/
   GET  /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/
   GET  /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}
   POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/send
   PATCH /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}
   POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/send-all
   GET  /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/download
+  POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/report
 """
 
 from datetime import UTC, datetime, timedelta
@@ -168,6 +170,270 @@ def _next_usdot() -> str:
     global _usdot_counter
     _usdot_counter += 1
     return str(_usdot_counter)
+
+
+async def _make_carrier_no_role(db: AsyncSession, user: User, *, usdot: str) -> Client:
+    """Create a carrier with UserClientMembership only — no carrier role.
+
+    Used for permission-denial tests.  The user has carrier membership but
+    no carrier-tier role, so ``require_carrier_permission`` returns 403.
+    """
+    carrier = Client(
+        name="PEV No-Role Carrier",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await carrier.save(db)
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+    return carrier
+
+
+# ---------------------------------------------------------------------------
+# TestPevCreateEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestPevCreateEndpoint:
+    """POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/"""
+
+    @pytest.mark.asyncio
+    async def test_create_standalone_pev_returns_201(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST with employer_name and employer_email returns 201 with PevRequestRead shape."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, _app = await _make_driver_with_application(db, carrier.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"employer_name": "Test Co", "employer_email": "test@example.com"},
+        )
+
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["employer_name"] == "Test Co"
+        assert data["employer_email"] == "test@example.com"
+        assert data["employment_history_id"] is None
+        assert data["status"] == "pending"
+        assert "id" in data
+        assert "created_at" in data
+
+    @pytest.mark.asyncio
+    async def test_create_standalone_pev_without_email(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST with only employer_name succeeds; employer_email is null."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, _app = await _make_driver_with_application(db, carrier.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"employer_name": "Test Co"},
+        )
+
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["employer_name"] == "Test Co"
+        assert data["employer_email"] is None
+        assert data["employment_history_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_create_pev_empty_name_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST with empty employer_name returns 422 (min_length=1 on schema)."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, _app = await _make_driver_with_application(db, carrier.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"employer_name": ""},
+        )
+
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_pev_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST without auth header returns 401."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, _app = await _make_driver_with_application(db, carrier.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            json={"employer_name": "Test Co", "employer_email": "test@example.com"},
+        )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_create_pev_without_hiring_manage_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST by user without hiring.manage permission returns 403."""
+        # carrier has membership for test_user but no carrier role
+        carrier = await _make_carrier_no_role(db, test_user, usdot=_next_usdot())
+        # Admin creates the driver (needs carrier access)
+        await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="No",
+            last_name="Permission",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await driver.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"employer_name": "Test Co"},
+        )
+
+        assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# TestPevReportEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestPevReportEndpoint:
+    """POST /api/v1/carriers/{client_id}/candidates/{driver_id}/pev/report"""
+
+    @pytest.mark.asyncio
+    async def test_generate_report_returns_url(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST with existing PEV requests returns 200 with {url: ...}."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, app = await _make_driver_with_application(db, carrier.id)
+        entry = await _make_employment_history(db, app.id)
+        await _make_pev_request(db, driver.id, carrier.id, entry.id)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/test-report.pdf"
+        )
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service") as mock_pdf,
+        ):
+            mock_pdf.generate_pev_log_report_pdf.return_value = b"fake-pdf"
+
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/report",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "url" in data
+        assert "s3.example.com" in data["url"]
+
+    @pytest.mark.asyncio
+    async def test_generate_report_no_pevs_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST with a driver that has no PEV requests returns 404."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, _app = await _make_driver_with_application(db, carrier.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/report",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_generate_report_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST without auth header returns 401."""
+        carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
+        driver, _app = await _make_driver_with_application(db, carrier.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/report",
+        )
+
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_generate_report_without_hiring_manage_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """POST by a user without hiring.manage permission returns 403."""
+        # Carrier with membership for test_user but no carrier role assigned,
+        # so require_carrier_permission("hiring.manage") returns 403.
+        carrier = await _make_carrier_no_role(db, test_user, usdot=_next_usdot())
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="No",
+            last_name="Permission",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await driver.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/report",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +738,11 @@ class TestPevSendEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Providing employer_email in body updates the PEV request email before send."""
+        """Providing employer_email in body updates the PEV request email before send.
+
+        The new email is stored on the PEV request only — it is NOT synced back
+        to the linked EmploymentHistory (decoupled design).
+        """
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, app = await _make_driver_with_application(db, carrier.id)
         entry = await _make_employment_history(
@@ -503,13 +773,13 @@ class TestPevSendEndpoint:
         data = resp.json()
         assert data["employer_email"] == "new@example.com"
 
-        # Confirm the DB record was updated
+        # Confirm the PEV record was updated
         refreshed = await PevRequest.find(db, pev.id)
         assert refreshed.employer_email == "new@example.com"
 
-        # And the EmploymentHistory record was synced
+        # EmploymentHistory must NOT be synced (decoupled design)
         refreshed_entry = await EmploymentHistory.find(db, entry.id)
-        assert refreshed_entry.employer_email == "new@example.com"
+        assert refreshed_entry.employer_email == "old@example.com"
 
     @pytest.mark.asyncio
     async def test_send_without_email_does_not_crash(
@@ -631,14 +901,14 @@ class TestPevUpdateEndpoint:
         assert refreshed.employer_email == "updated@example.com"
 
     @pytest.mark.asyncio
-    async def test_update_email_syncs_to_employment_history(
+    async def test_update_email_does_not_sync_to_employment_history(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """PATCH syncs the new email back to the linked EmploymentHistory record."""
+        """PATCH does NOT sync the new email back to the linked EmploymentHistory (decoupled)."""
         carrier = await _make_carrier(db, admin_user, usdot=_next_usdot())
         driver, app = await _make_driver_with_application(db, carrier.id)
         entry = await _make_employment_history(
@@ -655,13 +925,14 @@ class TestPevUpdateEndpoint:
         resp = await client.patch(
             f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/pev/{pev.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"employer_email": "synced@example.com"},
+            json={"employer_email": "changed@example.com"},
         )
 
         assert resp.status_code == 200
 
+        # PEV email updated but employment history is NOT changed (decoupled)
         refreshed_entry = await EmploymentHistory.find(db, entry.id)
-        assert refreshed_entry.employer_email == "synced@example.com"
+        assert refreshed_entry.employer_email == "original@example.com"
 
     @pytest.mark.asyncio
     async def test_update_email_invalid_format_returns_422(
