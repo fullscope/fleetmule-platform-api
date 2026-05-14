@@ -57,7 +57,6 @@ app.conf.include = [
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.pev_retry",
     "src.workers.tasks.clearinghouse_consent_poll",
-    "src.workers.tasks.clearinghouse_screenshot",
     "src.workers.tasks.clearinghouse_browser",
     "src.workers.tasks.permit_automation",
     "src.workers.tasks.irp_extraction",
@@ -79,7 +78,6 @@ app.conf.include = [
 
 app.conf.task_routes = {
     "src.workers.tasks.clearinghouse_browser.*": {"queue": "clearinghouse"},
-    "src.workers.tasks.clearinghouse_screenshot.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
     "src.workers.tasks.permit_automation.*": {"queue": "permits"},
     "src.workers.tasks.irp_extraction.*": {"queue": "permits"},
