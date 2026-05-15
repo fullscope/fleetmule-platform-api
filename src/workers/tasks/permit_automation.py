@@ -388,6 +388,9 @@ async def _get_document_browser(
             "Country": "US",
             "ModelYear": str(vehicle.year or ""),
             "Make": vehicle.make or "",
+            "BodyClass": vehicle.body_class or "",
+            "EngineType": vehicle.engine_type or "",
+            "OdometerMiles": str(vehicle.odometer_miles or ""),
         }
 
         # Track whether we had to enroll
