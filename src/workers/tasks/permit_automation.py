@@ -327,14 +327,22 @@ async def _get_document_browser(
                 carrier_id=carrier_id,
                 vehicle_id=vehicle_id,
             )
-            return {"success": False, "error": "vehicle_not_found", "message": "Vehicle not found"}
+            return {
+                "success": False,
+                "error": "vehicle_not_found",
+                "message": "Vehicle not found",
+            }
         if not vehicle.vin:
             logger.warning(
                 "permit_document_browser_vehicle_no_vin",
                 carrier_id=carrier_id,
                 vehicle_id=vehicle_id,
             )
-            return {"success": False, "error": "no_vin", "message": "Vehicle does not have a VIN"}
+            return {
+                "success": False,
+                "error": "no_vin",
+                "message": "Vehicle does not have a VIN",
+            }
 
         # Load active CarrierPermitConfig
         stmt = select(CarrierPermitConfig).where(
@@ -364,7 +372,11 @@ async def _get_document_browser(
                 carrier_id=carrier_id,
                 config_id=config.id,
             )
-            return {"success": False, "error": "no_credential", "message": "Linked credential not found"}
+            return {
+                "success": False,
+                "error": "no_credential",
+                "message": "Linked credential not found",
+            }
 
         # Build common vehicle data dict for enrollment
         vehicle_data = {
@@ -651,7 +663,11 @@ async def _get_document_browser(
                 carrier_id=carrier_id,
                 s3_key=s3_key,
             )
-            return {"success": False, "error": "s3_upload_failed", "message": "Failed to upload PDF to storage"}
+            return {
+                "success": False,
+                "error": "s3_upload_failed",
+                "message": "Failed to upload PDF to storage",
+            }
 
         # Determine portal display name for doc metadata
         try:
