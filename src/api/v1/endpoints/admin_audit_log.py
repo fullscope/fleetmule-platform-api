@@ -41,10 +41,7 @@ async def get_audit_log_filter_options(
     populate filter selects without hard-coding enum values.
     """
     actions_stmt = (
-        select(AuditLog.action)
-        .distinct()
-        .order_by(AuditLog.action)
-        .limit(500)
+        select(AuditLog.action).distinct().order_by(AuditLog.action).limit(500)
     )
     target_types_stmt = (
         select(AuditLog.target_type)
