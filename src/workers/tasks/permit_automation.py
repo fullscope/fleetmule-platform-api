@@ -268,7 +268,7 @@ def get_permit_document_browser(
     vehicle_id: int,
     user_id: int,
 ) -> dict:
-    """Fetch permit document via Playwright browser automation (OR/NM/NY)."""
+    """Fetch permit document via Playwright browser automation (KY/OR/NM/NY)."""
     try:
         return run_async(
             _get_document_browser(carrier_id, permit_type, vehicle_id, user_id)
@@ -355,9 +355,28 @@ async def _get_document_browser(
             )
             return {"success": False, "error": "Linked credential not found"}
 
-        # Oregon WMT uses OregonWMTClient (BaseHTTPPermitClient subclass)
-        # with a different constructor than the BasePermitAutomation classes.
-        if permit_type == "oregon":
+        # Kentucky and Oregon use BaseHTTPPermitClient subclasses with a
+        # different constructor than the BasePermitAutomation classes.
+        if permit_type == "kentucky":
+            from fleetmule_core.integrations.permits.kentucky import KentuckyKYUClient
+
+            portal_client = KentuckyKYUClient(
+                username=credential.username,
+                password=credential.password,
+                config_data=config.config_data or {},
+            )
+            cache = await _get_cookie_cache()
+            try:
+                await portal_client.ensure_session(
+                    cookie_cache=cache,
+                    carrier_id=carrier_id,
+                    portal_name=permit_type,
+                )
+            finally:
+                if cache and hasattr(cache, "_redis"):
+                    await cache._redis.aclose()
+            pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+        elif permit_type == "oregon":
             from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
 
             portal_client = OregonWMTClient(
@@ -518,3 +537,22 @@ def _get_automation_class(permit_type: str):
         return None
 
     return _REGISTRY.get(permit_type)
+
+
+async def _get_cookie_cache():
+    """Create a PortalCookieCache backed by the configured Redis instance.
+
+    Returns None when REDIS_URL is not configured so callers gracefully fall
+    back to a fresh browser login.
+    """
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        return None
+
+    from fleetmule_core.integrations.permits.cookie_cache import PortalCookieCache
+    from redis.asyncio import Redis
+
+    redis_client = Redis.from_url(settings.REDIS_URL)
+    return PortalCookieCache(redis_client)
