@@ -166,6 +166,14 @@ class SyncResultRead(SQLModel):
     message: str
 
 
+class PermitTaskStatusResponse(SQLModel):
+    """Status of an async permit portal task (Celery AsyncResult)."""
+
+    task_id: str
+    status: str  # PENDING, STARTED, SUCCESS, FAILURE, RETRY
+    result: dict | None = None
+
+
 class AddVehicleToPortalRequest(SQLModel):
     """Request to add a vehicle to a state portal."""
 

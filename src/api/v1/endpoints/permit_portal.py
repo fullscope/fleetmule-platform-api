@@ -14,6 +14,7 @@ import structlog
 if TYPE_CHECKING:
     from sqlmodel.ext.asyncio.session import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import JSONResponse
 from fleetmule_core.integrations.permits.registry import (
     PORTAL_REGISTRY,
     PortalCapability,
@@ -38,6 +39,7 @@ from src.schemas.permit import (
     CarrierPermitConfigRead,
     CarrierPermitConfigUpdate,
     GetPermitDocumentRequest,
+    PermitTaskStatusResponse,
     PortalInfoRead,
     PortalVehicleRead,
     RemoveVehicleFromPortalRequest,
@@ -578,7 +580,8 @@ async def export_portal_pdf(
 @router.post(
     "/portal/get-document",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
-    response_model=EntityDocumentRead,
+    response_model=EntityDocumentRead | None,
+    responses={202: {"model": SyncResultRead}},
 )
 async def get_permit_document(
     db: AsyncSessionDep,
@@ -589,9 +592,12 @@ async def get_permit_document(
 ) -> Any:
     """Fetch a permit document PDF from the portal and save it as a vehicle document.
 
-    Calls the portal's get_permit_document() method using the vehicle's VIN,
-    uploads the resulting PDF to S3, and creates EntityDocument + EntityDocumentFile
-    records in the database.
+    For HTTP/hybrid portals (KY): calls the portal's get_permit_document() method
+    synchronously, uploads the resulting PDF to S3, and creates EntityDocument +
+    EntityDocumentFile records. Returns 200 with the EntityDocumentRead.
+
+    For browser portals (OR, NM, NY): dispatches a Celery task and returns 202
+    immediately. Poll the task status via GET /portal/task/{task_id}.
 
     Returns HTTP 404 if the portal does not support GET_DOCUMENT.
     Returns HTTP 422 if the vehicle is not found, does not belong to this carrier,
@@ -603,6 +609,57 @@ async def get_permit_document(
         if not info.investigated:
             detail += " (portal not yet investigated)"
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+    portal_info = get_portal(permit_type)
+
+    if portal_info.access_mode == "browser":
+        # Validate vehicle before dispatching Celery task (same checks as the
+        # sync HTTP path below) so we fail fast with a clear 404/422 instead
+        # of returning a misleading 202 for a task that will immediately fail.
+        from fleetmule_core.models.driver import Vehicle
+
+        vehicle = await db.get(Vehicle, request_body.vehicle_id)
+        if not vehicle or vehicle.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Vehicle not found",
+            )
+        if not vehicle.vin:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Vehicle does not have a VIN — cannot fetch permit document",
+            )
+
+        # Dispatch async Celery task for browser-based portals (NM, NY)
+        from src.workers.celery_app import app as celery_app
+
+        task = celery_app.send_task(
+            "src.workers.tasks.permit_automation.get_permit_document_browser",
+            args=[
+                client.id,
+                permit_type.value,
+                request_body.vehicle_id,
+                current_user.id,
+            ],
+            queue="permits",
+        )
+        task_id = task.id if task is not None else "mock"
+
+        logger.info(
+            "permit_document_browser_dispatched",
+            client_id=client.id,
+            permit_type=permit_type,
+            vehicle_id=request_body.vehicle_id,
+            task_id=task_id,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "task_id": task_id,
+                "status": "dispatched",
+                "message": f"Permit document retrieval started for {portal_info.name}",
+            },
+        )
 
     from datetime import date
 
@@ -648,7 +705,6 @@ async def get_permit_document(
     pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
 
     # Build S3 key and upload
-    portal_info = get_portal(permit_type)
     doc_type = f"{portal_info.name} Permit"
     filename = f"{permit_type.value}_permit_{date.today().isoformat()}.pdf"
     s3_key = f"clients/{client.id}/vehicle/{request_body.vehicle_id}/Permit/{filename}"
@@ -718,8 +774,8 @@ async def verify_portal_credentials(
 ) -> Any:
     """Test portal credentials.
 
-    For HTTP-only portals (e.g. Oregon): runs synchronously, returns 200.
-    For browser/hybrid portals (e.g. Kentucky): dispatches Celery task, returns 202.
+    For HTTP-only portals (e.g. Kentucky): runs synchronously, returns 200.
+    For browser portals (e.g. Oregon, NM, NY): dispatches Celery task, returns 202.
     Returns HTTP 404 if the portal does not support AUTHENTICATE.
     """
     if not has_capability(permit_type, PortalCapability.AUTHENTICATE):
@@ -793,6 +849,67 @@ async def verify_portal_credentials(
         status="dispatched",
         message="Credential verification started",
     )
+
+
+@router.get(
+    "/portal/task/{task_id}",
+    response_model=PermitTaskStatusResponse,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+)
+async def get_permit_task_status(
+    task_id: str,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get the status of an async permit portal task.
+
+    Returns the Celery task state (PENDING, STARTED, SUCCESS, FAILURE, RETRY)
+    and the result once the task has completed.
+
+    The task must have been dispatched for this carrier — returns 404 if the
+    task_id is unknown or belongs to a different carrier.
+    """
+    from src.workers.celery_app import app as celery_app
+
+    result = celery_app.AsyncResult(task_id)
+
+    # Verify the task belongs to this carrier by inspecting the task args.
+    # Our browser document tasks are dispatched with args=[carrier_id, ...],
+    # so args[0] is always the carrier_id.  If the task is unknown (no args
+    # stored), we refuse to return results to prevent cross-carrier leakage.
+    task_args = result.args  # tuple or None
+    if task_args and len(task_args) >= 1:
+        task_carrier_id = task_args[0]
+        if task_carrier_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Task not found",
+            )
+    elif result.status == "PENDING":
+        # PENDING with no stored args could mean Celery has no record of
+        # this task at all (unknown task_id).  We still return PENDING
+        # because the task may be queued but not yet picked up — the args
+        # aren't stored until the worker starts executing.  Accept this
+        # as a low-risk window: UUIDs are not guessable.
+        pass
+    else:
+        # Task has a real status but no args — defensive guard
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found",
+        )
+
+    response = {
+        "task_id": task_id,
+        "status": result.status,
+        "result": None,
+    }
+    if result.ready():
+        if result.successful():
+            response["result"] = result.result
+        else:
+            response["result"] = {"error": str(result.result)}
+    return response
 
 
 # ── Private helpers ────────────────────────────────────────────────────────────

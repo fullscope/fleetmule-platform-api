@@ -11,6 +11,8 @@ import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+from fleetmule_core.models.credential import ClientCredential
+from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.permit import PermitType
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -258,6 +260,7 @@ class TestGetPortalCapabilitiesEndpoint:
             "authenticate",
             "add_vehicle",
             "list_vehicles",
+            "get_document",
         }
 
     @pytest.mark.asyncio
@@ -719,10 +722,10 @@ class TestAddVehicleToPortalEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Uninvestigated portal (New Mexico) has no ADD_VEHICLE capability → 404."""
+        """Uninvestigated portal (California CTC) has no ADD_VEHICLE capability → 404."""
         carrier = await _create_carrier(db, admin_user, "9700002")
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=new_mexico",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=california_ctc",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"vehicle_id": 1},
         )
@@ -885,10 +888,10 @@ class TestVerifyPortalCredentialsEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Uninvestigated portal (New Mexico) has no AUTHENTICATE capability → 404."""
+        """Uninvestigated portal (California CTC) has no AUTHENTICATE capability → 404."""
         carrier = await _create_carrier(db, admin_user, "9900002")
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/credentials/verify?permit_type=new_mexico",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/credentials/verify?permit_type=california_ctc",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
@@ -948,10 +951,10 @@ class TestPortalInventoryEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Uninvestigated portal (New Mexico) has no LIST_VEHICLES capability → 404."""
+        """Uninvestigated portal (California CTC) has no LIST_VEHICLES capability → 404."""
         carrier = await _create_carrier(db, admin_user, "9910001")
         response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory?permit_type=new_mexico",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory?permit_type=california_ctc",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
@@ -1115,5 +1118,243 @@ class TestExportPdfEndpoint:
         carrier = await _create_carrier(db, admin_user, "9930003")
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/permits/portal/export/pdf",
+        )
+        assert response.status_code == 401
+
+
+# ===========================================================================
+# POST /portal/get-document — browser portal document retrieval
+# ===========================================================================
+
+
+async def _create_nm_vehicle_and_config(
+    db: AsyncSession,
+    carrier: Client,
+) -> tuple[Vehicle, ClientCredential, CarrierPermitConfig]:
+    """Create a Vehicle, credential, and active NM config for the given carrier."""
+    vehicle = Vehicle(
+        client_id=carrier.id,
+        vin="TEST1234567890123",
+        unit_number="01",
+    )
+    await vehicle.save(db)
+
+    credential = ClientCredential(
+        client_id=carrier.id,
+        portal_name="new_mexico_permit_portal",
+        username="testuser",
+        password="testpass",
+        totp_secret="TESTSECRET",
+    )
+    await credential.save(db)
+
+    config = CarrierPermitConfig(
+        client_id=carrier.id,
+        permit_type="new_mexico",
+        credential_id=credential.id,
+        is_active=True,
+        config_data={},
+    )
+    await config.save(db)
+
+    return vehicle, credential, config
+
+
+class TestGetPermitDocumentBrowserEndpoint:
+    """POST /api/v1/carriers/{client_id}/permits/portal/get-document (browser portals)"""
+
+    @pytest.mark.asyncio
+    async def test_get_document_browser_portal_dispatches_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """For new_mexico (browser portal) with valid vehicle + config, returns 202
+        with task_id and status=='dispatched'."""
+        carrier = await _create_carrier(db, admin_user, "9940001")
+        vehicle, _cred, _config = await _create_nm_vehicle_and_config(db, carrier)
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "test-task-123"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/get-document"
+            "?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 202
+        data = response.json()
+        assert data["task_id"] == "test-task-123"
+        assert data["status"] == "dispatched"
+        assert len(dispatched) == 1
+
+    @pytest.mark.asyncio
+    async def test_get_document_browser_portal_vehicle_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Nonexistent vehicle_id → 404."""
+        carrier = await _create_carrier(db, admin_user, "9940002")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/get-document"
+            "?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": 999999},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_document_browser_portal_vehicle_no_vin_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Vehicle with vin=None → 422."""
+        carrier = await _create_carrier(db, admin_user, "9940003")
+
+        # Create a vehicle with no VIN
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            vin=None,
+            unit_number="02",
+        )
+        await vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/get-document"
+            "?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_get_document_requires_manage_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """viewer role (no permits.manage) → 403."""
+        carrier = await _create_carrier(db, admin_user, "9940004")
+        _viewer, viewer_token = await _create_viewer(
+            db, carrier, admin_user, "viewer_getdoc@example.com"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/get-document"
+            "?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+            json={"vehicle_id": 1},
+        )
+        assert response.status_code == 403
+
+
+# ===========================================================================
+# GET /portal/task/{task_id} — permit task status
+# ===========================================================================
+
+
+class TestGetPermitTaskStatusEndpoint:
+    """GET /api/v1/carriers/{client_id}/permits/portal/task/{task_id}"""
+
+    @pytest.mark.asyncio
+    async def test_get_task_status_returns_pending(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """PENDING task with no args (just dispatched) → 200 with status PENDING,
+        result null."""
+        carrier = await _create_carrier(db, admin_user, "9950001")
+
+        from unittest.mock import MagicMock
+
+        mock_result = MagicMock()
+        mock_result.status = "PENDING"
+        mock_result.args = None
+        mock_result.ready.return_value = False
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "AsyncResult", lambda task_id: mock_result)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/task/some-task-uuid",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "PENDING"
+        assert data["result"] is None
+
+    @pytest.mark.asyncio
+    async def test_get_task_status_wrong_carrier_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Task args[0] is a different carrier_id → 404."""
+        carrier = await _create_carrier(db, admin_user, "9950002")
+
+        from unittest.mock import MagicMock
+
+        mock_result = MagicMock()
+        mock_result.status = "SUCCESS"
+        mock_result.args = [999]  # Different carrier ID
+        mock_result.ready.return_value = True
+        mock_result.successful.return_value = True
+        mock_result.result = {"document_id": 42}
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "AsyncResult", lambda task_id: mock_result)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/task/another-task-uuid",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_task_status_requires_auth(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """No auth header → 401."""
+        carrier = await _create_carrier(db, admin_user, "9950003")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/task/some-task-uuid",
         )
         assert response.status_code == 401
