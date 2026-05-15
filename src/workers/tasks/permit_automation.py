@@ -294,7 +294,17 @@ async def _get_document_browser(
     vehicle_id: int,
     user_id: int,
 ) -> dict:
-    """Load vehicle + credentials, run browser automation, upload PDF to S3."""
+    """Fetch permit document, auto-enrolling the vehicle if not found.
+
+    Smart flow:
+    1. Try ``get_permit_document(vin)`` to fetch an existing permit PDF.
+    2. If the vehicle is not on the portal (returns ``None``):
+       - **KY / OR** (free): call ``add_vehicle()`` then retry get.
+       - **NY** ($1.50): run the full purchase automation (``run()``), which
+         handles payment, then use the resulting document bytes.
+       - **NM**: skip auto-enrollment (cost guard — $10/yr).
+    3. Upload the PDF to S3 and create EntityDocument records.
+    """
     from datetime import date
 
     from fleetmule_core.integrations.s3 import get_s3_service
@@ -317,14 +327,14 @@ async def _get_document_browser(
                 carrier_id=carrier_id,
                 vehicle_id=vehicle_id,
             )
-            return {"success": False, "error": "Vehicle not found"}
+            return {"success": False, "error": "vehicle_not_found", "message": "Vehicle not found"}
         if not vehicle.vin:
             logger.warning(
                 "permit_document_browser_vehicle_no_vin",
                 carrier_id=carrier_id,
                 vehicle_id=vehicle_id,
             )
-            return {"success": False, "error": "Vehicle does not have a VIN"}
+            return {"success": False, "error": "no_vin", "message": "Vehicle does not have a VIN"}
 
         # Load active CarrierPermitConfig
         stmt = select(CarrierPermitConfig).where(
@@ -342,7 +352,8 @@ async def _get_document_browser(
             )
             return {
                 "success": False,
-                "error": f"No active permit config with credential for '{permit_type}'",
+                "error": "no_config",
+                "message": f"No active permit config with credential for '{permit_type}'",
             }
 
         # Load credential
@@ -353,7 +364,23 @@ async def _get_document_browser(
                 carrier_id=carrier_id,
                 config_id=config.id,
             )
-            return {"success": False, "error": "Linked credential not found"}
+            return {"success": False, "error": "no_credential", "message": "Linked credential not found"}
+
+        # Build common vehicle data dict for enrollment
+        vehicle_data = {
+            "VIN": vehicle.vin,
+            "UnitNumber": vehicle.unit_number or "",
+            "PlateNumber": vehicle.license_plate or "",
+            "RegisteredState": vehicle.license_plate_state or "",
+            "CombinedGrossWeight": "80000",
+            "Country": "US",
+            "ModelYear": str(vehicle.year or ""),
+            "Make": vehicle.make or "",
+        }
+
+        # Track whether we had to enroll
+        action = "fetched"
+        pdf_bytes: bytes | None = None
 
         # Kentucky and Oregon use BaseHTTPPermitClient subclasses with a
         # different constructor than the BasePermitAutomation classes.
@@ -376,6 +403,37 @@ async def _get_document_browser(
                 if cache and hasattr(cache, "_redis"):
                     await cache._redis.aclose()
             pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+
+            # Auto-enroll if vehicle not found on portal
+            if not pdf_bytes:
+                logger.info(
+                    "permit_document_browser_auto_enroll_starting",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vehicle.vin,
+                )
+                op_result = await portal_client.add_vehicle(vehicle_data)
+                if op_result.success:
+                    logger.info(
+                        "permit_document_browser_auto_enroll_succeeded",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                    )
+                    action = "enrolled_and_fetched"
+                    pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+                else:
+                    logger.warning(
+                        "permit_document_browser_auto_enroll_failed",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                        error=op_result.error or op_result.message,
+                    )
+                    return {
+                        "success": False,
+                        "error": "enrollment_failed",
+                        "message": f"Vehicle not on portal. Enrollment failed: {op_result.error or op_result.message}",
+                    }
+
         elif permit_type == "oregon":
             from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
 
@@ -385,13 +443,46 @@ async def _get_document_browser(
                 config_data=config.config_data or {},
             )
             pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+
+            # Auto-enroll if vehicle not found on portal
+            if not pdf_bytes:
+                logger.info(
+                    "permit_document_browser_auto_enroll_starting",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vehicle.vin,
+                )
+                op_result = await portal_client.add_vehicle(vehicle_data)
+                if op_result.success:
+                    logger.info(
+                        "permit_document_browser_auto_enroll_succeeded",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                    )
+                    action = "enrolled_and_fetched"
+                    # Re-fetch the permit document after enrollment
+                    pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+                else:
+                    logger.warning(
+                        "permit_document_browser_auto_enroll_failed",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                        error=op_result.error or op_result.message,
+                    )
+                    return {
+                        "success": False,
+                        "error": "enrollment_failed",
+                        "message": f"Vehicle not on portal. Enrollment failed: {op_result.error or op_result.message}",
+                    }
+
         else:
             # All other browser portals use BasePermitAutomation subclasses
             automation_class = _get_automation_class(permit_type)
             if automation_class is None:
                 return {
                     "success": False,
-                    "error": f"No browser automation class for permit type '{permit_type}'",
+                    "error": "no_automation_class",
+                    "message": f"No browser automation class for permit type '{permit_type}'",
                 }
 
             if permit_type == "new_york":
@@ -425,6 +516,98 @@ async def _get_document_browser(
             # Run browser automation to fetch the permit document PDF
             pdf_bytes = await automation.get_permit_document(vehicle.vin)
 
+            # Auto-enroll for New York only (NM skipped — $10 cost guard)
+            if not pdf_bytes and permit_type == "new_york":
+                logger.info(
+                    "permit_document_browser_auto_enroll_starting",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vehicle.vin,
+                )
+                # Load payment card for NY ($1.50/truck)
+                from fleetmule_core.models.payment_card import ClientPaymentCard
+
+                card_stmt = (
+                    select(ClientPaymentCard)
+                    .where(
+                        ClientPaymentCard.client_id == carrier_id,
+                        ClientPaymentCard.is_active == True,  # noqa: E712
+                    )
+                    .order_by(ClientPaymentCard.is_default_backup.asc())
+                )
+                card_result = await db.execute(card_stmt)
+                cards = list(card_result.scalars().all())
+                if not cards:
+                    logger.warning(
+                        "permit_document_browser_no_payment_card",
+                        carrier_id=carrier_id,
+                        permit_type=permit_type,
+                    )
+                    return {
+                        "success": False,
+                        "error": "no_payment_card",
+                        "message": "Vehicle not found on NY OSCAR. A payment card is required to purchase a HUT credential ($1.50/truck). Add one in Permits settings.",
+                    }
+
+                payment_card = {
+                    "card_number": cards[0].card_number_decrypted,
+                    "expiry": cards[0].card_expiry_decrypted,
+                    "cvv": cards[0].card_cvv_decrypted,
+                    "billing_zip": cards[0].billing_zip,
+                }
+
+                # Build vehicle_info for the NY purchase wizard
+                ny_vehicle_info = {
+                    "vin": vehicle.vin,
+                    "license_plate": vehicle.license_plate or "",
+                    "registration_state": vehicle.license_plate_state or "",
+                    "vehicle_type": "Truck",
+                    "num_axles": "5",
+                    "gross_weight": "80000",
+                    "interstate": True,
+                    "for_hire": False,
+                }
+
+                purchase_automation = automation_class(
+                    portal_url="",
+                    username=credential.username,
+                    password=credential.password,
+                    vehicle_info=ny_vehicle_info,
+                    carrier_info={
+                        "usdot": credential.username,
+                        "usdot_number": credential.username,
+                        "nys_tax_id": credential.notes or "",
+                    },
+                    payment_card=payment_card,
+                )
+                purchase_result = await purchase_automation.run()
+                if purchase_result.success:
+                    logger.info(
+                        "permit_document_browser_auto_enroll_succeeded",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                        permit_number=purchase_result.permit_number,
+                        cost_cents=purchase_result.cost_cents,
+                    )
+                    action = "enrolled_and_fetched"
+                    # Use the document bytes from the purchase flow directly
+                    pdf_bytes = purchase_result.document_bytes
+                    if not pdf_bytes:
+                        # Fallback: re-fetch from View/Print page
+                        pdf_bytes = await automation.get_permit_document(vehicle.vin)
+                else:
+                    logger.warning(
+                        "permit_document_browser_auto_enroll_failed",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                        error=purchase_result.error,
+                    )
+                    return {
+                        "success": False,
+                        "error": "enrollment_failed",
+                        "message": f"Vehicle not on portal. NY permit purchase failed: {purchase_result.error or purchase_result.message}",
+                    }
+
         if not pdf_bytes:
             logger.warning(
                 "permit_document_browser_no_pdf",
@@ -433,7 +616,24 @@ async def _get_document_browser(
                 vehicle_id=vehicle_id,
                 vin=vehicle.vin,
             )
-            return {"success": False, "error": "No PDF returned from portal"}
+            if action == "enrolled_and_fetched":
+                return {
+                    "success": False,
+                    "error": "enrolled_but_no_pdf",
+                    "message": "Vehicle was enrolled on the portal but the permit PDF is not available yet. Try again in a few minutes.",
+                }
+            # NM or generic case: vehicle simply not on portal
+            if permit_type == "new_mexico":
+                return {
+                    "success": False,
+                    "error": "not_found_on_portal",
+                    "message": "Vehicle not found on NM TAP portal. Manual enrollment required ($10/yr).",
+                }
+            return {
+                "success": False,
+                "error": "not_found_on_portal",
+                "message": "Vehicle not found on portal and could not be enrolled automatically.",
+            }
 
         # Upload to S3
         filename = f"{permit_type}_permit_{date.today().isoformat()}.pdf"
@@ -451,7 +651,7 @@ async def _get_document_browser(
                 carrier_id=carrier_id,
                 s3_key=s3_key,
             )
-            return {"success": False, "error": "Failed to upload PDF to storage"}
+            return {"success": False, "error": "s3_upload_failed", "message": "Failed to upload PDF to storage"}
 
         # Determine portal display name for doc metadata
         try:
@@ -464,12 +664,17 @@ async def _get_document_browser(
             portal_name = permit_type.replace("_", " ").title()
 
         # Create EntityDocument record
+        doc_notes = (
+            f"Fetched from {portal_name} portal via browser automation"
+            if action == "fetched"
+            else f"Vehicle auto-enrolled on {portal_name} portal and permit document fetched"
+        )
         document = EntityDocument(
             client_id=carrier_id,
             entity_type=EntityType.vehicle,
             entity_id=vehicle_id,
             document_type=f"{portal_name} Permit",
-            notes=f"Fetched from {portal_name} portal via browser automation",
+            notes=doc_notes,
         )
         await document.save(db)
 
@@ -491,9 +696,11 @@ async def _get_document_browser(
             vehicle_id=vehicle_id,
             vin=vehicle.vin,
             document_id=document.id,
+            action=action,
         )
         return {
             "success": True,
+            "action": action,
             "document_id": document.id,
             "s3_key": s3_key,
             "filename": filename,
