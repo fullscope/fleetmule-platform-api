@@ -140,6 +140,7 @@ class ConsentType(StrEnum):
     other_compensated_work = "other_compensated_work"
     investigation_release = "investigation_release"
     drug_alcohol_policy_receipt = "drug_alcohol_policy_receipt"
+    sms_consent = "sms_consent"
     all = "all"
 
 
@@ -621,6 +622,7 @@ async def update_candidate_application(
         "other_compensated_work_consent",
         "investigation_release_consent",
         "drug_alcohol_policy_receipt",
+        "sms_consent",
         "signature_name",
         "signature_data",
         "submitted_at",
@@ -1014,6 +1016,7 @@ async def export_candidate_consent_pdf(
         ConsentType.other_compensated_work: "other_compensated_work_consent",
         ConsentType.investigation_release: "investigation_release_consent",
         ConsentType.drug_alcohol_policy_receipt: "drug_alcohol_policy_receipt",
+        ConsentType.sms_consent: "sms_consent",
     }
 
     if consent_type != ConsentType.all:
@@ -1129,6 +1132,14 @@ async def export_candidate_consent_pdf(
             signed_date=signed_date,
         )
         label = "drug_alcohol_policy_receipt"
+    elif consent_type == ConsentType.sms_consent:
+        pdf_bytes = pdf_service.generate_sms_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "sms_consent"
     else:  # all
         pdf_bytes = pdf_service.generate_all_consents_pdf(
             driver_name=driver_name,

@@ -117,6 +117,7 @@ class ConsentType(StrEnum):
     other_compensated_work = "other_compensated_work"
     investigation_release = "investigation_release"
     drug_alcohol_policy_receipt = "drug_alcohol_policy_receipt"
+    sms_consent = "sms_consent"
     all = "all"
 
 
@@ -492,6 +493,7 @@ async def get_consent_values(
             "other_compensated_work_consent": None,
             "investigation_release_consent": None,
             "drug_alcohol_policy_receipt": None,
+            "sms_consent": None,
             "signature_name": None,
             "email": None,
         }
@@ -507,6 +509,7 @@ async def get_consent_values(
         "other_compensated_work_consent": app.other_compensated_work_consent,
         "investigation_release_consent": app.investigation_release_consent,
         "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
+        "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
         "email": app.email,
     }
@@ -555,6 +558,7 @@ async def patch_consents(
         "other_compensated_work_consent",
         "investigation_release_consent",
         "drug_alcohol_policy_receipt",
+        "sms_consent",
     }
 
     data = body.model_dump(exclude_unset=True, exclude={"send_copy_email"})
@@ -625,6 +629,7 @@ async def patch_consents(
         "other_compensated_work_consent": app.other_compensated_work_consent,
         "investigation_release_consent": app.investigation_release_consent,
         "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
+        "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
     }
 
@@ -652,6 +657,7 @@ async def patch_application(
         "other_compensated_work_consent",
         "investigation_release_consent",
         "drug_alcohol_policy_receipt",
+        "sms_consent",
     }
 
     data = body.model_dump(exclude_none=True)
@@ -3368,6 +3374,7 @@ async def export_public_consent_pdf(
         ConsentType.other_compensated_work: "other_compensated_work_consent",
         ConsentType.investigation_release: "investigation_release_consent",
         ConsentType.drug_alcohol_policy_receipt: "drug_alcohol_policy_receipt",
+        ConsentType.sms_consent: "sms_consent",
     }
 
     if consent_type != ConsentType.all:
@@ -3484,6 +3491,14 @@ async def export_public_consent_pdf(
             signed_date=signed_date,
         )
         label = "drug_alcohol_policy_receipt"
+    elif consent_type == ConsentType.sms_consent:
+        pdf_bytes = pdf_service.generate_sms_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "sms_consent"
     else:  # all
         pdf_bytes = pdf_service.generate_all_consents_pdf(
             driver_name=driver_name,

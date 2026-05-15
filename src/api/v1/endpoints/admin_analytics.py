@@ -194,9 +194,7 @@ async def get_compliance_summary(
     recent_inspections_stmt = (
         select(func.count())
         .select_from(FmcsaInspection)
-        .where(
-            col(FmcsaInspection.inspection_date) >= thirty_days_ago.date()
-        )
+        .where(col(FmcsaInspection.inspection_date) >= thirty_days_ago.date())
     )
 
     total_inspections = (await db.execute(total_inspections_stmt)).scalar_one()
@@ -293,11 +291,7 @@ async def get_recent_activity(
     current_user: SuperAdminUser,
 ) -> Any:
     """Return the 20 most recent audit log entries across all carriers (super_admin only)."""
-    stmt = (
-        select(AuditLog)
-        .order_by(col(AuditLog.created_at).desc())
-        .limit(20)
-    )
+    stmt = select(AuditLog).order_by(col(AuditLog.created_at).desc()).limit(20)
     rows = (await db.execute(stmt)).scalars().all()
 
     log.info(

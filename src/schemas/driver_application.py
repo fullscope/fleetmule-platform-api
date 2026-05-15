@@ -283,6 +283,9 @@ class ConsentsUpdate(BaseModel):
         default=None,
         description="Drug and alcohol policy certificate of receipt",
     )
+    sms_consent: bool | None = Field(
+        default=None, description="Consent for SMS/text message communications"
+    )
 
 
 class ConsentSubmission(BaseModel):
@@ -296,6 +299,7 @@ class ConsentSubmission(BaseModel):
     other_compensated_work_consent: bool | None = None
     investigation_release_consent: bool | None = None
     drug_alcohol_policy_receipt: bool | None = None
+    sms_consent: bool | None = None
     signature_name: str | None = Field(default=None, max_length=255)
     signature_data: str | None = None
     send_copy_email: str | None = None
@@ -820,6 +824,9 @@ class DriverApplicationRead(BaseModel):
     other_compensated_work_consent: bool | None = None
     investigation_release_consent: bool | None = None
     drug_alcohol_policy_receipt: bool | None = None
+    sms_consent: bool | None = Field(
+        default=None, description="Consent for SMS/text message communications"
+    )
 
     # Submission
     signature_name: str | None = None
@@ -986,3 +993,4 @@ class DriverApplicationUpdate(BaseModel):
     other_compensated_work_consent: bool | None = None
     investigation_release_consent: bool | None = None
     drug_alcohol_policy_receipt: bool | None = None
+    sms_consent: bool | None = None
