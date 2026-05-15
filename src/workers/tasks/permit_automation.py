@@ -461,13 +461,19 @@ async def _get_document_browser(
 
             # Auto-enroll if vehicle not found on portal
             if not pdf_bytes:
+                # Oregon enrollment type O requires the IRP cab card base
+                # plate + 2-letter base jurisdiction — NOT the regular state
+                # license plate.  We don't store IRP data separately, so
+                # always use type T (temporary/no plate) for auto-enrollment
+                # by clearing PlateNumber.
+                or_vehicle_data = {**vehicle_data, "PlateNumber": "", "RegisteredState": ""}
                 logger.info(
                     "permit_document_browser_auto_enroll_starting",
                     carrier_id=carrier_id,
                     permit_type=permit_type,
                     vin=vehicle.vin,
                 )
-                op_result = await portal_client.add_vehicle(vehicle_data)
+                op_result = await portal_client.add_vehicle(or_vehicle_data)
                 if op_result.success:
                     logger.info(
                         "permit_document_browser_auto_enroll_succeeded",
