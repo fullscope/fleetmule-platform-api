@@ -19,6 +19,9 @@ app.conf.update(
     task_time_limit=300,
     task_soft_time_limit=240,
     worker_max_tasks_per_child=100,
+    # Store task args/kwargs in the result backend so the API can verify
+    # that a task belongs to the requesting carrier (see get_permit_task_status).
+    result_extended=True,
 )
 
 if settings.REDIS_URL and settings.REDIS_URL.startswith("rediss://"):

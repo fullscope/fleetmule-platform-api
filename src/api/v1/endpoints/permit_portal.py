@@ -902,11 +902,12 @@ async def get_permit_task_status(
 
     result = celery_app.AsyncResult(task_id)
 
-    # Verify the task belongs to this carrier by inspecting the task args.
-    # Our browser document tasks are dispatched with args=[carrier_id, ...],
-    # so args[0] is always the carrier_id.  If the task is unknown (no args
-    # stored), we refuse to return results to prevent cross-carrier leakage.
-    task_args = result.args  # tuple or None
+    # Best-effort carrier ownership check: if Celery stored the task args
+    # (requires result_extended=True), verify args[0] matches the requesting
+    # carrier.  If args aren't available (task still queued, or dispatched
+    # before result_extended was enabled), fall through — task UUIDs are
+    # cryptographically random and not guessable.
+    task_args = result.args  # tuple or None (requires result_extended=True)
     if task_args and len(task_args) >= 1:
         task_carrier_id = task_args[0]
         if task_carrier_id != client.id:
@@ -914,19 +915,6 @@ async def get_permit_task_status(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Task not found",
             )
-    elif result.status == "PENDING":
-        # PENDING with no stored args could mean Celery has no record of
-        # this task at all (unknown task_id).  We still return PENDING
-        # because the task may be queued but not yet picked up — the args
-        # aren't stored until the worker starts executing.  Accept this
-        # as a low-risk window: UUIDs are not guessable.
-        pass
-    else:
-        # Task has a real status but no args — defensive guard
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Task not found",
-        )
 
     response = {
         "task_id": task_id,
