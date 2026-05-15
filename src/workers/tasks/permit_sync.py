@@ -186,6 +186,86 @@ async def _sync_inventory(
         }
 
 
+# ── list_vehicles_browser ─────────────────────────────────────────────────────
+
+
+@app.task(
+    name="src.workers.tasks.permit_sync.list_vehicles_browser",
+    bind=True,
+    queue="permits",
+    max_retries=2,
+    retry_backoff=True,
+    soft_time_limit=240,
+    time_limit=300,
+)
+def list_vehicles_browser(
+    self,
+    carrier_id: int,
+    permit_type: str,
+    user_id: int | None = None,
+) -> dict:
+    """List vehicles from a browser-based portal (OR/NM/NY).
+
+    Runs in the browser-worker where Playwright + Chromium are installed.
+    Returns ``{"success": True, "vehicles": [...]}`` on success.
+    """
+    try:
+        return run_async(_list_vehicles_browser(carrier_id, permit_type, user_id))
+    except Exception as exc:
+        logger.error(
+            "permit_list_vehicles_browser_failed",
+            carrier_id=carrier_id,
+            permit_type=permit_type,
+            error=str(exc),
+            exc_info=True,
+        )
+        try:
+            self.retry(exc=exc)
+        except self.MaxRetriesExceededError:
+            raise
+
+
+async def _list_vehicles_browser(
+    carrier_id: int,
+    permit_type: str,
+    user_id: int | None,
+) -> dict:
+    """Load credentials, launch browser, list vehicles from the portal."""
+    from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+    from fleetmule_core.models.credential import ClientCredential
+    from sqlmodel import select
+
+    async with get_async_db() as db:
+        stmt = select(CarrierPermitConfig).where(
+            CarrierPermitConfig.client_id == carrier_id,
+            CarrierPermitConfig.permit_type == permit_type,
+            CarrierPermitConfig.is_active == True,  # noqa: E712
+        )
+        result = await db.execute(stmt)
+        config = result.scalars().first()
+        if not config or not config.credential_id:
+            return {"success": False, "error": "No active permit config or credentials"}
+
+        credential = await db.get(ClientCredential, config.credential_id)
+        if not credential:
+            return {"success": False, "error": "Credential not found"}
+
+        portal_client = _get_portal_client(permit_type, credential, config)
+        if not portal_client:
+            return {"success": False, "error": f"No client for {permit_type}"}
+
+        # Oregon WMT: list_vehicles() uses _browser_session() internally
+        vehicles = await portal_client.list_vehicles()
+
+        logger.info(
+            "permit_list_vehicles_browser_success",
+            carrier_id=carrier_id,
+            permit_type=permit_type,
+            count=len(vehicles),
+        )
+        return {"success": True, "vehicles": vehicles}
+
+
 # ── add_vehicle_to_portal ──────────────────────────────────────────────────────
 
 

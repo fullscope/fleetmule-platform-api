@@ -260,6 +260,7 @@ async def trigger_sync(
 @router.get(
     "/portal/inventory",
     response_model=list[PortalVehicleRead],
+    responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.view"))],
 )
 async def get_portal_inventory(
@@ -270,9 +271,12 @@ async def get_portal_inventory(
 ) -> Any:
     """Fetch the live vehicle list from the portal.
 
-    This is a synchronous call — it connects to the portal and returns its
-    current vehicle inventory.  For portals that require browser login, this
-    will be slow (or fail without valid credentials).
+    For HTTP-only portals (e.g. Kentucky): runs synchronously, returns 200
+    with the vehicle list.
+
+    For browser portals (e.g. Oregon, NM, NY): dispatches a Celery task and
+    returns 202 immediately.  Poll the task status via
+    GET /portal/task/{task_id} — the result will contain the vehicle list.
 
     Returns HTTP 404 if the portal does not support LIST_VEHICLES.
     """
@@ -283,7 +287,35 @@ async def get_portal_inventory(
             detail += " (portal not yet investigated)"
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
-    # Load config + credential
+    portal_info = get_portal(permit_type)
+
+    if portal_info.access_mode in ("browser", "hybrid"):
+        # Browser/hybrid portals: dispatch to Celery (needs Playwright + Chromium)
+        from src.workers.celery_app import app as celery_app
+
+        task = celery_app.send_task(
+            "src.workers.tasks.permit_sync.list_vehicles_browser",
+            args=[client.id, permit_type.value, current_user.id],
+            queue="permits",
+        )
+        task_id = task.id if task is not None else "mock"
+        logger.info(
+            "permit_list_vehicles_dispatched",
+            client_id=client.id,
+            permit_type=permit_type,
+            task_id=task_id,
+            user_id=current_user.id,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "task_id": task_id,
+                "status": "dispatched",
+                "message": f"Vehicle inventory fetch started for {portal_info.name}",
+            },
+        )
+
+    # HTTP-only portals: run synchronously (fast, no browser needed)
     config, credential = await _load_config_and_credential(db, client.id, permit_type)
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
@@ -592,12 +624,9 @@ async def get_permit_document(
 ) -> Any:
     """Fetch a permit document PDF from the portal and save it as a vehicle document.
 
-    For HTTP/hybrid portals (KY): calls the portal's get_permit_document() method
-    synchronously, uploads the resulting PDF to S3, and creates EntityDocument +
-    EntityDocumentFile records. Returns 200 with the EntityDocumentRead.
-
-    For browser portals (OR, NM, NY): dispatches a Celery task and returns 202
-    immediately. Poll the task status via GET /portal/task/{task_id}.
+    All portals with browser or hybrid access_mode (KY, OR, NM, NY) dispatch a
+    Celery task to the browser-worker and return 202 immediately.
+    Poll the task status via GET /portal/task/{task_id}.
 
     Returns HTTP 404 if the portal does not support GET_DOCUMENT.
     Returns HTTP 422 if the vehicle is not found, does not belong to this carrier,
@@ -612,7 +641,7 @@ async def get_permit_document(
 
     portal_info = get_portal(permit_type)
 
-    if portal_info.access_mode == "browser":
+    if portal_info.access_mode in ("browser", "hybrid"):
         # Validate vehicle before dispatching Celery task (same checks as the
         # sync HTTP path below) so we fail fast with a clear 404/422 instead
         # of returning a misleading 202 for a task that will immediately fail.
@@ -630,7 +659,7 @@ async def get_permit_document(
                 detail="Vehicle does not have a VIN — cannot fetch permit document",
             )
 
-        # Dispatch async Celery task for browser-based portals (NM, NY)
+        # Dispatch async Celery task for browser/hybrid portals (KY, OR, NM, NY)
         from src.workers.celery_app import app as celery_app
 
         task = celery_app.send_task(
