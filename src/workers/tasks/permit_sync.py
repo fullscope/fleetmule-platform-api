@@ -466,6 +466,26 @@ async def _verify_credentials(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
+        # Oregon WMT: ensure_session() is a no-op (browser-only client).
+        # Use login_via_browser() which actually tests credentials.
+        if permit_type == "oregon":
+            try:
+                await portal_client.login_via_browser()
+                logger.info(
+                    "permit_credential_verify_success",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                )
+                return {"success": True, "message": "Credentials verified successfully"}
+            except Exception as exc:
+                logger.warning(
+                    "permit_credential_verify_login_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    error=str(exc),
+                )
+                return {"success": False, "error": str(exc)}
+
         cache = await _get_cookie_cache()
         try:
             await portal_client.ensure_session(

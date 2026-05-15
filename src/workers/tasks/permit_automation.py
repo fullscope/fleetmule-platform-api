@@ -249,6 +249,238 @@ async def _mark_permit_failed(permit_id: int, error: str) -> None:
             await create_permit_failure_task(db, permit, permit.error_message)
 
 
+@app.task(
+    name="src.workers.tasks.permit_automation.get_permit_document_browser",
+    bind=True,
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=2,
+    soft_time_limit=300,
+    time_limit=360,
+    queue="permits",
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def get_permit_document_browser(
+    self,
+    carrier_id: int,
+    permit_type: str,
+    vehicle_id: int,
+    user_id: int,
+) -> dict:
+    """Fetch permit document via Playwright browser automation (OR/NM/NY)."""
+    try:
+        return run_async(
+            _get_document_browser(carrier_id, permit_type, vehicle_id, user_id)
+        )
+    except Exception as exc:
+        logger.error(
+            "permit_document_browser_task_failed",
+            carrier_id=carrier_id,
+            permit_type=permit_type,
+            vehicle_id=vehicle_id,
+            error=str(exc),
+            exc_info=True,
+        )
+        try:
+            self.retry(exc=exc)
+        except self.MaxRetriesExceededError:
+            raise
+
+
+async def _get_document_browser(
+    carrier_id: int,
+    permit_type: str,
+    vehicle_id: int,
+    user_id: int,
+) -> dict:
+    """Load vehicle + credentials, run browser automation, upload PDF to S3."""
+    from datetime import date
+
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+    from fleetmule_core.models.credential import ClientCredential
+    from fleetmule_core.models.document import (
+        EntityDocument,
+        EntityDocumentFile,
+        EntityType,
+    )
+    from fleetmule_core.models.driver import Vehicle
+    from sqlmodel import select
+
+    async with get_async_db() as db:
+        # Load and validate the vehicle
+        vehicle = await db.get(Vehicle, vehicle_id)
+        if not vehicle or vehicle.client_id != carrier_id:
+            logger.warning(
+                "permit_document_browser_vehicle_not_found",
+                carrier_id=carrier_id,
+                vehicle_id=vehicle_id,
+            )
+            return {"success": False, "error": "Vehicle not found"}
+        if not vehicle.vin:
+            logger.warning(
+                "permit_document_browser_vehicle_no_vin",
+                carrier_id=carrier_id,
+                vehicle_id=vehicle_id,
+            )
+            return {"success": False, "error": "Vehicle does not have a VIN"}
+
+        # Load active CarrierPermitConfig
+        stmt = select(CarrierPermitConfig).where(
+            CarrierPermitConfig.client_id == carrier_id,
+            CarrierPermitConfig.permit_type == permit_type,
+            CarrierPermitConfig.is_active == True,  # noqa: E712
+        )
+        result = await db.execute(stmt)
+        config = result.scalars().first()
+        if not config or not config.credential_id:
+            logger.warning(
+                "permit_document_browser_config_not_found",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+            )
+            return {
+                "success": False,
+                "error": f"No active permit config with credential for '{permit_type}'",
+            }
+
+        # Load credential
+        credential = await db.get(ClientCredential, config.credential_id)
+        if not credential or credential.client_id != carrier_id:
+            logger.warning(
+                "permit_document_browser_credential_not_found",
+                carrier_id=carrier_id,
+                config_id=config.id,
+            )
+            return {"success": False, "error": "Linked credential not found"}
+
+        # Oregon WMT uses OregonWMTClient (BaseHTTPPermitClient subclass)
+        # with a different constructor than the BasePermitAutomation classes.
+        if permit_type == "oregon":
+            from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
+
+            portal_client = OregonWMTClient(
+                username=credential.username,
+                password=credential.password,
+                config_data=config.config_data or {},
+            )
+            pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+        else:
+            # All other browser portals use BasePermitAutomation subclasses
+            automation_class = _get_automation_class(permit_type)
+            if automation_class is None:
+                return {
+                    "success": False,
+                    "error": f"No browser automation class for permit type '{permit_type}'",
+                }
+
+            if permit_type == "new_york":
+                # NY OSCAR login: USDOT (credential.username), NYS Tax ID
+                # (credential.notes), and Password (credential.password).
+                automation = automation_class(
+                    portal_url="",
+                    username=credential.username,
+                    password=credential.password,
+                    carrier_info={
+                        "usdot": credential.username,
+                        "usdot_number": credential.username,
+                        "nys_tax_id": credential.notes or "",
+                    },
+                )
+            elif permit_type == "new_mexico":
+                automation = automation_class(
+                    portal_url="",
+                    username=credential.username,
+                    password=credential.password,
+                    totp_secret=credential.totp_secret,
+                )
+            else:
+                automation = automation_class(
+                    portal_url="",
+                    username=credential.username,
+                    password=credential.password,
+                    totp_secret=credential.totp_secret,
+                )
+
+            # Run browser automation to fetch the permit document PDF
+            pdf_bytes = await automation.get_permit_document(vehicle.vin)
+
+        if not pdf_bytes:
+            logger.warning(
+                "permit_document_browser_no_pdf",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                vin=vehicle.vin,
+            )
+            return {"success": False, "error": "No PDF returned from portal"}
+
+        # Upload to S3
+        filename = f"{permit_type}_permit_{date.today().isoformat()}.pdf"
+        s3_key = f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{filename}"
+
+        s3_service = get_s3_service()
+        upload_ok = s3_service.upload_file(
+            file_content=pdf_bytes,
+            object_name=s3_key,
+            content_type="application/pdf",
+        )
+        if not upload_ok:
+            logger.error(
+                "permit_document_browser_s3_upload_failed",
+                carrier_id=carrier_id,
+                s3_key=s3_key,
+            )
+            return {"success": False, "error": "Failed to upload PDF to storage"}
+
+        # Determine portal display name for doc metadata
+        try:
+            from fleetmule_core.integrations.permits.registry import get_portal
+            from fleetmule_core.models.permit import PermitType as PT
+
+            portal_info = get_portal(PT(permit_type))
+            portal_name = portal_info.name
+        except Exception:
+            portal_name = permit_type.replace("_", " ").title()
+
+        # Create EntityDocument record
+        document = EntityDocument(
+            client_id=carrier_id,
+            entity_type=EntityType.vehicle,
+            entity_id=vehicle_id,
+            document_type=f"{portal_name} Permit",
+            notes=f"Fetched from {portal_name} portal via browser automation",
+        )
+        await document.save(db)
+
+        # Create EntityDocumentFile record
+        file_record = EntityDocumentFile(
+            document_id=document.id,
+            s3_key=s3_key,
+            filename=filename,
+            mime_type="application/pdf",
+            size_bytes=len(pdf_bytes),
+            uploaded_by_id=str(user_id),
+        )
+        await file_record.save(db)
+
+        logger.info(
+            "permit_document_browser_succeeded",
+            carrier_id=carrier_id,
+            permit_type=permit_type,
+            vehicle_id=vehicle_id,
+            vin=vehicle.vin,
+            document_id=document.id,
+        )
+        return {
+            "success": True,
+            "document_id": document.id,
+            "s3_key": s3_key,
+            "filename": filename,
+        }
+
+
 def _get_automation_class(permit_type: str):
     """Return the automation class for a given permit type, or None."""
     try:
@@ -273,8 +505,8 @@ def _get_automation_class(permit_type: str):
         )
         from fleetmule_core.integrations.permits.oregon import OregonPermitAutomation
 
-        # Kentucky and Oregon WMT use HTTP-first clients via permit_portal.py,
-        # not the Playwright-based automation path.
+        # Kentucky uses HTTP-first client via permit_portal.py sync path.
+        # Oregon WMT uses OregonWMTClient directly in _get_document_browser().
         _REGISTRY = {
             "oregon": OregonPermitAutomation,
             "new_mexico": NewMexicoPermitAutomation,
