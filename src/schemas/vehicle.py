@@ -40,6 +40,7 @@ class VehicleListItem(SQLModel):
     archived_at: datetime | None = None
     created_at: datetime | None = None
     current_driver: DriverBrief | None = None
+    co_driver: DriverBrief | None = None
 
 
 class VehicleRead(SQLModel):
