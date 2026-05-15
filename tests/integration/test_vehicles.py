@@ -229,6 +229,66 @@ class TestVehiclesListEndpoint:
         assert current_driver is not None
         assert current_driver["id"] == driver.id
         assert current_driver["first_name"] == "CurrentDriver"
+        # No co-driver assigned — field must be null
+        assert matched[0]["co_driver"] is None
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_includes_co_driver_when_both_assigned(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """List endpoint populates both current_driver and co_driver when both roles are active."""
+        tc = await _make_client(db, "VL888888", "List With Co-Driver")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "CODRV-V001")
+        primary = await _make_driver(db, tc.id, "PrimaryDriver", "primary@example.com")
+        co = await _make_driver(db, tc.id, "CoDriver", "co@example.com")
+
+        primary_assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=primary.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await primary_assignment.save(db)
+
+        co_assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=co.id,
+            client_id=tc.id,
+            role=AssignmentRole.co_driver,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await co_assignment.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        matched = [v for v in items if v["unit_number"] == "CODRV-V001"]
+        assert len(matched) == 1
+        vehicle_item = matched[0]
+
+        current_driver = vehicle_item["current_driver"]
+        assert current_driver is not None
+        assert current_driver["id"] == primary.id
+        assert current_driver["first_name"] == "PrimaryDriver"
+        assert current_driver["last_name"] == "Driver"
+
+        co_driver = vehicle_item["co_driver"]
+        assert co_driver is not None
+        assert co_driver["id"] == co.id
+        assert co_driver["first_name"] == "CoDriver"
+        assert co_driver["last_name"] == "Driver"
 
     @pytest.mark.asyncio
     async def test_list_vehicles_current_driver_null_when_unassigned(
