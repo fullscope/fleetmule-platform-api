@@ -508,6 +508,40 @@ async def _get_document_browser(
                                 attempt=attempt + 1,
                             )
                             break
+                elif op_result.error == "duplicate_enrollment":
+                    # Vehicle IS on the portal — the initial VIN search
+                    # failed but the enrollment form detected a duplicate.
+                    # Retry PDF fetch with delays.
+                    logger.info(
+                        "permit_document_browser_duplicate_retry",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                        message=op_result.message,
+                    )
+                    action = "already_enrolled_fetched"
+                    import asyncio
+
+                    for attempt in range(3):
+                        wait_secs = 10 * (attempt + 1)
+                        logger.info(
+                            "permit_document_browser_pdf_retry_wait",
+                            carrier_id=carrier_id,
+                            vin=vehicle.vin,
+                            attempt=attempt + 1,
+                            wait_secs=wait_secs,
+                        )
+                        await asyncio.sleep(wait_secs)
+                        pdf_bytes = await portal_client.get_permit_document(
+                            vehicle.vin
+                        )
+                        if pdf_bytes:
+                            logger.info(
+                                "permit_document_browser_pdf_found_after_retry",
+                                carrier_id=carrier_id,
+                                vin=vehicle.vin,
+                                attempt=attempt + 1,
+                            )
+                            break
                 else:
                     logger.warning(
                         "permit_document_browser_auto_enroll_failed",
