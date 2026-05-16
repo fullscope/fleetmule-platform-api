@@ -479,10 +479,35 @@ async def _get_document_browser(
                         "permit_document_browser_auto_enroll_succeeded",
                         carrier_id=carrier_id,
                         vin=vehicle.vin,
+                        enroll_message=op_result.message,
                     )
                     action = "enrolled_and_fetched"
-                    # Re-fetch the permit document after enrollment
-                    pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+                    # Wait for the portal to propagate the enrollment before
+                    # fetching the PDF.  Oregon TOL has a lag between cart
+                    # checkout and document availability.
+                    import asyncio
+
+                    for attempt in range(3):
+                        wait_secs = 10 * (attempt + 1)  # 10s, 20s, 30s
+                        logger.info(
+                            "permit_document_browser_pdf_retry_wait",
+                            carrier_id=carrier_id,
+                            vin=vehicle.vin,
+                            attempt=attempt + 1,
+                            wait_secs=wait_secs,
+                        )
+                        await asyncio.sleep(wait_secs)
+                        pdf_bytes = await portal_client.get_permit_document(
+                            vehicle.vin
+                        )
+                        if pdf_bytes:
+                            logger.info(
+                                "permit_document_browser_pdf_found_after_retry",
+                                carrier_id=carrier_id,
+                                vin=vehicle.vin,
+                                attempt=attempt + 1,
+                            )
+                            break
                 else:
                     logger.warning(
                         "permit_document_browser_auto_enroll_failed",
