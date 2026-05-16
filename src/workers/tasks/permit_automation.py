@@ -457,6 +457,10 @@ async def _get_document_browser(
                 password=credential.password,
                 config_data=config.config_data or {},
             )
+            # Use the known unit number for PDF retries — the VIN search
+            # on the vehicle list page can fail even when the vehicle is
+            # enrolled, so passing unit_number bypasses that lookup.
+            known_unit = vehicle_data.get("UnitNumber", "")
             pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
 
             # Auto-enroll if vehicle not found on portal
@@ -466,7 +470,12 @@ async def _get_document_browser(
                 # license plate.  We don't store IRP data separately, so
                 # always use type T (temporary/no plate) for auto-enrollment
                 # by clearing PlateNumber.
-                or_vehicle_data = {**vehicle_data, "PlateNumber": "", "RegisteredState": ""}
+                or_vehicle_data = {
+                    **vehicle_data,
+                    "PlateNumber": "",
+                    "RegisteredState": "",
+                }
+                known_unit = or_vehicle_data.get("UnitNumber", "")
                 logger.info(
                     "permit_document_browser_auto_enroll_starting",
                     carrier_id=carrier_id,
@@ -487,8 +496,8 @@ async def _get_document_browser(
                     # checkout and document availability.
                     import asyncio
 
-                    for attempt in range(3):
-                        wait_secs = 10 * (attempt + 1)  # 10s, 20s, 30s
+                    for attempt in range(5):
+                        wait_secs = 15 * (attempt + 1)  # 15s, 30s, 45s, 60s, 75s
                         logger.info(
                             "permit_document_browser_pdf_retry_wait",
                             carrier_id=carrier_id,
@@ -498,7 +507,8 @@ async def _get_document_browser(
                         )
                         await asyncio.sleep(wait_secs)
                         pdf_bytes = await portal_client.get_permit_document(
-                            vehicle.vin
+                            vehicle.vin,
+                            unit_number=known_unit or None,
                         )
                         if pdf_bytes:
                             logger.info(
@@ -511,18 +521,20 @@ async def _get_document_browser(
                 elif op_result.error == "duplicate_enrollment":
                     # Vehicle IS on the portal — the initial VIN search
                     # failed but the enrollment form detected a duplicate.
-                    # Retry PDF fetch with delays.
+                    # Retry PDF fetch with the known unit number to bypass
+                    # the broken VIN search.
                     logger.info(
                         "permit_document_browser_duplicate_retry",
                         carrier_id=carrier_id,
                         vin=vehicle.vin,
+                        unit_number=known_unit,
                         message=op_result.message,
                     )
                     action = "already_enrolled_fetched"
                     import asyncio
 
-                    for attempt in range(3):
-                        wait_secs = 10 * (attempt + 1)
+                    for attempt in range(5):
+                        wait_secs = 15 * (attempt + 1)
                         logger.info(
                             "permit_document_browser_pdf_retry_wait",
                             carrier_id=carrier_id,
@@ -532,7 +544,8 @@ async def _get_document_browser(
                         )
                         await asyncio.sleep(wait_secs)
                         pdf_bytes = await portal_client.get_permit_document(
-                            vehicle.vin
+                            vehicle.vin,
+                            unit_number=known_unit or None,
                         )
                         if pdf_bytes:
                             logger.info(
@@ -542,6 +555,26 @@ async def _get_document_browser(
                                 attempt=attempt + 1,
                             )
                             break
+                elif op_result.error in (
+                    "cart_empty_after_enroll",
+                    "cart_checkout_unavailable",
+                    "step2_validation_failed",
+                ):
+                    # Enrollment wizard didn't complete — return a
+                    # specific error so the frontend can show a useful
+                    # message.
+                    logger.warning(
+                        "permit_document_browser_auto_enroll_incomplete",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                        error=op_result.error,
+                        message=op_result.message,
+                    )
+                    return {
+                        "success": False,
+                        "error": op_result.error,
+                        "message": op_result.message,
+                    }
                 else:
                     logger.warning(
                         "permit_document_browser_auto_enroll_failed",
