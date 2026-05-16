@@ -13,6 +13,7 @@ from src.api.v1.endpoints import (
     bot_groups,
     candidates,
     carriers,
+    claim_pipeline,
     client_users,
     compliance,
     compliance_disputes,
@@ -22,6 +23,7 @@ from src.api.v1.endpoints import (
     drivers,
     esign,
     fleet_maintenance,
+    incidents,
     insurance_contacts,
     molly_memories,
     notification_preferences,
@@ -193,6 +195,18 @@ api_router.include_router(
     compliance.router,
     prefix="/carriers/{client_id}/compliance",
     tags=["compliance", "agent:compliance"],
+)
+# incidents & claims: lives under compliance — owned by driver_ops + fleet
+api_router.include_router(
+    incidents.router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["incidents", "agent:driver_ops", "agent:fleet"],
+)
+# claim pipeline: events, stakeholders, estimates per claim
+api_router.include_router(
+    claim_pipeline.router,
+    prefix="/carriers/{client_id}/compliance",
+    tags=["incidents", "agent:driver_ops", "agent:fleet"],
 )
 # compliance disputes: violation dispute tracker + lawyer escalation
 api_router.include_router(
