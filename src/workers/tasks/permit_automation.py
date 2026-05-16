@@ -669,16 +669,20 @@ async def _get_document_browser(
                     "billing_zip": cards[0].billing_zip,
                 }
 
-                # Build vehicle_info for the NY purchase wizard
+                # Build vehicle_info for the NY purchase wizard.
+                # Vehicle type "TT" = Tractor (OSCAR code).  "TK" (Truck) would
+                # require a mandatory sub-type dropdown on the portal.
                 ny_vehicle_info = {
                     "vin": vehicle.vin,
                     "license_plate": vehicle.license_plate or "",
                     "registration_state": vehicle.license_plate_state or "",
-                    "vehicle_type": "Truck",
+                    "year": str(vehicle.year) if vehicle.year else "",
+                    "vehicle_type": "TT",
                     "num_axles": "5",
                     "gross_weight": "80000",
                     "interstate": True,
                     "for_hire": False,
+                    "owned": True,
                 }
 
                 purchase_automation = automation_class(
@@ -709,17 +713,49 @@ async def _get_document_browser(
                         # Fallback: re-fetch from View/Print page
                         pdf_bytes = await automation.get_permit_document(vehicle.vin)
                 else:
-                    logger.warning(
-                        "permit_document_browser_auto_enroll_failed",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        error=purchase_result.error,
-                    )
-                    return {
-                        "success": False,
-                        "error": "enrollment_failed",
-                        "message": f"Vehicle not on portal. NY permit purchase failed: {purchase_result.error or purchase_result.message}",
-                    }
+                    # If OSCAR says "already exists" (duplicate_enrollment), the
+                    # vehicle IS enrolled — retry fetching the PDF from the
+                    # View/Print page instead of declaring failure.
+                    if purchase_result.error == "duplicate_enrollment":
+                        import asyncio
+
+                        logger.info(
+                            "permit_document_browser_ny_duplicate_retrying_pdf",
+                            carrier_id=carrier_id,
+                            vin=vehicle.vin,
+                        )
+                        for retry_i, wait_s in enumerate([10, 20, 30], start=1):
+                            await asyncio.sleep(wait_s)
+                            pdf_bytes = await automation.get_permit_document(
+                                vehicle.vin
+                            )
+                            if pdf_bytes:
+                                logger.info(
+                                    "permit_document_browser_ny_duplicate_pdf_found",
+                                    carrier_id=carrier_id,
+                                    vin=vehicle.vin,
+                                    retry=retry_i,
+                                )
+                                action = "enrolled_and_fetched"
+                                break
+                        if not pdf_bytes:
+                            return {
+                                "success": False,
+                                "error": "enrolled_but_no_pdf",
+                                "message": "Vehicle is enrolled on NY OSCAR but the credential PDF could not be downloaded. Try again in a few minutes.",
+                            }
+                    else:
+                        logger.warning(
+                            "permit_document_browser_auto_enroll_failed",
+                            carrier_id=carrier_id,
+                            vin=vehicle.vin,
+                            error=purchase_result.error,
+                        )
+                        return {
+                            "success": False,
+                            "error": "enrollment_failed",
+                            "message": f"Vehicle not on portal. NY permit purchase failed: {purchase_result.error or purchase_result.message}",
+                        }
 
         if not pdf_bytes:
             logger.warning(
