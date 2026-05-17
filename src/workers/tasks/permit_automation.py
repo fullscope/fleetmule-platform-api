@@ -437,17 +437,48 @@ async def _get_document_browser(
                     action = "enrolled_and_fetched"
                     pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
                 else:
-                    logger.warning(
-                        "permit_document_browser_auto_enroll_failed",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        error=op_result.error or op_result.message,
-                    )
-                    return {
-                        "success": False,
-                        "error": "enrollment_failed",
-                        "message": f"Vehicle not on portal. Enrollment failed: {op_result.error or op_result.message}",
-                    }
+                    # If the portal says "already registered", the vehicle IS on
+                    # the portal — retry fetching the PDF instead of failing.
+                    if op_result.error == "duplicate_enrollment":
+                        import asyncio
+
+                        logger.info(
+                            "permit_document_browser_ky_duplicate_retrying_pdf",
+                            carrier_id=carrier_id,
+                            vin=vehicle.vin,
+                        )
+                        for retry_i, wait_s in enumerate([10, 20, 30], start=1):
+                            await asyncio.sleep(wait_s)
+                            pdf_bytes = await portal_client.get_permit_document(
+                                vehicle.vin
+                            )
+                            if pdf_bytes:
+                                logger.info(
+                                    "permit_document_browser_ky_duplicate_pdf_found",
+                                    carrier_id=carrier_id,
+                                    vin=vehicle.vin,
+                                    retry=retry_i,
+                                )
+                                action = "enrolled_and_fetched"
+                                break
+                        if not pdf_bytes:
+                            return {
+                                "success": False,
+                                "error": "enrolled_but_no_pdf",
+                                "message": "Vehicle is already registered on KY KYU but the permit PDF could not be downloaded. Try again in a few minutes.",
+                            }
+                    else:
+                        logger.warning(
+                            "permit_document_browser_auto_enroll_failed",
+                            carrier_id=carrier_id,
+                            vin=vehicle.vin,
+                            error=op_result.error or op_result.message,
+                        )
+                        return {
+                            "success": False,
+                            "error": "enrollment_failed",
+                            "message": f"Vehicle not on portal. Enrollment failed: {op_result.error or op_result.message}",
+                        }
 
         elif permit_type == "oregon":
             from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
@@ -662,11 +693,19 @@ async def _get_document_browser(
                         "message": "Vehicle not found on NY OSCAR. A payment card is required to purchase a HUT credential ($1.50/truck). Add one in Permits settings.",
                     }
 
+                from fleetmule_core.models.carrier import Carrier as Client
+
+                carrier = await db.get(Client, carrier_id)
                 payment_card = {
                     "card_number": cards[0].card_number_decrypted,
-                    "expiry": cards[0].card_expiry_decrypted,
-                    "cvv": cards[0].card_cvv_decrypted,
-                    "billing_zip": cards[0].billing_zip,
+                    "card_expiry": cards[0].card_expiry_decrypted,
+                    "card_cvv": cards[0].card_cvv_decrypted,
+                    "card_holder_name": cards[0].card_holder_name,
+                    "billing_address": carrier.address if carrier else "",
+                    "billing_city": carrier.city if carrier else "",
+                    "billing_state": carrier.state if carrier else "",
+                    "billing_zip": cards[0].billing_zip
+                    or (carrier.zip_code if carrier else ""),
                 }
 
                 # Build vehicle_info for the NY purchase wizard.
@@ -678,11 +717,17 @@ async def _get_document_browser(
                     "registration_state": vehicle.license_plate_state or "",
                     "year": str(vehicle.year) if vehicle.year else "",
                     "vehicle_type": "TT",
-                    "num_axles": "5",
+                    "num_axles": str(vehicle.number_of_axles or 5),
                     "gross_weight": "80000",
                     "interstate": True,
                     "for_hire": False,
-                    "owned": True,
+                    "owned": vehicle.is_owned if vehicle.is_owned is not None else True,
+                    # Vehicle Details page fields (discovered 2026-05-17)
+                    "make": vehicle.make or "",
+                    "fuel_type": vehicle.fuel_type or "Diesel",
+                    "unloaded_weight": str(vehicle.unloaded_weight_lbs)
+                    if vehicle.unloaded_weight_lbs
+                    else "",
                 }
 
                 purchase_automation = automation_class(

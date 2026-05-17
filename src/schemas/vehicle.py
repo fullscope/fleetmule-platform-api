@@ -63,6 +63,10 @@ class VehicleRead(SQLModel):
     registration_expiry: datetime | None = None
     inspection_expiry: datetime | None = None
     registered_address: str | None = None
+    number_of_axles: int | None = None
+    is_owned: bool | None = None
+    unloaded_weight_lbs: int | None = None
+    fuel_type: str | None = None
     notes: str | None = None
     linked_trailer_id: int | None = None
 
