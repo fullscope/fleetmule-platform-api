@@ -488,11 +488,14 @@ async def _get_document_browser(
                 password=credential.password,
                 config_data=config.config_data or {},
             )
-            # Use the known unit number for PDF retries — the VIN search
-            # on the vehicle list page can fail even when the vehicle is
-            # enrolled, so passing unit_number bypasses that lookup.
+            # Use the known unit number for ALL PDF lookups — the VIN search
+            # on the vehicle list page is unreliable (DataTables filter can
+            # miss recently-enrolled vehicles), so passing unit_number
+            # bypasses that lookup and goes straight to Reprint Documents.
             known_unit = vehicle_data.get("UnitNumber", "")
-            pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+            pdf_bytes = await portal_client.get_permit_document(
+                vehicle.vin, unit_number=known_unit or None
+            )
 
             # Auto-enroll if vehicle not found on portal
             if not pdf_bytes:
