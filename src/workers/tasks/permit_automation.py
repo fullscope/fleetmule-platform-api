@@ -864,6 +864,21 @@ async def _get_document_browser(
         except Exception:
             portal_name = permit_type.replace("_", " ").title()
 
+        # Map permit_type to the exact requirement name from
+        # fleetmule_core.constants.required_documents so that the
+        # saved document is matched to the vehicle's compliance
+        # checklist in the "Main" documents tab.
+        _PERMIT_DOC_TYPE_MAP = {
+            "oregon": "Oregon weight-mile tax permit",
+            "kentucky": "Kentucky weight-distance tax permit",
+            "new_mexico": "New Mexico weight-distance tax permit",
+            "new_york": "New York highway use tax permit",
+            "connecticut": "Connecticut carrier tax permit",
+        }
+        doc_type = _PERMIT_DOC_TYPE_MAP.get(
+            permit_type, f"{portal_name} Permit"
+        )
+
         # Create EntityDocument record
         doc_notes = (
             f"Fetched from {portal_name} portal via browser automation"
@@ -874,7 +889,7 @@ async def _get_document_browser(
             client_id=carrier_id,
             entity_type=EntityType.vehicle,
             entity_id=vehicle_id,
-            document_type=f"{portal_name} Permit",
+            document_type=doc_type,
             notes=doc_notes,
         )
         await document.save(db)

@@ -255,7 +255,27 @@ async def _list_vehicles_browser(
             return {"success": False, "error": f"No client for {permit_type}"}
 
         # Oregon WMT: list_vehicles() uses _browser_session() internally
-        vehicles = await portal_client.list_vehicles()
+        raw_vehicles = await portal_client.list_vehicles()
+
+        # Normalise to snake_case so the frontend PortalVehicleRead type
+        # works regardless of which portal returned the data.  Raw dicts
+        # from different portals use PascalCase (Oregon/KY) or mixed keys.
+        vehicles = [
+            {
+                "vin": v.get("VIN"),
+                "unit_number": v.get("UnitNumber"),
+                "plate_number": v.get("PlateNumber"),
+                "registered_state": v.get("RegisteredState"),
+                "model_year": v.get("ModelYear"),
+                "make": v.get("MakeDescription") or v.get("Make"),
+                "body_style": v.get("BodyStyle") or v.get("BodyClass"),
+                "fuel_type": v.get("FuelType") or v.get("EngineType"),
+                "combined_gross_weight": v.get("CombinedGrossWeight"),
+                "activity_date": v.get("ActivityDate"),
+                "portal_guid": v.get("PortalGUID"),
+            }
+            for v in raw_vehicles
+        ]
 
         logger.info(
             "permit_list_vehicles_browser_success",
