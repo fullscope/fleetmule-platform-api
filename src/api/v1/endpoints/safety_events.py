@@ -5,6 +5,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, Query
+from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.safety_event import SafetyEvent, SafetyEventState
 from fleetmule_core.services import safety_event_service
 from sqlmodel import and_, func, select
@@ -15,6 +16,29 @@ from src.schemas.safety_event import SafetyEventRead, SafetyEventSummary
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
+
+
+async def _enrich_with_driver_names(
+    db,
+    events: list[SafetyEvent],
+) -> list[dict]:
+    """Batch-load driver names and merge into event dicts."""
+    driver_ids = {e.driver_id for e in events if e.driver_id is not None}
+    driver_map: dict[int, Driver] = {}
+    if driver_ids:
+        result = await db.exec(select(Driver).where(Driver.id.in_(list(driver_ids))))
+        for d in result.all():
+            driver_map[d.id] = d
+
+    enriched = []
+    for ev in events:
+        data = SafetyEventRead.model_validate(ev).model_dump()
+        if ev.driver_id and ev.driver_id in driver_map:
+            d = driver_map[ev.driver_id]
+            data["driver_first_name"] = d.first_name
+            data["driver_last_name"] = d.last_name
+        enriched.append(data)
+    return enriched
 
 
 @router.get(
@@ -57,7 +81,7 @@ async def list_safety_events(
     state_str = event_state.value if event_state is not None else None
 
     if driver_id is not None:
-        return await safety_event_service.get_driver_safety_events(
+        events = await safety_event_service.get_driver_safety_events(
             db,
             client_id=client.id,
             driver_id=driver_id,
@@ -68,6 +92,7 @@ async def list_safety_events(
             limit=limit,
             offset=offset,
         )
+        return await _enrich_with_driver_names(db, events)
 
     # General listing: filter by carrier, optionally by state/dates.
     conditions = [SafetyEvent.client_id == client.id]
@@ -107,7 +132,7 @@ async def list_safety_events(
         events = [e for e in events if label_set & set(e.behavior_labels or [])]
         events = events[:limit]  # Trim back to the originally requested limit
 
-    return events
+    return await _enrich_with_driver_names(db, events)
 
 
 @router.get(
@@ -192,7 +217,7 @@ async def list_driver_safety_events(
         else None
     )
 
-    return await safety_event_service.get_driver_safety_events(
+    events = await safety_event_service.get_driver_safety_events(
         db,
         client_id=client.id,
         driver_id=driver_id,
@@ -203,3 +228,4 @@ async def list_driver_safety_events(
         limit=limit,
         offset=offset,
     )
+    return await _enrich_with_driver_names(db, events)
