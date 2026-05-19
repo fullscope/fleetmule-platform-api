@@ -67,3 +67,4 @@ class AutoMatchResult(SQLModel):
     matched: int
     unmatched: int
     unmatched_names: list[str]
+    events_backfilled: int = 0
