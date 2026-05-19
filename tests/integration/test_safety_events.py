@@ -44,9 +44,7 @@ async def _make_carrier(
     return carrier
 
 
-async def _make_integration(
-    db: AsyncSession, carrier: Client
-) -> CarrierIntegration:
+async def _make_integration(db: AsyncSession, carrier: Client) -> CarrierIntegration:
     """Create a CarrierIntegration for the given carrier."""
     integration = CarrierIntegration(
         client_id=carrier.id,

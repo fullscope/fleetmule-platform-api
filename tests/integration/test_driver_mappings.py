@@ -44,9 +44,7 @@ async def _make_carrier(
     return carrier
 
 
-async def _make_integration(
-    db: AsyncSession, carrier: Client
-) -> CarrierIntegration:
+async def _make_integration(db: AsyncSession, carrier: Client) -> CarrierIntegration:
     """Create a CarrierIntegration for the given carrier."""
     integration = CarrierIntegration(
         client_id=carrier.id,
@@ -272,9 +270,7 @@ class TestDriverMappingsCreateEndpoint:
         carrier_b = await _make_carrier(db, admin_user, usdot="3200005")
         integration_a = await _make_integration(db, carrier_a)
         # Driver belongs to carrier_b, not carrier_a.
-        driver_b = await _make_driver(
-            db, carrier_b, email="wrongcarrier@example.com"
-        )
+        driver_b = await _make_driver(db, carrier_b, email="wrongcarrier@example.com")
 
         response = await client.post(
             f"/api/v1/carriers/{carrier_a.id}/integrations/{integration_a.id}/driver-mappings/",
