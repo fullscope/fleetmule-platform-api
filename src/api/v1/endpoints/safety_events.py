@@ -1,11 +1,12 @@
 """Safety events endpoints — per-carrier telematics safety data."""
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, Query
-from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.safety_event import SafetyEvent, SafetyEventState
 from fleetmule_core.services import safety_event_service
 from sqlmodel import and_, func, select
@@ -17,18 +18,50 @@ from src.schemas.safety_event import SafetyEventRead, SafetyEventSummary
 router = APIRouter()
 logger = structlog.get_logger(__name__)
 
+# Mirrors _extract_unit_number in fleetmule_core.services.safety_event_service
+_UNIT_PATTERN = re.compile(r"Unit[:\s]*\s*(\S+)", re.IGNORECASE)
+_PREFIX_NUMBER_PATTERN = re.compile(r"(?:DT|TTL)[:\s]+(\d+)", re.IGNORECASE)
 
-async def _enrich_with_driver_names(
+
+def _extract_unit(asset_name: str | None) -> str | None:
+    if not asset_name:
+        return None
+    m = _UNIT_PATTERN.search(asset_name)
+    if not m:
+        m = _PREFIX_NUMBER_PATTERN.search(asset_name)
+    if m:
+        return m.group(1).strip().lstrip("0") or "0"
+    return None
+
+
+async def _enrich_events(
     db,
     events: list[SafetyEvent],
+    client_id: int,
 ) -> list[dict]:
-    """Batch-load driver names and merge into event dicts."""
+    """Batch-load driver names and vehicle IDs, merge into event dicts."""
+    # --- Driver enrichment ---
     driver_ids = {e.driver_id for e in events if e.driver_id is not None}
     driver_map: dict[int, Driver] = {}
     if driver_ids:
         result = await db.exec(select(Driver).where(Driver.id.in_(list(driver_ids))))
         for d in result.all():
             driver_map[d.id] = d
+
+    # --- Vehicle enrichment (unit_number -> Vehicle) ---
+    unit_numbers = set()
+    for ev in events:
+        u = _extract_unit(ev.asset_name)
+        if u:
+            unit_numbers.add(u)
+
+    vehicle_map: dict[str, Vehicle] = {}  # normalised unit_number -> Vehicle
+    if unit_numbers:
+        result = await db.exec(select(Vehicle).where(Vehicle.client_id == client_id))
+        for v in result.all():
+            if v.unit_number:
+                normalised = str(v.unit_number).strip().lstrip("0") or "0"
+                vehicle_map[normalised] = v
 
     enriched = []
     for ev in events:
@@ -37,6 +70,11 @@ async def _enrich_with_driver_names(
             d = driver_map[ev.driver_id]
             data["driver_first_name"] = d.first_name
             data["driver_last_name"] = d.last_name
+        unit = _extract_unit(ev.asset_name)
+        if unit and unit in vehicle_map:
+            v = vehicle_map[unit]
+            data["vehicle_id"] = v.id
+            data["vehicle_unit_number"] = v.unit_number
         enriched.append(data)
     return enriched
 
@@ -92,7 +130,7 @@ async def list_safety_events(
             limit=limit,
             offset=offset,
         )
-        return await _enrich_with_driver_names(db, events)
+        return await _enrich_events(db, events, client.id)
 
     # General listing: filter by carrier, optionally by state/dates.
     conditions = [SafetyEvent.client_id == client.id]
@@ -132,7 +170,7 @@ async def list_safety_events(
         events = [e for e in events if label_set & set(e.behavior_labels or [])]
         events = events[:limit]  # Trim back to the originally requested limit
 
-    return await _enrich_with_driver_names(db, events)
+    return await _enrich_events(db, events, client.id)
 
 
 @router.get(
@@ -228,4 +266,4 @@ async def list_driver_safety_events(
         limit=limit,
         offset=offset,
     )
-    return await _enrich_with_driver_names(db, events)
+    return await _enrich_events(db, events, client.id)
