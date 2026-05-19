@@ -222,6 +222,7 @@ jobs:
           # Fetch canonical env var config from SSM (written by Terraform)
           aws ssm get-parameter \
             --name "/fleetmule-platform-api/${DEPLOY_ENV}/container-config" \
+            --with-decryption \
             --query 'Parameter.Value' \
             --output text > container-config.json
 
@@ -337,6 +338,7 @@ jobs:
           # --- Fetch canonical env var config from SSM (written by Terraform) ---
           aws ssm get-parameter \
             --name "/fleetmule-platform-api/${DEPLOY_ENV}/container-config" \
+            --with-decryption \
             --query 'Parameter.Value' \
             --output text > container-config.json
 
