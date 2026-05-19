@@ -29,6 +29,9 @@ class SafetyEventRead(SQLModel):
     media_urls: list[str] | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # Enriched from Driver table (not stored on SafetyEvent)
+    driver_first_name: str | None = None
+    driver_last_name: str | None = None
 
 
 class SafetyEventSummary(SQLModel):
