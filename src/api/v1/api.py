@@ -20,11 +20,13 @@ from src.api.v1.endpoints import (
     credentials,
     document_templates,
     documents,
+    driver_mappings,
     drivers,
     esign,
     fleet_maintenance,
     incidents,
     insurance_contacts,
+    integrations,
     molly_memories,
     notification_preferences,
     notifications,
@@ -34,6 +36,7 @@ from src.api.v1.endpoints import (
     pev,
     public,
     research,
+    safety_events,
     scheduled_tasks,
     search,
     tasks,
@@ -244,6 +247,25 @@ api_router.include_router(
     prefix="/carriers/{client_id}/payment-cards",
     tags=["payment-cards", "agent:fleet"],
 )
+# Telematics integrations (Samsara)
+api_router.include_router(
+    integrations.router,
+    prefix="/carriers/{client_id}/integrations",
+    tags=["integrations", "agent:safety"],
+)
+# Safety events (from telematics providers)
+api_router.include_router(
+    safety_events.router,
+    prefix="/carriers/{client_id}/safety-events",
+    tags=["safety-events", "agent:safety"],
+)
+# Driver mappings (per-integration)
+api_router.include_router(
+    driver_mappings.router,
+    prefix="/carriers/{client_id}/integrations/{integration_id}/driver-mappings",
+    tags=["driver-mappings", "agent:safety"],
+)
+
 api_router.include_router(
     client_users.router,
     prefix="/carriers/{client_id}/users",
