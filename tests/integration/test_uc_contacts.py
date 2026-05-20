@@ -596,6 +596,176 @@ class TestCreateContact:
 
 
 # ---------------------------------------------------------------------------
+# TestCreateContactDedupe — admin POST / dedupes on (carrier, driver_id) and
+# on (carrier, email-or-phone). On a match the endpoint returns 200 with the
+# updated existing row instead of inserting a duplicate.
+# ---------------------------------------------------------------------------
+
+
+class TestCreateContactDedupe:
+    async def test_reuses_existing_contact_for_same_driver(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881001")
+        driver = await _make_driver(db, client_id=carrier.id)
+        existing = UcContact(
+            carrier_id=carrier.id,
+            driver_id=driver.id,
+            name="Pre-existing",
+            email="old@example.com",
+            is_guest=False,
+        )
+        await existing.save(db)
+
+        payload = {
+            "contact_type": "driver",
+            "carrier_id": carrier.id,
+            "driver_id": driver.id,
+            "email": "new@example.com",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["id"] == existing.id
+        assert body["email"] == "new@example.com"
+
+    async def test_reuses_existing_contact_by_email_for_client_type(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881002")
+        existing = UcContact(
+            carrier_id=carrier.id,
+            email="dup@example.com",
+            name="Original",
+            is_guest=False,
+        )
+        await existing.save(db)
+
+        payload = {
+            "contact_type": "client",
+            "carrier_id": carrier.id,
+            "email": "dup@example.com",
+            "name": "Updated",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["id"] == existing.id
+        assert body["name"] == "Updated"
+
+    async def test_reuses_existing_contact_by_phone_match(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881003")
+        existing = UcContact(
+            carrier_id=carrier.id,
+            phone_number="+15555550100",
+            is_guest=False,
+        )
+        await existing.save(db)
+
+        payload = {
+            "contact_type": "client",
+            "carrier_id": carrier.id,
+            "phone_number": "5555550100",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["id"] == existing.id
+
+    async def test_create_new_when_no_match_returns_201(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881004")
+        payload = {
+            "contact_type": "client",
+            "carrier_id": carrier.id,
+            "email": "fresh@example.com",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+
+    async def test_driver_record_backfills_missing_email_and_phone_on_create(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """When the admin attaches a driver without supplying contact details,
+        the driver's email and phone are written onto the new contact so
+        future lookups by either channel resolve here."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881005")
+        driver = await _make_driver(db, client_id=carrier.id)
+        # Driver fixture seeds email="driver@example.com", phone="+15559876543"
+
+        payload = {
+            "contact_type": "driver",
+            "carrier_id": carrier.id,
+            "driver_id": driver.id,
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        body = response.json()
+        assert body["email"] == "driver@example.com"
+        assert body["phone_number"] == "+15559876543"
+
+    async def test_driver_dedupe_wins_when_email_differs(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Existing contact matched by driver_id but with a different email
+        is reused (driver_id is the dominant dedupe key) and its email gets
+        overwritten by the admin's input."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881006")
+        driver = await _make_driver(db, client_id=carrier.id)
+        existing = UcContact(
+            carrier_id=carrier.id,
+            driver_id=driver.id,
+            email="legacy@example.com",
+            is_guest=False,
+        )
+        await existing.save(db)
+
+        payload = {
+            "contact_type": "driver",
+            "carrier_id": carrier.id,
+            "driver_id": driver.id,
+            "email": "preferred@example.com",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["id"] == existing.id
+        assert body["email"] == "preferred@example.com"
+
+
+# ---------------------------------------------------------------------------
 # TestGetContact
 # ---------------------------------------------------------------------------
 

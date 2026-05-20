@@ -4,17 +4,25 @@ from fleetmule_core.models.uc_contact_inbox import UcContactInbox
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.contact_resolver import (
+    find_contact_for_carrier,
+    normalize_email,
+    normalize_phone,
+)
+
 logger = structlog.get_logger(__name__)
 
 
 class ContactInboxBuilder:
     """Find or create a Contact and ContactInbox for an incoming message.
 
-    Lookup priority:
-    1. Find by telegram_id (channel-specific ID)
-    2. Find by email (case-insensitive)
-    3. Find by phone_number
-    4. Create new contact if not found
+    Lookup uses the carrier-scoped resolver: a single OR'd query across
+    (email, phone_number, telegram_id) within the inbox's carrier scope.
+    When the inbox is the platform primary (carrier_id is None) the lookup
+    falls back to a global search so a carrier-claimed contact matching the
+    same phone/email is reused — ``resolve_record_inbox`` then redirects the
+    conversation onto that carrier's own inbox instead of dropping a guest
+    onto the primary inbox.
     """
 
     def __init__(
@@ -53,15 +61,24 @@ class ContactInboxBuilder:
             if contact:
                 return contact, contact_inbox
 
-        # Find existing contact by telegram_id / email / phone
-        contact = await self._find_existing_contact(telegram_id, email, phone_number)
+        norm_email = normalize_email(email)
+        norm_phone = normalize_phone(phone_number)
+
+        contact = await find_contact_for_carrier(
+            self.db,
+            carrier_id=self.carrier_id,
+            email=norm_email,
+            phone_number=norm_phone,
+            telegram_id=telegram_id,
+            global_lookup=self.carrier_id is None,
+        )
 
         if not contact:
             contact = UcContact(
                 carrier_id=self.carrier_id,
                 name=name,
-                email=email,
-                phone_number=phone_number,
+                email=norm_email,
+                phone_number=norm_phone,
                 telegram_id=telegram_id,
                 telegram_username=telegram_username,
                 avatar_url=avatar_url,
@@ -89,41 +106,3 @@ class ContactInboxBuilder:
         )
 
         return contact, contact_inbox
-
-    async def _find_existing_contact(
-        self,
-        telegram_id: str | None,
-        email: str | None,
-        phone_number: str | None,
-    ) -> UcContact | None:
-        # Scope by carrier_id so the same identifier under a different carrier
-        # gets its own contact. Primary inbox (carrier_id is None) keeps the
-        # global match — _resolve_record_inbox relies on it to route a primary
-        # inbound to the carrier that already owns the caller.
-        def _scope(stmt):
-            if self.carrier_id is not None:
-                return stmt.where(UcContact.carrier_id == self.carrier_id)
-            return stmt
-
-        if telegram_id:
-            result = await self.db.exec(
-                _scope(select(UcContact).where(UcContact.telegram_id == telegram_id))
-            )
-            if contact := result.first():
-                return contact
-
-        if email:
-            result = await self.db.exec(
-                _scope(select(UcContact).where(UcContact.email == email))
-            )
-            if contact := result.first():
-                return contact
-
-        if phone_number:
-            result = await self.db.exec(
-                _scope(select(UcContact).where(UcContact.phone_number == phone_number))
-            )
-            if contact := result.first():
-                return contact
-
-        return None

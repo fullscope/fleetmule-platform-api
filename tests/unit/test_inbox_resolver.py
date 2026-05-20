@@ -45,6 +45,7 @@ def _make_primary_inbox(**kwargs) -> UcInbox:
         "phone_number": "+15550001111",
         "twiml_app_sid": "AP123",
         "email": "platform@example.com",
+        "agentmail_mailbox_id": "platform@example.com",
     }
     defaults.update(kwargs)
     return UcInbox(**defaults)

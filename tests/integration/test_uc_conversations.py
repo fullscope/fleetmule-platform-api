@@ -434,6 +434,159 @@ class TestStartConversation:
 
 
 # ---------------------------------------------------------------------------
+# TestStartConversationDedupe — enforce one contact per carrier per
+# (email-or-phone). Covers the profile-page action and the unified-inbox
+# new-conversation flows.
+# ---------------------------------------------------------------------------
+
+
+class TestStartConversationDedupe:
+    async def test_profile_click_populates_both_identifiers_on_create(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """When the caller (driver/candidate profile) provides both email and
+        phone, the new contact is created with BOTH fields populated so the
+        next inbound on either channel reuses it."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=7, email="inbox@test.com")
+
+        payload = {
+            "inbox_id": inbox.id,
+            "channel": "email",
+            "email": "alice@example.com",
+            "phone_number": "+15555550100",
+            "name": "Alice",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        contact = response.json()["conversation"]["contact"]
+        assert contact["email"] == "alice@example.com"
+        assert contact["phone_number"] == "+15555550100"
+        assert contact["carrier_id"] == 7
+
+    async def test_phone_only_lookup_finds_email_only_contact_when_both_supplied(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """An existing contact has email but no phone. A profile click on the
+        phone field — knowing both — must find the existing contact via the
+        email match (not create a phone-only duplicate)."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(
+            db, carrier_id=7, email="inbox@test.com", phone_number="+15550000007"
+        )
+        existing = await _make_contact(
+            db,
+            carrier_id=7,
+            email="alice@example.com",
+            phone_number=None,
+            is_guest=False,
+        )
+
+        payload = {
+            "inbox_id": inbox.id,
+            "channel": "phone",
+            "email": "alice@example.com",
+            "phone_number": "+15555550100",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        body = response.json()
+        assert body["conversation"]["contact_id"] == existing.id
+
+    async def test_existing_contact_backfilled_with_missing_channel(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """When a profile click reuses an existing contact and supplies the
+        channel the contact was missing, the missing field is backfilled."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(
+            db, carrier_id=7, email="inbox@test.com", phone_number="+15550000007"
+        )
+        existing = await _make_contact(
+            db,
+            carrier_id=7,
+            email="alice@example.com",
+            phone_number=None,
+            is_guest=False,
+        )
+
+        payload = {
+            "inbox_id": inbox.id,
+            "channel": "phone",
+            "email": "alice@example.com",
+            "phone_number": "+15555550100",
+        }
+        await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        await db.refresh(existing)
+        assert existing.phone_number == "+15555550100"
+
+    async def test_unnormalized_phone_in_request_normalized_before_lookup(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A caller that forgets to E.164-normalize still gets a match."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(
+            db, carrier_id=7, email="inbox@test.com", phone_number="+15550000007"
+        )
+        existing = await _make_contact(
+            db,
+            carrier_id=7,
+            email=None,
+            phone_number="+15555550100",
+            is_guest=False,
+        )
+
+        payload = {
+            "inbox_id": inbox.id,
+            "channel": "phone",
+            "phone_number": "5555550100",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        assert response.json()["conversation"]["contact_id"] == existing.id
+
+    async def test_other_carriers_contact_not_returned(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Same email under a different carrier creates a distinct contact —
+        carriers don't share contact rows."""
+        ac, _, token = uc_client
+        other_inbox = await _make_inbox(db, carrier_id=8, email="inbox8@test.com")
+        await _make_contact(db, carrier_id=9, email="alice@example.com", is_guest=False)
+
+        payload = {
+            "inbox_id": other_inbox.id,
+            "channel": "email",
+            "email": "alice@example.com",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        new_contact = response.json()["conversation"]["contact"]
+        assert new_contact["carrier_id"] == 8
+
+
+# ---------------------------------------------------------------------------
 # TestUpdateConversation
 # ---------------------------------------------------------------------------
 

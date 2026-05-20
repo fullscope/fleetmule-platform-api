@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from src.api.v1.endpoints import uc_webhook_calls
+from src.services.unifiedchat_service.calls import fanout as _fanout
 
 
 @pytest.fixture(autouse=True)
@@ -78,11 +79,16 @@ def fake_redis() -> AsyncMock:
 
     Use ``fake_redis.sets.presence`` / ``fake_redis.sets.busy`` to seed
     the two sorted-set views the /voice handler reads.
+
+    Both ``zrangebyscore`` and ``zrevrangebyscore`` route through the
+    same lookup — tests don't care about ordering since the production
+    code's dedupe already encapsulates the "newest-first" policy.
     """
     sets = _PresenceMap()
     redis = AsyncMock()
     redis.sets = sets
     redis.zrangebyscore = AsyncMock(side_effect=sets)
+    redis.zrevrangebyscore = AsyncMock(side_effect=sets)
     redis.zremrangebyscore = AsyncMock(return_value=0)
     redis.zadd = AsyncMock(return_value=1)
     redis.zrem = AsyncMock(return_value=1)
@@ -122,12 +128,12 @@ def _stub_inbox_lookup():
             new=AsyncMock(return_value=inbox),
         ),
         patch.object(
-            uc_webhook_calls,
+            _fanout,
             "find_carrier_ids_with_contact_phone",
             new=AsyncMock(return_value=[]),
         ),
         patch.object(
-            uc_webhook_calls,
+            _fanout,
             "find_inbox_ids_routing_through_primary_voice",
             new=AsyncMock(return_value=[]),
         ),
@@ -565,12 +571,12 @@ class TestInboundVoiceCall:
         }
         with (
             patch.object(
-                uc_webhook_calls,
+                _fanout,
                 "find_carrier_ids_with_contact_phone",
                 new=AsyncMock(return_value=[5]),
             ),
             patch.object(
-                uc_webhook_calls,
+                _fanout,
                 "find_inbox_ids_routing_through_primary_voice",
                 new=AsyncMock(return_value=[99]),
             ),

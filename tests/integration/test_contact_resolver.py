@@ -1,0 +1,187 @@
+"""Integration tests for the carrier-scoped contact resolver — the helper
+that backs the one-contact-per-(carrier, email-or-phone) invariant.
+
+These exercise the resolver against a real SQLite session (not mocks) so the
+OR'd query, phone normalization, and carrier scoping are verified end-to-end.
+"""
+
+from __future__ import annotations
+
+from fleetmule_core.models.uc_contact import UcContact
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.services.unifiedchat_service.contact_resolver import (
+    find_contact_for_carrier,
+    find_driver_contact_for_carrier,
+    normalize_phone,
+)
+
+
+async def _make_contact(
+    db: AsyncSession,
+    *,
+    carrier_id: int | None = None,
+    email: str | None = None,
+    phone_number: str | None = None,
+    driver_id: int | None = None,
+    is_guest: bool = False,
+) -> UcContact:
+    contact = UcContact(
+        carrier_id=carrier_id,
+        email=email,
+        phone_number=phone_number,
+        driver_id=driver_id,
+        is_guest=is_guest,
+    )
+    await contact.save(db)
+    return contact
+
+
+class TestFindContactForCarrier:
+    async def test_finds_by_email_within_carrier_scope(self, db: AsyncSession):
+        await _make_contact(db, carrier_id=1, email="a@x.com")
+        found = await find_contact_for_carrier(
+            db, carrier_id=1, email="a@x.com", phone_number=None
+        )
+        assert found is not None
+        assert found.email == "a@x.com"
+
+    async def test_finds_by_phone_when_only_email_known_on_existing(
+        self, db: AsyncSession
+    ):
+        """Existing contact has email but no phone; an inbound on the phone
+        channel that also knows the matching email should reuse the row."""
+        existing = await _make_contact(db, carrier_id=1, email="a@x.com")
+        found = await find_contact_for_carrier(
+            db,
+            carrier_id=1,
+            email="a@x.com",
+            phone_number="+15550001111",
+        )
+        assert found is not None
+        assert found.id == existing.id
+
+    async def test_carrier_scope_isolates(self, db: AsyncSession):
+        """A row with the same identifier under a different carrier is not
+        returned — each carrier owns its own contact namespace."""
+        await _make_contact(db, carrier_id=1, email="a@x.com")
+        found = await find_contact_for_carrier(
+            db, carrier_id=2, email="a@x.com", phone_number=None
+        )
+        assert found is None
+
+    async def test_unscoped_default_returns_only_guests(self, db: AsyncSession):
+        """Default mode with carrier_id=None returns only carrier-less guests —
+        admin-driven contact / conversation creation paths rely on this so a
+        new guest doesn't accidentally collide with a carrier-claimed row."""
+        await _make_contact(db, carrier_id=None, email="g@x.com", is_guest=True)
+        await _make_contact(db, carrier_id=1, email="g@x.com", is_guest=False)
+        found = await find_contact_for_carrier(
+            db, carrier_id=None, email="g@x.com", phone_number=None
+        )
+        assert found is not None
+        assert found.carrier_id is None
+
+    async def test_global_lookup_returns_carrier_claimed_when_no_guest(
+        self, db: AsyncSession
+    ):
+        """global_lookup=True is what the inbound-webhook path uses on the
+        platform primary inbox: a call/email landing on the shared number
+        should reuse the carrier's existing contact rather than spawn a guest."""
+        existing = await _make_contact(
+            db, carrier_id=1, phone_number="+15555550100", is_guest=False
+        )
+        found = await find_contact_for_carrier(
+            db,
+            carrier_id=None,
+            email=None,
+            phone_number="+15555550100",
+            global_lookup=True,
+        )
+        assert found is not None
+        assert found.id == existing.id
+        assert found.carrier_id == 1
+
+    async def test_global_lookup_prefers_oldest_when_multiple_carriers_claim(
+        self, db: AsyncSession
+    ):
+        """Two carriers both claim the same phone — return the older row so
+        routing is deterministic across calls."""
+        older = await _make_contact(db, carrier_id=1, phone_number="+15555550100")
+        await _make_contact(db, carrier_id=2, phone_number="+15555550100")
+        found = await find_contact_for_carrier(
+            db,
+            carrier_id=None,
+            email=None,
+            phone_number="+15555550100",
+            global_lookup=True,
+        )
+        assert found is not None
+        assert found.id == older.id
+
+    async def test_global_lookup_ignored_when_carrier_id_set(self, db: AsyncSession):
+        """``global_lookup`` only relaxes the carrier_id=None scope — a scoped
+        lookup against carrier 2 must not leak in carrier 1's contact."""
+        await _make_contact(db, carrier_id=1, phone_number="+15555550100")
+        found = await find_contact_for_carrier(
+            db,
+            carrier_id=2,
+            email=None,
+            phone_number="+15555550100",
+            global_lookup=True,
+        )
+        assert found is None
+
+    async def test_phone_normalized_before_lookup(self, db: AsyncSession):
+        """A 10-digit US number on input matches an E.164-stored row."""
+        await _make_contact(db, carrier_id=1, phone_number="+15555550100")
+        found = await find_contact_for_carrier(
+            db, carrier_id=1, email=None, phone_number="5555550100"
+        )
+        assert found is not None
+        assert found.phone_number == "+15555550100"
+
+    async def test_email_case_insensitive(self, db: AsyncSession):
+        await _make_contact(db, carrier_id=1, email="Mixed@Case.com")
+        found = await find_contact_for_carrier(
+            db, carrier_id=1, email="mixed@case.com", phone_number=None
+        )
+        assert found is not None
+
+    async def test_no_identifiers_returns_none(self, db: AsyncSession):
+        """No email/phone/telegram → returns None rather than the first row."""
+        await _make_contact(db, carrier_id=1, email="a@x.com")
+        assert (
+            await find_contact_for_carrier(
+                db, carrier_id=1, email=None, phone_number=None
+            )
+            is None
+        )
+
+
+class TestFindDriverContactForCarrier:
+    async def test_finds_existing_driver_contact(self, db: AsyncSession):
+        existing = await _make_contact(db, carrier_id=1, driver_id=42)
+        found = await find_driver_contact_for_carrier(db, carrier_id=1, driver_id=42)
+        assert found is not None
+        assert found.id == existing.id
+
+    async def test_returns_none_when_driver_unattached(self, db: AsyncSession):
+        await _make_contact(db, carrier_id=1, driver_id=42)
+        found = await find_driver_contact_for_carrier(db, carrier_id=1, driver_id=99)
+        assert found is None
+
+
+class TestNormalizePhone:
+    def test_us_ten_digits(self):
+        assert normalize_phone("5555550100") == "+15555550100"
+
+    def test_already_e164(self):
+        assert normalize_phone("+15555550100") == "+15555550100"
+
+    def test_strips_whitespace(self):
+        assert normalize_phone("  +1 555 555 0100 ") == "+15555550100"
+
+    def test_none_passes_through(self):
+        assert normalize_phone(None) is None
+        assert normalize_phone("") is None

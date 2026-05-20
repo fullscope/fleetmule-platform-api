@@ -50,10 +50,7 @@ class SmsIncomingMessageService:
 
         message_sid = payload.get("MessageSid") or payload.get("SmsMessageSid") or ""
 
-        name_parts = [payload.get("FromCity"), payload.get("FromState")]
-        geo_label = ", ".join(p for p in name_parts if p) or None
-
-        contact, _ = await self._set_contact(from_phone, geo_label)
+        contact, _ = await self._set_contact(from_phone, None)
 
         record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
 
