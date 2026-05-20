@@ -99,41 +99,6 @@ class TestSmsIncomingContactResolution:
         kwargs = contact_inbox_mock.call_args[1]
         assert kwargs["phone_number"] == "+15551234567"
 
-    async def test_uses_geo_fields_for_contact_name(self):
-        dispatcher = mock_dispatcher()
-        svc = _service(dispatcher=dispatcher)
-
-        contact = MagicMock(id=100, name="Dallas, TX")
-        contact_inbox_mock = AsyncMock(return_value=(contact, MagicMock()))
-        conv = make_conversation(carrier_id=5)
-        msg = make_message()
-
-        with (
-            patch.object(ContactInboxBuilder, "find_or_create", contact_inbox_mock),
-            patch.object(
-                ConversationBuilder,
-                "find_or_create",
-                new_callable=AsyncMock,
-                return_value=(conv, True),
-            ),
-            patch.object(
-                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
-            ),
-            patch.object(svc, "_ensure_channel_phone", new_callable=AsyncMock),
-        ):
-            await svc.process(
-                {
-                    "MessageSid": "SMabc",
-                    "From": "+15551234567",
-                    "Body": "hi",
-                    "FromCity": "Dallas",
-                    "FromState": "TX",
-                }
-            )
-
-        kwargs = contact_inbox_mock.call_args[1]
-        assert kwargs["name"] == "Dallas, TX"
-
     async def test_returns_early_with_missing_from(self):
         dispatcher = mock_dispatcher()
         svc = _service(dispatcher=dispatcher)

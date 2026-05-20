@@ -455,6 +455,17 @@ class _BusyRedisStub:
         floor = -(10**12) if lo in ("-inf", "+inf") else int(lo)
         return [m for m, score in bucket.items() if score >= floor]
 
+    async def zrevrangebyscore(self, key, _hi, lo):
+        # Same membership filter as zrangebyscore — just sort descending
+        # so the newest-heartbeat identity comes first. Production code's
+        # dedupe relies on this ordering to pick live identities over
+        # stale ones in the TTL window.
+        bucket = self._bucket(key)
+        floor = -(10**12) if lo in ("-inf", "+inf") else int(lo)
+        members = [(m, score) for m, score in bucket.items() if score >= floor]
+        members.sort(key=lambda x: x[1], reverse=True)
+        return [m for m, _ in members]
+
     async def zremrangebyscore(self, key, _lo, hi):
         bucket = self._bucket(key)
         ceil_ = int(hi) if hi not in ("-inf", "+inf") else 10**12

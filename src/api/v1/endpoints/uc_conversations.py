@@ -5,6 +5,7 @@ from typing import Any
 import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
@@ -32,6 +33,11 @@ from src.schemas.uc_message import MessageRead
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
+from src.services.unifiedchat_service.contact_resolver import (
+    find_contact_for_carrier,
+    normalize_email,
+    normalize_phone,
+)
 from src.services.unifiedchat_service.email.send import SendEmailService
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 from src.services.unifiedchat_service.sms.send import SendSmsService
@@ -41,6 +47,51 @@ logger = structlog.get_logger(__name__)
 # Fields to exclude when validating ORM → schema to avoid triggering
 # lazy-loaded relationship access outside a greenlet context.
 _CONVERSATION_RELATIONSHIP_FIELDS = {"contact", "inbox", "messages", "participants"}
+
+# Driver lifecycle stages that represent a candidate (in the hiring pipeline)
+# vs. an onboarded driver. Mirrors the set used in documents/esign endpoints.
+_CANDIDATE_LIFECYCLE_STAGES = (
+    LifecycleStage.lead,
+    LifecycleStage.screening,
+    LifecycleStage.background_check,
+    LifecycleStage.offer,
+    LifecycleStage.onboarding,
+)
+
+
+async def _load_candidate_driver_ids(
+    db: AsyncSession, driver_ids: list[int]
+) -> set[int]:
+    """Return the subset of ``driver_ids`` whose lifecycle stage marks them
+    as a candidate (still in the hiring pipeline)."""
+    if not driver_ids:
+        return set()
+    stmt = select(Driver.id).where(
+        Driver.id.in_(driver_ids),
+        Driver.lifecycle_stage.in_(_CANDIDATE_LIFECYCLE_STAGES),
+    )
+    result = await db.exec(stmt)
+    return set(result.all())
+
+
+def _contact_read_with_candidate_flag(
+    contact: UcContact, candidate_driver_ids: set[int]
+) -> ContactRead:
+    data = ContactRead.model_validate(contact)
+    if contact.driver_id is not None and contact.driver_id in candidate_driver_ids:
+        data.is_candidate = True
+    return data
+
+
+async def _build_contact_read_single(
+    db: AsyncSession, contact: UcContact
+) -> ContactRead:
+    """Build ContactRead for a single contact, looking up the linked driver's
+    lifecycle stage when present to populate ``is_candidate``."""
+    candidate_ids: set[int] = set()
+    if contact.driver_id is not None:
+        candidate_ids = await _load_candidate_driver_ids(db, [contact.driver_id])
+    return _contact_read_with_candidate_flag(contact, candidate_ids)
 
 
 def _validate_conversation(conversation: UcConversation) -> ConversationRead:
@@ -151,9 +202,18 @@ class NewConversationChannel(StrEnum):
 class ConversationStartRequest(BaseModel):
     inbox_id: int
     channel: NewConversationChannel
+    # Both identifiers are accepted independently. Callers that know the full
+    # contact identity (driver/candidate profile clicks) should send both so
+    # the same person can never produce two contacts under one carrier — one
+    # email-only and one phone-only.
     email: str | None = None
     phone_number: str | None = None
     name: str | None = None
+    # When launched from a driver / candidate profile page, the caller passes
+    # the driver row id so the resulting contact is linked to that person
+    # (and promoted out of "guest" status). Backfilled onto an existing
+    # matching contact when missing.
+    driver_id: int | None = None
     initial_message: str | None = None
 
     @model_validator(mode="after")
@@ -174,49 +234,80 @@ class ConversationStartResponse(BaseModel):
 
 async def _find_or_create_contact(
     db: AsyncSession,
-    channel: NewConversationChannel,
     email: str | None,
     phone_number: str | None,
     name: str | None,
     carrier_id: int | None,
+    driver_id: int | None = None,
 ) -> UcContact:
-    """Find an existing contact by (email/phone, carrier_id) or create one.
+    """Find an existing contact by (carrier_id, email OR phone) or create one.
 
-    Contacts are scoped per-carrier: a row with the same email/phone but a
-    different carrier_id is a distinct contact and will not be reused.
+    The OR'd lookup ensures a person who already has a contact under this
+    carrier (matched by either identifier) is reused, even when only the
+    other identifier was provided originally. When creating a new contact
+    and both identifiers are present, both are stored so the next inbound
+    message on the other channel finds the same row.
+
+    When ``driver_id`` is provided (launch from a driver / candidate profile
+    page), the contact is linked to that driver row and promoted out of
+    guest status. An existing match is backfilled with the link when it
+    was previously unlinked.
     """
-    stmt = select(UcContact)
-    if channel == NewConversationChannel.email:
-        normalized = (email or "").strip().lower()
-        stmt = stmt.where(sa.func.lower(UcContact.email) == normalized)
-    else:
-        normalized = (phone_number or "").strip()
-        stmt = stmt.where(UcContact.phone_number == normalized)
+    norm_email = normalize_email(email)
+    norm_phone = normalize_phone(phone_number)
 
-    if carrier_id is None:
-        stmt = stmt.where(UcContact.carrier_id.is_(None))
-    else:
-        stmt = stmt.where(UcContact.carrier_id == carrier_id)
+    norm_name = (name or "").strip() or None
 
-    existing = (await db.exec(stmt.limit(1))).first()
+    existing = await find_contact_for_carrier(
+        db,
+        carrier_id=carrier_id,
+        email=norm_email,
+        phone_number=norm_phone,
+    )
     if existing:
+        # Backfill the channel that was missing on the existing row so a
+        # subsequent inbound on that channel matches by direct lookup.
+        changed = False
+        if norm_email and not existing.email:
+            existing.email = norm_email
+            changed = True
+        if norm_phone and not existing.phone_number:
+            existing.phone_number = norm_phone
+            changed = True
+        if norm_name and not existing.name:
+            existing.name = norm_name
+            changed = True
+        if driver_id is not None and existing.driver_id is None:
+            existing.driver_id = driver_id
+            existing.is_guest = False
+            changed = True
+        if changed:
+            await existing.save(db)
+            logger.info(
+                "uc_contact_backfilled",
+                contact_id=existing.id,
+                carrier_id=carrier_id,
+                driver_id=existing.driver_id,
+            )
         return existing
 
     contact = UcContact(
-        name=(name or "").strip() or None,
-        email=email.strip() if channel == NewConversationChannel.email else None,
-        phone_number=phone_number.strip()
-        if channel == NewConversationChannel.phone
-        else None,
-        is_guest=carrier_id is None,
+        name=norm_name,
+        email=norm_email,
+        phone_number=norm_phone,
+        is_guest=carrier_id is None and driver_id is None,
         carrier_id=carrier_id,
+        driver_id=driver_id,
     )
     await contact.save(db)
     logger.info(
         "uc_contact_created",
         contact_id=contact.id,
-        channel=channel.value,
+        carrier_id=carrier_id,
+        driver_id=driver_id,
         is_guest=contact.is_guest,
+        has_email=bool(norm_email),
+        has_phone=bool(norm_phone),
     )
     return contact
 
@@ -242,7 +333,11 @@ async def list_conversations(
 
     contact_type filters by the associated contact:
       - "client": is_guest=False, carrier_id IS NOT NULL, driver_id IS NULL
-      - "driver": is_guest=False, driver_id IS NOT NULL
+      - "driver": is_guest=False, driver_id IS NOT NULL,
+                  driver.lifecycle_stage NOT IN (hiring stages)
+      - "candidate": is_guest=False, driver_id IS NOT NULL,
+                     driver.lifecycle_stage IN (lead, screening,
+                     background_check, offer, onboarding)
       - "guest": is_guest=True
 
     blocked_only: when True, returns only conversations with blocked contacts.
@@ -281,10 +376,18 @@ async def list_conversations(
                     UcContact.is_blocked.is_(False),
                 )
             elif contact_type == "driver":
-                stmt = stmt.where(
+                stmt = stmt.join(Driver, UcContact.driver_id == Driver.id).where(
                     UcContact.is_guest.is_(False),
                     UcContact.driver_id.isnot(None),
                     UcContact.is_blocked.is_(False),
+                    Driver.lifecycle_stage.notin_(_CANDIDATE_LIFECYCLE_STAGES),
+                )
+            elif contact_type == "candidate":
+                stmt = stmt.join(Driver, UcContact.driver_id == Driver.id).where(
+                    UcContact.is_guest.is_(False),
+                    UcContact.driver_id.isnot(None),
+                    UcContact.is_blocked.is_(False),
+                    Driver.lifecycle_stage.in_(_CANDIDATE_LIFECYCLE_STAGES),
                 )
             elif contact_type == "guest":
                 stmt = stmt.where(
@@ -332,6 +435,13 @@ async def list_conversations(
         )
         contact_map = {c.id: c for c in contact_result.all()}
 
+    # Resolve candidate flag in a single query covering every contact with
+    # a linked driver, then index by driver_id for O(1) lookup below.
+    contact_driver_ids = [
+        c.driver_id for c in contact_map.values() if c.driver_id is not None
+    ]
+    candidate_driver_ids = await _load_candidate_driver_ids(db, contact_driver_ids)
+
     inbox_map: dict[int, UcInbox] = {}
     if inbox_ids:
         inbox_result = await db.exec(select(UcInbox).where(UcInbox.id.in_(inbox_ids)))
@@ -347,7 +457,9 @@ async def list_conversations(
         # Embed related contact and inbox
         contact = contact_map.get(conv.contact_id)
         if contact:
-            data.contact = ContactRead.model_validate(contact)
+            data.contact = _contact_read_with_candidate_flag(
+                contact, candidate_driver_ids
+            )
         inbox = inbox_map.get(conv.inbox_id)
         if inbox:
             data.inbox = InboxRead.model_validate(inbox)
@@ -417,11 +529,11 @@ async def start_conversation(
 
     contact = await _find_or_create_contact(
         db=db,
-        channel=body.channel,
         email=body.email,
         phone_number=body.phone_number,
         name=body.name,
         carrier_id=inbox.carrier_id,
+        driver_id=body.driver_id,
     )
 
     if contact.is_blocked:
@@ -510,7 +622,7 @@ async def start_conversation(
     msg = last_msg_map.get(conversation.id)
     if msg:
         data.last_message = MessageRead.model_validate(msg)
-    data.contact = ContactRead.model_validate(contact)
+    data.contact = await _build_contact_read_single(db, contact)
     data.inbox = InboxRead.model_validate(inbox)
 
     return ConversationStartResponse(conversation=data, created=created)
@@ -545,7 +657,7 @@ async def get_conversation(
     # Embed related contact and inbox
     contact = await UcContact.find(db, conversation.contact_id)
     if contact:
-        data.contact = ContactRead.model_validate(contact)
+        data.contact = await _build_contact_read_single(db, contact)
     inbox = await UcInbox.find(db, conversation.inbox_id)
     if inbox:
         data.inbox = InboxRead.model_validate(inbox)
@@ -617,7 +729,7 @@ async def update_conversation(
     # Embed related contact and inbox
     contact = await UcContact.find(db, conversation.contact_id)
     if contact:
-        result.contact = ContactRead.model_validate(contact)
+        result.contact = await _build_contact_read_single(db, contact)
     inbox = await UcInbox.find(db, conversation.inbox_id)
     if inbox:
         result.inbox = InboxRead.model_validate(inbox)
@@ -728,7 +840,7 @@ async def restore_conversation(
         result.last_message = MessageRead.model_validate(msg)
     contact = await UcContact.find(db, conversation.contact_id)
     if contact:
-        result.contact = ContactRead.model_validate(contact)
+        result.contact = await _build_contact_read_single(db, contact)
     inbox = await UcInbox.find(db, conversation.inbox_id)
     if inbox:
         result.inbox = InboxRead.model_validate(inbox)

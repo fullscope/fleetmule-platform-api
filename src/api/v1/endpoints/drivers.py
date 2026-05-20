@@ -12,6 +12,7 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DriverDep,
+    get_uc_dispatcher,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
@@ -148,10 +149,15 @@ async def update_driver(
     current_user: CurrentUser,
     driver_in: DriverUpdate,
     driver: DriverDep,
+    dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Update a driver."""
     from fleetmule_core.services.driver_service import CDL_FIELDS, COMPLIANCE_FIELDS
 
+    from src.services.unifiedchat_service.driver_contact_sync import (
+        driver_contact_fields_changed,
+        sync_driver_to_contact,
+    )
     from src.workers.tasks.driver_post_save import (
         relink_fmcsa_inspections,
         run_compliance_scan,
@@ -194,6 +200,19 @@ async def update_driver(
             client_id=driver.client_id,
             exc_info=True,
         )
+
+    # Mirror name/email/phone edits into the linked UnifiedChat contact so
+    # the inbox stays in sync. Failures here must not break the driver save.
+    if driver_contact_fields_changed(data.keys()):
+        try:
+            await sync_driver_to_contact(db, driver=result, dispatcher=dispatcher)
+        except Exception:
+            logger.warning(
+                "driver_contact_sync_failed",
+                driver_id=driver.id,
+                client_id=driver.client_id,
+                exc_info=True,
+            )
 
     return result
 
