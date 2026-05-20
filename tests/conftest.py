@@ -202,11 +202,23 @@ async def client(db: AsyncSession):
     Async Test client with DB override.
     'db' is the AsyncSession from your previous fixture.
     """
+    from unittest.mock import AsyncMock
+
+    from src.api.deps import get_uc_dispatcher
 
     async def override_get_db():
         yield db
 
+    # The lifespan startup wires app.state.unifiedchat_dispatcher; under
+    # ASGITransport it doesn't run, so endpoints depending on
+    # get_uc_dispatcher would raise AttributeError. Give them a no-op mock
+    # by default. Tests that need to assert dispatch calls can re-override
+    # this in their own fixture (see tests/integration/test_uc_conversations.py).
+    async def override_get_uc_dispatcher():
+        return AsyncMock()
+
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
 
     # Set the readiness gate so /health returns 200 in tests (the lifespan
     # startup sequence doesn't run under ASGITransport).

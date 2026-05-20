@@ -51,6 +51,7 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DriverDep,
+    get_uc_dispatcher,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
@@ -274,20 +275,40 @@ async def update_candidate(
     current_user: CurrentUser,
     candidate_in: DriverUpdate,
     candidate: DriverDep,
+    dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Update a candidate."""
+    from src.services.unifiedchat_service.driver_contact_sync import (
+        driver_contact_fields_changed,
+        sync_driver_to_contact,
+    )
+
+    data = candidate_in.model_dump(exclude_unset=True)
     try:
-        return await hiring_service.update_candidate(
+        result = await hiring_service.update_candidate(
             db,
             actor=current_user,
             client_id=candidate.client_id,
             candidate=candidate,
-            data=candidate_in.model_dump(exclude_unset=True),
+            data=data,
         )
     except DomainPermissionDenied:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
+
+    if driver_contact_fields_changed(data.keys()):
+        try:
+            await sync_driver_to_contact(db, driver=result, dispatcher=dispatcher)
+        except Exception:
+            logger.warning(
+                "candidate_contact_sync_failed",
+                candidate_id=candidate.id,
+                client_id=candidate.client_id,
+                exc_info=True,
+            )
+
+    return result
 
 
 @router.delete(

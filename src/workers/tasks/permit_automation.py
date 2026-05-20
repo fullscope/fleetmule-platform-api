@@ -875,9 +875,7 @@ async def _get_document_browser(
             "new_york": "New York highway use tax permit",
             "connecticut": "Connecticut carrier tax permit",
         }
-        doc_type = _PERMIT_DOC_TYPE_MAP.get(
-            permit_type, f"{portal_name} Permit"
-        )
+        doc_type = _PERMIT_DOC_TYPE_MAP.get(permit_type, f"{portal_name} Permit")
 
         # Create EntityDocument record
         doc_notes = (
