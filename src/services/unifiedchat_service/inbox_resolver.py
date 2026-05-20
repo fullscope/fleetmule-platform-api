@@ -109,6 +109,7 @@ async def upsert_primary_inbox(
         "phone_number": phone_number,
         "twiml_app_sid": twiml_app_sid,
         "email": email,
+        "agentmail_mailbox_id": email,
         "telegram_id": None,
     }
 

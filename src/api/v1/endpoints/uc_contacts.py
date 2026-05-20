@@ -2,7 +2,7 @@ from typing import Any
 
 import sqlalchemy as sa
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
@@ -35,6 +35,12 @@ from src.schemas.uc_contact import (
     ContactUpdate,
 )
 from src.schemas.uc_message import MessageRead
+from src.services.unifiedchat_service.contact_resolver import (
+    find_contact_for_carrier,
+    find_driver_contact_for_carrier,
+    normalize_email,
+    normalize_phone,
+)
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -117,12 +123,19 @@ async def create_contact(
     body: ContactCreate,
     current_user: CurrentUser,
     carrier_scope: UcCarrierScope,
+    response: Response,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """Create a new contact.
+    """Create a new contact, or reuse and update an existing one.
 
     Requires a contact_type ('client' or 'driver') and the corresponding
-    carrier_id or driver_id.  Manually created contacts are never guests.
+    carrier_id or driver_id. Manually created contacts are never guests.
+
+    Per-carrier dedupe: a carrier has at most one contact per (driver,
+    email-or-phone). When a matching contact already exists, this endpoint
+    updates its fields from the body (and from the driver record for any
+    fields left empty) and returns the existing row with HTTP 200; a brand
+    new contact is created and returned with HTTP 201.
     """
     if body.carrier_id:
         assert_in_uc_scope(carrier_scope, body.carrier_id)
@@ -136,6 +149,7 @@ async def create_contact(
                 detail="Client not found",
             )
 
+    driver: Driver | None = None
     if body.driver_id:
         driver = await Driver.find(db, body.driver_id)
         if not driver:
@@ -143,8 +157,95 @@ async def create_contact(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Driver not found",
             )
+        # A driver (including hiring-stage candidates) always belongs to a
+        # carrier via Driver.client_id. Backfill so dedupe lookup, scope check,
+        # and the resulting uc_contacts row all see the same carrier when the
+        # admin only supplied driver_id.
+        if not body.carrier_id:
+            body.carrier_id = driver.client_id
+            assert_in_uc_scope(carrier_scope, body.carrier_id)
+        elif driver.client_id != body.carrier_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Driver does not belong to the specified carrier",
+            )
+
+    norm_email = normalize_email(body.email)
+    norm_phone = normalize_phone(body.phone_number)
+    # When the admin attaches a driver but didn't supply contact details,
+    # the driver record itself is the authoritative source for dedupe lookup.
+    if driver is not None:
+        if not norm_email and getattr(driver, "email", None):
+            norm_email = normalize_email(driver.email)
+        if not norm_phone and getattr(driver, "phone", None):
+            norm_phone = normalize_phone(driver.phone)
+
+    existing: UcContact | None = None
+    if body.carrier_id and body.driver_id:
+        existing = await find_driver_contact_for_carrier(
+            db, carrier_id=body.carrier_id, driver_id=body.driver_id
+        )
+    if existing is None and body.carrier_id and (norm_email or norm_phone):
+        existing = await find_contact_for_carrier(
+            db,
+            carrier_id=body.carrier_id,
+            email=norm_email,
+            phone_number=norm_phone,
+        )
+
+    if existing is not None:
+        body_data = body.model_dump(exclude_unset=True, exclude={"contact_type"})
+        # email/phone go through the resolved (body OR driver) values so the
+        # admin's explicit input wins but the driver record backfills when
+        # the admin left them blank.
+        body_data.pop("email", None)
+        body_data.pop("phone_number", None)
+        if norm_email:
+            body_data["email"] = norm_email
+        if norm_phone:
+            body_data["phone_number"] = norm_phone
+        if body.driver_id and existing.driver_id != body.driver_id:
+            body_data["driver_id"] = body.driver_id
+        if (
+            driver is not None
+            and not body_data.get("name")
+            and not existing.name
+            and getattr(driver, "name", None)
+        ):
+            body_data["name"] = driver.name
+
+        changed_fields = []
+        for key, value in body_data.items():
+            if getattr(existing, key, None) != value:
+                setattr(existing, key, value)
+                changed_fields.append(key)
+        if changed_fields:
+            await existing.save(db)
+        logger.info(
+            "contact_reused",
+            contact_id=existing.id,
+            contact_type=body.contact_type.value,
+            carrier_id=body.carrier_id,
+            driver_id=body.driver_id,
+            updated_fields=changed_fields,
+        )
+        response.status_code = status.HTTP_200_OK
+        return existing
 
     data = body.model_dump(exclude_unset=True, exclude={"contact_type"})
+    data.pop("email", None)
+    data.pop("phone_number", None)
+    # model_dump(exclude_unset=True) skips fields backfilled via attribute
+    # assignment after model construction, so carry carrier_id over explicitly.
+    if body.carrier_id is not None:
+        data["carrier_id"] = body.carrier_id
+    if norm_email:
+        data["email"] = norm_email
+    if norm_phone:
+        data["phone_number"] = norm_phone
+    if driver is not None and not data.get("name") and getattr(driver, "name", None):
+        data["name"] = driver.name
+
     contact = UcContact(**data, is_guest=False)
     await contact.save(db)
     logger.info(
@@ -213,6 +314,17 @@ async def update_contact(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Driver not found",
+            )
+        effective_carrier_id = (
+            data["carrier_id"] if "carrier_id" in data else contact.carrier_id
+        )
+        if (
+            effective_carrier_id is not None
+            and driver.client_id != effective_carrier_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Driver does not belong to the specified carrier",
             )
         if not data.get("name"):
             data["name"] = driver.name

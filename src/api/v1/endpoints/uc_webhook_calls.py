@@ -2,9 +2,8 @@
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fleetmule_core.integrations.sms.base import BaseSmsService
 from fleetmule_core.models.uc_contact import UcContact
-from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
+from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -17,14 +16,12 @@ from src.api.v1.endpoints.uc_twilio_voice import (
     get_online_operators,
 )
 from src.events.types import UcEventType
-from src.services.unifiedchat_service.calls.operator_identity import (
-    inbox_id_from_identity,
-    user_id_from_identity,
+from src.services.unifiedchat_service.calls.fanout import (
+    resolve_call_audience,
+    select_fanout_identities,
 )
 from src.services.unifiedchat_service.inbox_resolver import (
-    find_carrier_ids_with_contact_phone,
     find_inbox_by_phone_number,
-    find_inbox_ids_routing_through_primary_voice,
 )
 from src.settings import get_settings, settings
 from src.utils.twilio_sig import (
@@ -259,74 +256,35 @@ async def receive_voice(
     # that's the routing rule that lets a carrier "claim" inbound calls
     # to the shared system number once they know the caller, without
     # leaking unknown-caller traffic to every carrier user.
-    allowed_inbox_ids: set[int] = {inbox.id} if inbox is not None else set()
-    audience_carrier_ids: list[int] = []
-    audience_inbox_ids: list[int] = []
-    if inbox is not None and inbox.type == UcInboxType.primary:
-        try:
-            from_normalized = BaseSmsService.format_phone_number(from_field)
-        except Exception:  # noqa: BLE001 — defensive against non-E.164 input
-            from_normalized = from_field
-        audience_carrier_ids = await find_carrier_ids_with_contact_phone(
-            db, from_normalized
-        )
-        audience_inbox_ids = await find_inbox_ids_routing_through_primary_voice(
-            db, audience_carrier_ids
-        )
-        allowed_inbox_ids.update(audience_inbox_ids)
+    if inbox is None:
+        allowed_inbox_ids = set()
+        audience_carrier_ids = []
+        audience_inbox_ids = []
+    else:
+        (
+            allowed_inbox_ids,
+            audience_carrier_ids,
+            audience_inbox_ids,
+        ) = await resolve_call_audience(db, record_inbox=inbox, from_phone=from_field)
 
-    # Filter the fan-out to identities that:
-    #   1. Were minted for an inbox in the allowed set (so the <Client>
-    #      resolves under the right Twilio account and matches our routing
-    #      rule), and
-    #   2. Belong to a user who isn't already in another call (multi-inbox
-    #      concurrency rule — one call at a time per user across inboxes).
-    # Identities without an inbox segment are legacy ``operator-{user}-{hex}``
-    # tokens minted before multi-Device support; we conservatively skip them
-    # here rather than guessing which account they belong to. They expire on
-    # the next /tokens refresh.
-    available = [
-        ident
-        for ident in online
-        if inbox_id_from_identity(ident) in allowed_inbox_ids
-        and user_id_from_identity(ident) not in busy_user_ids
-    ]
-
-    # Collapse the fan-out so each operator receives at most one <Client>
-    # leg. A user who happens to hold multiple matching Devices — admin
-    # with both a primary token and a carrier system-default token, or
-    # any user with several open tabs — would otherwise have N parallel
-    # legs to the same browser. That's load-bearing in two ways:
-    #   (a) reject in one tab leaves the others ringing audibly, and
-    #   (b) once a user's legs both reject, Twilio's <Dial> race-cancels
-    #       coworkers' still-ringing legs as a side effect.
-    # When admin has identities for both the called primary inbox and a
-    # carrier system-default inbox, prefer the carrier inbox so the
-    # operator rings on the same inbox the conversation will be recorded
-    # against (resolve_record_inbox redirects primary→carrier when the
-    # contact is claimed).
-    audience_inbox_set = set(audience_inbox_ids)
-
-    def _identity_pref(ident: str) -> tuple[int, int]:
-        iid = inbox_id_from_identity(ident) or 0
-        if iid in audience_inbox_set:
-            return (0, iid)  # carrier system-default inbox — preferred
-        if inbox is not None and iid == inbox.id:
-            return (1, iid)  # the called inbox itself
-        return (2, iid)
-
-    deduped: list[str] = []
-    seen_users: set[int] = set()
-    for ident in sorted(available, key=_identity_pref):
-        uid = user_id_from_identity(ident)
-        if uid is None or uid in seen_users:
-            continue
-        seen_users.add(uid)
-        deduped.append(ident)
-    available = deduped
+    # Filter + dedupe per user. Identities without an inbox segment are
+    # legacy ``operator-{user}-{hex}`` tokens minted before multi-Device
+    # support; ``select_fanout_identities`` skips them implicitly because
+    # their inbox segment is None and won't match any allowed id.
+    available = select_fanout_identities(
+        online=online,
+        busy_user_ids=busy_user_ids,
+        allowed_inbox_ids=allowed_inbox_ids,
+        audience_inbox_ids=audience_inbox_ids,
+        record_inbox_id=(inbox.id if inbox is not None else None),
+    )
     # Anyone-busy detection operates on the same allowed pool: if every
     # Device that *could* take this call is locked, decline the call rather
     # than pushing to voicemail.
+    from src.services.unifiedchat_service.calls.operator_identity import (
+        inbox_id_from_identity,
+    )
+
     inbox_scoped_online = [
         ident for ident in online if inbox_id_from_identity(ident) in allowed_inbox_ids
     ]

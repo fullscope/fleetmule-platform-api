@@ -290,6 +290,10 @@ async def get_portal_inventory(
     portal_info = get_portal(permit_type)
 
     if portal_info.access_mode in ("browser", "hybrid"):
+        # Validate config + credential up-front so callers get a fast 422
+        # rather than a 202 followed by an immediately-failing worker task.
+        await _load_config_and_credential(db, client.id, permit_type)
+
         # Browser/hybrid portals: dispatch to Celery (needs Playwright + Chromium)
         from src.workers.celery_app import app as celery_app
 
