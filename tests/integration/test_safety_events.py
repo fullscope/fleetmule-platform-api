@@ -4,7 +4,8 @@ Integration tests for Safety Events endpoints.
 Routes: /api/v1/carriers/{client_id}/safety-events/
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
@@ -376,3 +377,242 @@ class TestDriverSafetyEventsEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data == []
+
+
+class TestSafetyEventMediaUrlsEndpoint:
+    """Test GET /api/v1/carriers/{client_id}/safety-events/{event_id}/media-urls"""
+
+    @pytest.mark.asyncio
+    async def test_get_media_urls_returns_fresh_urls(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Happy path: Samsara returns fresh URLs which are saved and returned."""
+        carrier = await _make_carrier(db, admin_user, usdot="2400001")
+        integration = await _make_integration(db, carrier)
+        event = await _make_safety_event(
+            db, carrier, integration, external_event_id="evt-media-001"
+        )
+
+        fresh_urls = [
+            "https://samsara.com/video/forward.mp4",
+            "https://samsara.com/video/inward.mp4",
+        ]
+
+        mock_samsara = AsyncMock()
+        mock_samsara.fetch_single_safety_event.return_value = {
+            "id": "evt-media-001",
+            "downloadForwardVideoUrl": fresh_urls[0],
+            "downloadInwardVideoUrl": fresh_urls[1],
+        }
+        mock_encryption = MagicMock()
+        mock_encryption.decrypt.return_value = "decrypted-token"
+
+        with (
+            patch(
+                "src.api.v1.endpoints.safety_events.get_samsara_service",
+                return_value=mock_samsara,
+            ),
+            patch(
+                "src.api.v1.endpoints.safety_events.get_encryption_service",
+                return_value=mock_encryption,
+            ),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/safety-events/{event.id}/media-urls",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["refreshed"] is True
+        assert data["media_urls"] == fresh_urls
+
+    @pytest.mark.asyncio
+    async def test_get_media_urls_event_not_found(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-existent event_id returns 404."""
+        carrier = await _make_carrier(db, admin_user, usdot="2400002")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/999999/media-urls",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_media_urls_wrong_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Event belonging to a different carrier returns 404 (tenant isolation)."""
+        # Carrier that the user has access to.
+        carrier_a = await _make_carrier(db, admin_user, usdot="2400003")
+        # Another carrier with an event the user must NOT see.
+        carrier_b = Client(
+            name="Other Carrier",
+            usdot_number="2400099",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier_b.save(db)
+        integration_b = await _make_integration(db, carrier_b)
+        event_b = await _make_safety_event(
+            db, carrier_b, integration_b, external_event_id="evt-other-carrier"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier_a.id}/safety-events/{event_b.id}/media-urls",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_media_urls_uses_cache_when_fresh(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Event updated recently with existing media_urls is returned from cache
+        without calling Samsara."""
+        carrier = await _make_carrier(db, admin_user, usdot="2400004")
+        integration = await _make_integration(db, carrier)
+
+        cached_urls = ["https://cached.example.com/video.mp4"]
+        now = datetime.now(UTC)
+        event = SafetyEvent(
+            client_id=carrier.id,
+            integration_id=integration.id,
+            external_event_id="evt-cached-001",
+            event_state=SafetyEventState.needs_review,
+            behavior_labels=["MobileUsage"],
+            event_time=now,
+            created_at_source=now,
+            media_urls=cached_urls,
+            # Set updated_at explicitly so the cache check sees a recent timestamp.
+            # onupdate only fires on SQL UPDATE, not INSERT, so we set it directly.
+            updated_at=now,
+        )
+        await event.save(db)
+
+        mock_samsara = AsyncMock()
+        mock_encryption = MagicMock()
+
+        with (
+            patch(
+                "src.api.v1.endpoints.safety_events.get_samsara_service",
+                return_value=mock_samsara,
+            ),
+            patch(
+                "src.api.v1.endpoints.safety_events.get_encryption_service",
+                return_value=mock_encryption,
+            ),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/safety-events/{event.id}/media-urls",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["refreshed"] is False
+        assert data["media_urls"] == cached_urls
+        # Samsara should not have been called.
+        mock_samsara.fetch_single_safety_event.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_get_media_urls_samsara_failure(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """502 is returned when the Samsara API call raises an exception."""
+        carrier = await _make_carrier(db, admin_user, usdot="2400005")
+        integration = await _make_integration(db, carrier)
+        event = await _make_safety_event(
+            db, carrier, integration, external_event_id="evt-fail-001"
+        )
+
+        mock_samsara = AsyncMock()
+        mock_samsara.fetch_single_safety_event.side_effect = RuntimeError(
+            "Samsara API unreachable"
+        )
+        mock_encryption = MagicMock()
+        mock_encryption.decrypt.return_value = "decrypted-token"
+
+        with (
+            patch(
+                "src.api.v1.endpoints.safety_events.get_samsara_service",
+                return_value=mock_samsara,
+            ),
+            patch(
+                "src.api.v1.endpoints.safety_events.get_encryption_service",
+                return_value=mock_encryption,
+            ),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/safety-events/{event.id}/media-urls",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 502
+        assert "Failed to refresh" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_get_media_urls_no_media_from_samsara(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """404 when Samsara finds the event but it has no video URLs."""
+        carrier = await _make_carrier(db, admin_user, usdot="2400006")
+        integration = await _make_integration(db, carrier)
+        event = await _make_safety_event(
+            db, carrier, integration, external_event_id="evt-novideo-001"
+        )
+
+        # Samsara returns the event but without any video URL fields.
+        mock_samsara = AsyncMock()
+        mock_samsara.fetch_single_safety_event.return_value = {
+            "id": "evt-novideo-001",
+            "coachingState": "needsReview",
+        }
+        mock_encryption = MagicMock()
+        mock_encryption.decrypt.return_value = "decrypted-token"
+
+        with (
+            patch(
+                "src.api.v1.endpoints.safety_events.get_samsara_service",
+                return_value=mock_samsara,
+            ),
+            patch(
+                "src.api.v1.endpoints.safety_events.get_encryption_service",
+                return_value=mock_encryption,
+            ),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/safety-events/{event.id}/media-urls",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 404
+        assert "No video footage" in response.json()["detail"]
