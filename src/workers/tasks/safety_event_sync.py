@@ -6,12 +6,66 @@ Retries up to 3 times with a 60-second delay on failure.
 
 from __future__ import annotations
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import structlog
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
 logger = structlog.get_logger(__name__)
+
+# Map of known Samsara behavior labels to human-readable names.
+# Unknown labels fall back to camelCase → Title Case conversion.
+_BEHAVIOR_LABELS: dict[str, str] = {
+    "harshBraking": "Harsh Braking",
+    "harshAcceleration": "Harsh Acceleration",
+    "harshTurn": "Harsh Turn",
+    "mobileUsage": "Mobile Phone Usage",
+    "crash": "Crash",
+    "nearCollision": "Near Collision",
+    "forwardCollisionWarning": "Forward Collision Warning",
+    "noSeatbelt": "No Seatbelt",
+    "ranRedLight": "Ran Red Light",
+    "ranStopSign": "Ran Stop Sign",
+    "speeding": "Speeding",
+    "drowsy": "Drowsy Driving",
+    "distractedDriving": "Distracted Driving",
+    "followingTooClosely": "Following Too Closely",
+    "rollingStop": "Rolling Stop",
+    "laneChange": "Unsafe Lane Change",
+    "obstructedCamera": "Obstructed Camera",
+    "driverNotIdentified": "Driver Not Identified",
+}
+
+_PACIFIC = ZoneInfo("America/Los_Angeles")
+
+
+def _format_behavior_labels(raw_labels: list[str] | None) -> str:
+    """Convert Samsara camelCase behavior labels to human-readable format."""
+    if not raw_labels:
+        return "Unknown"
+    formatted = []
+    for label in raw_labels:
+        if label in _BEHAVIOR_LABELS:
+            formatted.append(_BEHAVIOR_LABELS[label])
+        else:
+            # Fallback: convert camelCase to Title Case
+            import re
+
+            words = re.sub(r"([A-Z])", r" \1", label).strip()
+            formatted.append(words.title())
+    return ", ".join(formatted)
+
+
+def _format_event_time(event_time: datetime | None) -> str:
+    """Format event time in US/Pacific timezone."""
+    if not event_time:
+        return ""
+    pacific_time = event_time.astimezone(_PACIFIC)
+    # Show timezone abbreviation (PST or PDT depending on daylight saving)
+    return pacific_time.strftime("%b %d %I:%M %p %Z")
 
 
 @app.task(
@@ -102,10 +156,13 @@ async def _dispatch_safety_notifications(
     integration_id: int,
 ) -> None:
     """Send summary notification + enqueue video delivery for new safety events."""
+    from fleetmule_core.models.driver import Driver
+    from fleetmule_core.models.driver_application import DriverApplication
     from fleetmule_core.models.notification import NotificationPriority
     from fleetmule_core.models.notification_preferences import NotificationEventType
     from fleetmule_core.models.safety_event import SafetyEventState
     from fleetmule_core.services.notification_service import notify_client_users_rbac
+    from sqlmodel import select
 
     # Only notify for actionable events (not auto-dismissed / archived).
     actionable_states = {
@@ -126,14 +183,62 @@ async def _dispatch_safety_notifications(
     display = actionable[:MAX_IN_SUMMARY]
     total = len(actionable)
 
+    # Batch-load drivers for all events
+    driver_ids = {evt.driver_id for evt in actionable if evt.driver_id}
+    drivers_by_id: dict[int, Driver] = {}
+    if driver_ids:
+        result = await db.exec(select(Driver).where(Driver.id.in_(list(driver_ids))))
+        drivers_by_id = {d.id: d for d in result.all()}
+
+    # Batch-load driver applications for emergency contact info
+    apps_by_driver: dict[int, DriverApplication] = {}
+    if driver_ids:
+        result = await db.exec(
+            select(DriverApplication).where(
+                DriverApplication.driver_id.in_(list(driver_ids))
+            )
+        )
+        apps_by_driver = {a.driver_id: a for a in result.all()}
+
     lines = []
     for evt in display:
-        labels = ", ".join(evt.behavior_labels or ["unknown"])
+        labels = _format_behavior_labels(evt.behavior_labels)
         vehicle = evt.asset_name or "Unknown vehicle"
-        time_str = (
-            evt.event_time.strftime("%b %d %I:%M %p UTC") if evt.event_time else ""
-        )
-        lines.append(f"- {labels} | {vehicle} | {time_str}")
+        time_str = _format_event_time(evt.event_time)
+
+        line = f"- {labels} | {vehicle} | {time_str}"
+
+        # Driver info
+        driver = drivers_by_id.get(evt.driver_id) if evt.driver_id else None
+        driver_app = apps_by_driver.get(evt.driver_id) if evt.driver_id else None
+
+        if driver:
+            name = f"{driver.first_name} {driver.last_name}"
+            status = (
+                driver.status.value.replace("_", " ").title()
+                if driver.status
+                else "Unknown"
+            )
+            line += f"\n  Driver: {name} | Status: {status}"
+
+            contact_parts = []
+            if driver.phone:
+                contact_parts.append(f"Phone: {driver.phone}")
+            if driver.email:
+                contact_parts.append(f"Email: {driver.email}")
+            if contact_parts:
+                line += f"\n  Contact: {' | '.join(contact_parts)}"
+
+            # Emergency contact from DriverApplication
+            if driver_app and driver_app.emergency_contact_info:
+                ec = driver_app.emergency_contact_info
+                rel = driver_app.emergency_contact_relationship
+                ec_str = f"Emergency: {ec}"
+                if rel:
+                    ec_str += f" ({rel})"
+                line += f"\n  {ec_str}"
+
+        lines.append(line)
 
     if total > MAX_IN_SUMMARY:
         lines.append(f"... and {total - MAX_IN_SUMMARY} more")
