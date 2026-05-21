@@ -5,7 +5,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
+from fleetmule_core.models.carrier_integration import CarrierIntegration
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.safety_event import SafetyEvent, SafetyEventState
 from fleetmule_core.services import safety_event_service
@@ -13,7 +16,11 @@ from sqlmodel import and_, func, select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
-from src.schemas.safety_event import SafetyEventRead, SafetyEventSummary
+from src.schemas.safety_event import (
+    MediaUrlResponse,
+    SafetyEventRead,
+    SafetyEventSummary,
+)
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -267,3 +274,62 @@ async def list_driver_safety_events(
         offset=offset,
     )
     return await _enrich_events(db, events, client.id)
+
+
+@router.get(
+    "/{event_id}/media-urls",
+    response_model=MediaUrlResponse,
+    dependencies=[Depends(require_carrier_permission("safety.view"))],
+)
+async def get_event_media_urls(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    event_id: int,
+) -> Any:
+    """Return fresh video URLs for a safety event, re-fetching from Samsara if stale.
+
+    Cached for 30 minutes: if the event was updated within the last 30 minutes
+    and already has media_urls, those are returned without contacting Samsara.
+    Otherwise, the event is re-fetched from Samsara to get fresh presigned URLs.
+    """
+    event = await SafetyEvent.find(db, event_id)
+    if event is None or event.client_id != client.id:
+        raise HTTPException(status_code=404, detail="Safety event not found")
+
+    # Cache check: return stored URLs if updated recently and media exists.
+    # Normalise updated_at to UTC — SQLite returns naive datetimes.
+    if event.updated_at is not None and event.media_urls:
+        updated_at = event.updated_at
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=UTC)
+        if (datetime.now(UTC) - updated_at).total_seconds() < 1800:
+            return MediaUrlResponse(media_urls=event.media_urls, refreshed=False)
+
+    integration = await CarrierIntegration.find(db, event.integration_id)
+    if integration is None or integration.client_id != client.id:
+        raise HTTPException(status_code=404, detail="Integration not found")
+
+    try:
+        fresh_urls = await safety_event_service.refresh_event_media_urls(
+            db, event, integration, get_samsara_service(), get_encryption_service()
+        )
+    except Exception as exc:
+        logger.error(
+            "media_url_refresh_failed",
+            event_id=event_id,
+            error=str(exc),
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to refresh video URLs from Samsara",
+        ) from exc
+
+    if fresh_urls is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No video footage available for this event",
+        )
+
+    return MediaUrlResponse(media_urls=fresh_urls, refreshed=True)

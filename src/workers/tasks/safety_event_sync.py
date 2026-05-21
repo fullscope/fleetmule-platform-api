@@ -62,9 +62,137 @@ async def _sync(integration_id: int) -> dict:
             samsara_svc,
             encryption_svc,
         )
+
+        # --- Dispatch notifications for newly created events ---
+        new_events = result.get("new_events", [])
+        if new_events:
+            try:
+                await _dispatch_safety_notifications(
+                    db,
+                    integration.client_id,
+                    new_events,
+                    integration.id,
+                )
+            except Exception:
+                logger.exception(
+                    "safety_notification_dispatch_failed",
+                    integration_id=integration_id,
+                    new_event_count=len(new_events),
+                )
+        # --- END notification dispatch ---
+
         logger.info(
             "safety_event_sync_task_complete",
             integration_id=integration_id,
-            **result,
+            fetched=result["fetched"],
+            created=result["created"],
+            updated=result["updated"],
         )
-        return result
+        return {
+            "fetched": result["fetched"],
+            "created": result["created"],
+            "updated": result["updated"],
+        }
+
+
+async def _dispatch_safety_notifications(
+    db,
+    client_id: int,
+    new_events: list,
+    integration_id: int,
+) -> None:
+    """Send summary notification + enqueue video delivery for new safety events."""
+    from fleetmule_core.models.notification import NotificationPriority
+    from fleetmule_core.models.notification_preferences import NotificationEventType
+    from fleetmule_core.models.safety_event import SafetyEventState
+    from fleetmule_core.services.notification_service import notify_client_users_rbac
+
+    # Only notify for actionable events (not auto-dismissed / archived).
+    actionable_states = {
+        SafetyEventState.needs_review,
+        SafetyEventState.needs_coaching,
+        SafetyEventState.manual_review,
+    }
+    actionable = [e for e in new_events if e.event_state in actionable_states]
+    if not actionable:
+        logger.debug(
+            "safety_notification_skip_no_actionable",
+            client_id=client_id,
+            total_new=len(new_events),
+        )
+        return
+
+    MAX_IN_SUMMARY = 10
+    display = actionable[:MAX_IN_SUMMARY]
+    total = len(actionable)
+
+    lines = []
+    for evt in display:
+        labels = ", ".join(evt.behavior_labels or ["unknown"])
+        vehicle = evt.asset_name or "Unknown vehicle"
+        time_str = (
+            evt.event_time.strftime("%b %d %I:%M %p UTC") if evt.event_time else ""
+        )
+        lines.append(f"- {labels} | {vehicle} | {time_str}")
+
+    if total > MAX_IN_SUMMARY:
+        lines.append(f"... and {total - MAX_IN_SUMMARY} more")
+
+    message = "\n".join(lines)
+    title = f"{total} New Safety Event{'s' if total != 1 else ''} Detected"
+
+    severe_labels = {
+        "crash",
+        "mobileUsage",
+        "nearCollision",
+        "forwardCollisionWarning",
+        "noSeatbelt",
+        "ranRedLight",
+        "drowsy",
+    }
+    has_severe = any(
+        severe_labels & set(evt.behavior_labels or []) for evt in actionable
+    )
+    priority = NotificationPriority.high if has_severe else NotificationPriority.normal
+
+    action_url = f"/carriers/{client_id}/integrations"
+
+    await notify_client_users_rbac(
+        client_id=client_id,
+        event_type=NotificationEventType.safety_event_created,
+        title=title,
+        message=message,
+        db=db,
+        priority=priority,
+        action_url=action_url,
+        entity_type="safety_event",
+        entity_id=actionable[0].id if total == 1 else None,
+        entity_name=f"{total} safety events",
+    )
+
+    # Enqueue video delivery for events with media_urls (cap at 5).
+    events_with_video = [evt for evt in actionable if evt.media_urls]
+    if events_with_video:
+        MAX_VIDEO_EVENTS = 5
+        video_event_ids = [evt.id for evt in events_with_video[:MAX_VIDEO_EVENTS]]
+        try:
+            import celery as _celery_mod
+
+            celery_app = _celery_mod.current_app
+            celery_app.send_task(
+                "notifications.send_safety_event_videos",
+                args=[client_id, video_event_ids, integration_id],
+            )
+        except Exception:
+            logger.exception(
+                "safety_video_task_dispatch_failed",
+                client_id=client_id,
+                event_ids=video_event_ids,
+            )
+
+    logger.info(
+        "safety_notifications_dispatched",
+        client_id=client_id,
+        actionable_count=total,
+        video_events=len(events_with_video),
+    )
