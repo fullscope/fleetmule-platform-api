@@ -24,7 +24,7 @@ import asyncio
 import secrets
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import structlog
@@ -627,6 +627,105 @@ async def trigger_call_transcription(
         regenerate=regenerate,
     )
     return {"ok": True, "call_sid": call_sid, "transcript_status": "queued"}
+
+
+class CallSummaryTriggerResponse(BaseModel):
+    """Outcome of ``POST /calls/{call_sid}/summarize``.
+
+    ``summary_status`` reports the post-call state of the summary
+    pipeline: ``queued`` if a fresh task was just enqueued, ``processing``
+    if a prior task is still in flight, or ``ready`` if a cached summary
+    is already attached. The latter two are idempotent skips.
+    """
+
+    ok: bool
+    call_sid: str
+    summary_status: Literal["queued", "processing", "ready"]
+
+
+@router.post(
+    "/calls/{call_sid}/summarize",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=CallSummaryTriggerResponse,
+)
+async def trigger_call_summary(
+    call_sid: str,
+    current_user: CurrentUser,
+    regenerate: bool = Query(default=False),
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """Enqueue AI-summary generation for a call whose transcript is ready.
+
+    Fires on-demand when an operator opens the Call Summary tab — the
+    transcript itself auto-runs when Twilio finishes the recording, but the
+    summary's Gemini cost is only paid when the operator actually looks at it.
+
+    Returns ``409`` if the transcript isn't ready yet (no dialogue to feed
+    the model). Idempotent for in-flight or completed summaries unless
+    ``regenerate=true`` is passed — used by the retry button after a
+    summary-generation failure.
+    """
+    result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+    message = result.first()
+    if not message:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        if message.carrier_id is not None:
+            membership = await main_db.exec(
+                select(UserCarrierRole.carrier_id).where(
+                    UserCarrierRole.user_id == current_user.id,
+                    UserCarrierRole.carrier_id == message.carrier_id,
+                )
+            )
+            if membership.first() is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    data = (message.content_attributes or {}).get("data") or {}
+    transcript = data.get("transcript") or {}
+    if (
+        transcript.get("status") != "ready"
+        or not (transcript.get("dialogue") or "").strip()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Transcript is not ready yet — wait for transcription to finish.",
+        )
+
+    summary = data.get("summary") or {}
+    summary_status = summary.get("status")
+    if not regenerate:
+        if summary_status == "ready":
+            logger.info(
+                "call_summary_skipped_cached",
+                call_sid=call_sid,
+                user_id=current_user.id,
+            )
+            return {"ok": True, "call_sid": call_sid, "summary_status": "ready"}
+        if summary_status == "processing":
+            logger.info(
+                "call_summary_skipped_in_flight",
+                call_sid=call_sid,
+                user_id=current_user.id,
+            )
+            return {
+                "ok": True,
+                "call_sid": call_sid,
+                "summary_status": "processing",
+            }
+
+    celery_app.send_task(
+        "src.workers.tasks.uc_calls.process_call_summary",
+        args=[{"CallSid": call_sid}],
+    )
+    logger.info(
+        "call_summary_triggered",
+        call_sid=call_sid,
+        user_id=current_user.id,
+        regenerate=regenerate,
+    )
+    return {"ok": True, "call_sid": call_sid, "summary_status": "queued"}
 
 
 class _MarkActionExecutedBody(BaseModel):

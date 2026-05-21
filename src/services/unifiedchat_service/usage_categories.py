@@ -18,6 +18,7 @@ CATEGORY_UC_CALL_INCOMING: str = "uc_call_incoming"  # credits = seconds
 CATEGORY_UC_CALL_OUTGOING: str = "uc_call_outgoing"  # credits = seconds
 CATEGORY_UC_CALL_TRANSCRIPTION: str = "uc_call_transcription"  # credits = seconds
 CATEGORY_UC_CALL_SUMMARY: str = "uc_call_summary"  # credits = token-weighted
+CATEGORY_UC_CONVERSATION_SUMMARY: str = "uc_conversation_summary"  # token-weighted
 
 UC_CATEGORIES: tuple[str, ...] = (
     CATEGORY_UC_EMAIL_INCOMING,
@@ -28,6 +29,7 @@ UC_CATEGORIES: tuple[str, ...] = (
     CATEGORY_UC_CALL_OUTGOING,
     CATEGORY_UC_CALL_TRANSCRIPTION,
     CATEGORY_UC_CALL_SUMMARY,
+    CATEGORY_UC_CONVERSATION_SUMMARY,
 )
 
 # Source string written on every UnifiedChat usage record. Stored in
@@ -41,6 +43,7 @@ __all__ = [
     "CATEGORY_UC_CALL_OUTGOING",
     "CATEGORY_UC_CALL_SUMMARY",
     "CATEGORY_UC_CALL_TRANSCRIPTION",
+    "CATEGORY_UC_CONVERSATION_SUMMARY",
     "CATEGORY_UC_EMAIL_INCOMING",
     "CATEGORY_UC_EMAIL_OUTGOING",
     "CATEGORY_UC_SMS_INCOMING",
