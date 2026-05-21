@@ -206,7 +206,8 @@ async def _dispatch_safety_notifications(
         vehicle = evt.asset_name or "Unknown vehicle"
         time_str = _format_event_time(evt.event_time)
 
-        line = f"⚠️ *{labels}* | {vehicle} | \U0001f552 {time_str}"
+        event_id = f"#{evt.id}" if evt.id else ""
+        line = f"⚠️ *{labels}* {event_id} | {vehicle} | \U0001f552 {time_str}"
 
         # Driver info
         driver = drivers_by_id.get(evt.driver_id) if evt.driver_id else None
