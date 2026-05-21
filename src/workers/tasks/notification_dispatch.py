@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import structlog
 from fleetmule_core.models.uc_automation_rule import UcAutomationRule
-from fleetmule_core.services.telegram_share_service import TelegramShareService
+from fleetmule_core.services.telegram_share_service import (
+    TelegramRateLimitError,
+    TelegramShareService,
+)
 
 from src.settings import settings
 from src.workers.async_bridge import get_async_db, run_async
@@ -149,9 +152,10 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
 
 
 @app.task(
+    bind=True,
     name="notifications.send_telegram",
     autoretry_for=(Exception,),
-    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt, TelegramRateLimitError),
     retry_backoff=True,
     retry_backoff_max=300,
     retry_jitter=True,
@@ -159,13 +163,16 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
     time_limit=60,
     soft_time_limit=45,
 )
-def send_notification_telegram(user_id: int, payload: dict) -> None:
+def send_notification_telegram(self, user_id: int, payload: dict) -> None:
     """Deliver a Telegram notification message to *user_id*.
 
     Skips silently when the user has no ``telegram_chat_id`` configured.
     Re-checks the user's telegram preference at delivery time.
     """
-    run_async(_send_notification_telegram_async(user_id, payload))
+    try:
+        run_async(_send_notification_telegram_async(user_id, payload))
+    except TelegramRateLimitError as exc:
+        raise self.retry(countdown=exc.retry_after, exc=exc) from exc
 
 
 async def _send_notification_telegram_async(user_id: int, payload: dict) -> None:
@@ -253,10 +260,14 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
             text += f"\n\n{base_url}{action_url}"
 
         service = TelegramShareService(bot_token=bot_token)
-        await service.send_message(
+        delivered = await service.send_message(
             chat_id=user.telegram_chat_id,
             text=text,
         )
+        if not delivered:
+            raise RuntimeError(
+                f"Telegram delivery failed for chat_id={user.telegram_chat_id!r}"
+            )
         logger.debug(
             "notification_telegram_sent",
             user_id=user_id,
