@@ -242,6 +242,28 @@ async def trigger_sync(
         integration_id=integration.id,
         client_id=client.id,
         user_id=current_user.id,
-        **result,
+        **{k: v for k, v in result.items() if k != "new_events"},
     )
-    return result
+
+    # Dispatch notifications for newly created events
+    new_events = result.get("new_events", [])
+    if new_events:
+        try:
+            from src.workers.tasks.safety_event_sync import (
+                _dispatch_safety_notifications,
+            )
+
+            await _dispatch_safety_notifications(
+                db,
+                client.id,
+                new_events,
+                integration.id,
+            )
+        except Exception:
+            logger.exception(
+                "safety_notification_dispatch_failed",
+                integration_id=integration.id,
+                new_event_count=len(new_events),
+            )
+
+    return {k: v for k, v in result.items() if k != "new_events"}
