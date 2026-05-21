@@ -64,8 +64,8 @@ def _format_event_time(event_time: datetime | None) -> str:
     if not event_time:
         return ""
     pacific_time = event_time.astimezone(_PACIFIC)
-    # Show timezone abbreviation (PST or PDT depending on daylight saving)
-    return pacific_time.strftime("%b %d %I:%M %p %Z")
+    # Always show "PT" (Pacific Time) to avoid PST/PDT confusion
+    return pacific_time.strftime("%b %d %I:%M %p") + " PT"
 
 
 @app.task(
