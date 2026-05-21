@@ -144,6 +144,24 @@ async def _send_safety_event_videos(
                     f"{driver.first_name} {driver.last_name}".split()
                 )
 
+            # Build caption once for this event
+            caption = f"\U0001f3a5 *{labels}*\n{vehicle} | \U0001f552 {time_str}"
+            if driver_name:
+                caption += f"\n\U0001f464 {driver_name}"
+                if driver and driver.phone:
+                    caption += f" | \U0001f4de {driver.phone}"
+
+            # Cache Telegram file_ids per video file so we upload bytes
+            # only once and reuse the cached id for subsequent users.
+            # Key: filename, Value: Telegram file_id
+            file_id_cache: dict[str, str] = {}
+
+            # Filter eligible Telegram users first
+            bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
+            if not bot_token:
+                del video_files
+                continue
+
             # Deliver to each eligible user
             for user in users:
                 # Re-check RBAC role at delivery time (role may have been
@@ -165,19 +183,13 @@ async def _send_safety_event_videos(
                         db, user.id, event_type, NotificationChannel.telegram
                     )
                     if wants_telegram:
-                        bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
-                        if bot_token:
-                            caption = (
-                                f"\U0001f3a5 *{labels}*\n"
-                                f"{vehicle} | \U0001f552 {time_str}"
-                            )
-                            if driver_name:
-                                caption += f"\n\U0001f464 {driver_name}"
-                                if driver and driver.phone:
-                                    caption += f" | \U0001f4de {driver.phone}"
-                            await _send_telegram_with_video(
-                                user, video_files, caption, bot_token
-                            )
+                        await _send_telegram_with_video(
+                            user,
+                            video_files,
+                            caption,
+                            bot_token,
+                            file_id_cache,
+                        )
 
             # Explicitly discard video bytes
             del video_files
@@ -307,8 +319,15 @@ async def _send_telegram_with_video(
     video_files: list[tuple[str, bytes]],
     caption: str,
     bot_token: str,
+    file_id_cache: dict[str, str],
 ) -> None:
-    """Send video files to user's Telegram chat."""
+    """Send video files to user's Telegram chat.
+
+    Uses ``file_id_cache`` to avoid re-uploading the same video bytes to
+    Telegram for every user.  The first user triggers a full upload; all
+    subsequent users receive the video via the cached Telegram ``file_id``
+    (instant, no upload).
+    """
     from fleetmule_core.services.telegram_share_service import TelegramShareService
 
     service = TelegramShareService(bot_token=bot_token)
@@ -322,12 +341,34 @@ async def _send_telegram_with_video(
             )
             continue
         try:
-            await service.send_video(
-                chat_id=user.telegram_chat_id,
-                file_bytes=content,
-                filename=filename,
-                caption=caption,
-            )
+            cached_id = file_id_cache.get(filename)
+            if cached_id:
+                # Reuse cached file_id — no upload needed
+                await service.send_video_by_file_id(
+                    chat_id=user.telegram_chat_id,
+                    file_id=cached_id,
+                    caption=caption,
+                )
+                logger.debug(
+                    "safety_video_telegram_reused_file_id",
+                    user_id=user.id,
+                    filename=filename,
+                )
+            else:
+                # First send — upload bytes and cache the file_id
+                file_id = await service.send_video(
+                    chat_id=user.telegram_chat_id,
+                    file_bytes=content,
+                    filename=filename,
+                    caption=caption,
+                )
+                if file_id:
+                    file_id_cache[filename] = file_id
+                    logger.debug(
+                        "safety_video_telegram_cached_file_id",
+                        user_id=user.id,
+                        filename=filename,
+                    )
         except Exception:
             logger.exception(
                 "safety_video_telegram_failed",
