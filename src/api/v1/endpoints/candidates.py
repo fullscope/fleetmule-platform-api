@@ -370,6 +370,7 @@ async def advance_stage(
     candidate: DriverDep,
 ) -> Any:
     """Advance candidate to next stage (with gating checks)."""
+    old_stage = candidate.lifecycle_stage
     result = await hiring_service.advance_stage(
         db,
         actor=current_user,
@@ -378,6 +379,29 @@ async def advance_stage(
         new_stage=stage_in.stage,
         notes=stage_in.notes,
     )
+
+    # --- Notification: Candidate Stage Changed ---
+    try:
+        from fleetmule_core.services.notification_service import (
+            notify_candidate_stage_changed,
+        )
+
+        await notify_candidate_stage_changed(
+            client_id=client.id,
+            candidate_id=candidate.id,
+            candidate_name=f"{candidate.first_name} {candidate.last_name or ''}".strip(),
+            old_stage=old_stage.value.replace("_", " ").title()
+            if old_stage
+            else "Unknown",
+            new_stage=stage_in.stage.value.replace("_", " ").title(),
+            db=db,
+        )
+    except Exception:
+        logger.exception(
+            "stage_changed_notification_failed",
+            candidate_id=candidate.id,
+        )
+
     await db.commit()
     return result
 
