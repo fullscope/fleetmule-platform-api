@@ -569,8 +569,30 @@ async def patch_consents(
 
     await app.save(db)
 
+    _was_consents_submitted = (
+        driver.application_consent_status == ApplicationConsentStatus.submitted
+    )
     driver.application_consent_status = ApplicationConsentStatus.submitted
     await _persist_progress(driver, app, db)
+
+    # --- Notification: Consents Completed (only on first submission) ---
+    if not _was_consents_submitted:
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_consents_completed,
+            )
+
+            await notify_consents_completed(
+                client_id=driver.client_id,
+                candidate_id=driver.id,
+                candidate_name=f"{driver.first_name} {driver.last_name or ''}".strip(),
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "consents_completed_notification_failed",
+                driver_id=driver.id,
+            )
 
     # Send consent confirmation email with PDF in background
     async def _send_consent_email() -> None:
@@ -2046,6 +2068,23 @@ async def get_esign_document(
         )
         await event.save(db)
 
+        # --- Notification: Agreement Viewed ---
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_agreement_viewed,
+            )
+
+            await notify_agreement_viewed(
+                client_id=agreement.client_id,
+                agreement_name=template.name,
+                signer_name=signer.name or "A signer",
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "agreement_viewed_notification_failed", agreement_id=agreement.id
+            )
+
     from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
@@ -2954,6 +2993,67 @@ async def sign_esign_document(
                     pkg.status = EsignPackageStatus.in_progress
                     db.add(pkg)
                     await db.flush()
+
+        # --- Notification: Agreement Signed ---
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_agreement_signed,
+            )
+
+            _candidate_id = None
+            _candidate_name = None
+            from fleetmule_core.models.esign import EsignAgreementEntityType
+
+            if agreement.entity_type in (
+                EsignAgreementEntityType.candidate,
+                EsignAgreementEntityType.driver,
+            ):
+                _candidate_id = agreement.entity_id
+                _drv = await Driver.find(db, agreement.entity_id)
+                if _drv:
+                    _candidate_name = (
+                        f"{_drv.first_name} {_drv.last_name or ''}".strip()
+                    )
+
+            await notify_agreement_signed(
+                client_id=agreement.client_id,
+                agreement_id=agreement.id,
+                agreement_name=agreement_title,
+                signer_name=signer.name or "a signer",
+                candidate_id=_candidate_id,
+                candidate_name=_candidate_name,
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "agreement_signed_notification_failed", agreement_id=agreement.id
+            )
+
+        # --- Notification: PEV Completed ---
+        try:
+            from fleetmule_core.models.pev import PevRequest, PevRequestStatus
+            from fleetmule_core.services.notification_service import (
+                notify_pev_completed,
+            )
+
+            _pev_result2 = await db.exec(
+                select(PevRequest).where(PevRequest.esign_agreement_id == agreement.id)
+            )
+            _pev_req = _pev_result2.first()
+            if _pev_req and _pev_req.status == PevRequestStatus.completed:
+                _pev_driver = await Driver.find(db, _pev_req.driver_id)
+                if _pev_driver:
+                    await notify_pev_completed(
+                        client_id=agreement.client_id,
+                        candidate_id=_pev_req.driver_id,
+                        candidate_name=f"{_pev_driver.first_name} {_pev_driver.last_name or ''}".strip(),
+                        employer_name=_pev_req.employer_name or "previous employer",
+                        db=db,
+                    )
+        except Exception:
+            logger.exception(
+                "pev_completed_notification_failed", agreement_id=agreement.id
+            )
 
         # === ATOMIC COMMIT ===
         await db.commit()

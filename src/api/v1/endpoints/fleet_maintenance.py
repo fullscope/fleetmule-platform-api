@@ -414,6 +414,27 @@ async def create_work_order(
         client_id=client.id,
         data=data.model_dump(),
     )
+
+    # --- Notification: Work Order Created ---
+    try:
+        from fleetmule_core.services.notification_service import (
+            notify_work_order_created,
+        )
+
+        await notify_work_order_created(
+            client_id=client.id,
+            work_order_id=wo_data["id"],
+            vehicle_unit=vehicle.unit_number or f"Vehicle #{vehicle.id}",
+            description=wo_data.get("description")
+            or wo_data.get("title")
+            or "Maintenance",
+            db=db,
+        )
+    except Exception:
+        logger.exception(
+            "work_order_notification_failed", work_order_id=wo_data.get("id")
+        )
+
     await db.commit()
     return WorkOrderRead.model_validate(wo_data)
 
@@ -905,6 +926,31 @@ async def create_work_order_from_defect(
             client_id=client.id,
             defect=defect,
         )
+
+        # --- Notification: Work Order Created ---
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_work_order_created,
+            )
+
+            _vehicle = (
+                await Vehicle.find(db, defect.vehicle_id) if defect.vehicle_id else None
+            )
+            await notify_work_order_created(
+                client_id=client.id,
+                work_order_id=wo_data["id"],
+                vehicle_unit=(_vehicle.unit_number if _vehicle else None)
+                or f"Vehicle #{defect.vehicle_id}",
+                description=wo_data.get("description")
+                or wo_data.get("title")
+                or "Maintenance",
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "work_order_notification_failed", work_order_id=wo_data.get("id")
+            )
+
         await db.commit()
         return WorkOrderRead.model_validate(wo_data)
     except DomainValidationError as exc:
