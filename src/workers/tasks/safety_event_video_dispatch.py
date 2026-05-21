@@ -145,7 +145,10 @@ async def _send_safety_event_videos(
                 )
 
             # Build caption once for this event
-            caption = f"\U0001f3a5 *{labels}*\n{vehicle} | \U0001f552 {time_str}"
+            event_id = f"#{evt.id}" if evt.id else ""
+            caption = (
+                f"\U0001f3a5 *{labels}* {event_id}\n{vehicle} | \U0001f552 {time_str}"
+            )
             if driver_name:
                 caption += f"\n\U0001f464 {driver_name}"
                 if driver and driver.phone:
