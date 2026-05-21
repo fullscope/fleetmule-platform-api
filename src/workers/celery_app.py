@@ -72,6 +72,7 @@ app.conf.include = [
     "src.workers.tasks.permit_poll",
     # UnifiedChat async task handlers
     "src.workers.tasks.uc_calls",
+    "src.workers.tasks.uc_conversations",
     "src.workers.tasks.uc_email",
     "src.workers.tasks.uc_sms",
     "src.workers.tasks.uc_telegram",

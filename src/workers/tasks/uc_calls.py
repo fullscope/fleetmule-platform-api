@@ -98,6 +98,21 @@ def process_call_transcript_completed(payload: dict):
     run_async(_process_call_transcript_completed_async(payload))
 
 
+@app.task(
+    name="src.workers.tasks.uc_calls.process_call_summary",
+    soft_time_limit=300,
+    time_limit=600,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def process_call_summary(payload: dict):
+    run_async(_process_call_summary_async(payload))
+
+
 async def _process_incoming_call_async(payload: dict):
     to_number = payload.get("To")
     from_number = payload.get("From")
@@ -220,9 +235,11 @@ async def _process_call_recording_url_async(payload: dict):
 
     Mirrors ``_process_call_recording_async`` (which handles voicemail), but
     writes to the ``call_recording_url`` / ``call_recording_duration`` fields
-    so the dial recording is kept distinct from voicemail audio. Transcription
-    is not triggered here — operators kick that off explicitly via the
-    ``POST /unifiedchat/voice/calls/{call_sid}/transcribe`` endpoint.
+    so the dial recording is kept distinct from voicemail audio. Also auto-
+    enqueues ``process_call_transcription`` once a Voice Intelligence-eligible
+    recording SID is attached, so the transcript is ready by the time an
+    operator opens the call bubble. The AI summary is **not** triggered here;
+    it runs on-demand when the operator opens the Call Summary tab.
     """
     call_sid = payload.get("CallSid")
     recording_url = payload.get("RecordingUrl")
@@ -292,6 +309,23 @@ async def _process_call_recording_url_async(payload: dict):
             call_sid=call_sid,
             message_id=message.id,
         )
+
+        # Auto-kick transcription so the dialogue is ready by the time an
+        # operator opens the call. Requires the Voice Intelligence-eligible
+        # ``RecordingSid`` — without it ``CallTranscriptionService`` would
+        # immediately mark the transcript failed. The summary is *not*
+        # auto-run; it fires on-demand when the operator opens the Call
+        # Summary tab.
+        if recording_sid:
+            app.send_task(
+                "src.workers.tasks.uc_calls.process_call_transcription",
+                args=[{"CallSid": call_sid}],
+            )
+            logger.info(
+                "call_transcription_auto_enqueued",
+                call_sid=call_sid,
+                message_id=message.id,
+            )
 
 
 async def _process_call_transcription_async(payload: dict):
@@ -366,6 +400,40 @@ async def _process_call_transcript_completed_async(payload: dict):
                 call_sid=call_sid,
                 transcript_sid=transcript_sid,
             )
+        finally:
+            await redis.aclose()
+
+
+async def _process_call_summary_async(payload: dict):
+    """Generate the AI summary for a call whose transcript is already ready."""
+    call_sid = payload.get("CallSid")
+
+    logger.info("call_summary_task_started", call_sid=call_sid)
+
+    if not call_sid:
+        logger.info("call_summary_task_skipped", call_sid=call_sid)
+        return
+
+    from redis.asyncio import Redis
+
+    from src.events.dispatcher import UcEventDispatcher
+    from src.events.listeners import register_listeners
+    from src.services.unifiedchat_service.calls.summary_service import (
+        CallSummaryService,
+    )
+    from src.settings import settings
+
+    async with get_async_db_with_factory() as (db, session_factory):
+        redis = Redis.from_url(settings.REDIS_URL)
+        dispatcher = UcEventDispatcher(
+            redis=redis, db_session_factory=session_factory, celery=None
+        )
+        register_listeners(dispatcher)
+
+        try:
+            service = CallSummaryService(db=db, dispatcher=dispatcher)
+            await service.process(payload)
+            logger.info("call_summary_task_completed", call_sid=call_sid)
         finally:
             await redis.aclose()
 

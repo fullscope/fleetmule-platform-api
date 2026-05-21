@@ -1,22 +1,24 @@
-"""On-demand transcription via Twilio Voice Intelligence.
+"""Transcription via Twilio Voice Intelligence.
 
 This module has two halves:
 
-1. ``CallTranscriptionService.process`` is invoked when the operator clicks
-   "Transcribe" on a call bubble. It creates a Twilio Voice Intelligence
-   transcript that points at the existing dual-channel recording, persists a
-   ``transcript.status="processing"`` marker, and returns immediately. Twilio
-   does the speech recognition out-of-band on its own infrastructure.
+1. ``CallTranscriptionService.process`` is invoked when the call recording is
+   first persisted (auto-triggered from ``_process_call_recording_url_async``)
+   or when an operator hits Retry on the call bubble. It creates a Twilio
+   Voice Intelligence transcript that points at the existing dual-channel
+   recording, persists a ``transcript.status="processing"`` marker, and
+   returns immediately. Twilio does the speech recognition out-of-band.
 
 2. ``CallTranscriptCompletedService.process`` runs after Twilio fires its
    completion webhook. It fetches the per-channel sentences, formats them
    with phone-number speaker labels (channel→participant mapping is
-   deterministic from call direction, not voice characteristics), persists
-   the dialogue, and runs the Gemini-based summary in the same task.
+   deterministic from call direction, not voice characteristics), and
+   persists the dialogue.
 
-The summary half still runs through ``summarise_dialogue`` because Voice
-Intelligence's transcript is plain dialogue — the summary/action-extraction
-step is independent of the transcription engine.
+The AI summary is **not** generated here — it's split off into
+``CallSummaryService`` (in ``summary_service.py``) and only runs when the
+operator opens the Call Summary tab. That keeps Gemini work off the hot
+post-call path and lets us bill summaries against actual operator demand.
 """
 
 import asyncio
@@ -34,13 +36,11 @@ from twilio.base.exceptions import TwilioRestException
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
-from src.services.unifiedchat_service.calls.summary import summarise_dialogue
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 from src.services.unifiedchat_service.providers.twilio_provider import (
     build_twilio_client_for_inbox,
 )
 from src.services.unifiedchat_service.usage_tracking import (
-    track_call_summary_tokens,
     track_call_transcription,
 )
 from src.settings import settings
@@ -498,21 +498,6 @@ class CallTranscriptCompletedService:
                 sentences, track_participants=track_participants
             )
 
-            summary_blob: dict | None
-            summary_usage: dict | None = None
-            if dialogue.strip():
-                try:
-                    summary_blob, summary_usage = await summarise_dialogue(dialogue)
-                except Exception as exc:
-                    logger.exception("call_summary_inline_failed", call_sid=call_sid)
-                    summary_blob = {
-                        "status": "failed",
-                        "error": f"{type(exc).__name__}: {exc}"[:500],
-                        "completed_at": datetime.now(UTC).isoformat(),
-                    }
-            else:
-                summary_blob = None
-
             message = await self._find_by_call_sid(call_sid) or message
             attrs = dict(message.content_attributes or {})
             data = dict(attrs.get("data") or {})
@@ -536,10 +521,6 @@ class CallTranscriptCompletedService:
             transcript.pop("customer", None)
             transcript.pop("agent", None)
             data["transcript"] = transcript
-            if summary_blob is not None:
-                data["summary"] = summary_blob
-            else:
-                data.pop("summary", None)
             attrs["data"] = data
             message.content_attributes = attrs
             flag_modified(message, "content_attributes")
@@ -548,8 +529,9 @@ class CallTranscriptCompletedService:
             await self._dispatch_message_updated(message, attrs)
 
             # Usage tracking — duration covers the recording the transcript
-            # ran on (uses the call_duration captured by the status webhook),
-            # tokens come straight from the Gemini run.
+            # ran on (uses the call_duration captured by the status webhook).
+            # Summary tokens are tracked separately in CallSummaryService when
+            # an operator actually requests the AI summary.
             duration_seconds = 0
             try:
                 duration_seconds = int(data.get("call_duration") or 0)
@@ -565,18 +547,6 @@ class CallTranscriptCompletedService:
                 user_id=message.sender_id,
                 message_id=message.id,
             )
-            if summary_usage is not None:
-                await track_call_summary_tokens(
-                    self.db,
-                    carrier_id=message.carrier_id,
-                    input_tokens=summary_usage["input_tokens"],
-                    output_tokens=summary_usage["output_tokens"],
-                    model_spec=summary_usage["model_spec"],
-                    inbox_id=inbox.id,
-                    call_sid=call_sid,
-                    user_id=message.sender_id,
-                    message_id=message.id,
-                )
 
             logger.info(
                 "call_transcript_attached",
