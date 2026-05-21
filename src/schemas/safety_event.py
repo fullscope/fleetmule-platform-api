@@ -73,3 +73,8 @@ class AutoMatchResult(SQLModel):
     unmatched: int
     unmatched_names: list[str]
     events_backfilled: int = 0
+
+
+class MediaUrlResponse(SQLModel):
+    media_urls: list[str]
+    refreshed: bool

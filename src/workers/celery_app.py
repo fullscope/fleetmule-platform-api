@@ -84,6 +84,8 @@ app.conf.include = [
     # Telematics safety event sync
     "src.workers.tasks.safety_event_sync",
     "src.workers.tasks.safety_event_poll",
+    # Safety event video delivery (separate task — slow network-bound downloads)
+    "src.workers.tasks.safety_event_video_dispatch",
 ]
 
 app.conf.task_routes = {
