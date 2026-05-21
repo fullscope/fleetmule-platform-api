@@ -13,6 +13,7 @@ from fleetmule_core.models.document import (
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
 from fleetmule_core.services.telegram_share_service import TelegramShareService
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
@@ -48,6 +49,30 @@ from src.utils.filenames import sanitize_filename, sanitize_s3_segment
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
+
+
+async def _resolve_entity_display_name(
+    db: AsyncSession,
+    entity_type: str,
+    entity_id: int,
+) -> str:
+    """Resolve a human-readable name for a document's parent entity."""
+    try:
+        if entity_type in ("driver", "candidate"):
+            from fleetmule_core.models.driver import Driver
+
+            drv = await Driver.find(db, entity_id)
+            if drv:
+                return f"{drv.first_name} {drv.last_name or ''}".strip()
+        elif entity_type == "vehicle":
+            from fleetmule_core.models.driver import Vehicle
+
+            veh = await Vehicle.find(db, entity_id)
+            if veh:
+                return veh.unit_number or f"Vehicle #{entity_id}"
+    except Exception:
+        pass
+    return f"{entity_type} #{entity_id}"
 
 
 @router.get(
@@ -203,20 +228,31 @@ async def create_document(
     # In-app notification for document upload (skip for eSign template docs)
     _doc_type_lower = (document_in.document_type or "").lower()
     if not _doc_type_lower.startswith("esign"):
-        from fleetmule_core.services.notification_service import (
-            notify_document_uploaded,
-        )
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_document_uploaded,
+            )
 
-        await notify_document_uploaded(
-            client_id=client.id,
-            entity_type=document_in.entity_type.value
-            if hasattr(document_in.entity_type, "value")
-            else str(document_in.entity_type),
-            entity_id=document_in.entity_id,
-            entity_name=f"{document_in.entity_type} #{document_in.entity_id}",
-            doc_name=document_in.document_type or "Document",
-            db=db,
-        )
+            _et_str = (
+                document_in.entity_type.value
+                if hasattr(document_in.entity_type, "value")
+                else str(document_in.entity_type)
+            )
+            await notify_document_uploaded(
+                client_id=client.id,
+                entity_type=_et_str,
+                entity_id=document_in.entity_id,
+                entity_name=await _resolve_entity_display_name(
+                    db, _et_str, document_in.entity_id
+                ),
+                doc_name=document_in.document_type or "Document",
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "document_uploaded_notification_failed",
+                client_id=client.id,
+            )
 
     # Trigger OCR (async)
     # ocr_service.process_document.delay(document.id)
@@ -330,18 +366,24 @@ async def upload_document(
 
     # In-app notification for document upload (skip for eSign template docs)
     if not document_type.lower().startswith("esign"):
-        from fleetmule_core.services.notification_service import (
-            notify_document_uploaded,
-        )
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_document_uploaded,
+            )
 
-        await notify_document_uploaded(
-            client_id=client.id,
-            entity_type=et.value,
-            entity_id=entity_id,
-            entity_name=f"{et.value} #{entity_id}",
-            doc_name=filename,
-            db=db,
-        )
+            await notify_document_uploaded(
+                client_id=client.id,
+                entity_type=et.value,
+                entity_id=entity_id,
+                entity_name=await _resolve_entity_display_name(db, et.value, entity_id),
+                doc_name=filename,
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "document_uploaded_notification_failed",
+                client_id=client.id,
+            )
 
     # Auto-extract with AI when requested (best-effort, never fails the upload)
     if use_ai:
