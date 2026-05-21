@@ -206,45 +206,50 @@ async def _dispatch_safety_notifications(
         vehicle = evt.asset_name or "Unknown vehicle"
         time_str = _format_event_time(evt.event_time)
 
-        line = f"- {labels} | {vehicle} | {time_str}"
+        line = f"⚠️ *{labels}* | {vehicle} | \U0001f552 {time_str}"
 
         # Driver info
         driver = drivers_by_id.get(evt.driver_id) if evt.driver_id else None
         driver_app = apps_by_driver.get(evt.driver_id) if evt.driver_id else None
 
         if driver:
-            name = f"{driver.first_name} {driver.last_name}"
+            # Normalize whitespace in names (some have double spaces)
+            name = " ".join(f"{driver.first_name} {driver.last_name}".split())
             status = (
                 driver.status.value.replace("_", " ").title()
                 if driver.status
                 else "Unknown"
             )
-            line += f"\n  Driver: {name} | Status: {status}"
+            line += f"\n\U0001f464 {name} | _{status}_"
 
             contact_parts = []
             if driver.phone:
-                contact_parts.append(f"Phone: {driver.phone}")
+                contact_parts.append(f"\U0001f4de {driver.phone}")
             if driver.email:
-                contact_parts.append(f"Email: {driver.email}")
+                contact_parts.append(f"✉️ {driver.email}")
             if contact_parts:
-                line += f"\n  Contact: {' | '.join(contact_parts)}"
+                line += f"\n{' | '.join(contact_parts)}"
 
             # Emergency contact from DriverApplication
             if driver_app and driver_app.emergency_contact_info:
                 ec = driver_app.emergency_contact_info
+                # Clean up raw multiline data into a single line
+                ec = " ".join(ec.replace("\r", "").split("\n")).strip()
+                ec = ", ".join(part.strip() for part in ec.split(",") if part.strip())
                 rel = driver_app.emergency_contact_relationship
-                ec_str = f"Emergency: {ec}"
                 if rel:
-                    ec_str += f" ({rel})"
-                line += f"\n  {ec_str}"
+                    # Clean up relationship too
+                    rel = " ".join(rel.strip().split())
+                    ec += f" ({rel})"
+                line += f"\n\U0001f198 Emergency: {ec}"
 
         lines.append(line)
 
     if total > MAX_IN_SUMMARY:
-        lines.append(f"... and {total - MAX_IN_SUMMARY} more")
+        lines.append(f"_... and {total - MAX_IN_SUMMARY} more_")
 
-    message = "\n".join(lines)
-    title = f"{total} New Safety Event{'s' if total != 1 else ''} Detected"
+    message = "\n\n".join(lines)
+    title = f"\U0001f6a8 {total} New Safety Event{'s' if total != 1 else ''} Detected"
 
     severe_labels = {
         "crash",
