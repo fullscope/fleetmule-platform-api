@@ -138,6 +138,11 @@ async def _send_safety_event_videos(
             driver = None
             if evt.driver_id:
                 driver = await db.get(Driver, evt.driver_id)
+            driver_name = ""
+            if driver:
+                driver_name = " ".join(
+                    f"{driver.first_name} {driver.last_name}".split()
+                )
 
             # Deliver to each eligible user
             for user in users:
@@ -162,12 +167,14 @@ async def _send_safety_event_videos(
                     if wants_telegram:
                         bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
                         if bot_token:
-                            caption = f"*{labels}*\n{vehicle} | {time_str}"
-                            if driver:
-                                name = f"{driver.first_name} {driver.last_name}"
-                                caption += f"\nDriver: {name}"
-                                if driver.phone:
-                                    caption += f" | {driver.phone}"
+                            caption = (
+                                f"\U0001f3a5 *{labels}*\n"
+                                f"{vehicle} | \U0001f552 {time_str}"
+                            )
+                            if driver_name:
+                                caption += f"\n\U0001f464 {driver_name}"
+                                if driver and driver.phone:
+                                    caption += f" | \U0001f4de {driver.phone}"
                             await _send_telegram_with_video(
                                 user, video_files, caption, bot_token
                             )
