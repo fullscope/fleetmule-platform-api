@@ -240,11 +240,13 @@ async def update_task(
         setattr(task, field, value)
 
     # Guard status transitions: sync completion metadata
+    _just_completed = False
     new_status = update_data.get("status")
     if new_status is not None:
         if new_status == TaskStatus.done and task.completed_at is None:
             task.completed_at = datetime.now(UTC)
             task.completed_by = current_user.id
+            _just_completed = True
         elif new_status != TaskStatus.done:
             task.completed_at = None
             task.completed_by = None
@@ -280,6 +282,27 @@ async def update_task(
             )
         except Exception:
             logger.exception("notify_task_assigned_failed", task_id=task.id)
+
+    # --- Notification: Task Completed (on first transition to done) ---
+    if _just_completed:
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_task_completed,
+            )
+
+            _completer_name = (
+                f"{current_user.first_name} {current_user.last_name or ''}".strip()
+                or current_user.email
+            )
+            await notify_task_completed(
+                client_id=task.client_id,
+                task_id=task.id,
+                task_title=task.title,
+                completed_by_name=_completer_name,
+                db=db,
+            )
+        except Exception:
+            logger.exception("task_completed_notification_failed", task_id=task.id)
 
     if changes:
         await db.commit()
@@ -346,6 +369,25 @@ async def complete_task(
         target_type="task",
         target_id=task.id,
     )
+
+    # --- Notification: Task Completed ---
+    try:
+        from fleetmule_core.services.notification_service import notify_task_completed
+
+        _completer_name = (
+            f"{current_user.first_name} {current_user.last_name or ''}".strip()
+            or current_user.email
+        )
+        await notify_task_completed(
+            client_id=task.client_id,
+            task_id=task.id,
+            task_title=task.title,
+            completed_by_name=_completer_name,
+            db=db,
+        )
+    except Exception:
+        logger.exception("task_completed_notification_failed", task_id=task.id)
+
     await db.commit()
 
     return task
