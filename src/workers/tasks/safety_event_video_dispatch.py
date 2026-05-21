@@ -1,7 +1,7 @@
-"""Celery task: deliver safety event video footage via email and Telegram.
+"""Celery task: deliver safety event video footage via Telegram.
 
 Downloads video from Samsara's temporary signed URLs, sends to eligible
-users, and discards the bytes.  No permanent video storage.
+users via Telegram, and discards the bytes.  No permanent video storage.
 
 Separate from notification_dispatch.py because video downloads are slow
 (5-50 MB, network-bound) and need a higher time limit.
@@ -9,16 +9,17 @@ Separate from notification_dispatch.py because video downloads are slow
 
 from __future__ import annotations
 
-import html as html_lib
-
 import structlog
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
+from src.workers.tasks.safety_event_sync import (
+    _format_behavior_labels,
+    _format_event_time,
+)
 
 logger = structlog.get_logger(__name__)
 
-MAX_EMAIL_ATTACHMENT_BYTES = 25 * 1024 * 1024  # 25 MB (Resend limit)
 MAX_TELEGRAM_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB
 
 
@@ -38,7 +39,7 @@ def send_safety_event_videos(
     safety_event_ids: list[int],
     integration_id: int,
 ) -> None:
-    """Download safety event videos and deliver via email/Telegram."""
+    """Download safety event videos and deliver via Telegram."""
     run_async(_send_safety_event_videos(client_id, safety_event_ids, integration_id))
 
 
@@ -48,6 +49,7 @@ async def _send_safety_event_videos(
     integration_id: int,
 ) -> None:
     from fleetmule_core.models.carrier_role import CarrierRole
+    from fleetmule_core.models.driver import Driver
     from fleetmule_core.models.notification_preferences import (
         EVENT_CATALOG,
         NotificationChannel,
@@ -128,11 +130,14 @@ async def _send_safety_event_videos(
                 )
                 continue
 
-            labels = ", ".join(evt.behavior_labels or ["safety event"])
+            labels = _format_behavior_labels(evt.behavior_labels)
             vehicle = evt.asset_name or "Unknown vehicle"
-            time_str = (
-                evt.event_time.strftime("%b %d %I:%M %p UTC") if evt.event_time else ""
-            )
+            time_str = _format_event_time(evt.event_time)
+
+            # Load driver for this event
+            driver = None
+            if evt.driver_id:
+                driver = await db.get(Driver, evt.driver_id)
 
             # Deliver to each eligible user
             for user in users:
@@ -149,23 +154,6 @@ async def _send_safety_event_videos(
                     )
                     continue
 
-                # Email with video attachment
-                if user.email:
-                    wants_email = await should_notify_user(
-                        db, user.id, event_type, NotificationChannel.email
-                    )
-                    if wants_email:
-                        await _send_email_with_video(
-                            user,
-                            evt,
-                            video_files,
-                            labels,
-                            vehicle,
-                            time_str,
-                            client_id,
-                            settings.FRONTEND_BASE_URL,
-                        )
-
                 # Telegram with video file
                 if user.telegram_chat_id:
                     wants_telegram = await should_notify_user(
@@ -175,6 +163,11 @@ async def _send_safety_event_videos(
                         bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
                         if bot_token:
                             caption = f"*{labels}*\n{vehicle} | {time_str}"
+                            if driver:
+                                name = f"{driver.first_name} {driver.last_name}"
+                                caption += f"\nDriver: {name}"
+                                if driver.phone:
+                                    caption += f" | {driver.phone}"
                             await _send_telegram_with_video(
                                 user, video_files, caption, bot_token
                             )
@@ -300,94 +293,6 @@ async def _refetch_media_urls(evt, integration_id: int, db) -> list[str]:
             return urls
 
     return []
-
-
-async def _send_email_with_video(
-    user,
-    evt,
-    video_files: list[tuple[str, bytes]],
-    labels: str,
-    vehicle: str,
-    time_str: str,
-    client_id: int,
-    frontend_base_url: str,
-) -> None:
-    """Send email notification with video attachments."""
-    from fleetmule_core.integrations.email import get_default_email_service
-
-    email_service = get_default_email_service()
-
-    # Only include videos under 25 MB for email
-    attachments = [
-        {"filename": fn, "content": content}
-        for fn, content in video_files
-        if len(content) <= MAX_EMAIL_ATTACHMENT_BYTES
-    ]
-
-    if not attachments:
-        # All videos too large; text notification was already sent separately
-        return
-
-    safe_labels = html_lib.escape(labels)
-    safe_vehicle = html_lib.escape(vehicle)
-    subject = f"Safety Event Video: {labels}"
-
-    action_url = f"/carriers/{client_id}/integrations"
-    if evt.driver_id:
-        action_url = f"/carriers/{client_id}/drivers/{evt.driver_id}/safety-events"
-
-    full_action_url = f"{frontend_base_url.rstrip('/')}{action_url}"
-
-    body_html = (
-        '<!DOCTYPE html><html><head><meta charset="UTF-8"></head>'
-        '<body style="font-family:Arial,sans-serif;color:#333;max-width:600px;'
-        'margin:0 auto;">'
-        '<div style="background:#dc2626;padding:24px;border-radius:4px 4px 0 0;">'
-        '<h1 style="color:#ffffff;margin:0;font-size:18px;">'
-        "Safety Event Video</h1></div>"
-        '<div style="padding:24px;border:1px solid #e2e8f0;border-top:none;'
-        'border-radius:0 0 4px 4px;">'
-        '<table style="width:100%;border-collapse:collapse;margin:16px 0;">'
-        f'<tr><td style="padding:6px 0;"><strong>Behavior:</strong></td>'
-        f"<td>{safe_labels}</td></tr>"
-        f'<tr><td style="padding:6px 0;"><strong>Vehicle:</strong></td>'
-        f"<td>{safe_vehicle}</td></tr>"
-        f'<tr><td style="padding:6px 0;"><strong>Time:</strong></td>'
-        f"<td>{time_str}</td></tr></table>"
-        '<p style="font-size:13px;color:#4a5568;">Video footage is attached. '
-        "These files are not stored permanently.</p>"
-        '<div style="text-align:center;margin:24px 0;">'
-        f'<a href="{html_lib.escape(full_action_url)}" style="display:inline-block;'
-        "background:#2563eb;color:#ffffff;text-decoration:none;padding:12px 24px;"
-        'border-radius:8px;font-size:14px;font-weight:600;">'
-        "View in Fleetmule</a></div>"
-        '<hr style="border:none;border-top:1px solid #e2e8f0;margin:24px 0;">'
-        '<p style="font-size:11px;color:#a0aec0;">'
-        "This notification was sent by Fleetmule.</p></div></body></html>"
-    )
-
-    idempotency_key = f"safety_video:{evt.id}:{user.id}"
-    try:
-        email_service._send_email_raw(
-            to=user.email,
-            subject=subject,
-            html=body_html,
-            from_email=email_service.get_inbox("default"),
-            attachments=attachments,
-            idempotency_key=idempotency_key,
-        )
-        logger.debug(
-            "safety_video_email_sent",
-            user_id=user.id,
-            event_id=evt.id,
-            attachment_count=len(attachments),
-        )
-    except Exception:
-        logger.exception(
-            "safety_video_email_failed",
-            user_id=user.id,
-            event_id=evt.id,
-        )
 
 
 async def _send_telegram_with_video(
