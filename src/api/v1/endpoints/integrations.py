@@ -266,4 +266,32 @@ async def trigger_sync(
                 new_event_count=len(new_events),
             )
 
+    # Auto-match drivers + sync safety scores (same as Celery task)
+    try:
+        match_result = await safety_event_service.auto_match_drivers(
+            db,
+            integration,
+            samsara_svc,
+            encryption_svc,
+        )
+        await db.commit()
+        score_result = await safety_event_service.sync_driver_safety_scores(
+            db,
+            integration,
+            samsara_svc,
+            encryption_svc,
+        )
+        await db.commit()
+        logger.info(
+            "integration_sync_scores",
+            integration_id=integration.id,
+            matched=match_result.get("matched", 0),
+            scores_updated=score_result.get("updated", 0),
+        )
+    except Exception:
+        logger.exception(
+            "integration_sync_scores_failed",
+            integration_id=integration.id,
+        )
+
     return {k: v for k, v in result.items() if k != "new_events"}
