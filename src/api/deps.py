@@ -826,18 +826,21 @@ DocumentTemplateDep = Annotated[DocumentTemplate, Depends(get_document_template)
 
 
 async def get_uc_dispatcher(request: Request):
-    """Return the UnifiedChat event dispatcher stored on app state."""
-    return request.app.state.unifiedchat_dispatcher
+    """Return the UnifiedChat event dispatcher stored on app state, or None when disabled."""
+    return getattr(request.app.state, "unifiedchat_dispatcher", None)
 
 
 async def get_uc_redis(request: Request):
-    """Return the UnifiedChat Redis client stored on app state."""
-    return request.app.state.unifiedchat_redis
+    """Return the UnifiedChat Redis client stored on app state, or None when disabled."""
+    return getattr(request.app.state, "unifiedchat_redis", None)
 
 
 async def get_uc_db(request: Request) -> AsyncSession:
     """Yield a DB session from the host's session factory stored on app state."""
-    session_factory = request.app.state.unifiedchat_db_session
+    session_factory = getattr(request.app.state, "unifiedchat_db_session", None)
+    if session_factory is None:
+        yield None  # type: ignore[arg-type]
+        return
     async with session_factory() as session:
         yield session
 
