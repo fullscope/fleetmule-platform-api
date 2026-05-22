@@ -135,6 +135,31 @@ async def _sync(integration_id: int) -> dict:
                 )
         # --- END notification dispatch ---
 
+        # --- Auto-match Samsara drivers to FleetMule drivers ---
+        # Must run BEFORE score sync: score sync needs TelematicsDriverMapping
+        # entries to know which Samsara driver ID maps to which FleetMule driver.
+        try:
+            match_result = await safety_event_service.auto_match_drivers(
+                db,
+                integration,
+                samsara_svc,
+                encryption_svc,
+            )
+            await db.commit()
+            if match_result.get("matched", 0) > 0:
+                logger.info(
+                    "safety_driver_auto_match_complete",
+                    integration_id=integration_id,
+                    matched=match_result.get("matched", 0),
+                    unmatched=match_result.get("unmatched", 0),
+                )
+        except Exception:
+            logger.exception(
+                "safety_driver_auto_match_failed",
+                integration_id=integration_id,
+            )
+        # --- END auto-match ---
+
         # --- Sync driver safety scores from Samsara ---
         try:
             score_result = await safety_event_service.sync_driver_safety_scores(
