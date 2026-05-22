@@ -135,6 +135,27 @@ async def _sync(integration_id: int) -> dict:
                 )
         # --- END notification dispatch ---
 
+        # --- Sync driver safety scores from Samsara ---
+        try:
+            score_result = await safety_event_service.sync_driver_safety_scores(
+                db,
+                integration,
+                samsara_svc,
+                encryption_svc,
+            )
+            logger.info(
+                "safety_score_sync_complete",
+                integration_id=integration_id,
+                scores_updated=score_result.get("updated", 0),
+                scores_failed=score_result.get("failed", 0),
+            )
+        except Exception:
+            logger.exception(
+                "safety_score_sync_failed",
+                integration_id=integration_id,
+            )
+        # --- END safety score sync ---
+
         logger.info(
             "safety_event_sync_task_complete",
             integration_id=integration_id,

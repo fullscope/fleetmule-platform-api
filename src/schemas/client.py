@@ -3,7 +3,7 @@ from typing import Literal
 
 from fleetmule_core.models.carrier import AuthorityStatus
 from fleetmule_core.schemas.pipeline import VALID_STEP_IDS, HiringPipelineStepConfig
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, field_validator, model_validator
 from sqlmodel import Field, SQLModel
 
 
@@ -132,6 +132,24 @@ _VALID_HIRING_STEP_IDS = {
 }
 
 
+class DriverScoreWeights(SQLModel):
+    """Per-carrier driver score weight configuration.
+
+    Weights must sum to 100.
+    """
+
+    samsara_weight: int = Field(default=70, ge=0, le=100)
+    mvr_weight: int = Field(default=15, ge=0, le=100)
+    psp_weight: int = Field(default=15, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def validate_weights_sum(self) -> "DriverScoreWeights":
+        total = self.samsara_weight + self.mvr_weight + self.psp_weight
+        if total != 100:
+            raise ValueError(f"Weights must sum to 100 (got {total})")
+        return self
+
+
 class ClientSettingsRead(SQLModel):
     """Response schema for client settings."""
 
@@ -140,6 +158,7 @@ class ClientSettingsRead(SQLModel):
     hiring_pipeline: HiringPipelineSettings | None = None
     hiring_requirements: dict[str, str] | None = None
     insurance_notification: InsuranceNotificationSettings | None = None
+    driver_score_weights: DriverScoreWeights | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -151,6 +170,7 @@ class ClientSettingsUpdate(SQLModel):
     hiring_pipeline: HiringPipelineSettings | None = None
     hiring_requirements: dict[str, str] | None = None
     insurance_notification: InsuranceNotificationSettings | None = None
+    driver_score_weights: DriverScoreWeights | None = None
 
     @field_validator("hiring_requirements")
     @classmethod

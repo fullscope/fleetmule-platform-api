@@ -227,11 +227,18 @@ async def _run_screening_ai_review_async(
                 "decision": review_result.decision,
                 "key_findings": review_result.key_findings,
                 "risk_factors": review_result.risk_factors,
+                "score": review_result.score,
                 "reviewed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "model": MODEL_NAME,
             }
             driver.ai_screening_reviews = reviews
             flag_modified(driver, "ai_screening_reviews")
+
+            # Persist sub-score directly on driver model for composite score computation
+            if screening_type == "mvr" and review_result.score is not None:
+                driver.safety_score_mvr = review_result.score
+            elif screening_type == "psp" and review_result.score is not None:
+                driver.safety_score_psp = review_result.score
 
             if review_result.decision == "flag_for_review":
                 _apply_ai_flag(driver, screening_type)
