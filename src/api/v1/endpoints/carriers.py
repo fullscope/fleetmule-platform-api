@@ -55,6 +55,7 @@ from src.schemas.client import (
     ClientSettingsRead,
     ClientSettingsUpdate,
     ClientUpdate,
+    DriverScoreWeights,
     HiringPipelineSettings,
     InsuranceNotificationSettings,
     RequiredDocumentsSettings,
@@ -436,12 +437,18 @@ async def get_carrier_settings(
         if "insurance_notification" in raw
         else None
     )
+    dsw = (
+        DriverScoreWeights.model_validate(raw["driver_score_weights"])
+        if "driver_score_weights" in raw
+        else None
+    )
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
         hiring_pipeline=hp,
         hiring_requirements=raw.get("hiring_requirements"),
         insurance_notification=ins,
+        driver_score_weights=dsw,
     )
 
 
@@ -499,6 +506,13 @@ async def update_carrier_settings(
         else:
             current_settings["insurance_notification"] = ins_update
 
+    if "driver_score_weights" in update_data:
+        dsw_update = update_data["driver_score_weights"]
+        if dsw_update is None:
+            current_settings.pop("driver_score_weights", None)
+        else:
+            current_settings["driver_score_weights"] = dsw_update
+
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
     await carrier.save(db)
@@ -524,12 +538,18 @@ async def update_carrier_settings(
         if "insurance_notification" in raw
         else None
     )
+    dsw = (
+        DriverScoreWeights.model_validate(raw["driver_score_weights"])
+        if "driver_score_weights" in raw
+        else None
+    )
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
         hiring_pipeline=hp,
         hiring_requirements=raw.get("hiring_requirements"),
         insurance_notification=ins,
+        driver_score_weights=dsw,
     )
 
 

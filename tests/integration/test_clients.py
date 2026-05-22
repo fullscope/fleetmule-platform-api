@@ -486,6 +486,7 @@ class TestClientSettingsEndpoints:
             "hiring_pipeline": None,
             "hiring_requirements": None,
             "insurance_notification": None,
+            "driver_score_weights": None,
         }
 
     @pytest.mark.asyncio
@@ -584,6 +585,7 @@ class TestClientSettingsEndpoints:
             "hiring_pipeline": None,
             "hiring_requirements": None,
             "insurance_notification": None,
+            "driver_score_weights": None,
         }
 
         # Confirm GET also returns null
@@ -598,6 +600,7 @@ class TestClientSettingsEndpoints:
             "hiring_pipeline": None,
             "hiring_requirements": None,
             "insurance_notification": None,
+            "driver_score_weights": None,
         }
 
     @pytest.mark.asyncio
@@ -638,6 +641,7 @@ class TestClientSettingsEndpoints:
             "hiring_pipeline": None,
             "hiring_requirements": None,
             "insurance_notification": None,
+            "driver_score_weights": None,
         }
 
     @pytest.mark.asyncio
