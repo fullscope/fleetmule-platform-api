@@ -143,6 +143,8 @@ async def _sync(integration_id: int) -> dict:
                 samsara_svc,
                 encryption_svc,
             )
+            # sync_driver_safety_scores uses flush() so caller owns the commit
+            await db.commit()
             logger.info(
                 "safety_score_sync_complete",
                 integration_id=integration_id,
