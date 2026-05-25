@@ -152,14 +152,18 @@ async def detect_overlay_fields(
 
     # Convert from top-left origin (AI's natural image perception) to
     # PDF bottom-left origin (standard used by the rest of the pipeline).
+    # Also ensure every field dict has a `page` key — the AI sometimes omits it.
     page_height = 792  # US Letter
     for cfg in detected.fields.values():
+        cfg.setdefault("page", 0)
         h = cfg.get("font_size", 10)
         cfg["y"] = page_height - cfg["y"] - h
     for cfg in detected.checkboxes.values():
+        cfg.setdefault("page", 0)
         h = cfg.get("size", 10)
         cfg["y"] = page_height - cfg["y"] - h
     for cfg in detected.signatures.values():
+        cfg.setdefault("page", 0)
         h = cfg.get("height", 50)
         cfg["y"] = page_height - cfg["y"] - h
 
