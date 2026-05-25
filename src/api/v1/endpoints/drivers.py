@@ -5,6 +5,7 @@ import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
 from fleetmule_core.services import driver_service, fleet_service
 
 from src.api.deps import (
@@ -172,6 +173,8 @@ async def update_driver(
         else:
             data["reviewed_at"] = None
             data["reviewed_by"] = None
+            data["next_review_date"] = None
+            data["review_frequency"] = None
 
     compliance_changed = bool(COMPLIANCE_FIELDS & data.keys())
     cdl_changed = bool(CDL_FIELDS & data.keys())
@@ -215,6 +218,115 @@ async def update_driver(
             )
 
     return result
+
+
+@router.post(
+    "/{driver_id}/review",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("drivers.edit"))],
+)
+async def annual_review_driver(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver: DriverDep,
+    review_in: DriverAnnualReviewRequest,
+) -> Any:
+    """Perform annual review of driving record (49 CFR 391.25).
+
+    Generates a DOT-compliant PDF, uploads to S3, attaches as a document,
+    and marks the driver as reviewed with next review date.
+    """
+    from dateutil.relativedelta import relativedelta
+    from fleetmule_core.services.docs.pdf import pdf_service
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    # Build driver name in "Last, First MI" format
+    driver_name = f"{driver.last_name}, {driver.first_name}"
+    if driver.middle_name:
+        driver_name += f" {driver.middle_name[0]}"
+
+    # Build actions text from the review form
+    def _build_actions_text(r: DriverAnnualReviewRequest) -> str | None:
+        parts = []
+        if r.corrective_action == "no_action":
+            return "No corrective action required."
+        elif r.corrective_action == "coaching":
+            parts.append("Coaching required.")
+        elif r.corrective_action == "suspension":
+            parts.append("Suspension pending review.")
+        elif r.corrective_action == "other":
+            parts.append("Other action required.")
+        if r.corrective_action_details:
+            parts.append(r.corrective_action_details)
+        return " ".join(parts) if parts else None
+
+    actions_text = _build_actions_text(review_in)
+
+    if review_in.driver_qualification == "needs_review":
+        prefix = "Needs manual review."
+        actions_text = f"{prefix} {actions_text}" if actions_text else prefix
+
+    # Format carrier address
+    addr_parts = [client.address, client.city, client.state, client.zip_code]
+    carrier_address = ", ".join(p for p in addr_parts if p)
+
+    # Build home terminal
+    if client.city and client.state:
+        home_terminal = f"{client.city}, {client.state}"
+    elif client.city:
+        home_terminal = client.city
+    elif client.state:
+        home_terminal = client.state
+    else:
+        home_terminal = None
+
+    now = datetime.now(UTC)
+
+    import asyncio
+
+    pdf_bytes = await asyncio.to_thread(
+        pdf_service.generate_annual_review_pdf,
+        driver_name=driver_name,
+        date_of_hire=driver.date_of_hire.strftime("%m/%d/%Y")
+        if driver.date_of_hire
+        else None,
+        home_terminal=home_terminal,
+        license_number=driver.license_number,
+        license_state=driver.license_state,
+        license_expiry=driver.license_expiry.strftime("%m/%d/%Y")
+        if driver.license_expiry
+        else None,
+        meets_requirements=(review_in.driver_qualification == "meets_requirements"),
+        is_disqualified=(review_in.driver_qualification == "disqualified"),
+        actions_taken=actions_text,
+        carrier_name=client.name,
+        carrier_address=carrier_address,
+        reviewer_name=f"{current_user.first_name} {current_user.last_name}",
+        review_date=now.strftime("%m/%d/%Y"),
+    )
+
+    filename = f"annual_review_{driver.last_name}_{now.strftime('%Y%m%d')}.pdf"
+
+    _s3_key, _doc_id = await attach_screening_report(
+        db,
+        driver,
+        pdf_bytes,
+        document_type="Annual Review",
+        filename=filename,
+        uploaded_by_id=str(current_user.id),
+    )
+
+    months = 6 if review_in.review_frequency == "6_months" else 12
+
+    driver.is_reviewed = True
+    driver.reviewed_at = now
+    driver.reviewed_by = current_user.email
+    driver.review_frequency = review_in.review_frequency
+    driver.next_review_date = now + relativedelta(months=months)
+    await driver.save(db)
+
+    return driver
 
 
 @router.post(
