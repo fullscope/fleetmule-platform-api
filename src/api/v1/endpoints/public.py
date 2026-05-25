@@ -122,7 +122,9 @@ class ConsentType(StrEnum):
 
 
 @router.get("/apply/{token}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_application(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> Any:
@@ -414,7 +416,9 @@ async def _persist_progress(driver, app, db: AsyncSession) -> None:
 
 
 @router.get("/apply/{token}/consents")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_consent_info(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> Any:
@@ -452,7 +456,9 @@ async def get_consent_info(
 
 
 @router.get("/apply/{token}/consents/values")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_consent_values(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> Any:
@@ -700,7 +706,9 @@ async def patch_application(
 
 
 @router.get("/apply/{token}/carriers/search", response_model=list[CarrierSuggestion])
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def search_carriers_for_application(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     q: str = Query(
@@ -1286,7 +1294,9 @@ async def delete_driving_experience(
 
 
 @router.get("/apply/{token}/application")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_driver_application(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> Any:
@@ -2011,6 +2021,7 @@ async def _generate_pdf_type_signed_document(
 
 
 @router.get("/sign/{agreement_uuid}/{signer_token}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_esign_document(
     request: Request,
     db: AsyncSessionDep,
@@ -2324,7 +2335,9 @@ async def preview_esign_pdf(
 
 
 @router.get("/sign/package/{package_uuid}/{signer_token}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_esign_package(
+    request: Request,
     db: AsyncSessionDep,
     package_uuid: str,
     signer_token: str,
@@ -3402,7 +3415,9 @@ async def link_telegram_account(
 
 
 @router.get("/telegram/session/{telegram_chat_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def get_telegram_session(
+    request: Request,
     db: AsyncSessionDep,
     telegram_chat_id: int,
 ) -> Any:
@@ -3432,7 +3447,9 @@ async def get_telegram_session(
 
 
 @router.get("/apply/{token}/consents/export-pdf")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def export_public_consent_pdf(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     consent_type: ConsentType = Query(..., description="Consent form type to export"),
@@ -3626,7 +3643,9 @@ async def export_public_consent_pdf(
 
 
 @router.get("/apply/{token}/application/export-pdf")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def export_public_application_pdf(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> StreamingResponse:
@@ -3681,7 +3700,9 @@ async def export_public_application_pdf(
 
 
 @router.get("/apply/{token}/documents")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def list_application_documents(
+    request: Request,
     token: str,
     db: AsyncSessionDep,
 ) -> list[dict]:
@@ -3783,7 +3804,9 @@ async def upload_application_document(
 
 
 @router.delete("/apply/{token}/documents/{document_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def delete_application_document(
+    request: Request,
     token: str,
     document_id: int,
     db: AsyncSessionDep,

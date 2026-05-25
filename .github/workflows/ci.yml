@@ -13,9 +13,10 @@ permissions:
   contents: read
 
 jobs:
-  lint-and-test:
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -35,10 +36,8 @@ jobs:
         env:
           GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
         run: |
-          # Store credentials in .netrc (works with both git CLI and libgit2)
           echo "machine github.com login x-access-token password ${GH_APP_TOKEN}" > ~/.netrc
           chmod 600 ~/.netrc
-          # Rewrite SSH URLs to HTTPS via git config
           git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
           git config --global url."https://github.com/".insteadOf "git@github.com:"
 
@@ -57,7 +56,6 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
         env:
-          # Force git URL rewrite at process level (bypasses libgit2 config issues)
           GIT_CONFIG_COUNT: "2"
           GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
           GIT_CONFIG_VALUE_0: "ssh://git@github.com/"
@@ -68,9 +66,58 @@ jobs:
         run: |
           uv run ruff check src/ tests/
           uv run ruff format --check src/ tests/
-      
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Mint GitHub App token for private deps
+        id: deps-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.DEPS_APP_ID }}
+          private-key: ${{ secrets.DEPS_APP_PRIVATE_KEY }}
+          owner: fleetmule
+          repositories: |
+            fleetmule-agents
+            fleetmule-core
+
+      - name: Configure git auth for private deps
+        env:
+          GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
+        run: |
+          echo "machine github.com login x-access-token password ${GH_APP_TOKEN}" > ~/.netrc
+          chmod 600 ~/.netrc
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
+
+      - name: Install dependencies
+        run: uv sync --frozen
+        env:
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_0: "ssh://git@github.com/"
+          GIT_CONFIG_KEY_1: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_1: "git@github.com:"
+
       - name: Test
-        run: uv run pytest tests/ -v --cov=src --cov-report=term-missing
+        run: uv run pytest tests/ -v --tb=short --cov=src --cov-report=term-missing
         env:
           APP_ENV: test
           APP_SECRET_KEY: test-secret-key-minimum-32-bytes-long
