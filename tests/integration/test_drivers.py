@@ -19,10 +19,15 @@ from fleetmule_core.models.driver import (
     VehicleStatus,
     VehicleType,
 )
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import get_password_hash
 
 
 class TestDriversListEndpoint:
@@ -1316,3 +1321,180 @@ class TestDriverIsReviewedToggle:
         data = response.json()
         assert data["is_reviewed"] is True
         assert data["reviewed_at"] is not None
+
+
+# ---------------------------------------------------------------------------
+# Recruiter assignment + filtering (drivers endpoint)
+# ---------------------------------------------------------------------------
+
+
+async def _make_carrier_member(
+    db: AsyncSession,
+    actor: User,
+    carrier: Client,
+    email: str,
+    *,
+    first_name: str = "Member",
+    last_name: str = "User",
+    role: str = "recruiter",
+) -> User:
+    user = User(
+        email=email,
+        first_name=first_name,
+        last_name=last_name,
+        hashed_password=get_password_hash("password123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    membership = UserClientMembership(
+        user_id=user.id, client_id=carrier.id, access_scope="full"
+    )
+    await membership.save(db)
+    await assign_carrier_role(
+        db, user=user, carrier_id=carrier.id, role_name=role, actor=actor
+    )
+    return user
+
+
+class TestDriverRecruiterAssignment:
+    """Drivers POST/PATCH validate recruiter_user_id and denormalize the name."""
+
+    @pytest.mark.asyncio
+    async def test_create_with_recruiter_user_id_denormalizes_name(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = Client(
+            name="DR Rec Carrier",
+            usdot_number="DRREC001",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        membership = UserClientMembership(
+            user_id=admin_user.id, client_id=carrier.id, access_scope="full"
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        recruiter = await _make_carrier_member(
+            db,
+            admin_user,
+            carrier,
+            "drv-rec1@example.com",
+            first_name="Maria",
+            last_name="Lopez",
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "first_name": "New",
+                "last_name": "Driver",
+                "email": "newdriver@example.com",
+                "driver_type": "company",
+                "recruiter_user_id": recruiter.id,
+            },
+        )
+
+        assert response.status_code == 201, response.text
+        data = response.json()
+        assert data["recruiter_user_id"] == recruiter.id
+        assert data["recruiter_assigned"] == "Maria Lopez"
+
+    @pytest.mark.asyncio
+    async def test_create_with_non_member_recruiter_returns_400(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = Client(
+            name="DR Rec Carrier 2",
+            usdot_number="DRREC002",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        membership = UserClientMembership(
+            user_id=admin_user.id, client_id=carrier.id, access_scope="full"
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        outsider = User(
+            email="outsider-drv@example.com",
+            first_name="Out",
+            last_name="Sider",
+            hashed_password=get_password_hash("password123"),
+            role=SystemRoleEnum.user,
+            is_active=True,
+        )
+        await outsider.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "first_name": "Bad",
+                "last_name": "Driver",
+                "driver_type": "company",
+                "recruiter_user_id": outsider.id,
+            },
+        )
+
+        assert response.status_code == 400
+        assert "recruiter_user_id" in response.json()["detail"]
+
+
+class TestDriversRecruiterFilter:
+    """GET /drivers supports recruiter_user_id filter."""
+
+    @pytest.mark.asyncio
+    async def test_list_filters_by_recruiter_user_id(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = Client(
+            name="DR Filter Carrier",
+            usdot_number="DRFILT01",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        membership = UserClientMembership(
+            user_id=admin_user.id, client_id=carrier.id, access_scope="full"
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        rec_a = await _make_carrier_member(
+            db, admin_user, carrier, "dra@example.com", first_name="Rec", last_name="A"
+        )
+        rec_b = await _make_carrier_member(
+            db, admin_user, carrier, "drb@example.com", first_name="Rec", last_name="B"
+        )
+
+        for name, rid in [
+            ("Alpha", rec_a.id),
+            ("Beta", rec_a.id),
+            ("Gamma", rec_b.id),
+            ("Delta", None),
+        ]:
+            d = Driver(
+                client_id=carrier.id,
+                first_name=name,
+                last_name="Drv",
+                status="active",
+                driver_type="company",
+                lifecycle_stage=LifecycleStage.active,
+                recruiter_user_id=rid,
+            )
+            await d.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/?recruiter_user_id={rec_a.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        names = sorted(d["first_name"] for d in items)
+        assert names == ["Alpha", "Beta"]
