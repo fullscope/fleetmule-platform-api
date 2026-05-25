@@ -13,7 +13,7 @@ from fleetmule_core.models.esign import (
     EsignStatus,
     RendererType,
 )
-from pydantic import ConfigDict, EmailStr, field_validator
+from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
@@ -370,7 +370,18 @@ class EsignSignatureCreate(SQLModel):
     signature_data: str
     user_agent: str
     field_values: dict | None = None
-    send_copy_email: EmailStr | None = None
+    send_copy_email: str | None = None
+
+    @field_validator("send_copy_email", mode="before")
+    @classmethod
+    def validate_send_copy_email(cls, v: str | None) -> str | None:
+        if not v or not v.strip():
+            return None
+        v = v.strip()
+        # Basic format check — @ present and domain part contains a dot
+        if "@" not in v or "." not in v.split("@")[-1]:
+            raise ValueError("Invalid email format")
+        return v
 
     @field_validator("signature_data")
     @classmethod
