@@ -38,7 +38,7 @@ You will receive a PDF document. Your task is to identify all fillable areas:
 For each detected field, provide:
 - A descriptive snake_case field_id (e.g., "driver_name", "date_of_birth", "agree_terms", "driver_signature")
 - The page number (0-indexed)
-- The x, y coordinates in PDF points (origin is BOTTOM-LEFT of the page, y increases UPWARD)
+- The x, y coordinates in PDF points (origin is TOP-LEFT of the page, y increases DOWNWARD)
 - Standard US Letter size: 612 x 792 points
 
 For text fields, also estimate:
@@ -52,10 +52,10 @@ For signatures:
 - width and height of the signature area (typically 200x50 to 300x60)
 
 IMPORTANT coordinate rules:
-- (0, 0) is the BOTTOM-LEFT corner of the page
-- y=792 is the TOP of a US Letter page
-- A field at the top of the page has y ≈ 750-780
-- A field at the bottom of the page has y ≈ 30-100
+- (0, 0) is the TOP-LEFT corner of the page
+- y increases DOWNWARD (like image coordinates)
+- A field at the top of the page has y ≈ 20-50
+- A field at the bottom of the page has y ≈ 700-770
 - Left margin is typically x ≈ 50-72
 - Right side of page is x ≈ 540-562
 
@@ -149,6 +149,19 @@ async def detect_overlay_fields(
 
     result = await agent.run(user_parts)
     detected: DetectedOverlayConfig = result.output
+
+    # Convert from top-left origin (AI's natural image perception) to
+    # PDF bottom-left origin (standard used by the rest of the pipeline).
+    page_height = 792  # US Letter
+    for cfg in detected.fields.values():
+        h = cfg.get("font_size", 10)
+        cfg["y"] = page_height - cfg["y"] - h
+    for cfg in detected.checkboxes.values():
+        h = cfg.get("size", 10)
+        cfg["y"] = page_height - cfg["y"] - h
+    for cfg in detected.signatures.values():
+        h = cfg.get("height", 50)
+        cfg["y"] = page_height - cfg["y"] - h
 
     # Extract token usage from the run result.
     input_tokens: int = 0
