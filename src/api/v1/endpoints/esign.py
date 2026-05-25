@@ -2678,6 +2678,10 @@ async def create_package(
             f"Signing Package for {signer_name}" if signer_name else "Signing Package"
         )
 
+    # Use flush (not commit) for all intermediate records so the entire
+    # package + agreements + signers creation is atomic.  If any step fails
+    # (e.g. sender-field validation raises HTTP 422), the transaction rolls
+    # back and no orphaned package is left with 0 agreements.
     package = EsignPackage(
         client_id=client.id,
         name=package_name,
@@ -2686,7 +2690,8 @@ async def create_package(
         signer_name=signer_name,
         signer_email=signer_email,
     )
-    await package.save(db)
+    db.add(package)
+    await db.flush()  # assigns package.id without committing
 
     # 6. Create one EsignAgreement per template_id (in order)
     template_names: list[str] = []
@@ -2740,7 +2745,8 @@ async def create_package(
             package_id=package.id,
             package_order=order_idx,
         )
-        await agreement.save(db)
+        db.add(agreement)
+        await db.flush()  # assigns agreement.id for signer FK
 
         # Create signers for this agreement
         for signer_data in sorted_signers:
@@ -2755,7 +2761,7 @@ async def create_package(
                     if driver_full_name:
                         resolved_signer_data["name"] = driver_full_name
             signer = EsignSigner(agreement_id=agreement.id, **resolved_signer_data)
-            await signer.save(db)
+            db.add(signer)
 
         template_names.append(template_for_autofill.name)
 
@@ -2777,6 +2783,7 @@ async def create_package(
             **idem_kwargs(f"esign:pkg:{package.id}:req"),
         )
         # Log email_sent event for each agreement in the package
+        await db.flush()  # ensure all agreements are visible for the query
         pkg_agreements_result = await db.exec(
             select(EsignAgreement).where(EsignAgreement.package_id == package.id)
         )
@@ -2786,9 +2793,12 @@ async def create_package(
                 type=EsignEventType.email_sent,
                 description=f"Package signing request emailed to {signer_email}",
             )
-            await email_event.save(db)
+            db.add(email_event)
 
-    # 8. Reload package with agreements (templates loaded via selectin on agreements)
+    # 8. Commit the entire transaction (package + agreements + signers + events)
+    await db.commit()
+
+    # 9. Reload package with agreements (templates loaded via selectin on agreements)
     await db.refresh(package, attribute_names=["agreements"])
 
     return _build_package_read(package)
