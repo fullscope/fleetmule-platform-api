@@ -47,7 +47,6 @@ async def resolve_recruiter_assignment(
         )
 
     full_name = (
-        " ".join(filter(None, [member.first_name, member.last_name]))
-        or member.email
+        " ".join(filter(None, [member.first_name, member.last_name])) or member.email
     )
     data["recruiter_assigned"] = full_name

@@ -51,9 +51,7 @@ async def _carrier(db: AsyncSession, usdot: str = "CLM00001") -> Client:
 
 
 async def _grant_owner(db: AsyncSession, user: User, carrier: Client) -> None:
-    m = UserClientMembership(
-        user_id=user.id, client_id=carrier.id, access_scope="full"
-    )
+    m = UserClientMembership(user_id=user.id, client_id=carrier.id, access_scope="full")
     await m.save(db)
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
@@ -61,9 +59,7 @@ async def _grant_owner(db: AsyncSession, user: User, carrier: Client) -> None:
 async def _grant_membership_only(db: AsyncSession, user: User, carrier: Client) -> None:
     """Membership row without a carrier role — passes ClientDep, fails the
     require_carrier_permission gate. Used to assert 403 on perm-gated routes."""
-    m = UserClientMembership(
-        user_id=user.id, client_id=carrier.id, access_scope="full"
-    )
+    m = UserClientMembership(user_id=user.id, client_id=carrier.id, access_scope="full")
     await m.save(db)
 
 
@@ -105,7 +101,9 @@ async def _event(
     return ev
 
 
-async def _stakeholder(db: AsyncSession, claim: IncidentClaim, **kw) -> ClaimStakeholder:
+async def _stakeholder(
+    db: AsyncSession, claim: IncidentClaim, **kw
+) -> ClaimStakeholder:
     defaults = {
         "claim_id": claim.id,
         "role": StakeholderRole.adjuster,
@@ -242,9 +240,7 @@ class TestClaimPipelineUpdate:
         assert resp.json()["stage"] == "investigation"
 
         events = (
-            await db.exec(
-                select(ClaimEvent).where(ClaimEvent.claim_id == claim.id)
-            )
+            await db.exec(select(ClaimEvent).where(ClaimEvent.claim_id == claim.id))
         ).all()
         assert len(events) == 1
         assert events[0].event_type == ClaimEventType.stage_advanced
@@ -535,9 +531,7 @@ class TestClaimEventsDelete:
         assert resp.status_code == 204
 
         remaining = (
-            await db.exec(
-                select(ClaimEvent).where(ClaimEvent.claim_id == claim.id)
-            )
+            await db.exec(select(ClaimEvent).where(ClaimEvent.claim_id == claim.id))
         ).all()
         assert remaining == []
 
