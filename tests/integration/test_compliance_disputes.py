@@ -10,12 +10,17 @@ state change.
 """
 
 from datetime import date
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
+from fleetmule_core.models.dispute import (
+    Dispute,
+    DisputeDocument,
+    DisputeStatus,
+    Lawyer,
+)
 from fleetmule_core.models.fmcsa import (
     FmcsaInspection,
     FmcsaViolation,
@@ -462,3 +467,432 @@ class TestDisputeDbSanity:
         disputes = list(result.all())
         assert len(disputes) == 1
         assert disputes[0].status == DisputeStatus.open
+
+
+# ---------------------------------------------------------------------------
+# POST /disputes/{dispute_id}/documents/upload
+# ---------------------------------------------------------------------------
+
+
+# Minimal valid file payloads that pass resolve_content_type's magic-byte
+# check. The endpoint reads the magic bytes first and falls back to the
+# multipart header, so the body's prefix is what counts.
+_PDF_BYTES = b"%PDF-1.4\n%minimal pdf body\n"
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+
+def _mock_s3(*, upload_ok: bool = True) -> MagicMock:
+    """Return a mock S3Service whose upload_file returns upload_ok."""
+    s3 = MagicMock()
+    s3.upload_file.return_value = upload_ok
+    return s3
+
+
+class TestDisputeDocumentUpload:
+    """POST /disputes/{dispute_id}/documents/upload — validates file
+    size (<=25 MB), MIME allowlist, dispute scoping, and S3-failure
+    fallback before persisting a DisputeDocument."""
+
+    @pytest.mark.asyncio
+    async def test_upload_pdf_under_limit_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, usdot="UPLD0001")
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        s3 = _mock_s3(upload_ok=True)
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/documents/upload",
+                files={"file": ("evidence.pdf", _PDF_BYTES, "application/pdf")},
+                data={"is_lawyer_doc": "false"},
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["filename"] == "evidence.pdf"
+        assert body["mime_type"] == "application/pdf"
+        assert body["size_bytes"] == len(_PDF_BYTES)
+        assert body["is_lawyer_doc"] is False
+
+        # S3 received the bytes under a tenant-scoped key.
+        s3.upload_file.assert_called_once()
+        s3_key = s3.upload_file.call_args.kwargs["object_name"]
+        assert s3_key.startswith(
+            f"clients/{carrier.id}/disputes/{dispute_id}/documents/"
+        )
+        assert s3_key.endswith("/evidence.pdf")
+
+        # Row was persisted.
+        result = await db.exec(
+            select(DisputeDocument).where(DisputeDocument.dispute_id == dispute_id)
+        )
+        docs = list(result.all())
+        assert len(docs) == 1
+        assert docs[0].mime_type == "application/pdf"
+        assert docs[0].uploaded_by_id == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_upload_oversize_file_returns_413(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Anything beyond 25 MB is rejected before touching S3 — the cap
+        prevents abusive uploads from consuming Gemini OCR / storage budget."""
+        carrier = await _carrier(db, usdot="UPLD0002")
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        # 25 MB + 1 byte. Use a PDF-magic prefix so size is the only reason
+        # to reject (not the type check).
+        oversized = _PDF_BYTES + b"\x00" * (25 * 1024 * 1024)
+
+        s3 = _mock_s3()
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/documents/upload",
+                files={"file": ("huge.pdf", oversized, "application/pdf")},
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 413
+        assert "25MB" in resp.json()["detail"]
+        s3.upload_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upload_at_exact_size_limit_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The check uses `>`, so exactly 25 MB must pass — guards against
+        an off-by-one regression that would refuse a legitimate 25 MB doc."""
+        carrier = await _carrier(db, usdot="UPLD0003")
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        # Pad up to exactly 25 MB total (PDF prefix included).
+        total = 25 * 1024 * 1024
+        payload = _PDF_BYTES + b"\x00" * (total - len(_PDF_BYTES))
+        assert len(payload) == total
+
+        s3 = _mock_s3(upload_ok=True)
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/documents/upload",
+                files={"file": ("max.pdf", payload, "application/pdf")},
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 201
+        assert resp.json()["size_bytes"] == total
+
+    @pytest.mark.asyncio
+    async def test_upload_unsupported_mime_type_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A header claiming an executable type with no matching magic
+        bytes falls back to the header value → not in the allowlist → 400."""
+        carrier = await _carrier(db, usdot="UPLD0004")
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        s3 = _mock_s3()
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/documents/upload",
+                files={
+                    "file": (
+                        "malware.exe",
+                        b"MZ\x00\x00random executable bytes",
+                        "application/x-msdownload",
+                    )
+                },
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 400
+        assert "Unsupported file type" in resp.json()["detail"]
+        s3.upload_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upload_to_unknown_dispute_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, usdot="UPLD0005")
+        await _grant_owner(db, admin_user, carrier)
+
+        s3 = _mock_s3()
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/disputes/99999/documents/upload",
+                files={"file": ("a.pdf", _PDF_BYTES, "application/pdf")},
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Dispute not found"
+        s3.upload_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upload_cross_tenant_dispute_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Dispute exists, but on another carrier — uploading via my
+        carrier's URL must 404 (tenant isolation), not leak existence."""
+        my_carrier = await _carrier(db, usdot="UPLD0006A")
+        other_carrier = await _carrier(db, usdot="UPLD0006B")
+        await _grant_owner(db, admin_user, my_carrier)
+        await _grant_owner(db, admin_user, other_carrier)
+
+        other_violation = await _violation(db, other_carrier)
+        open_resp = await client.post(
+            f"/api/v1/carriers/{other_carrier.id}/compliance/violations/{other_violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        other_dispute_id = open_resp.json()["id"]
+
+        s3 = _mock_s3()
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{my_carrier.id}/compliance/disputes/{other_dispute_id}/documents/upload",
+                files={"file": ("a.pdf", _PDF_BYTES, "application/pdf")},
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 404
+        s3.upload_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upload_without_manage_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+        test_token: str,
+    ):
+        """compliance.disputes.manage gates uploads — membership alone
+        (no carrier role) is rejected at the permission layer before any
+        request body is read."""
+        carrier = await _carrier(db, usdot="UPLD0007")
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        # test_user has membership but no role → 403 at require_carrier_permission.
+        await _grant_membership_only(db, test_user, carrier)
+
+        s3 = _mock_s3()
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/documents/upload",
+                files={"file": ("a.pdf", _PDF_BYTES, "application/pdf")},
+                headers=_auth(test_token),
+            )
+
+        assert resp.status_code == 403
+        s3.upload_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upload_s3_failure_returns_502_and_does_not_persist(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When the S3 PUT fails, the endpoint returns 502 and must NOT
+        persist a DisputeDocument row — otherwise the UI would show a
+        link to an object that doesn't exist."""
+        carrier = await _carrier(db, usdot="UPLD0008")
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        s3 = _mock_s3(upload_ok=False)
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/documents/upload",
+                files={"file": ("a.pdf", _PDF_BYTES, "application/pdf")},
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 502
+        s3.upload_file.assert_called_once()
+
+        result = await db.exec(
+            select(DisputeDocument).where(DisputeDocument.dispute_id == dispute_id)
+        )
+        assert list(result.all()) == []
+
+    @pytest.mark.asyncio
+    async def test_upload_sanitizes_filename_with_path_traversal(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """``../../etc/passwd``-style filenames must be stripped to the
+        basename before going into the S3 key, or one tenant could write
+        objects under another tenant's prefix."""
+        carrier = await _carrier(db, usdot="UPLD0009")
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        s3 = _mock_s3(upload_ok=True)
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/documents/upload",
+                files={
+                    "file": (
+                        "../../../etc/passwd.pdf",
+                        _PDF_BYTES,
+                        "application/pdf",
+                    )
+                },
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 201
+        s3_key = s3.upload_file.call_args.kwargs["object_name"]
+        assert "../" not in s3_key
+        assert s3_key.endswith("/passwd.pdf")
+        assert resp.json()["filename"] == "passwd.pdf"
+
+    @pytest.mark.asyncio
+    async def test_upload_png_is_accepted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Images are valid evidence — verify the allowlist isn't PDF-only."""
+        carrier = await _carrier(db, usdot="UPLD0010")
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        s3 = _mock_s3(upload_ok=True)
+        with patch(
+            "src.api.v1.endpoints.compliance_disputes.get_s3_service",
+            return_value=s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/documents/upload",
+                files={"file": ("dashcam.png", _PNG_BYTES, "image/png")},
+                data={"is_lawyer_doc": "true"},
+                headers=_auth(admin_token),
+            )
+
+        assert resp.status_code == 201
+        body = resp.json()
+        assert body["mime_type"] == "image/png"
+        assert body["is_lawyer_doc"] is True

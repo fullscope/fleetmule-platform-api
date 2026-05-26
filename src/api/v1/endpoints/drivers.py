@@ -26,6 +26,7 @@ from src.schemas.driver import (
     DriverUpdate,
 )
 from src.schemas.vehicle import VehicleAssignmentRead
+from src.utils.recruiter import resolve_recruiter_assignment
 
 logger = structlog.get_logger()
 
@@ -46,12 +47,14 @@ async def list_drivers(
     include_archived: bool = False,
     archived_only: bool = False,
     driver_type: str | None = None,
+    recruiter_user_id: int | None = None,
 ) -> Any:
     """List drivers for this client with pagination and sorting.
 
     By default only non-archived drivers are returned.
     Pass ``archived_only=true`` to return only archived drivers, or
     ``include_archived=true`` to return all drivers regardless of archive status.
+    Pass ``recruiter_user_id`` to filter to drivers assigned to that recruiter.
     """
     from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
 
@@ -67,6 +70,7 @@ async def list_drivers(
         include_archived=include_archived,
         archived_only=archived_only,
         driver_type=driver_type,
+        recruiter_user_id=recruiter_user_id,
     )
     stmt = apply_sorting(
         stmt,
@@ -101,11 +105,13 @@ async def create_driver(
     client: ClientDep,
 ) -> Any:
     """Create a new driver under this client."""
+    data = driver_in.model_dump()
+    await resolve_recruiter_assignment(db, client.id, data)
     return await driver_service.create_driver(
         db,
         actor=current_user,
         client_id=client.id,
-        data=driver_in.model_dump(),
+        data=data,
     )
 
 
@@ -165,6 +171,7 @@ async def update_driver(
     )
 
     data = driver_in.model_dump(exclude_unset=True)
+    await resolve_recruiter_assignment(db, driver.client_id, data)
 
     if "is_reviewed" in data:
         if data["is_reviewed"]:
