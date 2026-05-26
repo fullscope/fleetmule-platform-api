@@ -621,3 +621,250 @@ class TestHeartbeatBusyState:
         assert resp.status_code == 403
         # Lock unchanged.
         assert "operator-9-other" in redis.busy
+
+
+# ---------------------------------------------------------------------------
+# POST /calls/{call_sid}/summarize
+# ---------------------------------------------------------------------------
+
+
+def _mock_uc_message(
+    *,
+    carrier_id: int | None = None,
+    transcript_status: str | None = "ready",
+    dialogue: str | None = "hello world",
+    summary_status: str | None = None,
+) -> MagicMock:
+    """Build a UcMessage stub for the summarize endpoint.
+
+    ``content_attributes`` mirrors the shape the endpoint reads:
+    ``{"data": {"transcript": {...}, "summary": {...}}}``.
+    """
+    msg = MagicMock()
+    msg.carrier_id = carrier_id
+    transcript: dict = {}
+    if transcript_status is not None:
+        transcript["status"] = transcript_status
+    if dialogue is not None:
+        transcript["dialogue"] = dialogue
+    summary: dict = {}
+    if summary_status is not None:
+        summary["status"] = summary_status
+    msg.content_attributes = {"data": {"transcript": transcript, "summary": summary}}
+    return msg
+
+
+def _override_uc_db(app: FastAPI, message: MagicMock | None):
+    """Override get_uc_db so the endpoint's ``select(UcMessage)`` returns
+    *message* (or None) from ``result.first()``."""
+    from src.api.deps import get_uc_db
+
+    result = MagicMock()
+    result.first.return_value = message
+    db = AsyncMock()
+    db.exec.return_value = result
+
+    async def _fake_uc_db():
+        yield db
+
+    app.dependency_overrides[get_uc_db] = _fake_uc_db
+    return db
+
+
+def _override_main_db_for_membership(app: FastAPI, *, is_member: bool):
+    """Override get_db so ``select(UserCarrierRole)`` returns a row
+    (membership exists) or None (no membership)."""
+    from fleetmule_core.db.session import get_db
+
+    result = MagicMock()
+    result.first.return_value = 99 if is_member else None
+    db = AsyncMock()
+    db.exec.return_value = result
+
+    async def _fake_db():
+        yield db
+
+    app.dependency_overrides[get_db] = _fake_db
+
+
+def _build_summarize_app(
+    user: MagicMock,
+    *,
+    message: MagicMock | None,
+    is_carrier_member: bool = True,
+) -> FastAPI:
+    app = FastAPI()
+    app.include_router(uc_twilio_voice.router, prefix="/voice")
+    _override_auth(app, user)
+    _override_uc_db(app, message)
+    _override_main_db_for_membership(app, is_member=is_carrier_member)
+    return app
+
+
+def _mock_regular_user(user_id: int = 5) -> MagicMock:
+    """Non-admin user — the carrier-membership check applies."""
+    from fleetmule_core.models.user import SystemRoleEnum
+
+    user = _mock_user(user_id=user_id)
+    user.role = SystemRoleEnum.user
+    return user
+
+
+def _mock_admin_user(user_id: int = 1) -> MagicMock:
+    """Admin user — bypasses the carrier-membership check."""
+    from fleetmule_core.models.user import SystemRoleEnum
+
+    user = _mock_user(user_id=user_id)
+    user.role = SystemRoleEnum.admin
+    return user
+
+
+class TestTriggerCallSummary:
+    """``POST /calls/{call_sid}/summarize`` dispatches the AI-summary task
+    when the transcript is ready, with idempotent short-circuits for
+    cached/in-flight summaries and a 409 when the transcript isn't ready
+    yet. Non-admin users only see calls belonging to a carrier they're a
+    member of."""
+
+    def test_unknown_call_sid_returns_404(self):
+        app = _build_summarize_app(_mock_admin_user(), message=None)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_missing/summarize")
+
+        assert resp.status_code == 404
+        mock_celery.send_task.assert_not_called()
+
+    def test_non_admin_without_carrier_membership_returns_404(self):
+        """A non-admin user must not learn that a call exists in a carrier
+        they don't belong to — the endpoint returns 404, not 403, to avoid
+        leaking call_sid existence."""
+        message = _mock_uc_message(carrier_id=42)
+        app = _build_summarize_app(
+            _mock_regular_user(), message=message, is_carrier_member=False
+        )
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/summarize")
+
+        assert resp.status_code == 404
+        mock_celery.send_task.assert_not_called()
+
+    def test_non_admin_with_carrier_membership_queues_summary(self):
+        message = _mock_uc_message(
+            carrier_id=42, transcript_status="ready", dialogue="agent: hello"
+        )
+        app = _build_summarize_app(
+            _mock_regular_user(), message=message, is_carrier_member=True
+        )
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/summarize")
+
+        assert resp.status_code == 202
+        data = resp.json()
+        assert data == {"ok": True, "call_sid": "CA_xyz", "summary_status": "queued"}
+        mock_celery.send_task.assert_called_once_with(
+            "src.workers.tasks.uc_calls.process_call_summary",
+            args=[{"CallSid": "CA_xyz"}],
+        )
+
+    def test_admin_can_summarize_call_without_carrier_membership(self):
+        """super_admin / admin bypass the carrier-membership guard so they
+        can support tenants across carriers without explicit grants."""
+        message = _mock_uc_message(carrier_id=42)
+        # is_carrier_member=False, but admin bypasses the check
+        app = _build_summarize_app(
+            _mock_admin_user(), message=message, is_carrier_member=False
+        )
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/summarize")
+
+        assert resp.status_code == 202
+        assert resp.json()["summary_status"] == "queued"
+        mock_celery.send_task.assert_called_once()
+
+    def test_transcript_not_ready_returns_409(self):
+        message = _mock_uc_message(transcript_status="processing", dialogue=None)
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/summarize")
+
+        assert resp.status_code == 409
+        assert "transcript" in resp.json()["detail"].lower()
+        mock_celery.send_task.assert_not_called()
+
+    def test_empty_dialogue_returns_409(self):
+        """Status=ready but dialogue is whitespace-only — nothing to feed
+        the model, so refuse instead of paying for an empty Gemini call."""
+        message = _mock_uc_message(transcript_status="ready", dialogue="   ")
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/summarize")
+
+        assert resp.status_code == 409
+        mock_celery.send_task.assert_not_called()
+
+    def test_cached_ready_summary_short_circuits(self):
+        """Idempotent: a finished summary returns ``ready`` and does not
+        re-dispatch the task — the modal opens repeatedly during a call,
+        and each open must not retrigger a paid Gemini run."""
+        message = _mock_uc_message(
+            transcript_status="ready",
+            dialogue="dialogue",
+            summary_status="ready",
+        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/summarize")
+
+        assert resp.status_code == 202
+        assert resp.json()["summary_status"] == "ready"
+        mock_celery.send_task.assert_not_called()
+
+    def test_in_flight_summary_short_circuits(self):
+        """A summary already being generated by a previous request must
+        not be re-queued — the second request observes ``processing``."""
+        message = _mock_uc_message(
+            transcript_status="ready",
+            dialogue="dialogue",
+            summary_status="processing",
+        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/summarize")
+
+        assert resp.status_code == 202
+        assert resp.json()["summary_status"] == "processing"
+        mock_celery.send_task.assert_not_called()
+
+    def test_regenerate_bypasses_cached_summary(self):
+        """``?regenerate=true`` is the retry button after a failed
+        summary — it must re-dispatch even when a cached entry exists."""
+        message = _mock_uc_message(
+            transcript_status="ready",
+            dialogue="dialogue",
+            summary_status="ready",
+        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/summarize?regenerate=true")
+
+        assert resp.status_code == 202
+        assert resp.json()["summary_status"] == "queued"
+        mock_celery.send_task.assert_called_once()

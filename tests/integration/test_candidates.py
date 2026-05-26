@@ -14,11 +14,16 @@ from fleetmule_core.models.driver_application import (
     DriverApplication,
     EmploymentHistory,
 )
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
+
+from src.core.security import get_password_hash
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1492,3 +1497,204 @@ class TestGetCandidateApplicationSsnLastFour:
         data = resp.json()
         assert data["ssn_last_four"] is None
         assert "ssn" not in data
+
+
+# ---------------------------------------------------------------------------
+# Recruiter assignment + filtering
+# ---------------------------------------------------------------------------
+
+
+async def _make_member_user(
+    db: AsyncSession,
+    actor: User,
+    carrier: Client,
+    email: str,
+    *,
+    first_name: str = "Member",
+    last_name: str = "User",
+    role: str = "recruiter",
+) -> User:
+    """Create a user, give them carrier membership, and assign a carrier role."""
+    user = User(
+        email=email,
+        first_name=first_name,
+        last_name=last_name,
+        hashed_password=get_password_hash("password123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    membership = UserClientMembership(
+        user_id=user.id, client_id=carrier.id, access_scope="full"
+    )
+    await membership.save(db)
+    await assign_carrier_role(
+        db, user=user, carrier_id=carrier.id, role_name=role, actor=actor
+    )
+    return user
+
+
+class TestCandidateRecruiterAssignment:
+    """POST/PATCH validate recruiter_user_id and denormalize the name."""
+
+    @pytest.mark.asyncio
+    async def test_create_with_recruiter_user_id_denormalizes_name(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10001")
+        recruiter = await _make_member_user(
+            db,
+            admin_user,
+            carrier,
+            "recr1@example.com",
+            first_name="Sarah",
+            last_name="Johnson",
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "first_name": "Cand",
+                "last_name": "One",
+                "recruiter_user_id": recruiter.id,
+            },
+        )
+
+        assert resp.status_code == 201, resp.text
+        data = resp.json()
+        assert data["recruiter_user_id"] == recruiter.id
+        assert data["recruiter_assigned"] == "Sarah Johnson"
+
+    @pytest.mark.asyncio
+    async def test_create_with_non_member_recruiter_returns_400(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10002")
+
+        # Outsider: a user with no membership on this carrier.
+        outsider = User(
+            email="outsider@example.com",
+            first_name="Out",
+            last_name="Sider",
+            hashed_password=get_password_hash("password123"),
+            role=SystemRoleEnum.user,
+            is_active=True,
+        )
+        await outsider.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "first_name": "Cand",
+                "last_name": "Two",
+                "recruiter_user_id": outsider.id,
+            },
+        )
+
+        assert resp.status_code == 400
+        assert "recruiter_user_id" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_update_clears_recruiter_when_set_to_null(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10003")
+        recruiter = await _make_member_user(
+            db,
+            admin_user,
+            carrier,
+            "recr3@example.com",
+            first_name="Alex",
+            last_name="Smith",
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Cand",
+            last_name="Three",
+            lifecycle_stage=LifecycleStage.lead,
+            recruiter_user_id=recruiter.id,
+            recruiter_assigned="Alex Smith",
+        )
+        await candidate.save(db)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"recruiter_user_id": None},
+        )
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["recruiter_user_id"] is None
+        assert data["recruiter_assigned"] is None
+
+    @pytest.mark.asyncio
+    async def test_update_without_recruiter_field_preserves_existing(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Partial PATCH that omits recruiter_user_id leaves both fields alone —
+        protects legacy free-text recruiter_assigned values from being wiped
+        out when the user edits something else on the candidate."""
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10004")
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Cand",
+            last_name="Four",
+            lifecycle_stage=LifecycleStage.lead,
+            recruiter_assigned="Legacy Free-Text Name",
+        )
+        await candidate.save(db)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"notes": "edited"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["recruiter_assigned"] == "Legacy Free-Text Name"
+        assert data["recruiter_user_id"] is None
+
+
+class TestCandidateRecruiterFilter:
+    """GET /candidates supports recruiter_user_id filter."""
+
+    @pytest.mark.asyncio
+    async def test_list_filters_by_recruiter_user_id(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC20001")
+        recruiter_a = await _make_member_user(
+            db, admin_user, carrier, "rA@example.com", first_name="Rec", last_name="A"
+        )
+        recruiter_b = await _make_member_user(
+            db, admin_user, carrier, "rB@example.com", first_name="Rec", last_name="B"
+        )
+
+        for name, rid in [
+            ("Alpha", recruiter_a.id),
+            ("Beta", recruiter_a.id),
+            ("Gamma", recruiter_b.id),
+            ("Delta", None),
+        ]:
+            d = Driver(
+                client_id=carrier.id,
+                first_name=name,
+                last_name="Test",
+                lifecycle_stage=LifecycleStage.lead,
+                recruiter_user_id=rid,
+            )
+            await d.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/?recruiter_user_id={recruiter_a.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        names = sorted(c["first_name"] for c in items)
+        assert names == ["Alpha", "Beta"]
