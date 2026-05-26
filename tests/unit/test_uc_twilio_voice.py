@@ -790,9 +790,7 @@ class TestTriggerCallSummary:
         mock_celery.send_task.assert_called_once()
 
     def test_transcript_not_ready_returns_409(self):
-        message = _mock_uc_message(
-            transcript_status="processing", dialogue=None
-        )
+        message = _mock_uc_message(transcript_status="processing", dialogue=None)
         app = _build_summarize_app(_mock_admin_user(), message=message)
 
         with patch(f"{_MODULE}.celery_app") as mock_celery:

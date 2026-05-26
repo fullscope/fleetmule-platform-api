@@ -534,7 +534,9 @@ class TestDisputeDocumentUpload:
         # S3 received the bytes under a tenant-scoped key.
         s3.upload_file.assert_called_once()
         s3_key = s3.upload_file.call_args.kwargs["object_name"]
-        assert s3_key.startswith(f"clients/{carrier.id}/disputes/{dispute_id}/documents/")
+        assert s3_key.startswith(
+            f"clients/{carrier.id}/disputes/{dispute_id}/documents/"
+        )
         assert s3_key.endswith("/evidence.pdf")
 
         # Row was persisted.
