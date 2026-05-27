@@ -80,6 +80,8 @@ app.conf.include = [
     "src.workers.tasks.notification_dispatch",
     # Deferred post-save work triggered by driver updates
     "src.workers.tasks.driver_post_save",
+    # AI document extraction (deferred from upload endpoint)
+    "src.workers.tasks.document_extraction",
     # AI screening review (CDL, MVR, PSP, Clearinghouse)
     "src.workers.tasks.screening_ai_review",
     # Telematics safety event sync
