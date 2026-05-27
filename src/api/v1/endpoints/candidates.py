@@ -1942,7 +1942,9 @@ async def run_psp(
             # Prefer the original FMCSA PDF over the locally-built one.
             if order.auth_code:
                 try:
-                    pdf_bytes = await psp_svc.download_report_pdf(order.auth_code)
+                    pdf_bytes = await psp_svc.download_report_pdf(
+                        order.auth_code, dot_number=client.usdot_number
+                    )
                     if pdf_bytes:
                         logger.info(
                             "psp_fmcsa_pdf_downloaded",
@@ -2077,7 +2079,9 @@ async def regenerate_psp_pdf(
                 )
 
                 try:
-                    pdf_bytes = await _get_psp().download_report_pdf(auth_code)
+                    pdf_bytes = await _get_psp().download_report_pdf(
+                        auth_code, dot_number=client.usdot_number
+                    )
                     if pdf_bytes:
                         logger.info(
                             "psp_regenerate_fmcsa_pdf_downloaded",
