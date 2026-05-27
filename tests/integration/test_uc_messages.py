@@ -22,7 +22,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import get_carrier_ids, get_uc_db
+from src.api.deps import UcScope, get_carrier_ids, get_uc_carrier_scope, get_uc_db
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.db.models import UcContact
@@ -157,7 +157,13 @@ async def _make_message(
 
 @pytest_asyncio.fixture
 async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
-    """AsyncClient with UC dependency overrides — logged in as admin."""
+    """AsyncClient with UC dependency overrides — logged in as admin.
+
+    Gives the admin a permissive UC scope (all carriers in the db plus NULL
+    access).  See the analogous fixture in ``test_uc_contacts.py`` for the
+    rationale — CRUD tests below don't exercise the membership-only policy.
+    """
+    from sqlmodel import select
 
     async def override_get_db():
         yield db
@@ -165,8 +171,13 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     async def override_get_uc_db(request=None):
         yield db
 
+    async def override_carrier_scope():
+        result = await db.exec(select(Client.id))
+        return UcScope(carrier_ids=list(result.all()), include_null=True)
+
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_uc_db] = override_get_uc_db
+    app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
 
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"

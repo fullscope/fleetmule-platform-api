@@ -25,6 +25,7 @@ from src.api.deps import (
     get_uc_db,
     get_uc_dispatcher,
     get_uc_redis,
+    uc_scope_filter,
 )
 from src.events.types import UcEventType
 from src.schemas.uc_contact import (
@@ -69,13 +70,16 @@ async def list_contacts(
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """List contacts scoped by the user's role, optionally filtered by type."""
+    scope_where = uc_scope_filter(UcContact.carrier_id, carrier_scope)
+    if scope_where is None:
+        return []
+
     if is_blocked is not None:
         stmt = select(UcContact).where(UcContact.is_blocked == is_blocked)
     else:
         stmt = select(UcContact).where(UcContact.is_blocked == False)  # noqa: E712
 
-    if carrier_scope is not None:
-        stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
+    stmt = stmt.where(scope_where)
 
     if carrier_id is not None:
         assert_in_uc_scope(carrier_scope, carrier_id)
@@ -739,23 +743,30 @@ async def delete_contact(
         )
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
-    # Carrier-tier permission gate. super_admin/admin bypass per RBAC v2 §3;
-    # all other roles must have `contacts.delete` on the contact's carrier.
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+    # NULL-carrier contacts live in the platform primary inbox and have no
+    # carrier role to gate against; only super_admin/admin can reach them
+    # (see get_uc_carrier_scope().include_null) and only they may delete.
+    # Otherwise fall back to the carrier-tier `contacts.delete` permission.
+    if contact.carrier_id is None:
+        allowed = current_user.role in (
+            SystemRoleEnum.super_admin,
+            SystemRoleEnum.admin,
+        )
+    else:
         allowed = await has_carrier_permission(
             db, current_user, contact.carrier_id, "contacts.delete"
         )
-        if not allowed:
-            logger.warning(
-                "rbac.carrier_permission_denied",
-                user_id=current_user.id,
-                carrier_id=contact.carrier_id,
-                permission="contacts.delete",
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Permission denied",
-            )
+    if not allowed:
+        logger.warning(
+            "rbac.carrier_permission_denied",
+            user_id=current_user.id,
+            carrier_id=contact.carrier_id,
+            permission="contacts.delete",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied",
+        )
 
     convs_result = await db.exec(
         select(UcConversation.inbox_id, UcConversation.carrier_id).where(

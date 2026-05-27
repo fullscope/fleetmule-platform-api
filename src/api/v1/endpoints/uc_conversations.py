@@ -21,6 +21,7 @@ from src.api.deps import (
     assert_in_uc_scope,
     get_uc_db,
     get_uc_dispatcher,
+    uc_scope_filter,
 )
 from src.events.types import UcEventType
 from src.schemas.uc_contact import ContactRead
@@ -215,6 +216,9 @@ class ConversationStartRequest(BaseModel):
     # matching contact when missing.
     driver_id: int | None = None
     initial_message: str | None = None
+    # Optional subject for the initial message. Only meaningful when channel
+    # is "email"; ignored for SMS/phone.
+    subject: str | None = None
 
     @model_validator(mode="after")
     def validate_recipient(self):
@@ -344,11 +348,11 @@ async def list_conversations(
     By default, blocked contacts' conversations are excluded.
     """
 
-    stmt = select(UcConversation)
+    scope_where = uc_scope_filter(UcConversation.carrier_id, carrier_scope)
+    if scope_where is None:
+        return []
 
-    # Admin: no carrier filter. Non-admin: filter to their carriers.
-    if carrier_scope is not None:
-        stmt = stmt.where(UcConversation.carrier_id.in_(carrier_scope))
+    stmt = select(UcConversation).where(scope_where)
 
     if carrier_id is not None:
         assert_in_uc_scope(carrier_scope, carrier_id)
@@ -565,11 +569,15 @@ async def start_conversation(
                 conversation=conversation,
                 transport_inbox=transport_inbox,
             )
+            email_content_attrs: dict | None = None
+            if body.subject and body.subject.strip():
+                email_content_attrs = {"subject": body.subject.strip()}
             message = await service.send_text(
                 content=body.initial_message,
                 sender_id=current_user.id,
                 sender_name=sender_name,
                 sender_email=sender_email,
+                content_attributes=email_content_attrs,
             )
         else:
             service = SendSmsService(

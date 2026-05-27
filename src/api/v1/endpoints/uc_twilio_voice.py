@@ -307,10 +307,11 @@ async def mint_voice_tokens(
     platform settings; custom → carrier sub-account), and a Device is
     bound to a single account by its access token.
 
-    Access rules (from ``list_voice_inboxes_for_user``):
-      - super_admin / admin: primary + every custom inbox.
-      - manager / regular users: every custom inbox for carriers they're
-        a member of (no primary).
+    Access rules (from ``list_voice_inboxes_for_user``, no admin bypass
+    for carrier-scoped inboxes per RBAC v2):
+      - Every user: every custom inbox for carriers they hold a role in.
+      - super_admin / admin: additionally the platform primary inbox
+        (the residual privilege over ``carrier_id IS NULL`` rows).
 
     Inboxes that haven't been provisioned (no ``twiml_app_sid``) or whose
     Twilio creds aren't filled in yet are silently skipped — the
@@ -498,18 +499,23 @@ async def get_call_recording(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    # Tenant isolation — match the membership-check pattern from
+    # Tenant isolation — primary-inbox messages (carrier_id IS NULL) are
+    # gated by the residual super_admin/admin privilege; carrier-scoped
+    # messages require explicit user_carrier_roles membership for every
+    # user (no admin bypass per RBAC v2). Matches
     # uc_attachments.proxy_email_attachment.
-    if user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if message.carrier_id is not None:
-            membership = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == user.id,
-                    UserCarrierRole.carrier_id == message.carrier_id,
-                )
+    if message.carrier_id is None:
+        if user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
             )
-            if membership.first() is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     recording_url = data.get("call_recording_url")
@@ -569,16 +575,18 @@ async def trigger_call_transcription(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if message.carrier_id is not None:
-            membership = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == current_user.id,
-                    UserCarrierRole.carrier_id == message.carrier_id,
-                )
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
             )
-            if membership.first() is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     if not data.get("call_recording_url"):
@@ -671,16 +679,18 @@ async def trigger_call_summary(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if message.carrier_id is not None:
-            membership = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == current_user.id,
-                    UserCarrierRole.carrier_id == message.carrier_id,
-                )
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
             )
-            if membership.first() is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     transcript = data.get("transcript") or {}
@@ -760,16 +770,18 @@ async def mark_call_summary_action_executed(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if message.carrier_id is not None:
-            membership = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == current_user.id,
-                    UserCarrierRole.carrier_id == message.carrier_id,
-                )
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
             )
-            if membership.first() is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     attrs = dict(message.content_attributes or {})
     data = dict(attrs.get("data") or {})
@@ -904,16 +916,18 @@ async def _load_switchable_call(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     # Tenant isolation — same pattern as the recording / transcribe routes.
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if message.carrier_id is not None:
-            membership = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == current_user.id,
-                    UserCarrierRole.carrier_id == message.carrier_id,
-                )
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
             )
-            if membership.first() is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
     if (data.get("call_direction") or "").lower() != "inbound":

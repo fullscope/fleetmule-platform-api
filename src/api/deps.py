@@ -1,7 +1,7 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 import jwt
 import structlog
@@ -872,40 +872,75 @@ async def get_carrier_ids(
 CarrierScope = Annotated[list[int], Depends(get_carrier_ids)]
 
 
+class UcScope(NamedTuple):
+    """UnifiedChat carrier scope.
+
+    - ``carrier_ids``: carriers the caller holds an explicit
+      ``user_carrier_roles`` membership in.  Every user — including
+      ``super_admin``/``admin`` — needs an explicit row to see a given
+      carrier's UC rows; there is no implicit bypass for non-NULL carriers.
+
+    - ``include_null``: whether the caller may also see UC rows whose
+      ``carrier_id IS NULL`` (the platform primary inbox: contacts,
+      conversations, inboxes, messages, attachments not yet attached to a
+      carrier).  Only ``super_admin`` / ``admin`` get this.
+    """
+
+    carrier_ids: list[int]
+    include_null: bool
+
+
 async def get_uc_carrier_scope(
     current_user: CurrentUser,
     db: AsyncSessionDep,
-) -> list[int] | None:
-    """UnifiedChat-only scope: None for system roles, else membership list.
-
-    Why: rest of the API treats carrier access as membership-only (see
-    get_carrier_ids), but UC endpoints need system-role users (super_admin,
-    admin) to see conversations across all carriers — this is also how they
-    reach the platform's primary inbox (carrier_id IS NULL).  Keeping this
-    wrapper scoped to UC avoids reopening the admin-bypass elsewhere.
-    """
-    # TODO: Remove admin bypass — the admin-sees-all-carriers policy was removed.
-    #  All users should go through get_carrier_ids (membership-only). This is the
-    #  last remaining admin bypass and it leaks cross-tenant UC data to any admin.
-    if current_user.role in (
+) -> UcScope:
+    """Resolve the UnifiedChat scope for the current user."""
+    carrier_ids = await get_carrier_ids(current_user, db)
+    include_null = current_user.role in (
         SystemRoleEnum.super_admin,
         SystemRoleEnum.admin,
-    ):
-        return None
-    return await get_carrier_ids(current_user, db)
+    )
+    return UcScope(carrier_ids=carrier_ids, include_null=include_null)
 
 
-UcCarrierScope = Annotated[list[int] | None, Depends(get_uc_carrier_scope)]
+UcCarrierScope = Annotated[UcScope, Depends(get_uc_carrier_scope)]
 
 
-def assert_in_uc_scope(carrier_scope: list[int] | None, carrier_id: int | None) -> None:
-    """Raise 403 if the carrier_id is outside the user's UC carrier scope.
+def assert_in_uc_scope(scope: UcScope, carrier_id: int | None) -> None:
+    """Raise 403 if ``carrier_id`` is outside the caller's UC scope.
 
-    A `None` scope means unrestricted (super_admin/admin) — see
-    `get_uc_carrier_scope`.
+    ``carrier_id IS NULL`` is allowed when ``scope.include_null`` is True
+    (i.e. for ``super_admin``/``admin``).
     """
-    if carrier_scope is not None and carrier_id not in carrier_scope:
+    if carrier_id is None:
+        if not scope.include_null:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied",
+            )
+        return
+    if carrier_id not in scope.carrier_ids:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
         )
+
+
+def uc_scope_filter(column, scope: UcScope):
+    """Build a SQLAlchemy WHERE clause that restricts ``column`` to the
+    caller's UC scope.  Returns ``None`` when the scope grants no access
+    (no memberships and no NULL access) so the caller can short-circuit
+    to an empty result.
+    """
+    import sqlalchemy as sa
+
+    clauses = []
+    if scope.carrier_ids:
+        clauses.append(column.in_(scope.carrier_ids))
+    if scope.include_null:
+        clauses.append(column.is_(None))
+    if not clauses:
+        return None
+    if len(clauses) == 1:
+        return clauses[0]
+    return sa.or_(*clauses)

@@ -37,7 +37,7 @@ Workers live in `src/workers/` (app in `src/workers/celery_app.py`). Docker comp
 
 All resources are scoped to a `client_id` (carrier/company). `ClientDep` dependency enforces tenant isolation — **all users, including `super_admin` and `admin`, must have explicit `user_carrier_roles` membership to access carrier-scoped resources; there is no automatic admin bypass**. Carrier-role users must also pass a carrier-tier permission check via `require_carrier_permission`. Nested routes follow `/api/v1/carriers/{client_id}/...` pattern (RBV2.7 removed the legacy `/clients` BC shim).
 
-The one exception is `get_uc_carrier_scope()` (used only by UnifiedChat list endpoints) which still returns `None` for `super_admin`/`admin` so they can see conversations across all carriers. All other carrier-scoped deps are membership-only.
+UnifiedChat scoping (`get_uc_carrier_scope()`) returns a `UcScope(carrier_ids, include_null)` tuple. `carrier_ids` is the explicit `user_carrier_roles` membership list (same as every other carrier dep — no admin bypass). `include_null` is `True` only for `super_admin`/`admin`, granting them visibility of `carrier_id IS NULL` rows in `uc_contacts`, `uc_conversations`, `uc_inboxes`, `uc_messages`, and `uc_attachments` (the platform primary inbox). Non-admins never see NULL-carrier rows.
 
 Resource-specific dependencies (`DriverDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s.
 
@@ -139,7 +139,7 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 
 ### RBAC v2
 
-**System tier:** System roles (`super_admin`, `admin`, `manager`, `user`) are stored denormalized on `users.system_role` (the `user.role` attribute). **These roles no longer bypass carrier-permission checks** — all users must have explicit `user_carrier_roles` membership. The only remaining admin bypass is in `get_uc_carrier_scope()` for UnifiedChat list scoping. Use inline `user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)` checks where needed — do NOT add new shim helpers like the dropped `has_admin_role`.
+**System tier:** System roles (`super_admin`, `admin`, `manager`, `user`) are stored denormalized on `users.system_role` (the `user.role` attribute). **These roles no longer bypass carrier-permission checks** — all users must have explicit `user_carrier_roles` membership to reach carrier-scoped (`carrier_id IS NOT NULL`) data. The one residual admin privilege is in UnifiedChat: `super_admin`/`admin` can additionally see `carrier_id IS NULL` rows (the platform primary inbox) via `get_uc_carrier_scope().include_null`. Use inline `user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)` checks where needed — do NOT add new shim helpers like the dropped `has_admin_role`.
 
 **Carrier tier:** Carrier roles (`carrier_owner`, `carrier_admin`, `recruiter`, `driver_ops`, `fleet_manager`, `viewer`) are rows in `user_carrier_roles` and govern per-carrier access. There is no legacy `UserClientMembership` or `UserRoleAssignment` — those models are gone. Carrier role membership is enforced by `fleetmule_core.rbac.carrier_role_service.has_carrier_permission`.
 
