@@ -117,6 +117,7 @@ class IncomingEmailService:
             "channel_type": ChannelType.email,
             "contact_id": contact.id,
             "contact_name": contact.name,
+            "contact_identifier": from_address or None,
             "content_preview": content_preview,
             "event": UcEventType.MESSAGE_CREATED.value,
         }

@@ -21,13 +21,19 @@ _CHANNELS = [e.value for e in UcEventType]
 
 async def _resolve_ws_user(
     websocket: WebSocket, token: str
-) -> tuple[User | None, list[int] | None]:
+) -> tuple[User | None, set[int], bool]:
     """
-    Validate JWT and resolve the user + their accessible carrier_ids.
+    Validate JWT and resolve the user's UnifiedChat event scope.
 
-    Returns (user, carrier_ids) where carrier_ids is None for super_admin/admin
-    (see every carrier's events) or the list of carriers the user is a member
-    of. Returns (None, []) on auth failure.
+    Returns ``(user, member_carrier_ids, include_null)``:
+        - ``member_carrier_ids`` — carriers the user holds a
+          ``user_carrier_roles`` row in.  Required for every user;
+          ``super_admin``/``admin`` get no implicit bypass.
+        - ``include_null`` — whether the user may also receive events
+          whose carrier_id is None (platform primary inbox).  Only
+          ``super_admin``/``admin`` get this.
+
+    Returns ``(None, set(), False)`` on auth failure.
     """
     settings = get_settings()
     secret = settings.SECRET_KEY
@@ -39,23 +45,55 @@ async def _resolve_ws_user(
         user_id = int(payload["sub"])
     except Exception:
         logger.debug("ws_auth_failed", exc_info=True)
-        return None, []
+        return None, set(), False
 
     # Get a DB session from the app's unifiedchat session factory
     session_factory = websocket.app.state.unifiedchat_db_session
     async with session_factory() as db:
         user = await User.find(db, id=user_id)
         if not user or not user.is_active:
-            return None, []
+            return None, set(), False
 
-        if user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-            return user, None
-
+        include_null = user.role in (
+            SystemRoleEnum.super_admin,
+            SystemRoleEnum.admin,
+        )
         result = await db.exec(
             select(UserCarrierRole.carrier_id).where(UserCarrierRole.user_id == user.id)
         )
-        carrier_ids = list(result.all())
-        return user, carrier_ids
+        return user, set(result.all()), include_null
+
+
+def _event_visible_to(
+    data: dict,
+    member_carrier_ids: set[int],
+    include_null: bool,
+) -> bool:
+    """Apply UcScope-style visibility to a UC pub/sub event payload.
+
+    Visibility rules:
+        - ``audience_carrier_ids`` is a list (set by call routing): the
+          user sees the event iff at least one listed carrier is in
+          ``member_carrier_ids``.  An *empty* audience list marks an
+          admin-only event — visible only when ``include_null`` is True.
+        - Otherwise, the legacy ``carrier_id`` field controls visibility:
+            * ``carrier_id`` is non-null → visible iff in membership.
+            * ``carrier_id`` is null (platform primary inbox event) →
+              visible iff ``include_null``.
+
+    Under this policy admins/super_admins do NOT receive events for
+    carriers they have no ``user_carrier_roles`` row in; only their
+    member carriers plus the platform primary inbox.
+    """
+    event_audience = data.get("audience_carrier_ids")
+    if isinstance(event_audience, list):
+        if not event_audience:
+            return include_null
+        return bool(set(event_audience) & member_carrier_ids)
+    event_carrier = data.get("carrier_id")
+    if event_carrier is None:
+        return include_null
+    return event_carrier in member_carrier_ids
 
 
 @router.websocket("")
@@ -80,7 +118,7 @@ async def inbox_ws(websocket: WebSocket):
         await websocket.close(code=4001, reason="Auth timeout or invalid payload")
         return
 
-    user, carrier_ids = await _resolve_ws_user(websocket, token)
+    user, member_carrier_ids, include_null = await _resolve_ws_user(websocket, token)
     if not user:
         await websocket.close(code=4003, reason="Invalid token")
         return
@@ -88,7 +126,8 @@ async def inbox_ws(websocket: WebSocket):
     logger.info(
         "ws_connected",
         user_id=user.id,
-        carrier_scope=carrier_ids,
+        carrier_scope=sorted(member_carrier_ids),
+        include_null=include_null,
     )
 
     # --- Subscribe to Redis pub/sub ---
@@ -107,27 +146,14 @@ async def inbox_ws(websocket: WebSocket):
                 except (json.JSONDecodeError, TypeError):
                     continue
 
-                # Only forward events for carriers the user is a member of.
-                # Guest contacts have carrier_id=None — forward those too,
-                # since they originate from shared inboxes the user already
-                # has access to (e.g. an inbound message from an unknown
-                # number on the platform primary inbox).
-                # carrier_ids=None means admin: forward every event.
-                #
-                # ``audience_carrier_ids`` overrides the default rule for
-                # call events that route by contact-to-carrier match: empty
-                # list = admin-only, non-empty = admin + listed carriers.
-                # When the field is absent the legacy carrier_id rule
-                # applies (so non-call events on shared inboxes still
-                # broadcast as before).
-                event_carrier = data.get("carrier_id")
-                event_audience = data.get("audience_carrier_ids")
-                if carrier_ids is not None:
-                    if isinstance(event_audience, list):
-                        if not (set(event_audience) & set(carrier_ids)):
-                            continue
-                    elif event_carrier is not None and event_carrier not in carrier_ids:
-                        continue
+                # Only forward events the user's UC scope allows — every
+                # user (admins included) must hold an explicit carrier
+                # membership for non-NULL carrier events.  Platform
+                # primary inbox events (carrier_id=None) are restricted
+                # to ``include_null=True`` (admin/super_admin).  See
+                # ``_event_visible_to`` for the full rules.
+                if not _event_visible_to(data, member_carrier_ids, include_null):
+                    continue
 
                 event = {
                     "event": msg["channel"]

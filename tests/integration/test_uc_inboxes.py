@@ -22,7 +22,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import get_carrier_ids, get_uc_carrier_scope, get_uc_db
+from src.api.deps import UcScope, get_carrier_ids, get_uc_carrier_scope, get_uc_db
 from src.core.security import create_access_token, get_password_hash
 from src.db import get_db
 from src.main import app
@@ -142,16 +142,15 @@ class TestListInboxes:
         assert response.status_code == 200
         assert response.json() == []
 
-    async def test_list_inboxes_admin_sees_all_carriers(
+    async def test_list_inboxes_admin_membership_only(
         self, uc_client: tuple, db: AsyncSession, admin_user: User
     ):
-        """Admin sees inboxes across ALL carriers, not just their memberships."""
+        """Even admin sees only inboxes for carriers they have explicit membership in."""
         ac, token = uc_client
         carrier = await _make_carrier(db, usdot="9990002")
         other_carrier = await _make_carrier(db, usdot="9990002b")
 
-        # Admin only has membership in carrier (not other_carrier),
-        # but UcCarrierScope returns None for admins → no carrier filter.
+        # Admin only has membership in carrier (not other_carrier).
         await _assign_carrier_role(db, admin_user, carrier, "carrier_admin")
 
         await _make_inbox(db, name="Inbox A", carrier_id=carrier.id)
@@ -161,11 +160,8 @@ class TestListInboxes:
             BASE + "/", headers={"Authorization": f"Bearer {token}"}
         )
         assert response.status_code == 200
-        data = response.json()
-        # Admin sees BOTH inboxes (UcCarrierScope → None → no filter).
-        names = {d["name"] for d in data}
-        assert "Inbox A" in names
-        assert "Inbox B" in names
+        names = {d["name"] for d in response.json()}
+        assert names == {"Inbox A"}
 
     async def test_list_inboxes_returns_empty_for_user_with_no_carriers(
         self, uc_client: tuple, db: AsyncSession
@@ -430,10 +426,13 @@ class TestCreateInbox:
 
 
 class TestGetInbox:
-    async def test_get_inbox_success_as_admin(self, uc_client: tuple, db: AsyncSession):
-        """GET /{id} returns the inbox for an admin."""
+    async def test_get_inbox_success_as_admin(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
+        """GET /{id} returns the inbox when the admin has carrier membership."""
         ac, token = uc_client
         carrier = await _make_carrier(db, usdot="9990009")
+        await _assign_carrier_role(db, admin_user, carrier, "carrier_admin")
         inbox = await _make_inbox(db, name="My Inbox", carrier_id=carrier.id)
 
         response = await ac.get(
@@ -466,7 +465,7 @@ class TestGetInbox:
 
         # Scope the caller to only carrier_a — inbox_b should be invisible.
         async def override_carrier_scope():
-            return [carrier_a.id]
+            return UcScope(carrier_ids=[carrier_a.id], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -516,10 +515,17 @@ class TestGetInbox:
 
 
 class TestUpdateInbox:
-    async def test_update_inbox_name_as_admin(self, uc_client: tuple, db: AsyncSession):
-        """PATCH /{id} updates the name of an inbox."""
+    async def test_update_inbox_name_as_admin(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
+        """PATCH /{id} updates the name of an inbox.
+
+        Per RBAC v2 admins still need explicit `inboxes.manage` on the
+        carrier — the endpoint no longer auto-bypasses for system roles.
+        """
         ac, token = uc_client
         carrier = await _make_carrier(db, usdot="9990013")
+        await _assign_carrier_role(db, admin_user, carrier, "carrier_owner")
         inbox = await _make_inbox(db, name="Old Name", carrier_id=carrier.id)
 
         response = await ac.patch(
@@ -665,13 +671,17 @@ class TestUpdateInbox:
 
         app.dependency_overrides.clear()
 
-    async def test_update_inbox_admin_can_reassign_carrier(
-        self, uc_client: tuple, db: AsyncSession
+    async def test_update_inbox_admin_cannot_reassign_carrier(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
     ):
-        """Admin can move an inbox to a different carrier."""
+        """Carrier reassignment via PATCH is blocked uniformly — even an
+        admin with `inboxes.manage` on both carriers cannot move an inbox
+        between carriers (no admin bypass per RBAC v2)."""
         ac, token = uc_client
         carrier_a = await _make_carrier(db, usdot="9990018")
         carrier_b = await _make_carrier(db, usdot="9990019")
+        await _assign_carrier_role(db, admin_user, carrier_a, "carrier_owner")
+        await _assign_carrier_role(db, admin_user, carrier_b, "carrier_owner")
         inbox = await _make_inbox(db, name="Movable Inbox", carrier_id=carrier_a.id)
 
         with patch(
@@ -683,6 +693,5 @@ class TestUpdateInbox:
                 json={"carrier_id": carrier_b.id},
                 headers={"Authorization": f"Bearer {token}"},
             )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["carrier_id"] == carrier_b.id
+        assert response.status_code == 403
+        assert "carrier" in response.json()["detail"].lower()

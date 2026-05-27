@@ -96,13 +96,11 @@ async def notify_lawyer_after_escalation(
     # them. If any of these setup steps fail, neither channel can send —
     # mark fully-failed but never raise.
     #
-    # We resolve the *carrier's own* inbox directly here (not via
-    # ``resolve_inbox_for_user``) because that helper sends system-tier
-    # admins through the platform primary inbox, but the lawyer's
-    # conversation belongs to the carrier. The frontend's "Go to inbox"
-    # affordance picks the carrier inbox via ``useDefaultInbox(carrierId)``
-    # — using the carrier inbox here keeps both flows pointed at the same
-    # conversation row.
+    # We look up the carrier's own custom inbox directly: this path runs
+    # from a system context (no acting user) and we want the lawyer's
+    # conversation to land on the carrier's queue — which is also where
+    # the frontend's "Go to inbox" affordance navigates via
+    # ``useDefaultInbox(carrierId)``.
     try:
         inbox = await _resolve_carrier_inbox(db, carrier.id)
     except Exception as exc:
@@ -344,11 +342,11 @@ async def _dispatch_message_events(dispatcher, conversation, inbox, message) -> 
 async def _resolve_carrier_inbox(db: AsyncSession, carrier_id: int) -> UcInbox:
     """Return the carrier's custom UnifiedChat inbox.
 
-    Bypasses :func:`resolve_inbox_for_user`'s admin → primary routing so that
-    lawyer notifications always land in the carrier's queue. The frontend's
+    Lawyer notifications run from a system context (no acting user), so
+    we look up the carrier inbox directly rather than going through a
+    user-scoped resolver. The frontend's
     `useDefaultInbox(channel, carrierId)` resolves to the same carrier
-    inbox, which is what keeps "Go to inbox" pointing at the existing
-    conversation.
+    inbox, which keeps "Go to inbox" pointing at the existing conversation.
     """
     result = await db.exec(
         select(UcInbox)

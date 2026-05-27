@@ -219,26 +219,31 @@ async def proxy_email_attachment(
             detail="Attachment not found",
         )
 
-    # Tenant isolation: verify the requesting user can access this message's carrier.
-    # TODO: Remove the super_admin/admin bypass below — the admin-sees-all-carriers
-    #  policy was removed; all users must have explicit user_carrier_roles membership
-    #  (see get_carrier_ids). This bypass was copied from the stale
-    #  get_uc_carrier_scope() pattern which also needs the same cleanup.
+    # Tenant isolation: verify the requesting user has access to the
+    # message's carrier.  Carrier-scoped messages require explicit
+    # ``user_carrier_roles`` membership.  ``carrier_id IS NULL`` messages
+    # (platform primary inbox) are additionally accessible to
+    # ``super_admin``/``admin``, mirroring ``get_uc_carrier_scope``.
     from fleetmule_core.models.user import SystemRoleEnum
 
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if msg.carrier_id is not None:
-            membership_result = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == current_user.id,
-                    UserCarrierRole.carrier_id == msg.carrier_id,
-                )
+    if msg.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Attachment not found",
             )
-            if membership_result.first() is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Attachment not found",
-                )
+    else:
+        membership_result = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == msg.carrier_id,
+            )
+        )
+        if membership_result.first() is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Attachment not found",
+            )
 
     attrs = msg.content_attributes or {}
     agentmail_inbox_id = attrs.get("agentmail_inbox_id")

@@ -8,7 +8,7 @@ from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db
+from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, uc_scope_filter
 from src.schemas.uc_inbox import (
     ChannelDefaultsMap,
     ChannelUpdateBody,
@@ -80,21 +80,19 @@ class InboxUpdate(SQLModel):
 @router.get("/", response_model=list[InboxRead])
 async def list_inboxes(
     current_user: CurrentUser,
-    carrier_ids: UcCarrierScope,
+    scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """List inboxes the caller can see.
 
     Carrier users see only the custom inboxes for carriers they hold a
-    role in — the platform primary inbox is hidden from them even when
-    one of their carrier inboxes is configured to use the system default.
-    super_admin/admin always see every inbox, including the primary.
+    ``user_carrier_roles`` role in.  ``super_admin``/``admin`` additionally
+    see the platform primary inbox (``carrier_id IS NULL``).
     """
-    if carrier_ids is not None and not carrier_ids:
+    where = uc_scope_filter(UcInbox.carrier_id, scope)
+    if where is None:
         return []
-    stmt = select(UcInbox)
-    if carrier_ids is not None:
-        stmt = stmt.where(UcInbox.carrier_id.in_(carrier_ids))
+    stmt = select(UcInbox).where(where)
     result = await db.exec(stmt)
     inboxes = list(result.all())
 
@@ -176,7 +174,7 @@ async def create_inbox(
 async def get_inbox(
     inbox_id: int,
     current_user: CurrentUser,
-    carrier_ids: UcCarrierScope,
+    scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Get a single inbox by ID, scoped by the caller's carrier access."""
@@ -185,7 +183,12 @@ async def get_inbox(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
-    if carrier_ids is not None and inbox.carrier_id not in carrier_ids:
+    in_scope = (
+        inbox.carrier_id in scope.carrier_ids
+        if inbox.carrier_id is not None
+        else scope.include_null
+    )
+    if not in_scope:
         # 404 rather than 403 — don't leak existence across tenants.
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
@@ -220,17 +223,19 @@ async def update_inbox(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
 
-    is_system_admin = current_user.role in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    )
-
-    if not is_system_admin:
-        if inbox.carrier_id is None:
-            # Primary inbox — not accessible without carrier membership.
+    # Permission gate: primary inboxes (carrier_id IS NULL) are managed
+    # via the residual super_admin/admin privilege over NULL-carrier rows.
+    # Carrier-scoped inboxes require `inboxes.manage` on the owning carrier
+    # for every user — no admin bypass per RBAC v2.
+    if inbox.carrier_id is None:
+        if current_user.role not in (
+            SystemRoleEnum.super_admin,
+            SystemRoleEnum.admin,
+        ):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
             )
+    else:
         allowed = await has_carrier_permission(
             db, current_user, inbox.carrier_id, _MANAGE_PERMISSION
         )
@@ -239,14 +244,18 @@ async def update_inbox(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="No inbox management permission for this carrier",
             )
-        # Non-admin users may not reassign an inbox to a different carrier.
-        updates = body.model_dump(exclude_unset=True)
-        new_carrier_id = updates.get("carrier_id", inbox.carrier_id)
-        if new_carrier_id != inbox.carrier_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot change the carrier of an inbox",
-            )
+
+    # Reassigning an inbox to a different carrier is not supported via
+    # this endpoint — applies uniformly to every user.
+    updates_preview = body.model_dump(exclude_unset=True)
+    if (
+        "carrier_id" in updates_preview
+        and updates_preview["carrier_id"] != inbox.carrier_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot change the carrier of an inbox",
+        )
 
     previous_phone = inbox.phone_number
     previous_carrier_id = inbox.carrier_id
@@ -292,8 +301,11 @@ async def _load_inbox_for_manage(
 ) -> UcInbox:
     """Load an inbox and assert the caller can manage its channels.
 
-    Mirrors the gating in :func:`update_inbox` so channel mutation goes
-    through the same ``inboxes.manage`` permission check.
+    Mirrors the gating in :func:`update_inbox`: primary inboxes
+    (``carrier_id IS NULL``) are managed via the residual
+    super_admin/admin privilege; carrier-scoped inboxes require
+    ``inboxes.manage`` on the owning carrier for every user — no admin
+    bypass per RBAC v2.
     """
     inbox = await UcInbox.find(db, inbox_id)
     if not inbox:
@@ -301,17 +313,16 @@ async def _load_inbox_for_manage(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
 
-    is_system_admin = current_user.role in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    )
-    if is_system_admin:
+    if inbox.carrier_id is None:
+        if current_user.role not in (
+            SystemRoleEnum.super_admin,
+            SystemRoleEnum.admin,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
+            )
         return inbox
 
-    if inbox.carrier_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
-        )
     allowed = await has_carrier_permission(
         db, current_user, inbox.carrier_id, _MANAGE_PERMISSION
     )

@@ -224,12 +224,19 @@ async def _create_email_message(
     )
     fallback_name, fallback_email = _resolve_sender_info(current_user)
 
+    # Top-level ``subject`` from the request takes precedence over
+    # ``content_attributes.subject`` so the composer's subject input wins
+    # over any stale value carried in the attributes blob.
+    content_attrs = dict(body.content_attributes or {})
+    if body.subject and body.subject.strip():
+        content_attrs["subject"] = body.subject.strip()
+
     message = await service.send_text(
         content=body.content or "",
         sender_id=current_user.id,
         content_type=body.content_type,
         message_type=body.message_type,
-        content_attributes=body.content_attributes or {},
+        content_attributes=content_attrs,
         private=body.private,
         sender_name=body.sender_name or fallback_name,
         sender_email=body.sender_email or fallback_email,

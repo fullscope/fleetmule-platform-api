@@ -17,9 +17,11 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import ASGITransport, AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import (
+    UcScope,
     get_carrier_ids,
     get_uc_carrier_scope,
     get_uc_db,
@@ -100,6 +102,26 @@ async def _make_contact(
     return contact
 
 
+async def _assign_carrier_admin(db: AsyncSession, user: User, carrier: Client) -> None:
+    """Give `user` the `carrier_admin` role on `carrier` (grants
+    `contacts.delete` among others — see fleetmule_core.rbac.seed)."""
+    from fleetmule_core.models.carrier_role import CarrierRole
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    result = await db.exec(
+        select(CarrierRole).where(CarrierRole.name == "carrier_admin")
+    )
+    role = result.one()
+    db.add(
+        UserCarrierRole(
+            user_id=user.id,
+            carrier_id=carrier.id,
+            carrier_role_id=role.id,
+        )
+    )
+    await db.commit()
+
+
 async def _make_driver(db: AsyncSession, *, client_id: int) -> Driver:
     driver = Driver(
         first_name="John",
@@ -119,7 +141,16 @@ async def _make_driver(db: AsyncSession, *, client_id: int) -> Driver:
 
 @pytest_asyncio.fixture
 async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
-    """AsyncClient with UC dependency overrides — logged in as admin."""
+    """AsyncClient with UC dependency overrides — logged in as admin.
+
+    The admin user is given a *permissive* UC carrier scope (all carriers
+    currently in the db at request time).  In production every user — admins
+    included — must hold an explicit ``user_carrier_roles`` row, but the CRUD
+    tests below are orthogonal to that policy; pre-assigning the admin to
+    every carrier created in a test would just be ceremony.  Tests that
+    specifically assert the membership-only policy override
+    ``get_uc_carrier_scope`` themselves to a narrower set.
+    """
     mock_dispatcher = AsyncMock()
     mock_dispatcher.dispatch = AsyncMock()
 
@@ -132,9 +163,14 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     async def override_get_uc_dispatcher(request=None):
         return mock_dispatcher
 
+    async def override_carrier_scope():
+        result = await db.exec(select(Client.id))
+        return UcScope(carrier_ids=list(result.all()), include_null=True)
+
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_uc_db] = override_get_uc_db
     app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
+    app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
 
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
@@ -159,10 +195,11 @@ class TestListContacts:
         assert response.status_code == 200
         assert response.json() == []
 
-    async def test_list_contacts_admin_sees_all(
+    async def test_list_contacts_admin_sees_member_and_null_carrier(
         self, uc_client: tuple, db: AsyncSession
     ):
-        """Admin sees all non-blocked contacts regardless of carrier."""
+        """Admin sees contacts for member carriers AND ``carrier_id IS NULL``
+        (platform primary inbox).  Non-admins do not see the NULL rows."""
         ac, _, token = uc_client
         carrier = await _make_carrier(db, usdot="8880002")
         await _make_contact(db, name="Contact A", carrier_id=carrier.id)
@@ -174,8 +211,8 @@ class TestListContacts:
             BASE + "/", headers={"Authorization": f"Bearer {token}"}
         )
         assert response.status_code == 200
-        data = response.json()
-        assert len(data) == 2
+        names = {row["name"] for row in response.json()}
+        assert names == {"Contact A", "Contact B"}
 
     async def test_list_contacts_excludes_blocked_by_default(
         self, uc_client: tuple, db: AsyncSession
@@ -451,10 +488,15 @@ class TestCreateContact:
         assert data["is_guest"] is False
         assert data["id"] is not None
 
-    async def test_create_contact_returns_404_for_invalid_carrier_id(
+    async def test_create_contact_returns_403_for_carrier_id_out_of_scope(
         self, uc_client: tuple
     ):
-        """POST / returns 404 when the referenced carrier_id does not exist."""
+        """POST / returns 403 when the carrier_id is outside the caller's scope.
+
+        The scope check fires before the existence lookup so we don't leak
+        existence of carriers the caller has no membership in.  This applies
+        equally to genuinely non-existent carrier ids.
+        """
         ac, _, token = uc_client
         payload = {
             "contact_type": "client",
@@ -466,8 +508,7 @@ class TestCreateContact:
             json=payload,
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert response.status_code == 404
-        assert "client" in response.json()["detail"].lower()
+        assert response.status_code == 403
 
     async def test_create_contact_with_valid_driver_id(
         self, uc_client: tuple, db: AsyncSession
@@ -810,7 +851,7 @@ class TestGetContact:
         )
 
         async def override_carrier_scope():
-            return [carrier_a.id]
+            return UcScope(carrier_ids=[carrier_a.id], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -924,7 +965,7 @@ class TestUpdateContact:
         )
 
         async def override_carrier_scope():
-            return [carrier_a.id]
+            return UcScope(carrier_ids=[carrier_a.id], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -1010,7 +1051,11 @@ class TestUpdateContact:
     ):
         """Reassigning a contact to a carrier moves its existing conversation
         and messages onto the carrier's inbox so a callback from that carrier
-        reuses the thread instead of starting a new one."""
+        reuses the thread instead of starting a new one.
+
+        The contact starts with ``carrier_id=NULL`` (guest on the platform
+        primary inbox) which is accessible only to admin/super_admin.
+        """
         from fleetmule_core.models.uc_inbox import UcInboxType
 
         ac, _, token = uc_client
@@ -1075,8 +1120,6 @@ class TestUpdateContact:
         assert conv.inbox_id == carrier_inbox.id
         assert msg.carrier_id == carrier.id
         assert msg.inbox_id == carrier_inbox.id
-
-        from sqlmodel import select
 
         ci_rows = (
             await db.exec(
@@ -1160,11 +1203,16 @@ async def _make_conversation(
 
 class TestDeleteContact:
     async def test_delete_contact_success_admin(
-        self, uc_client: tuple, db: AsyncSession
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
     ):
-        """DELETE /{id} returns 204, removes the contact and dispatches events."""
+        """DELETE /{id} returns 204, removes the contact and dispatches events.
+
+        Admin requires explicit `contacts.delete` permission via
+        user_carrier_roles — no admin bypass per RBAC v2.
+        """
         ac, mock_dispatcher, token = uc_client
         carrier = await _make_carrier(db, usdot="8880030")
+        await _assign_carrier_admin(db, admin_user, carrier)
         inbox = await _make_inbox(db, carrier_id=carrier.id)
         contact = await _make_contact(
             db,
@@ -1210,11 +1258,12 @@ class TestDeleteContact:
         assert events.count(UcEventType.INBOX_UPDATED) == 1
 
     async def test_delete_contact_with_no_conversations_dispatches_no_inbox_event(
-        self, uc_client: tuple, db: AsyncSession
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
     ):
         """A contact without conversations skips INBOX_UPDATED but still emits CONTACT_UPDATED."""
         ac, mock_dispatcher, token = uc_client
         carrier = await _make_carrier(db, usdot="8880031")
+        await _assign_carrier_admin(db, admin_user, carrier)
         contact = await _make_contact(
             db, name="NoConvs", carrier_id=carrier.id, email="nc@example.com"
         )
@@ -1255,7 +1304,7 @@ class TestDeleteContact:
         )
 
         async def override_carrier_scope():
-            return [carrier_a.id]
+            return UcScope(carrier_ids=[carrier_a.id], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
