@@ -22,6 +22,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import (
+    UcScope,
     get_carrier_ids,
     get_uc_carrier_scope,
     get_uc_db,
@@ -45,9 +46,17 @@ BASE = "/api/v1/unifiedchat/conversations"
 # ---------------------------------------------------------------------------
 
 
+# Default test carrier id used by the helpers below.  The CRUD tests in this
+# module are orthogonal to the UC membership-only policy, so the fixture's
+# scope override (see ``uc_client``) treats this id as in-scope for admin.
+# Tests that exercise platform-primary-inbox semantics (``carrier_id IS NULL``)
+# pass ``carrier_id=None`` explicitly and exercise the policy refusal.
+_DEFAULT_CARRIER_ID = 1
+
+
 async def _make_inbox(
     db: AsyncSession,
-    carrier_id: int | None = None,
+    carrier_id: int | None = _DEFAULT_CARRIER_ID,
     name: str = "Test Inbox",
     email: str | None = "inbox@test.com",
     phone_number: str | None = None,
@@ -64,7 +73,7 @@ async def _make_inbox(
 
 async def _make_contact(
     db: AsyncSession,
-    carrier_id: int | None = None,
+    carrier_id: int | None = _DEFAULT_CARRIER_ID,
     email: str | None = "contact@test.com",
     phone_number: str | None = None,
     name: str = "Test Contact",
@@ -87,7 +96,7 @@ async def _make_conversation(
     db: AsyncSession,
     inbox_id: int,
     contact_id: int,
-    carrier_id: int | None = None,
+    carrier_id: int | None = _DEFAULT_CARRIER_ID,
     status: str = "open",
 ) -> UcConversation:
     # Compute next display_id manually
@@ -132,7 +141,16 @@ async def _make_message(
 
 @pytest_asyncio.fixture
 async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
-    """AsyncClient with UC dependency overrides for admin user."""
+    """AsyncClient with UC dependency overrides for admin user.
+
+    The admin is given a permissive UC carrier scope (every distinct
+    ``carrier_id`` present on UC inbox / contact / conversation rows at
+    request time, plus the default test carrier id).  In production every
+    user — admins included — must hold an explicit ``user_carrier_roles``
+    row; pre-assigning that for the CRUD tests below would just be
+    ceremony.  Tests that specifically verify the membership-only policy
+    override ``get_uc_carrier_scope`` themselves to a narrower set.
+    """
     mock_dispatcher = AsyncMock()
     mock_dispatcher.dispatch = AsyncMock()
 
@@ -145,9 +163,21 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     async def override_get_uc_dispatcher(request=None):
         return mock_dispatcher
 
+    async def override_carrier_scope():
+        ids: set[int] = {_DEFAULT_CARRIER_ID}
+        for col in (
+            UcConversation.carrier_id,
+            UcContact.carrier_id,
+            UcInbox.carrier_id,
+        ):
+            result = await db.exec(select(col).where(col.isnot(None)))
+            ids.update(result.all())
+        return UcScope(carrier_ids=list(ids), include_null=True)
+
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_uc_db] = override_get_uc_db
     app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
+    app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
 
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
@@ -172,13 +202,14 @@ class TestListConversations:
         assert response.status_code == 200
         assert response.json() == []
 
-    async def test_list_conversations_returns_all_for_admin(
+    async def test_list_conversations_admin_sees_primary_inbox_rows(
         self, uc_client: tuple, db: AsyncSession
     ):
-        """Admin sees all conversations regardless of carrier."""
+        """Admin/super_admin see ``carrier_id IS NULL`` conversations
+        (platform primary inbox) in addition to their member carriers."""
         ac, _, token = uc_client
         inbox = await _make_inbox(db, carrier_id=None)
-        contact = await _make_contact(db)
+        contact = await _make_contact(db, carrier_id=None)
         await _make_conversation(db, inbox.id, contact.id, carrier_id=None)
         await _make_conversation(db, inbox.id, contact.id, carrier_id=None)
 
@@ -186,8 +217,7 @@ class TestListConversations:
             BASE + "/", headers={"Authorization": f"Bearer {token}"}
         )
         assert response.status_code == 200
-        data = response.json()
-        assert len(data) == 2
+        assert len(response.json()) == 2
 
     async def test_list_conversations_filter_by_inbox_id(
         self, uc_client: tuple, db: AsyncSession
@@ -312,7 +342,9 @@ class TestGetConversation:
         conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=42)
 
         async def override_carrier_scope():
-            return [999]  # Different from conv.carrier_id=42
+            return UcScope(
+                carrier_ids=[999], include_null=False
+            )  # Different from conv.carrier_id=42
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -629,7 +661,7 @@ class TestUpdateConversation:
         conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=42)
 
         async def override_carrier_scope():
-            return [999]
+            return UcScope(carrier_ids=[999], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -810,7 +842,7 @@ class TestDeleteConversation:
         conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=42)
 
         async def override_carrier_scope():
-            return [999]
+            return UcScope(carrier_ids=[999], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:

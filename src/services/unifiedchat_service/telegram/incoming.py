@@ -189,6 +189,16 @@ class TelegramIncomingMessageService:
         if self.is_group and sender_name and content_preview:
             content_preview = f"{sender_name}: {content_preview}"
         contact_display_name = self.chat_title if self.is_group else contact.name
+        # Identifier shown in toast titles when contact has no name.
+        # Groups: prefer the chat title (chat_id is meaningless to operators).
+        # 1:1 chats: @username if present, else fall back to the numeric telegram_id.
+        if self.is_group:
+            contact_identifier = self.chat_title or self.chat_id
+        else:
+            sender_username = sender.get("username")
+            contact_identifier = (
+                f"@{sender_username}" if sender_username else sender_id_str
+            )
         carrier_name: str | None = None
         if conversation.carrier_id is not None:
             carrier_obj = await Carrier.find(self.db, conversation.carrier_id)
@@ -203,6 +213,7 @@ class TelegramIncomingMessageService:
             "channel_type": ChannelType.telegram,
             "contact_id": contact.id,
             "contact_name": contact_display_name,
+            "contact_identifier": contact_identifier,
             "content_preview": content_preview,
             "event": UcEventType.MESSAGE_CREATED.value,
         }

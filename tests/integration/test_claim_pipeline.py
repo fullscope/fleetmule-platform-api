@@ -16,7 +16,7 @@ shares with every other route in this file.
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
@@ -137,6 +137,29 @@ def _base(carrier_id: int, incident_id: int, claim_id: int) -> str:
         f"/api/v1/carriers/{carrier_id}/compliance/incidents/{incident_id}"
         f"/claims/{claim_id}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _mock_s3():
+    """Patch claim_pipeline.get_s3_service so event serialization never reaches AWS.
+
+    Why: ``_serialize_event`` calls ``get_s3_service()`` which instantiates an
+    ``S3Service`` whose ``__init__`` runs ``head_bucket`` and raises
+    ``NoCredentialsError`` in test envs.  Event payloads created here never
+    set ``s3_key``, so a stub presigner that returns ``None`` is enough.
+    """
+    s3 = MagicMock()
+    s3.get_presigned_download_url.return_value = None
+    with patch(
+        "src.api.v1.endpoints.claim_pipeline.get_s3_service",
+        return_value=s3,
+    ):
+        yield s3
 
 
 # ---------------------------------------------------------------------------

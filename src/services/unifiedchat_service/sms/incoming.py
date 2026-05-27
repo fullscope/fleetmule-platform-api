@@ -119,6 +119,7 @@ class SmsIncomingMessageService:
             "channel_type": ChannelType.sms,
             "contact_id": contact.id,
             "contact_name": contact.name,
+            "contact_identifier": from_phone,
             "content_preview": content_preview,
             "event": UcEventType.MESSAGE_CREATED.value,
         }

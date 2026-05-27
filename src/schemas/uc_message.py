@@ -13,6 +13,9 @@ class MessageCreate(BaseModel):
     channel_type: str | None = None
     sender_name: str | None = None
     sender_email: str | None = None
+    # Top-level convenience field that the email send path merges into
+    # ``content_attributes["subject"]``. Ignored on non-email channels.
+    subject: str | None = None
 
 
 class MessageRead(BaseModel):
