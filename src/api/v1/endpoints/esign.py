@@ -2765,14 +2765,7 @@ async def create_package(
 
         template_names.append(template_for_autofill.name)
 
-    # 7. Commit the entire transaction (package + agreements + signers).
-    # This must happen BEFORE sending the email so the package is always
-    # persisted even when the email provider returns an error.  Email delivery
-    # is best-effort — a provider failure must never roll back the signing
-    # package that was just created.
-    await db.commit()
-
-    # 8. Send ONE package email to first signer (best-effort)
+    # 7. Send ONE package email to first signer
     signing_url = (
         f"{settings.FRONTEND_BASE_URL}/sign/package"
         f"/{package.uuid}/{package.signer_token}"
@@ -2780,45 +2773,30 @@ async def create_package(
     if signer_email:
         from src.utils.email_compat import idem_kwargs
 
-        try:
-            email_service.send_esign_package_request(
-                signer_name=signer_name,
-                signer_email=signer_email,
-                package_name=package_name,
-                document_count=len(resolved_template_ids),
-                document_names=template_names,
-                signing_url=signing_url,
-                **idem_kwargs(f"esign:pkg:{package.id}:req"),
+        email_service.send_esign_package_request(
+            signer_name=signer_name,
+            signer_email=signer_email,
+            package_name=package_name,
+            document_count=len(resolved_template_ids),
+            document_names=template_names,
+            signing_url=signing_url,
+            **idem_kwargs(f"esign:pkg:{package.id}:req"),
+        )
+        # Log email_sent event for each agreement in the package
+        await db.flush()  # ensure all agreements are visible for the query
+        pkg_agreements_result = await db.exec(
+            select(EsignAgreement).where(EsignAgreement.package_id == package.id)
+        )
+        for pkg_agr in pkg_agreements_result.all():
+            email_event = EsignEvent(
+                agreement_id=pkg_agr.id,
+                type=EsignEventType.email_sent,
+                description=f"Package signing request emailed to {signer_email}",
             )
-            # Log email_sent event for each agreement in the package.
-            # These audit events are also best-effort: if they fail the
-            # package is already committed and the 201 response is sent.
-            try:
-                pkg_agreements_result = await db.exec(
-                    select(EsignAgreement).where(EsignAgreement.package_id == package.id)
-                )
-                for pkg_agr in pkg_agreements_result.all():
-                    email_event = EsignEvent(
-                        agreement_id=pkg_agr.id,
-                        type=EsignEventType.email_sent,
-                        description=f"Package signing request emailed to {signer_email}",
-                    )
-                    db.add(email_event)
-                await db.commit()
-            except Exception as audit_exc:
-                logger.warning(
-                    "esign_package_email_event_log_failed",
-                    package_id=package.id,
-                    signer_email=signer_email,
-                    error=str(audit_exc),
-                )
-        except Exception as email_exc:
-            logger.warning(
-                "esign_package_email_send_failed",
-                package_id=package.id,
-                signer_email=signer_email,
-                error=str(email_exc),
-            )
+            db.add(email_event)
+
+    # 8. Commit the entire transaction (package + agreements + signers + events)
+    await db.commit()
 
     # 9. Reload package with agreements (templates loaded via selectin on agreements)
     await db.refresh(package, attribute_names=["agreements"])
