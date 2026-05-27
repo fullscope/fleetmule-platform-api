@@ -385,18 +385,13 @@ async def upload_document(
                 client_id=client.id,
             )
 
-    # Auto-extract with AI when requested (best-effort, never fails the upload)
+    # Dispatch AI extraction as a background Celery task so the HTTP response
+    # is not blocked by slow Gemini calls (which can take 60–355s in production).
     if use_ai:
-        try:
-            from fleetmule_core.services.docs.documents import extract_document_data
+        from src.workers.tasks.document_extraction import run_document_extraction
 
-            await extract_document_data(db, document.id)
-        except Exception as exc:
-            import structlog
-
-            structlog.get_logger(__name__).warning(
-                "auto_extraction_failed", document_id=document.id, error=str(exc)
-            )
+        run_document_extraction.delay(document.id)
+        logger.info("document_extraction_queued", document_id=document.id)
 
     # Reload with files relationship
     result = await db.exec(
