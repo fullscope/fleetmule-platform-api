@@ -1000,10 +1000,17 @@ def _instantiate_portal_client(permit_type: PermitType, credential, config):
     from fleetmule_core.integrations.permits.kentucky import KentuckyKYUClient
 
     if permit_type == PermitType.kentucky:
+        from src.settings import get_settings
+
+        settings = get_settings()
+        capsolver_key = settings.CAPSOLVER_API_KEY.get_secret_value()
+        ky_config_data = {**(config.config_data or {})}
+        if capsolver_key:
+            ky_config_data["capsolver_api_key"] = capsolver_key
         return KentuckyKYUClient(
             username=credential.username,
             password=credential.password,
-            config_data=config.config_data or {},
+            config_data=ky_config_data,
         )
 
     from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
