@@ -1,18 +1,14 @@
 """Resolve, load, and upsert UnifiedChat inboxes.
 
-Request-time routing (``resolve_inbox_for_user``):
-
-- System users (``super_admin``, ``admin``, ``manager``) always use the
-  platform's **primary** inbox (``type=UcInboxType.primary``,
-  ``carrier_id=NULL``) regardless of any provided ``carrier_id``.
-- Carrier users use the **custom** inbox for the specified carrier
-  (``type=UcInboxType.custom``, ``carrier_id=<carrier>``). The caller must
-  provide ``carrier_id``; the resolver verifies the user has a role in
-  that carrier via ``user_carrier_roles``.
-
 Bootstrap-time management (``load_primary_inbox`` / ``upsert_primary_inbox``):
 used by ``uc_initialize`` at app startup to create the singleton primary
 inbox and later persist the resolved TwiML App SID on it.
+
+Request-time routing helpers used by the chat surfaces:
+``resolve_transport_inbox``, ``resolve_record_inbox``,
+``find_inbox_by_phone_number``, ``list_voice_inboxes_for_user``,
+``find_carrier_ids_with_contact_phone``,
+``find_inbox_ids_routing_through_primary_voice``.
 """
 
 from __future__ import annotations
@@ -33,42 +29,6 @@ logger = structlog.get_logger(__name__)
 ChannelDefaultName = Literal["email", "telegram", "phone"]
 
 PRIMARY_INBOX_NAME = "Fleetmule Platform"
-
-_SYSTEM_ROLES = (
-    SystemRoleEnum.super_admin,
-    SystemRoleEnum.admin,
-)
-
-
-async def resolve_inbox_for_user(
-    db: AsyncSession,
-    user: User,
-    carrier_id: int | None = None,
-) -> UcInbox:
-    """Return the inbox that ``user`` should transact against.
-
-    Raises:
-        HTTPException 400: carrier user called without ``carrier_id``.
-        HTTPException 403: carrier user lacks a role in ``carrier_id``.
-        HTTPException 503: no matching inbox exists yet (startup failed or
-            per-carrier inbox not provisioned).
-    """
-    if user.role in _SYSTEM_ROLES:
-        return await _resolve_primary_inbox(db)
-    return await _resolve_carrier_inbox(db, user, carrier_id)
-
-
-async def _resolve_primary_inbox(db: AsyncSession) -> UcInbox:
-    inbox = await load_primary_inbox(db)
-    if inbox is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "Platform primary inbox has not been initialized yet — "
-                "check startup logs for uc_initialize failures."
-            ),
-        )
-    return inbox
 
 
 async def load_primary_inbox(db: AsyncSession) -> UcInbox | None:
@@ -345,83 +305,40 @@ async def list_voice_inboxes_for_user(
     SDK Device per account so inbound calls arriving on any of those
     accounts can resolve their ``<Client>`` identity.
 
-    Access rules:
-      - super_admin / admin: primary inbox + every custom inbox.
-      - manager: every custom inbox for carriers they hold a role in.
-        (No primary — managers don't operate the platform's own number.)
-      - user: every custom inbox for carriers they hold a role in.
+    Access rules (no admin bypass for carrier-scoped inboxes per RBAC v2):
+      - Every user (including super_admin/admin): every custom inbox for
+        carriers they hold a ``user_carrier_roles`` role in.
+      - super_admin / admin additionally see the platform primary inbox
+        (residual privilege over ``carrier_id IS NULL`` rows).
 
     Inboxes are returned with the primary inbox (if any) first, then
     custom inboxes sorted by id — gives the frontend a deterministic
     fan-out order that's stable across mints.
     """
-    is_super_or_admin = user.role in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    )
+    inboxes: list[UcInbox] = []
 
-    if is_super_or_admin:
-        result = await db.exec(select(UcInbox).order_by(UcInbox.type, UcInbox.id))
-        return list(result.all())
+    # Residual super_admin/admin privilege: access to the platform
+    # primary inbox (carrier_id IS NULL).
+    if user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+        primary = await load_primary_inbox(db)
+        if primary is not None:
+            inboxes.append(primary)
 
-    # Carrier-tier users (manager / user / regular roles) see only
-    # carriers they're a member of — same model as the rest of the
-    # carrier-scoped endpoints.
+    # Carrier-scoped inboxes require explicit user_carrier_roles
+    # membership for every user (including admins).
     role_result = await db.exec(
         select(UserCarrierRole.carrier_id).where(UserCarrierRole.user_id == user.id)
     )
     carrier_ids = [c for c in role_result.all() if c is not None]
-    if not carrier_ids:
-        return []
+    if carrier_ids:
+        inbox_result = await db.exec(
+            select(UcInbox)
+            .where(
+                UcInbox.type == UcInboxType.custom,
+                UcInbox.carrier_id.in_(carrier_ids),
+            )
+            .order_by(UcInbox.id)
+        )
+        inboxes.extend(inbox_result.all())
 
-    inbox_result = await db.exec(
-        select(UcInbox)
-        .where(
-            UcInbox.type == UcInboxType.custom,
-            UcInbox.carrier_id.in_(carrier_ids),
-        )
-        .order_by(UcInbox.id)
-    )
-    return list(inbox_result.all())
-
-
-async def _resolve_carrier_inbox(
-    db: AsyncSession,
-    user: User,
-    carrier_id: int | None,
-) -> UcInbox:
-    if carrier_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="carrier_id is required for carrier-tier users",
-        )
-
-    role_result = await db.exec(
-        select(UserCarrierRole)
-        .where(
-            UserCarrierRole.user_id == user.id,
-            UserCarrierRole.carrier_id == carrier_id,
-        )
-        .limit(1)
-    )
-    if role_result.first() is None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="No access to this carrier",
-        )
-
-    inbox_result = await db.exec(
-        select(UcInbox)
-        .where(
-            UcInbox.type == UcInboxType.custom,
-            UcInbox.carrier_id == carrier_id,
-        )
-        .limit(1)
-    )
-    inbox = inbox_result.first()
-    if inbox is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"No UnifiedChat inbox is provisioned for carrier {carrier_id}",
-        )
-    return inbox
+    return inboxes

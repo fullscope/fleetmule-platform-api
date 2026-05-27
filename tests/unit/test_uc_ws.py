@@ -180,19 +180,22 @@ class TestResolveWsUser:
     # ------------------------------------------------------------------
 
     async def test_invalid_jwt_returns_none(self):
-        """A completely invalid token string must return (None, [])."""
+        """A completely invalid token string must return (None, set(), False)."""
         app = _build_app()
         ws = _build_resolve_websocket(app)
 
         mock_settings = _mock_settings()
         with patch(f"{_MODULE}.get_settings", return_value=mock_settings):
-            user, carrier_ids = await uc_ws._resolve_ws_user(ws, "not-a-jwt")
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, "not-a-jwt"
+            )
 
         assert user is None
-        assert carrier_ids == []
+        assert member_carrier_ids == set()
+        assert include_null is False
 
     async def test_expired_jwt_returns_none(self):
-        """An expired token must return (None, [])."""
+        """An expired token must return (None, set(), False)."""
         app = _build_app()
         ws = _build_resolve_websocket(app)
 
@@ -200,17 +203,20 @@ class TestResolveWsUser:
         mock_settings = _mock_settings()
 
         with patch(f"{_MODULE}.get_settings", return_value=mock_settings):
-            user, carrier_ids = await uc_ws._resolve_ws_user(ws, token)
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, token
+            )
 
         assert user is None
-        assert carrier_ids == []
+        assert member_carrier_ids == set()
+        assert include_null is False
 
     # ------------------------------------------------------------------
     # User lookup failures
     # ------------------------------------------------------------------
 
     async def test_user_not_found_returns_none(self):
-        """User.find returning None must yield (None, [])."""
+        """User.find returning None must yield (None, set(), False)."""
         app = _build_app()
         ws = _build_resolve_websocket(app)
 
@@ -221,13 +227,16 @@ class TestResolveWsUser:
             patch(f"{_MODULE}.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=None)),
         ):
-            user, carrier_ids = await uc_ws._resolve_ws_user(ws, token)
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, token
+            )
 
         assert user is None
-        assert carrier_ids == []
+        assert member_carrier_ids == set()
+        assert include_null is False
 
     async def test_inactive_user_returns_none(self):
-        """An inactive user (is_active=False) must yield (None, [])."""
+        """An inactive user (is_active=False) must yield (None, set(), False)."""
         mock_user = _mock_user(user_id=5, is_active=False)
         app = _build_app()
         ws = _build_resolve_websocket(app)
@@ -239,19 +248,26 @@ class TestResolveWsUser:
             patch(f"{_MODULE}.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
-            user, carrier_ids = await uc_ws._resolve_ws_user(ws, token)
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, token
+            )
 
         assert user is None
-        assert carrier_ids == []
+        assert member_carrier_ids == set()
+        assert include_null is False
 
     # ------------------------------------------------------------------
-    # Admin / super-admin: carrier_ids should be None (sees all carriers)
+    # Admin / super-admin: include_null=True; member carrier set is still
+    # whatever user_carrier_roles rows they have (no admin bypass for
+    # non-NULL carriers under the post-72f6c30 policy).
     # ------------------------------------------------------------------
 
-    async def test_super_admin_returns_none_carrier_ids(self):
-        """super_admin must return (user, None) to signal unrestricted scope."""
+    async def test_super_admin_returns_include_null_true(self):
+        """super_admin must get include_null=True and their explicit carrier set."""
         mock_user = _mock_user(user_id=2, role=SystemRoleEnum.super_admin)
-        app = _build_app()
+
+        factory = _session_factory_for_user(mock_user, carrier_ids=[])
+        app = _build_app(session_factory=factory)
         ws = _build_resolve_websocket(app)
 
         token = _make_token(user_id=2)
@@ -261,15 +277,20 @@ class TestResolveWsUser:
             patch(f"{_MODULE}.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
-            user, carrier_ids = await uc_ws._resolve_ws_user(ws, token)
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, token
+            )
 
         assert user is mock_user
-        assert carrier_ids is None
+        assert member_carrier_ids == set()
+        assert include_null is True
 
-    async def test_admin_returns_none_carrier_ids(self):
-        """admin must return (user, None) to signal unrestricted scope."""
+    async def test_admin_returns_include_null_true(self):
+        """admin must get include_null=True and their explicit carrier set."""
         mock_user = _mock_user(user_id=3, role=SystemRoleEnum.admin)
-        app = _build_app()
+
+        factory = _session_factory_for_user(mock_user, carrier_ids=[42])
+        app = _build_app(session_factory=factory)
         ws = _build_resolve_websocket(app)
 
         token = _make_token(user_id=3)
@@ -279,17 +300,20 @@ class TestResolveWsUser:
             patch(f"{_MODULE}.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
-            user, carrier_ids = await uc_ws._resolve_ws_user(ws, token)
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, token
+            )
 
         assert user is mock_user
-        assert carrier_ids is None
+        assert member_carrier_ids == {42}
+        assert include_null is True
 
     # ------------------------------------------------------------------
     # Regular user: carrier_ids derived from UserCarrierRole rows
     # ------------------------------------------------------------------
 
     async def test_regular_user_returns_carrier_ids(self):
-        """A regular user must return the list of their carrier IDs."""
+        """A regular user must return their carrier IDs as a set, include_null=False."""
         mock_user = _mock_user(user_id=10, role=SystemRoleEnum.user)
 
         factory = _session_factory_for_user(mock_user, carrier_ids=[1, 2])
@@ -303,13 +327,16 @@ class TestResolveWsUser:
             patch(f"{_MODULE}.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
-            user, carrier_ids = await uc_ws._resolve_ws_user(ws, token)
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, token
+            )
 
         assert user is mock_user
-        assert carrier_ids == [1, 2]
+        assert member_carrier_ids == {1, 2}
+        assert include_null is False
 
-    async def test_regular_user_no_carriers_returns_empty_list(self):
-        """A regular user with no carrier roles must receive an empty list."""
+    async def test_regular_user_no_carriers_returns_empty_set(self):
+        """A regular user with no carrier roles must get an empty set + include_null=False."""
         mock_user = _mock_user(user_id=11, role=SystemRoleEnum.user)
 
         factory = _session_factory_for_user(mock_user, carrier_ids=[])
@@ -323,10 +350,13 @@ class TestResolveWsUser:
             patch(f"{_MODULE}.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
-            user, carrier_ids = await uc_ws._resolve_ws_user(ws, token)
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, token
+            )
 
         assert user is mock_user
-        assert carrier_ids == []
+        assert member_carrier_ids == set()
+        assert include_null is False
 
     # ------------------------------------------------------------------
     # SECRET_KEY with get_secret_value() method
@@ -335,7 +365,9 @@ class TestResolveWsUser:
     async def test_secret_value_property_handled(self):
         """SECRET_KEY objects that expose get_secret_value() must be unwrapped."""
         mock_user = _mock_user(user_id=7, role=SystemRoleEnum.super_admin)
-        app = _build_app()
+
+        factory = _session_factory_for_user(mock_user, carrier_ids=[])
+        app = _build_app(session_factory=factory)
         ws = _build_resolve_websocket(app)
 
         token = _make_token(user_id=7)
@@ -352,10 +384,13 @@ class TestResolveWsUser:
             patch(f"{_MODULE}.get_settings", return_value=mock_settings),
             patch(f"{_MODULE}.User.find", new=AsyncMock(return_value=mock_user)),
         ):
-            user, carrier_ids = await uc_ws._resolve_ws_user(ws, token)
+            user, member_carrier_ids, include_null = await uc_ws._resolve_ws_user(
+                ws, token
+            )
 
         assert user is mock_user
-        assert carrier_ids is None
+        assert member_carrier_ids == set()
+        assert include_null is True
         secret_obj.get_secret_value.assert_called_once()
 
 
@@ -452,7 +487,7 @@ class TestInboxWs:
             return _auth_json
 
         async def _fake_resolve_ws_user(_ws, _token):
-            return None, []
+            return None, set(), False
 
         with (
             self._settings_patch(),
@@ -470,7 +505,8 @@ class TestInboxWs:
 
     def test_successful_auth_receives_events(self):
         """
-        An authenticated client must receive JSON events forwarded from Redis.
+        An authenticated client with explicit membership for the event's
+        carrier must receive JSON events forwarded from Redis.
         """
         mock_user = _mock_user(user_id=1, role=SystemRoleEnum.super_admin)
         event_data = {"carrier_id": 5, "message_id": 42}
@@ -489,7 +525,7 @@ class TestInboxWs:
             self._settings_patch(),
             patch(
                 f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(mock_user, None)),
+                new=AsyncMock(return_value=(mock_user, {5}, True)),
             ),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:
@@ -529,7 +565,7 @@ class TestInboxWs:
             self._settings_patch(),
             patch(
                 f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(mock_user, [10])),
+                new=AsyncMock(return_value=(mock_user, {10}, False)),
             ),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:
@@ -542,15 +578,56 @@ class TestInboxWs:
         assert event["data"]["carrier_id"] == 10
         assert event["data"]["conv_id"] == 2
 
-    def test_admin_sees_all_carrier_events(self):
+    def test_admin_does_not_see_unmembered_carrier_events(self):
         """
-        An admin user (carrier_ids=None) must receive events for any carrier.
+        Post-72f6c30: admins no longer get an automatic bypass.  An admin with
+        membership only in carrier 10 must NOT receive events for carrier 777;
+        the next event for carrier 10 must still come through.
         """
         mock_user = _mock_user(user_id=3, role=SystemRoleEnum.admin)
-        event_data = {"carrier_id": 777, "inbox_id": 1}
-        redis_message = {
+        filtered = {
             "type": "message",
             "channel": UcEventType.INBOX_UPDATED.value,
+            "data": json.dumps({"carrier_id": 777, "inbox_id": 1}),
+        }
+        allowed = {
+            "type": "message",
+            "channel": UcEventType.INBOX_UPDATED.value,
+            "data": json.dumps({"carrier_id": 10, "inbox_id": 2}),
+        }
+        pubsub = _make_redis_pubsub([filtered, allowed])
+        redis = _make_redis(pubsub)
+        app = _build_app(redis=redis)
+
+        token = _make_token(user_id=3)
+
+        with (
+            self._settings_patch(),
+            patch(
+                f"{_MODULE}._resolve_ws_user",
+                new=AsyncMock(return_value=(mock_user, {10}, True)),
+            ),
+        ):
+            with TestClient(app, raise_server_exceptions=False) as client:
+                with client.websocket_connect("/ws") as ws:
+                    ws.send_text(json.dumps({"token": token}))
+                    event = ws.receive_json()
+
+        # First event received must be the member-carrier one — the carrier 777
+        # event must have been dropped despite the admin role.
+        assert event["data"]["carrier_id"] == 10
+        assert event["data"]["inbox_id"] == 2
+
+    def test_admin_receives_null_carrier_events(self):
+        """
+        Post-72f6c30: admin/super_admin still receive events with carrier_id=None
+        (the platform primary inbox) via include_null=True.
+        """
+        mock_user = _mock_user(user_id=3, role=SystemRoleEnum.admin)
+        event_data = {"carrier_id": None, "call_id": 99}
+        redis_message = {
+            "type": "message",
+            "channel": UcEventType.CALL_STATUS_UPDATED.value,
             "data": json.dumps(event_data),
         }
         pubsub = _make_redis_pubsub([redis_message])
@@ -563,40 +640,7 @@ class TestInboxWs:
             self._settings_patch(),
             patch(
                 f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(mock_user, None)),
-            ),
-        ):
-            with TestClient(app, raise_server_exceptions=False) as client:
-                with client.websocket_connect("/ws") as ws:
-                    ws.send_text(json.dumps({"token": token}))
-                    event = ws.receive_json()
-
-        assert event["event"] == UcEventType.INBOX_UPDATED.value
-        assert event["data"]["carrier_id"] == 777
-
-    def test_null_carrier_event_forwarded_to_scoped_user(self):
-        """
-        Events with carrier_id=None (guest / unknown-number calls) must be
-        forwarded to carrier-scoped users as well as admins.
-        """
-        mock_user = _mock_user(user_id=4, role=SystemRoleEnum.user)
-        event_data = {"carrier_id": None, "call_id": 55}
-        redis_message = {
-            "type": "message",
-            "channel": UcEventType.CALL_STATUS_UPDATED.value,
-            "data": json.dumps(event_data),
-        }
-        pubsub = _make_redis_pubsub([redis_message])
-        redis = _make_redis(pubsub)
-        app = _build_app(redis=redis)
-
-        token = _make_token(user_id=4)
-
-        with (
-            self._settings_patch(),
-            patch(
-                f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(mock_user, [10, 20])),
+                new=AsyncMock(return_value=(mock_user, set(), True)),
             ),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:
@@ -606,6 +650,47 @@ class TestInboxWs:
 
         assert event["event"] == UcEventType.CALL_STATUS_UPDATED.value
         assert event["data"]["carrier_id"] is None
+
+    def test_null_carrier_event_not_forwarded_to_scoped_user(self):
+        """
+        Post-72f6c30: NULL-carrier events are admin-only (include_null=True).  A
+        regular carrier-scoped user must NOT receive them; the next event for a
+        member carrier must still come through, proving the NULL one was
+        silently dropped.
+        """
+        mock_user = _mock_user(user_id=4, role=SystemRoleEnum.user)
+        null_event = {
+            "type": "message",
+            "channel": UcEventType.CALL_STATUS_UPDATED.value,
+            "data": json.dumps({"carrier_id": None, "call_id": 55}),
+        }
+        member_event = {
+            "type": "message",
+            "channel": UcEventType.CALL_STATUS_UPDATED.value,
+            "data": json.dumps({"carrier_id": 10, "call_id": 56}),
+        }
+        pubsub = _make_redis_pubsub([null_event, member_event])
+        redis = _make_redis(pubsub)
+        app = _build_app(redis=redis)
+
+        token = _make_token(user_id=4)
+
+        with (
+            self._settings_patch(),
+            patch(
+                f"{_MODULE}._resolve_ws_user",
+                new=AsyncMock(return_value=(mock_user, {10, 20}, False)),
+            ),
+        ):
+            with TestClient(app, raise_server_exceptions=False) as client:
+                with client.websocket_connect("/ws") as ws:
+                    ws.send_text(json.dumps({"token": token}))
+                    event = ws.receive_json()
+
+        # The NULL-carrier event must have been filtered out — first event
+        # received is the carrier-10 one.
+        assert event["data"]["carrier_id"] == 10
+        assert event["data"]["call_id"] == 56
 
     def test_non_json_redis_messages_skipped(self):
         """
@@ -633,7 +718,7 @@ class TestInboxWs:
             self._settings_patch(),
             patch(
                 f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(mock_user, None)),
+                new=AsyncMock(return_value=(mock_user, {1}, True)),
             ),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:
@@ -670,7 +755,7 @@ class TestInboxWs:
             self._settings_patch(),
             patch(
                 f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(mock_user, None)),
+                new=AsyncMock(return_value=(mock_user, {3}, True)),
             ),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:
@@ -704,7 +789,7 @@ class TestInboxWs:
             self._settings_patch(),
             patch(
                 f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(mock_user, None)),
+                new=AsyncMock(return_value=(mock_user, {2}, True)),
             ),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:
@@ -731,7 +816,7 @@ class TestInboxWs:
             self._settings_patch(),
             patch(
                 f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(mock_user, None)),
+                new=AsyncMock(return_value=(mock_user, set(), True)),
             ),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:
@@ -758,7 +843,7 @@ class TestInboxWs:
             self._settings_patch(),
             patch(
                 f"{_MODULE}._resolve_ws_user",
-                new=AsyncMock(return_value=(mock_user, None)),
+                new=AsyncMock(return_value=(mock_user, set(), True)),
             ),
         ):
             with TestClient(app, raise_server_exceptions=False) as client:

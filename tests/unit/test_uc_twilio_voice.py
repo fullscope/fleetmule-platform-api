@@ -772,11 +772,11 @@ class TestTriggerCallSummary:
             args=[{"CallSid": "CA_xyz"}],
         )
 
-    def test_admin_can_summarize_call_without_carrier_membership(self):
-        """super_admin / admin bypass the carrier-membership guard so they
-        can support tenants across carriers without explicit grants."""
+    def test_admin_without_carrier_membership_returns_404(self):
+        """Per RBAC v2 admins do NOT bypass the carrier-membership guard
+        for carrier-scoped messages — they must hold an explicit
+        user_carrier_roles row, same as everyone else."""
         message = _mock_uc_message(carrier_id=42)
-        # is_carrier_member=False, but admin bypasses the check
         app = _build_summarize_app(
             _mock_admin_user(), message=message, is_carrier_member=False
         )
@@ -785,9 +785,8 @@ class TestTriggerCallSummary:
             client = TestClient(app)
             resp = client.post("/voice/calls/CA_xyz/summarize")
 
-        assert resp.status_code == 202
-        assert resp.json()["summary_status"] == "queued"
-        mock_celery.send_task.assert_called_once()
+        assert resp.status_code == 404
+        mock_celery.send_task.assert_not_called()
 
     def test_transcript_not_ready_returns_409(self):
         message = _mock_uc_message(transcript_status="processing", dialogue=None)
