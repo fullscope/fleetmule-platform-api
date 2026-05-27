@@ -348,7 +348,9 @@ class TestRegeneratePspPdf:
             )
 
         assert resp.status_code == 200
-        mock_psp.download_report_pdf.assert_called_once_with("REGENAUTH")
+        mock_psp.download_report_pdf.assert_called_once_with(
+            "REGENAUTH", dot_number=carrier.usdot_number
+        )
 
         await db.refresh(candidate)
         assert candidate.psp_report_document_id is not None
@@ -443,7 +445,9 @@ class TestRegeneratePspPdf:
             )
 
         assert resp.status_code == 200
-        mock_psp.download_report_pdf.assert_called_once_with("REGENAUTH")
+        mock_psp.download_report_pdf.assert_called_once_with(
+            "REGENAUTH", dot_number=carrier.usdot_number
+        )
 
         await db.refresh(candidate)
         assert candidate.psp_report_document_id is not None

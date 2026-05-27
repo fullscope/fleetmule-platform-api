@@ -529,7 +529,9 @@ class TestRunPspAttachesDocument:
         assert resp.status_code == 200
 
         # Verify download_report_pdf was called with the auth code
-        mock_psp.download_report_pdf.assert_called_once_with("TESTAUTH")
+        mock_psp.download_report_pdf.assert_called_once_with(
+            "TESTAUTH", dot_number=carrier.usdot_number
+        )
 
         # Verify document was created
         await db.refresh(candidate)
@@ -574,7 +576,9 @@ class TestRunPspAttachesDocument:
             )
 
         assert resp.status_code == 200
-        mock_psp.download_report_pdf.assert_called_once_with("TESTAUTH")
+        mock_psp.download_report_pdf.assert_called_once_with(
+            "TESTAUTH", dot_number=carrier.usdot_number
+        )
 
         await db.refresh(candidate)
         assert candidate.psp_report_document_id is not None
