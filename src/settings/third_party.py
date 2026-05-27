@@ -263,6 +263,9 @@ class ThirdPartySettings(BaseSettings):
     sms_default_provider: Literal["twilio", "agentphone"] = "twilio"
     agentphone_sms: AgentPhoneSmsConfig = Field(default_factory=AgentPhoneSmsConfig)
 
+    # CAPTCHA solver — CapSolver API (used for Kentucky KYU reCAPTCHA bypass)
+    CAPSOLVER_API_KEY: SecretStr = SecretStr("")
+
     # Telegram
     TELEGRAM_BOT_TOKEN: SecretStr = Field(
         SecretStr(""), validation_alias="TELEGRAM_BOT_TOKEN"

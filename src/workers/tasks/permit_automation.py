@@ -256,8 +256,8 @@ async def _mark_permit_failed(permit_id: int, error: str) -> None:
     retry_backoff_max=300,
     retry_jitter=True,
     max_retries=2,
-    soft_time_limit=300,
-    time_limit=360,
+    soft_time_limit=540,
+    time_limit=600,
     queue="permits",
     dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
@@ -402,10 +402,17 @@ async def _get_document_browser(
         if permit_type == "kentucky":
             from fleetmule_core.integrations.permits.kentucky import KentuckyKYUClient
 
+            from src.settings import get_settings
+
+            settings = get_settings()
+            capsolver_key = settings.CAPSOLVER_API_KEY.get_secret_value()
+            ky_config_data = {**(config.config_data or {})}
+            if capsolver_key:
+                ky_config_data["capsolver_api_key"] = capsolver_key
             portal_client = KentuckyKYUClient(
                 username=credential.username,
                 password=credential.password,
-                config_data=config.config_data or {},
+                config_data=ky_config_data,
             )
             cache = await _get_cookie_cache()
             try:
@@ -414,6 +421,18 @@ async def _get_document_browser(
                     carrier_id=carrier_id,
                     portal_name=permit_type,
                 )
+            except Exception as login_exc:
+                logger.warning(
+                    "permit_document_browser_login_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    error=str(login_exc),
+                )
+                return {
+                    "success": False,
+                    "error": "login_failed",
+                    "message": f"Portal login failed: {str(login_exc)[:200]}",
+                }
             finally:
                 if cache and hasattr(cache, "_redis"):
                     await cache._redis.aclose()
@@ -493,9 +512,22 @@ async def _get_document_browser(
             # miss recently-enrolled vehicles), so passing unit_number
             # bypasses that lookup and goes straight to Reprint Documents.
             known_unit = vehicle_data.get("UnitNumber", "")
-            pdf_bytes = await portal_client.get_permit_document(
-                vehicle.vin, unit_number=known_unit or None
-            )
+            try:
+                pdf_bytes = await portal_client.get_permit_document(
+                    vehicle.vin, unit_number=known_unit or None
+                )
+            except RuntimeError as login_exc:
+                logger.warning(
+                    "permit_document_browser_login_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    error=str(login_exc),
+                )
+                return {
+                    "success": False,
+                    "error": "login_failed",
+                    "message": f"Oregon portal login failed: {str(login_exc)[:200]}",
+                }
 
             # Auto-enroll if vehicle not found on portal
             if not pdf_bytes:
@@ -530,8 +562,12 @@ async def _get_document_browser(
                     # checkout and document availability.
                     import asyncio
 
-                    for attempt in range(5):
-                        wait_secs = 15 * (attempt + 1)  # 15s, 30s, 45s, 60s, 75s
+                    for attempt in range(6):
+                        # 20s, 40s, 60s, 80s, 100s, 120s (~7 min total).
+                        # Oregon TOL needs time to propagate enrollment docs.
+                        # Fits within the 540s soft_time_limit with ~2 min
+                        # headroom for login + enrollment overhead.
+                        wait_secs = 20 * (attempt + 1)
                         logger.info(
                             "permit_document_browser_pdf_retry_wait",
                             carrier_id=carrier_id,
@@ -567,8 +603,10 @@ async def _get_document_browser(
                     action = "already_enrolled_fetched"
                     import asyncio
 
-                    for attempt in range(5):
-                        wait_secs = 15 * (attempt + 1)
+                    for attempt in range(6):
+                        # 20s, 40s, 60s, 80s, 100s, 120s (~7 min total).
+                        # Fits within the 540s soft_time_limit.
+                        wait_secs = 20 * (attempt + 1)
                         logger.info(
                             "permit_document_browser_pdf_retry_wait",
                             carrier_id=carrier_id,
@@ -661,7 +699,17 @@ async def _get_document_browser(
                 )
 
             # Run browser automation to fetch the permit document PDF
-            pdf_bytes = await automation.get_permit_document(vehicle.vin)
+            try:
+                pdf_bytes = await automation.get_permit_document(vehicle.vin)
+            except Exception as exc:
+                logger.warning(
+                    "permit_document_browser_get_document_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vehicle.vin,
+                    error=str(exc),
+                )
+                pdf_bytes = None
 
             # Auto-enroll for New York only (NM skipped — $10 cost guard)
             if not pdf_bytes and permit_type == "new_york":
@@ -876,6 +924,37 @@ async def _get_document_browser(
             "connecticut": "Connecticut carrier tax permit",
         }
         doc_type = _PERMIT_DOC_TYPE_MAP.get(permit_type, f"{portal_name} Permit")
+
+        # Dedup: if an EntityDocument for this vehicle + doc_type already
+        # exists from today, skip creating a duplicate and return the
+        # existing record.  Oregon (and other) retries can otherwise produce
+        # multiple identical rows when the Celery task is retried.
+        today_start = datetime(*date.today().timetuple()[:3], tzinfo=UTC)
+        existing_stmt = select(EntityDocument).where(
+            EntityDocument.client_id == carrier_id,
+            EntityDocument.entity_type == EntityType.vehicle,
+            EntityDocument.entity_id == vehicle_id,
+            EntityDocument.document_type == doc_type,
+            EntityDocument.created_at >= today_start,
+        )
+        existing_result = await db.execute(existing_stmt)
+        existing_doc = existing_result.scalars().first()
+        if existing_doc:
+            logger.info(
+                "permit_document_browser_dedup_skipped",
+                carrier_id=carrier_id,
+                vehicle_id=vehicle_id,
+                document_type=doc_type,
+                existing_document_id=existing_doc.id,
+            )
+            return {
+                "success": True,
+                "action": action,
+                "document_id": existing_doc.id,
+                "s3_key": s3_key,
+                "filename": filename,
+                "dedup": True,
+            }
 
         # Create EntityDocument record
         doc_notes = (
