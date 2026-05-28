@@ -2,8 +2,8 @@ import html as html_module
 import re
 from datetime import UTC, date, datetime
 from enum import StrEnum
-from typing import Any
-from uuid import UUID
+from typing import TYPE_CHECKING, Any
+from uuid import UUID, uuid4
 
 import httpx
 import structlog
@@ -55,6 +55,10 @@ from fleetmule_core.services.docs.esign import (
 from fleetmule_core.services.docs.esign import (
     preprocess_overlay_field_values as _core_preprocess_overlay,
 )
+from fleetmule_core.services.employment_validation import (
+    compute_employment_validation,
+    employment_effective_end,
+)
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -68,6 +72,7 @@ from src.schemas.application import ApplicationSignatureCreate
 from src.schemas.driver_application import (
     AccidentCreate,
     AddressHistoryCreate,
+    ApplicationScanResult,
     ConsentSubmission,
     DriverApplicationUpdate,
     DrivingExperienceCreate,
@@ -80,6 +85,12 @@ from src.schemas.research import CarrierSuggestion
 from src.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import sanitize_filename
+
+if TYPE_CHECKING:
+    from fleetmule_core.services.docs.documents import (
+        ExtractedCDLData,
+        ExtractedMedicalCardData,
+    )
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -238,28 +249,6 @@ async def _get_app_by_token(db: AsyncSessionDep, token):
     return driver, app
 
 
-def _employment_effective_end(entry, today: date) -> date | None:
-    """Return the effective end date of an employment entry.
-
-    Returns end_date if set, today if is_current is True, or None if
-    the entry has an incomplete date range (used to skip validation).
-    """
-    if entry.end_date:
-        return entry.end_date
-    if entry.is_current:
-        return today
-    return None
-
-
-def _date_years_ago(today: date, years: int) -> date:
-    """Return the date ``years`` years before ``today``, leap-year safe."""
-    try:
-        return today.replace(year=today.year - years)
-    except ValueError:
-        # Feb 29 in a leap year — fall back to Feb 28.
-        return today.replace(year=today.year - years, day=today.day - 1)
-
-
 def _validate_employment_no_overlap(all_entries, entry_being_saved) -> None:
     """Validate that the entry being saved does not overlap any other entry.
 
@@ -287,7 +276,7 @@ def _validate_employment_no_overlap(all_entries, entry_being_saved) -> None:
 
     # The entry being saved must have a complete range to check overlaps.
     saved_start = entry_being_saved.start_date
-    saved_end = _employment_effective_end(entry_being_saved, today)
+    saved_end = employment_effective_end(entry_being_saved, today)
     if not saved_start or not saved_end:
         return  # Incomplete entry — nothing to check yet.
 
@@ -297,7 +286,7 @@ def _validate_employment_no_overlap(all_entries, entry_being_saved) -> None:
             continue
 
         other_start = other.start_date
-        other_end = _employment_effective_end(other, today)
+        other_end = employment_effective_end(other, today)
         if not other_start or not other_end:
             continue  # Other entry is incomplete — skip.
 
@@ -313,77 +302,6 @@ def _validate_employment_no_overlap(all_entries, entry_being_saved) -> None:
                     f"({other_start} – {other_end})"
                 ),
             )
-
-
-def _compute_employment_validation(app) -> dict:
-    """Compute employment coverage stats and overlap pairs for the response.
-
-    Returns a dict with:
-    - total_months_covered: int
-    - months_required: 36
-    - is_sufficient: bool
-    - earliest_required_date: ISO date string
-    - overlapping_entry_ids: list of [id_a, id_b] pairs
-    """
-    today = date.today()
-    earliest_required = _date_years_ago(today, 3)
-
-    # Collect all valid date ranges from employment_history and unemployment_periods.
-    ranges: list[tuple[date, date]] = []
-
-    for emp in app.employment_history:
-        if emp.start_date:
-            eff_end = _employment_effective_end(emp, today)
-            if eff_end:
-                ranges.append((emp.start_date, eff_end))
-
-    for unemp in app.unemployment_periods:
-        if unemp.from_date and unemp.to_date:
-            ranges.append((unemp.from_date, unemp.to_date))
-
-    # Merge overlapping/adjacent ranges to avoid double-counting.
-    ranges.sort(key=lambda r: r[0])
-    merged: list[tuple[date, date]] = []
-    for start, end in ranges:
-        if merged and start <= merged[-1][1]:
-            # Overlaps with the last merged range — extend it if needed.
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-
-    # Sum total days across all merged ranges.
-    total_days = 0
-    for start, end in merged:
-        total_days += (end - start).days
-
-    total_months_covered = total_days // 30
-    months_required = 36
-
-    # Detect pairwise overlaps among employment_history entries.
-    overlapping_entry_ids: list[list[int]] = []
-    emp_entries = [
-        e
-        for e in app.employment_history
-        if e.start_date
-        and _employment_effective_end(e, today) is not None
-        and e.id is not None
-    ]
-    for i in range(len(emp_entries)):
-        for j in range(i + 1, len(emp_entries)):
-            a = emp_entries[i]
-            b = emp_entries[j]
-            a_end = _employment_effective_end(a, today)
-            b_end = _employment_effective_end(b, today)
-            if a.start_date <= b_end and b.start_date <= a_end:
-                overlapping_entry_ids.append([a.id, b.id])
-
-    return {
-        "total_months_covered": total_months_covered,
-        "months_required": months_required,
-        "is_sufficient": total_months_covered >= months_required,
-        "earliest_required_date": earliest_required.isoformat(),
-        "overlapping_entry_ids": overlapping_entry_ids,
-    }
 
 
 def _build_app_response(driver, app):
@@ -404,7 +322,9 @@ def _build_app_response(driver, app):
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
     res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
-    res["employment_validation"] = _compute_employment_validation(app)
+    res["employment_validation"] = compute_employment_validation(
+        app.employment_history, app.unemployment_periods
+    )
     return res
 
 
@@ -3732,6 +3652,61 @@ async def list_application_documents(
     ]
 
 
+async def _store_application_document(
+    db: AsyncSession,
+    driver: Driver,
+    file_content: bytes,
+    filename: str,
+    content_type: str,
+    document_type: str,
+    extracted_data: dict | None = None,
+) -> EntityDocument:
+    """Persist an applicant-uploaded file to S3 and record it as a candidate
+    document. Returns the created EntityDocument (with its file)."""
+    safe_filename = sanitize_filename(filename or "upload")
+    safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
+    # Unique path segment so re-uploads (same doc_type + filename) don't
+    # overwrite a prior applicant document's S3 object — each call inserts a
+    # new EntityDocument row, so a shared key would corrupt the earlier row.
+    s3_key = (
+        f"clients/{driver.client_id}/candidate/{driver.id}"
+        f"/{safe_doc_type}/{uuid4().hex}/{safe_filename}"
+    )
+
+    s3 = get_s3_service()
+    if not s3.upload_file(
+        file_content=file_content,
+        object_name=s3_key,
+        content_type=content_type,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="File upload failed",
+        )
+
+    doc = EntityDocument(
+        client_id=driver.client_id,
+        entity_type=EntityType.candidate,
+        entity_id=driver.id,
+        document_type=document_type,
+        status=DocumentStatus.pending_review,
+        extracted_data=extracted_data,
+    )
+    await doc.save(db)
+
+    doc_file = EntityDocumentFile(
+        document_id=doc.id,
+        s3_key=s3_key,
+        filename=safe_filename,
+        mime_type=content_type,
+        size_bytes=len(file_content),
+        is_primary=True,
+        uploaded_by_id=None,  # unauthenticated applicant
+    )
+    await doc_file.save(db)
+    return doc
+
+
 @router.post("/apply/{token}/documents", status_code=201)
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def upload_application_document(
@@ -3752,55 +3727,214 @@ async def upload_application_document(
             detail="File too large (max 25 MB)",
         )
 
-    safe_filename = sanitize_filename(file.filename or "upload")
-    safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
-    s3_key = (
-        f"clients/{driver.client_id}/candidate/{driver.id}"
-        f"/{safe_doc_type}/{safe_filename}"
-    )
     from src.utils.filenames import resolve_content_type
 
     content_type = resolve_content_type(
         file_content, file.content_type or "application/octet-stream"
     )
 
-    s3 = get_s3_service()
-    if not s3.upload_file(
-        file_content=file_content,
-        object_name=s3_key,
-        content_type=content_type,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="File upload failed",
-        )
-
-    doc = EntityDocument(
-        client_id=driver.client_id,
-        entity_type=EntityType.candidate,
-        entity_id=driver.id,
-        document_type=document_type,
-        status=DocumentStatus.pending_review,
+    doc = await _store_application_document(
+        db,
+        driver,
+        file_content,
+        file.filename or "upload",
+        content_type,
+        document_type,
     )
-    await doc.save(db)
-
-    doc_file = EntityDocumentFile(
-        document_id=doc.id,
-        s3_key=s3_key,
-        filename=safe_filename,
-        mime_type=content_type,
-        size_bytes=len(file_content),
-        is_primary=True,
-        uploaded_by_id=None,  # unauthenticated applicant
-    )
-    await doc_file.save(db)
 
     return {
         "id": doc.id,
         "document_type": doc.document_type,
-        "filename": safe_filename,
+        "filename": sanitize_filename(file.filename or "upload"),
         "size_bytes": len(file_content),
     }
+
+
+# Endorsement letter codes (as printed on a CDL) → the human-readable labels the
+# application form's endorsement checkboxes use. Codes not listed here are dropped.
+_CDL_ENDORSEMENT_LABELS: dict[str, list[str]] = {
+    "H": ["HazMat"],
+    "N": ["Tanker"],
+    "T": ["Doubles/Triples"],
+    "P": ["Passenger"],
+    "S": ["School Bus"],
+    "X": ["HazMat", "Tanker"],  # combined tank vehicle + hazmat
+}
+
+
+def _map_cdl_to_fields(cdl: "ExtractedCDLData") -> dict[str, Any]:
+    """Map extracted CDL data to DriverApplication field names (review payload)."""
+    fields: dict[str, Any] = {}
+    if cdl.first_name:
+        fields["first_name"] = cdl.first_name
+    if cdl.middle_name:
+        fields["middle_name"] = cdl.middle_name
+    if cdl.last_name:
+        fields["last_name"] = cdl.last_name
+    if cdl.date_of_birth:
+        fields["date_of_birth"] = cdl.date_of_birth.isoformat()
+    if cdl.license_number:
+        fields["license_number"] = cdl.license_number
+    if cdl.state:
+        fields["license_state"] = cdl.state
+    if cdl.cdl_class:
+        fields["license_class"] = cdl.cdl_class
+    if cdl.expiration_date:
+        fields["license_expiration"] = cdl.expiration_date.isoformat()
+
+    labels: list[str] = []
+    for code in cdl.endorsements or []:
+        for label in _CDL_ENDORSEMENT_LABELS.get(code.strip().upper(), []):
+            if label not in labels:
+                labels.append(label)
+    if labels:
+        fields["endorsements"] = ",".join(labels)
+
+    # The presence of a CDL implies a commercial license.
+    fields["is_commercial_license"] = True
+    return fields
+
+
+def _map_medical_card_to_fields(med: "ExtractedMedicalCardData") -> dict[str, Any]:
+    """Map extracted Medical Card data to DriverApplication field names."""
+    fields: dict[str, Any] = {}
+    if med.expiration_date:
+        fields["dot_medical_expiration"] = med.expiration_date.isoformat()
+    if med.examiner_name:
+        fields["medical_examiner_name"] = med.examiner_name
+    if med.date_of_birth:
+        fields["date_of_birth"] = med.date_of_birth.isoformat()
+    return fields
+
+
+@router.post("/apply/{token}/scan/{doc_kind}", status_code=201)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
+async def scan_application_document(
+    request: Request,
+    token: str,
+    doc_kind: str,
+    db: AsyncSessionDep,
+    file: UploadFile = File(..., description="CDL/Medical Card image or PDF"),
+    back: UploadFile | None = File(None, description="Back of CDL (optional)"),
+) -> ApplicationScanResult:
+    """Upload a CDL or Medical Card, store it as a candidate document, and
+    extract its data so the applicant can review and apply it to the form.
+
+    The extracted ``fields`` are NOT saved to the application — the frontend
+    pre-fills them for the applicant to confirm.
+    """
+    driver = await _get_driver_by_token(db, token)
+
+    if doc_kind not in ("cdl", "medical_card"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="doc_kind must be 'cdl' or 'medical_card'",
+        )
+
+    from fleetmule_core.services.docs.documents import (
+        detect_document_type,
+        extract_cdl_data,
+        extract_medical_card_data,
+        preprocess_image,
+    )
+
+    from src.utils.filenames import resolve_content_type
+
+    MAX_SCAN_BYTES = 10 * 1024 * 1024  # 10 MB
+    front_bytes = await file.read()
+    if not front_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(front_bytes) > MAX_SCAN_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="File too large (max 10 MB)",
+        )
+    content_type = resolve_content_type(
+        front_bytes, file.content_type or "application/octet-stream"
+    )
+
+    processed_front = preprocess_image(front_bytes)
+    doc_validation = await detect_document_type(processed_front)
+    quality_issues = list(doc_validation.quality_issues)
+
+    # Document type strings must match the canonical required-document names
+    # (fleetmule_core.constants.required_documents) so the documents tab files
+    # them under the right slot instead of "Other".
+    back_bytes: bytes | None = None
+    back_content_type: str | None = None
+
+    if doc_kind == "cdl":
+        front_doc_type = "CDL Front"
+        extracted = await extract_cdl_data(processed_front)
+        if back is not None:
+            raw_back = await back.read()
+            if len(raw_back) > MAX_SCAN_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="File too large (max 10 MB)",
+                )
+            if raw_back:
+                back_bytes = raw_back
+                back_content_type = resolve_content_type(
+                    raw_back, back.content_type or "application/octet-stream"
+                )
+                processed_back = preprocess_image(raw_back)
+                back_validation = await detect_document_type(processed_back)
+                quality_issues.extend(back_validation.quality_issues)
+                try:
+                    back_data = await extract_cdl_data(processed_back)
+                    if back_data.endorsements:
+                        merged = set(extracted.endorsements) | set(
+                            back_data.endorsements
+                        )
+                        extracted.endorsements = sorted(merged)
+                    for attr in (
+                        "first_name",
+                        "middle_name",
+                        "last_name",
+                        "date_of_birth",
+                        "license_number",
+                        "state",
+                        "expiration_date",
+                        "cdl_class",
+                    ):
+                        if not getattr(extracted, attr) and getattr(back_data, attr):
+                            setattr(extracted, attr, getattr(back_data, attr))
+                except Exception:
+                    logger.warning("cdl_back_extraction_failed", exc_info=True)
+        mapped = _map_cdl_to_fields(extracted)
+    else:
+        front_doc_type = "Medical card"
+        extracted = await extract_medical_card_data(processed_front)
+        mapped = _map_medical_card_to_fields(extracted)
+
+    doc = await _store_application_document(
+        db,
+        driver,
+        front_bytes,
+        file.filename or f"{doc_kind}_front.jpg",
+        content_type,
+        front_doc_type,
+        extracted_data=extracted.model_dump(mode="json", exclude_none=True),
+    )
+
+    if back_bytes is not None:
+        await _store_application_document(
+            db,
+            driver,
+            back_bytes,
+            (back.filename if back else None) or "cdl_back.jpg",
+            back_content_type or "application/octet-stream",
+            "CDL Back",
+        )
+
+    return ApplicationScanResult(
+        document_id=doc.id,
+        document_type=front_doc_type,
+        confidence_score=extracted.confidence_score,
+        quality_issues=quality_issues,
+        fields=mapped,
+    )
 
 
 @router.delete("/apply/{token}/documents/{document_id}")
