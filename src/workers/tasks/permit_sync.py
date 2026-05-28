@@ -254,7 +254,40 @@ async def _list_vehicles_browser(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
-        # Oregon WMT: list_vehicles() uses _browser_session() internally
+        # Kentucky (and any future HTTP-based portal) requires an explicit
+        # session login before data operations — the httpx client reads
+        # cookies from self._cookies which is empty until ensure_session()
+        # populates it.  Oregon WMT is self-contained (each data method
+        # opens its own Playwright browser session) so ensure_session is a
+        # no-op for it, but calling it unconditionally is harmless.
+        from fleetmule_core.integrations.permits.http_base import (
+            BaseHTTPPermitClient,
+        )
+
+        if isinstance(portal_client, BaseHTTPPermitClient):
+            cache = await _get_cookie_cache()
+            try:
+                await portal_client.ensure_session(
+                    cookie_cache=cache,
+                    carrier_id=carrier_id,
+                    portal_name=permit_type,
+                )
+            except Exception as login_exc:
+                logger.warning(
+                    "permit_list_vehicles_browser_login_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    error=str(login_exc),
+                )
+                return {
+                    "success": False,
+                    "error": "login_failed",
+                    "message": f"Portal login failed: {str(login_exc)[:200]}",
+                }
+            finally:
+                if cache and hasattr(cache, "_redis"):
+                    await cache._redis.aclose()
+
         raw_vehicles = await portal_client.list_vehicles()
 
         # Normalise to snake_case so the frontend PortalVehicleRead type
