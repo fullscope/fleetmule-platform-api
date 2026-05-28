@@ -436,3 +436,261 @@ class TestEmploymentCoverageCalculation:
         # 4 years >= 36 months
         assert ev["is_sufficient"] is True
         assert ev["total_months_covered"] >= 36
+
+
+class TestEmploymentGapDetection:
+    """gap_periods / has_gaps in employment_validation."""
+
+    async def test_no_employment_history_has_no_gaps(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """An applicant with no (complete) employment history reports no gaps."""
+        driver = await _make_driver_with_app(db, usdot="4000001")
+        token = driver.application_token
+
+        r = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={"employer_name": "Only Employer"},  # no dates — incomplete
+        )
+        assert r.status_code == 200
+        ev = r.json()["employment_validation"]
+        assert ev["has_gaps"] is False
+        assert ev["gap_periods"] == []
+
+    async def test_current_job_reaching_today_has_no_gaps(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A single current job spanning to today reports no gaps."""
+        driver = await _make_driver_with_app(db, usdot="4000002")
+        token = driver.application_token
+
+        four_years_ago = date.today() - timedelta(days=365 * 4)
+        r = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "Current Job",
+                "start_date": four_years_ago.isoformat(),
+                "is_current": True,
+            },
+        )
+        assert r.status_code == 200
+        ev = r.json()["employment_validation"]
+        assert ev["has_gaps"] is False
+        assert ev["gap_periods"] == []
+
+    async def test_trailing_gap_up_to_today_reported(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A job that ended well before today leaves a trailing gap."""
+        driver = await _make_driver_with_app(db, usdot="4000003")
+        token = driver.application_token
+
+        four_years_ago = date.today() - timedelta(days=365 * 4)
+        one_year_ago = date.today() - timedelta(days=365)
+        r = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "Old Job",
+                "start_date": four_years_ago.isoformat(),
+                "end_date": one_year_ago.isoformat(),
+            },
+        )
+        assert r.status_code == 200
+        ev = r.json()["employment_validation"]
+        assert ev["has_gaps"] is True
+        assert len(ev["gap_periods"]) == 1
+        # Trailing gap starts at the prior job's end date.
+        assert ev["gap_periods"][0][0] == one_year_ago.isoformat()
+
+    async def test_internal_gap_between_jobs_reported(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A gap between two jobs is reported even when the latest reaches today."""
+        driver = await _make_driver_with_app(db, usdot="4000004")
+        token = driver.application_token
+
+        # Old job: ends ~2.5 years ago.
+        r1 = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "First Job",
+                "start_date": (date.today() - timedelta(days=365 * 4)).isoformat(),
+                "end_date": (date.today() - timedelta(days=900)).isoformat(),
+            },
+        )
+        assert r1.status_code == 200, r1.text
+
+        # Current job: started ~1 year ago, leaving a gap in the middle.
+        r2 = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "Current Job",
+                "start_date": (date.today() - timedelta(days=365)).isoformat(),
+                "is_current": True,
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        ev = r2.json()["employment_validation"]
+        assert ev["has_gaps"] is True
+        assert len(ev["gap_periods"]) == 1
+
+    async def test_gap_filled_by_unemployment_clears_gap(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """Filling the middle gap with an unemployment period clears has_gaps."""
+        driver = await _make_driver_with_app(db, usdot="4000005")
+        token = driver.application_token
+
+        end_old = date.today() - timedelta(days=900)
+        start_new = date.today() - timedelta(days=365)
+
+        r1 = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "First Job",
+                "start_date": (date.today() - timedelta(days=365 * 4)).isoformat(),
+                "end_date": end_old.isoformat(),
+            },
+        )
+        assert r1.status_code == 200, r1.text
+
+        r2 = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "Current Job",
+                "start_date": start_new.isoformat(),
+                "is_current": True,
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["employment_validation"]["has_gaps"] is True
+
+        # Fill the gap with a career break / unemployment period.
+        ru = await client.post(
+            f"/api/v1/public/apply/{token}/application/unemployment",
+            json={
+                "from_date": end_old.isoformat(),
+                "to_date": start_new.isoformat(),
+                "reason": "Career break",
+            },
+        )
+        assert ru.status_code == 200, ru.text
+        ev = ru.json()["employment_validation"]
+        assert ev["has_gaps"] is False
+        assert ev["gap_periods"] == []
+
+    async def test_sub_month_gap_not_flagged(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A gap of a few days within the same month is not a gap (months only)."""
+        driver = await _make_driver_with_app(db, usdot="4000006")
+        token = driver.application_token
+
+        r1 = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "First Job",
+                "start_date": "2021-01-01",
+                "end_date": "2024-03-05",
+            },
+        )
+        assert r1.status_code == 200, r1.text
+
+        # Starts 23 days later but in the SAME calendar month — no month gap.
+        r2 = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "Current Job",
+                "start_date": "2024-03-28",
+                "is_current": True,
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        ev = r2.json()["employment_validation"]
+        assert ev["has_gaps"] is False
+        assert ev["gap_periods"] == []
+
+    async def test_whole_month_gap_is_flagged(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A full uncovered calendar month between jobs is reported as a gap."""
+        driver = await _make_driver_with_app(db, usdot="4000007")
+        token = driver.application_token
+
+        r1 = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "First Job",
+                "start_date": "2021-01-01",
+                "end_date": "2024-03-31",
+            },
+        )
+        assert r1.status_code == 200, r1.text
+
+        # Resumes 2024-05-01, leaving April entirely uncovered.
+        r2 = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "Current Job",
+                "start_date": "2024-05-01",
+                "is_current": True,
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        ev = r2.json()["employment_validation"]
+        assert ev["has_gaps"] is True
+        assert ev["gap_periods"] == [["2024-03-31", "2024-05-01"]]
+
+    async def test_trailing_gap_flagged_even_with_sufficient_coverage(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """Coverage must reach the current month, even with 36+ months total.
+
+        Reproduces the bug where a driver with years of continuous history that
+        ended a couple of months ago (no current job) showed sufficient
+        coverage and no gap, leaving the most recent months unaccounted for.
+        """
+        driver = await _make_driver_with_app(db, usdot="4000008")
+        token = driver.application_token
+
+        today = date.today()
+        five_years_ago = today - timedelta(days=365 * 5)
+        ended_months_ago = today - timedelta(days=75)  # ~2.5 months ago
+
+        r = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "Long Job",
+                "start_date": five_years_ago.isoformat(),
+                "end_date": ended_months_ago.isoformat(),
+            },
+        )
+        assert r.status_code == 200, r.text
+        ev = r.json()["employment_validation"]
+        assert ev["is_sufficient"] is True  # 5 years >> 36 months
+        assert ev["has_gaps"] is True
+        assert ev["gap_periods"][0][0] == ended_months_ago.isoformat()
+
+    async def test_no_trailing_gap_when_coverage_reaches_current_month(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """A job ending earlier in the current month (not current) leaves no gap."""
+        driver = await _make_driver_with_app(db, usdot="4000009")
+        token = driver.application_token
+
+        today = date.today()
+        five_years_ago = today - timedelta(days=365 * 5)
+        first_of_this_month = today.replace(day=1)
+
+        r = await client.post(
+            f"/api/v1/public/apply/{token}/application/employment",
+            json={
+                "employer_name": "Long Job",
+                "start_date": five_years_ago.isoformat(),
+                "end_date": first_of_this_month.isoformat(),
+            },
+        )
+        assert r.status_code == 200, r.text
+        ev = r.json()["employment_validation"]
+        assert ev["has_gaps"] is False
+        assert ev["gap_periods"] == []
