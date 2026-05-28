@@ -630,6 +630,7 @@ async def _get_document_browser(
                 elif op_result.error in (
                     "cart_empty_after_enroll",
                     "cart_checkout_unavailable",
+                    "cart_checkout_failed",
                     "step2_validation_failed",
                 ):
                     # Enrollment wizard didn't complete — return a
