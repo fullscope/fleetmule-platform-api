@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
@@ -994,3 +994,17 @@ class DriverApplicationUpdate(BaseModel):
     investigation_release_consent: bool | None = None
     drug_alcohol_policy_receipt: bool | None = None
     sms_consent: bool | None = None
+
+
+class ApplicationScanResult(BaseModel):
+    """Result of scanning a CDL or Medical Card on the public application.
+
+    ``fields`` maps DriverApplication field names to suggested values for the
+    applicant to review before saving — it is NOT persisted to the application.
+    """
+
+    document_id: int
+    document_type: str
+    confidence_score: float
+    quality_issues: list[str] = Field(default_factory=list)
+    fields: dict[str, Any] = Field(default_factory=dict)
