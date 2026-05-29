@@ -7,8 +7,8 @@ Covers:
     and driver.phone is also None).
   - GET /apply/{token}/consents/values falls back to ``driver.phone`` when
     ``app.phone`` is null/unset.
-  - GET /apply/{token}/consents/values prefers ``app.phone`` when both are set
-    and differ.
+  - GET /apply/{token}/consents/values prefers ``driver.phone`` when both are set
+    and differ (driver.phone is the SMS source of truth).
   - GET /apply/{token}/consents/values returns ``driver.phone`` when no
     DriverApplication row exists.
   - PATCH /apply/{token}/consents with ``phone`` persists it to BOTH
@@ -154,10 +154,10 @@ class TestGetConsentValuesPhone:
         data = response.json()
         assert data["phone"] == "+15550000002"
 
-    async def test_get_consent_values_prefers_app_phone_over_driver_phone(
+    async def test_get_consent_values_prefers_driver_phone_over_app_phone(
         self, client: AsyncClient, db: AsyncSession
     ):
-        """When both app.phone and driver.phone are set (and differ), app.phone takes precedence."""
+        """When both app.phone and driver.phone are set (and differ), driver.phone takes precedence."""
         driver = await _make_driver_with_app(
             db,
             usdot="6660010",
@@ -169,7 +169,7 @@ class TestGetConsentValuesPhone:
         )
         assert response.status_code == 200
         data = response.json()
-        assert data["phone"] == "+15550000003"
+        assert data["phone"] == "+15550000004"
 
     async def test_get_consent_values_returns_phone_when_app_has_phone(
         self, client: AsyncClient, db: AsyncSession
