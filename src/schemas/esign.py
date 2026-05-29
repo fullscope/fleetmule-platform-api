@@ -10,6 +10,7 @@ from fleetmule_core.models.esign import (
     EsignPackageStatus,
     EsignSignerRole,
     EsignSignerStatus,
+    EsignSigningMode,
     EsignStatus,
     RendererType,
 )
@@ -111,6 +112,7 @@ class EsignFieldDef(SQLModel):
     filled_by: str | None = (
         None  # "sender" | "signer" | None (None = legacy, treated as "signer")
     )
+    description: str | None = None  # per-field helper/description text
 
 
 class EsignRepeatableSubFieldDef(SQLModel):
@@ -190,6 +192,7 @@ class EsignTemplateCreate(SQLModel):
     renderer_type: RendererType = RendererType.html
     overlay_config: dict | None = None
     attachments: list[EsignAttachmentItem] | None = None
+    signing_mode: EsignSigningMode = EsignSigningMode.guided
 
 
 class EsignTemplateUpdate(SQLModel):
@@ -206,6 +209,7 @@ class EsignTemplateUpdate(SQLModel):
     renderer_type: RendererType | None = None
     overlay_config: dict | None = None
     attachments: list[EsignAttachmentItem] | None = None
+    signing_mode: EsignSigningMode | None = None
 
 
 class EsignTemplateListRead(SQLModel):
@@ -248,6 +252,7 @@ class EsignTemplateRead(SQLModel):
     fields_definition: dict | None = None
     renderer_type: RendererType = RendererType.html
     overlay_config: dict | None = None
+    signing_mode: EsignSigningMode = EsignSigningMode.guided
     locked_at: datetime | None = None
     locked_by_id: int | None = None
     created_at: datetime
@@ -439,6 +444,7 @@ class EsignSendPreviewField(SQLModel):
     auto_fill_value: str | None = None
     auto_fill_source: str | None = None
     signer_role: str | None = None
+    description: str | None = None  # per-field helper/description text
 
 
 class EsignSendPreviewSection(SQLModel):

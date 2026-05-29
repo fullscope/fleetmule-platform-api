@@ -2937,3 +2937,364 @@ class TestWeasyprintSignaturesPage:
 
         pdf_mock.generate_weasyprint_pdf.assert_called_once()
         pdf_mock.generate_signatures_page_pdf.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Helpers for pdf_overlay signer-role-leak tests
+# ---------------------------------------------------------------------------
+
+# fields_definition whose defs intentionally LACK signer_role — the role only
+# lives on overlay_config (the realistic prod-template shape).
+_OVERLAY_FIELDS_DEF_NO_ROLES = {
+    "sections": [
+        {
+            "id": "driver_section",
+            "title": "Driver Info",
+            "order": 1,
+            "fields": [
+                {
+                    "id": "driver_name",
+                    "label": "Driver Name",
+                    "type": "text",
+                    "required": True,
+                    # signer_role intentionally absent — role lives on overlay_config
+                    "order": 1,
+                },
+            ],
+        },
+        {
+            "id": "company_section",
+            "title": "Company Info",
+            "order": 2,
+            "fields": [
+                {
+                    "id": "company_rep_name",
+                    "label": "Company Rep Name",
+                    "type": "text",
+                    "required": True,
+                    # signer_role intentionally absent
+                    "order": 1,
+                },
+            ],
+        },
+    ],
+    "signer_roles": [
+        {"role": "driver", "label": "Driver", "order": 1},
+        {"role": "company_rep", "label": "Company Rep", "order": 2},
+    ],
+}
+
+# overlay_config assigns the authoritative signer_role on each field placement
+_OVERLAY_CONFIG_WITH_ROLES = {
+    "fields": {
+        "driver_name": {
+            "page": 0,
+            "x": 100,
+            "y": 200,
+            "width": 200,
+            "height": 20,
+            "signer_role": "driver",
+        },
+        "company_rep_name": {
+            "page": 0,
+            "x": 100,
+            "y": 300,
+            "width": 200,
+            "height": 20,
+            "signer_role": "company_rep",
+        },
+    },
+    "signatures": {},
+    "checkboxes": {},
+}
+
+
+class TestPdfOverlaySignerRoleLeak:
+    """Regression tests for the guided-path signer-role leak in pdf_overlay templates.
+
+    The bug: fields_definition defs lack signer_role (role lives on overlay_config),
+    so _filter_sections_for_signer returned ALL fields to ALL signers.
+    """
+
+    @pytest.mark.asyncio
+    async def test_get_returns_only_driver_fields_for_driver_signer(
+        self, client: AsyncClient, db
+    ):
+        """GET /sign for the driver signer returns ONLY driver-role fields."""
+        test_client = Client(
+            name="Overlay Role Leak Driver Co",
+            usdot_number="9992001",
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Overlay Two-Signer Agreement",
+            renderer_type=RendererType.pdf_overlay,
+            s3_key="docs/overlay_two_signer.pdf",
+            fields_definition=_OVERLAY_FIELDS_DEF_NO_ROLES,
+            overlay_config=_OVERLAY_CONFIG_WITH_ROLES,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        # Driver signer (order=1 → role="driver")
+        driver_signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="John Driver",
+            email="driver@example.com",
+            status="pending",
+            order=1,
+        )
+        await driver_signer.save(db)
+
+        # Company signer (order=2 → role="company_rep")
+        rep_signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Jane Rep",
+            email="rep@example.com",
+            status="pending",
+            order=2,
+        )
+        await rep_signer.save(db)
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{driver_signer.token}"
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["signer_role"] == "driver"
+
+        all_field_ids = [
+            field["id"]
+            for section in data["sections"]
+            for field in section["fields"]
+        ]
+        # driver_name belongs to driver — must appear
+        assert "driver_name" in all_field_ids
+        # company_rep_name belongs to company_rep — must NOT appear
+        assert "company_rep_name" not in all_field_ids
+
+    @pytest.mark.asyncio
+    async def test_get_returns_only_company_rep_fields_for_rep_signer(
+        self, client: AsyncClient, db
+    ):
+        """GET /sign for the company_rep signer returns ONLY company-rep-role fields."""
+        test_client = Client(
+            name="Overlay Role Leak Rep Co",
+            usdot_number="9992002",
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Overlay Two-Signer Agreement Rep",
+            renderer_type=RendererType.pdf_overlay,
+            s3_key="docs/overlay_two_signer_rep.pdf",
+            fields_definition=_OVERLAY_FIELDS_DEF_NO_ROLES,
+            overlay_config=_OVERLAY_CONFIG_WITH_ROLES,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        # Need driver signer (order=1) to exist so order=2 rep can be resolved
+        driver_signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Driver Placeholder",
+            email="driver2@example.com",
+            status="pending",
+            order=1,
+        )
+        await driver_signer.save(db)
+
+        rep_signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Jane Rep",
+            email="rep2@example.com",
+            status="pending",
+            order=2,
+        )
+        await rep_signer.save(db)
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
+            response = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{rep_signer.token}"
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["signer_role"] == "company_rep"
+
+        all_field_ids = [
+            field["id"]
+            for section in data["sections"]
+            for field in section["fields"]
+        ]
+        # company_rep_name belongs to company_rep — must appear
+        assert "company_rep_name" in all_field_ids
+        # driver_name belongs to driver — must NOT appear
+        assert "driver_name" not in all_field_ids
+
+    @pytest.mark.asyncio
+    async def test_truly_roleless_field_shown_to_all_signers(
+        self, client: AsyncClient, db
+    ):
+        """A field with no role on def AND no role in overlay_config is shown to every signer."""
+        test_client = Client(
+            name="Overlay Roleless Co",
+            usdot_number="9992003",
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+
+        fields_def = {
+            "sections": [
+                {
+                    "id": "s1",
+                    "title": "Section",
+                    "order": 1,
+                    "fields": [
+                        {
+                            "id": "shared_notes",
+                            "label": "Notes",
+                            "type": "text",
+                            "required": False,
+                            # No signer_role on def
+                            "order": 1,
+                        },
+                        {
+                            "id": "driver_only",
+                            "label": "Driver Only",
+                            "type": "text",
+                            "required": False,
+                            # No signer_role on def
+                            "order": 2,
+                        },
+                    ],
+                }
+            ],
+            "signer_roles": [
+                {"role": "driver", "label": "Driver", "order": 1},
+                {"role": "company_rep", "label": "Company Rep", "order": 2},
+            ],
+        }
+        # overlay_config assigns role only to driver_only; shared_notes has no role
+        overlay_config = {
+            "fields": {
+                "driver_only": {
+                    "page": 0,
+                    "x": 50,
+                    "y": 100,
+                    "width": 100,
+                    "height": 15,
+                    "signer_role": "driver",
+                },
+            },
+            "signatures": {},
+            "checkboxes": {},
+        }
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Roleless Field Agreement",
+            renderer_type=RendererType.pdf_overlay,
+            s3_key="docs/roleless.pdf",
+            fields_definition=fields_def,
+            overlay_config=overlay_config,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        driver_signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Driver User",
+            email="driveruser@example.com",
+            status="pending",
+            order=1,
+        )
+        await driver_signer.save(db)
+
+        rep_signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Rep User",
+            email="repuser@example.com",
+            status="pending",
+            order=2,
+        )
+        await rep_signer.save(db)
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
+            driver_resp = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{driver_signer.token}"
+            )
+
+        assert driver_resp.status_code == 200
+        driver_data = driver_resp.json()
+        driver_field_ids = [
+            f["id"]
+            for sec in driver_data["sections"]
+            for f in sec["fields"]
+        ]
+        # shared_notes has no role anywhere — must appear for driver
+        assert "shared_notes" in driver_field_ids
+        # driver_only has overlay role=driver — must appear for driver
+        assert "driver_only" in driver_field_ids
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+        ):
+            rep_resp = await client.get(
+                f"/api/v1/public/sign/{agreement.uuid}/{rep_signer.token}"
+            )
+
+        assert rep_resp.status_code == 200
+        rep_data = rep_resp.json()
+        rep_field_ids = [
+            f["id"]
+            for sec in rep_data["sections"]
+            for f in sec["fields"]
+        ]
+        # shared_notes has no role anywhere — must appear for rep too
+        assert "shared_notes" in rep_field_ids
+        # driver_only has overlay role=driver — must NOT appear for rep
+        assert "driver_only" not in rep_field_ids
