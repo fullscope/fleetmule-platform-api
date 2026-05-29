@@ -422,7 +422,7 @@ async def get_consent_values(
             "sms_consent": None,
             "signature_name": None,
             "email": None,
-            "phone": None,
+            "phone": driver.phone,
         }
 
     return {
@@ -439,7 +439,7 @@ async def get_consent_values(
         "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
         "email": app.email,
-        "phone": app.phone,
+        "phone": app.phone or driver.phone,
     }
 
 
@@ -491,8 +491,9 @@ async def patch_consents(
 
     # Handle phone explicitly — it is a plain string, not subject to the
     # irrevocable-consent rule, and must not be processed by the consent loop.
-    if body.phone is not None:
+    if body.phone:
         app.phone = body.phone
+        driver.phone = body.phone
 
     data = body.model_dump(exclude_unset=True, exclude={"send_copy_email", "phone"})
     for field, value in data.items():
@@ -586,7 +587,7 @@ async def patch_consents(
         "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
         "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
-        "phone": app.phone,
+        "phone": app.phone or driver.phone,
     }
 
 
