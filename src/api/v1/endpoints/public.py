@@ -422,6 +422,7 @@ async def get_consent_values(
             "sms_consent": None,
             "signature_name": None,
             "email": None,
+            "phone": None,
         }
 
     return {
@@ -438,6 +439,7 @@ async def get_consent_values(
         "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
         "email": app.email,
+        "phone": app.phone,
     }
 
 
@@ -487,7 +489,12 @@ async def patch_consents(
         "sms_consent",
     }
 
-    data = body.model_dump(exclude_unset=True, exclude={"send_copy_email"})
+    # Handle phone explicitly — it is a plain string, not subject to the
+    # irrevocable-consent rule, and must not be processed by the consent loop.
+    if body.phone is not None:
+        app.phone = body.phone
+
+    data = body.model_dump(exclude_unset=True, exclude={"send_copy_email", "phone"})
     for field, value in data.items():
         if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
             continue  # irrevocable: True cannot go back to False
@@ -579,6 +586,7 @@ async def patch_consents(
         "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
         "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
+        "phone": app.phone,
     }
 
 
@@ -1735,7 +1743,13 @@ def _inject_overlay_signature_values(
     first_sig = next((s.signature_data for s in signers if s.signature_data), None)
 
     for field_id, sig_config in sig_fields.items():
-        if field_values.get(field_id):
+        # Resolve the effective key: value_key when present, otherwise placement id
+        target = (
+            sig_config.get("value_key") if isinstance(sig_config, dict) else None
+        ) or field_id
+
+        # Skip if a value (e.g. sender-provided image) is already stored under target
+        if field_values.get(target):
             continue
 
         signer_role = (
@@ -1748,7 +1762,7 @@ def _inject_overlay_signature_values(
             sig_data = first_sig
 
         if sig_data:
-            field_values[field_id] = sig_data
+            field_values[target] = sig_data
 
 
 async def _generate_signed_document_pdf(
@@ -2083,6 +2097,11 @@ async def get_esign_document(
         "content_html": compiled_html_preview,
         "signer_role": signer_role,
         "attachments": attachment_urls,
+        # Inline signing: mode selector + overlay positions (null for non-PDF templates)
+        "signing_mode": template.signing_mode,
+        "overlay_config": template.overlay_config
+        if template.renderer_type == RendererType.pdf_overlay
+        else None,
     }
 
 
