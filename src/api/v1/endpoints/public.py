@@ -439,7 +439,7 @@ async def get_consent_values(
         "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
         "email": app.email,
-        "phone": app.phone or driver.phone,
+        "phone": driver.phone or app.phone,
     }
 
 
@@ -587,7 +587,7 @@ async def patch_consents(
         "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
         "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
-        "phone": app.phone or driver.phone,
+        "phone": driver.phone or app.phone,
     }
 
 
