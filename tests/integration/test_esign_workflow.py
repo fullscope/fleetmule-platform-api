@@ -2903,3 +2903,557 @@ class TestEsignGlobalTemplateLockCopy:
         )
 
         assert response.status_code == 404
+
+
+class TestSigningModeCRUD:
+    """Test signing_mode column round-trip through create/update/read (ESIGN-M1-2)."""
+
+    @pytest.mark.asyncio
+    async def test_create_template_without_signing_mode_defaults_to_guided(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """Creating a template without signing_mode → reads back as 'guided'."""
+        test_client = Client(
+            name="Default Mode Co",
+            usdot_number="5661001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
+            json={"name": "Default Mode Template", "s3_key": "docs/default-mode.pdf"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["signing_mode"] == "guided"
+
+    @pytest.mark.asyncio
+    async def test_create_template_with_inline_signing_mode_round_trips(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """Creating a template with signing_mode='inline' round-trips correctly."""
+        test_client = Client(
+            name="Inline Mode Co",
+            usdot_number="5661002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
+            json={
+                "name": "Inline Mode Template",
+                "s3_key": "docs/inline-mode.pdf",
+                "signing_mode": "inline",
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["signing_mode"] == "inline"
+
+    @pytest.mark.asyncio
+    async def test_read_template_includes_signing_mode_field(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """GET template detail returns signing_mode in the response schema."""
+        test_client = Client(
+            name="Read Mode Co",
+            usdot_number="5661003",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        # Create directly via DB with explicit inline mode
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Read Mode Template",
+            category="contract",
+            s3_key="docs/read-mode.pdf",
+            fields_definition={},
+            signing_mode="inline",
+        )
+        await template.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "signing_mode" in data
+        assert data["signing_mode"] == "inline"
+
+    @pytest.mark.asyncio
+    async def test_update_signing_mode_from_guided_to_inline(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """PATCH signing_mode from 'guided' to 'inline' persists correctly."""
+        test_client = Client(
+            name="Patch Mode Co",
+            usdot_number="5661004",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        # Create template with default (guided) mode
+        create_resp = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
+            json={"name": "Patch Mode Template", "s3_key": "docs/patch-mode.pdf"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert create_resp.status_code == 201
+        template_id = create_resp.json()["id"]
+        assert create_resp.json()["signing_mode"] == "guided"
+
+        # Patch to inline
+        patch_resp = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template_id}",
+            json={"signing_mode": "inline"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["signing_mode"] == "inline"
+
+    @pytest.mark.asyncio
+    async def test_update_signing_mode_from_inline_back_to_guided(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """PATCH signing_mode from 'inline' back to 'guided' persists correctly."""
+        test_client = Client(
+            name="Round Trip Mode Co",
+            usdot_number="5661005",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        # Create template with inline mode
+        create_resp = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
+            json={
+                "name": "Round Trip Template",
+                "s3_key": "docs/round-trip.pdf",
+                "signing_mode": "inline",
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert create_resp.status_code == 201
+        template_id = create_resp.json()["id"]
+
+        # Patch back to guided
+        patch_resp = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template_id}",
+            json={"signing_mode": "guided"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["signing_mode"] == "guided"
+
+    @pytest.mark.asyncio
+    async def test_create_template_with_choice_signing_mode_round_trips(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """Creating a template with signing_mode='choice' round-trips correctly."""
+        test_client = Client(
+            name="Choice Mode Co",
+            usdot_number="5661007",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        response = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
+            json={
+                "name": "Choice Mode Template",
+                "s3_key": "docs/choice-mode.pdf",
+                "signing_mode": "choice",
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["signing_mode"] == "choice"
+
+    @pytest.mark.asyncio
+    async def test_update_signing_mode_to_choice(
+        self, client: AsyncClient, db, admin_user, admin_token: str
+    ):
+        """PATCH signing_mode to 'choice' from 'guided' persists correctly."""
+        test_client = Client(
+            name="Patch To Choice Co",
+            usdot_number="5661008",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+        await _give_carrier_access(db, admin_user, test_client)
+
+        # Create template with default (guided) mode
+        create_resp = await client.post(
+            f"/api/v1/carriers/{test_client.id}/esign/templates",
+            json={"name": "Patch To Choice Template", "s3_key": "docs/patch-choice.pdf"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert create_resp.status_code == 201
+        template_id = create_resp.json()["id"]
+        assert create_resp.json()["signing_mode"] == "guided"
+
+        # Patch to choice
+        patch_resp = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/esign/templates/{template_id}",
+            json={"signing_mode": "choice"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["signing_mode"] == "choice"
+
+    @pytest.mark.asyncio
+    async def test_orm_default_for_signing_mode_is_guided(self, db):
+        """Template row created directly via ORM without signing_mode resolves to 'guided'."""
+        test_client = Client(
+            name="ORM Default Co",
+            usdot_number="5661006",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_client.save(db)
+
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="ORM Default Template",
+            category="contract",
+            s3_key="docs/orm-default.pdf",
+            fields_definition={},
+        )
+        await template.save(db)
+
+        # Reload from DB to confirm the persisted value
+        reloaded = await EsignTemplate.find(db, template.id)
+        assert reloaded is not None
+        assert reloaded.signing_mode == "guided"
+
+
+# ---------------------------------------------------------------------------
+# Helpers for the value_key signing integration test
+# ---------------------------------------------------------------------------
+
+
+def _make_base_pdf_bytes() -> bytes:
+    """Create a minimal single-page blank PDF with ReportLab (no file I/O)."""
+    from io import BytesIO
+
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas as rl_canvas
+
+    buf = BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=letter)
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def _make_minimal_pdf_bytes() -> bytes:
+    """Minimal hand-crafted 1-page PDF used for S3 stubs that don't need to be real."""
+    return (
+        b"%PDF-1.4\n"
+        b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+        b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+        b"3 0 obj<</Type/Page/MediaBox[0 0 612 792]/Parent 2 0 R>>endobj\n"
+        b"xref\n0 4\n"
+        b"0000000000 65535 f\r\n"
+        b"0000000009 00000 n\r\n"
+        b"0000000058 00000 n\r\n"
+        b"0000000115 00000 n\r\n"
+        b"trailer<</Size 4/Root 1 0 R>>\n"
+        b"startxref\n190\n%%EOF\n"
+    )
+
+
+def _mock_s3_for_value_key_test(base_pdf_bytes: bytes):
+    """Return a MagicMock S3 service that serves *base_pdf_bytes* on download."""
+    from unittest.mock import MagicMock
+
+    s3 = MagicMock()
+    s3.object_exists.return_value = False
+    s3.upload_file.return_value = True
+    s3.get_presigned_download_url.return_value = "https://s3.example.com/signed"
+    s3.download_file.return_value = base_pdf_bytes
+    return s3
+
+
+# ---------------------------------------------------------------------------
+# Integration test: pdf_overlay template with value_key reuse signs end-to-end
+# ---------------------------------------------------------------------------
+
+
+class TestValueKeySigningIntegration:
+    """End-to-end signing flow for a pdf_overlay template that reuses value_key.
+
+    The overlay_config places two text fields: one primary and one that reuses
+    the primary via value_key.  The test signs the document and asserts that
+    the final artifact is a non-empty valid PDF.
+    """
+
+    @pytest.mark.asyncio
+    async def test_sign_pdf_overlay_with_value_key_produces_non_empty_pdf(
+        self, client: AsyncClient, db
+    ):
+        """Signing a pdf_overlay template whose overlay_config uses value_key succeeds.
+
+        Both fields reference 'driver_full_name' via value_key.  The signer
+        submits only 'driver_full_name' in field_values.  The generated
+        artifact must be a non-empty application/pdf response.
+        """
+        from unittest.mock import MagicMock, patch
+
+        from fleetmule_core.models.esign import RendererType
+
+        test_carrier = Client(
+            name="Value Key Sign Co",
+            usdot_number="5662001",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_carrier.save(db)
+
+        # overlay_config: two text placements — n1 is primary, n2 reuses n1
+        overlay_config = {
+            "fields": {
+                "n1": {"page": 0, "x": 72, "y": 700, "font_size": 10},
+                "n2": {
+                    "page": 0,
+                    "x": 72,
+                    "y": 660,
+                    "font_size": 10,
+                    "value_key": "n1",
+                },
+            }
+        }
+
+        template = EsignTemplate(
+            client_id=test_carrier.id,
+            name="Value Key Template",
+            category="contract",
+            s3_key="docs/value-key-test.pdf",
+            renderer_type=RendererType.pdf_overlay,
+            overlay_config=overlay_config,
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "sec1",
+                        "title": "Driver Info",
+                        "fields": [
+                            {
+                                "id": "n1",
+                                "label": "Full Name",
+                                "type": "text",
+                                "required": False,
+                                "signer_role": "driver",
+                            }
+                        ],
+                    }
+                ],
+                "signer_roles": [{"role": "driver", "order": 1}],
+            },
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_carrier.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Value Key Signer",
+            email="vk@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        base_pdf = _make_base_pdf_bytes()
+        sig_stub = _make_minimal_pdf_bytes()
+
+        mock_s3 = _mock_s3_for_value_key_test(base_pdf)
+        mock_pdf = MagicMock()
+        # generate_overlay_pdf runs for real (not mocked here); only the
+        # signatures-page and upload steps are stubbed out.
+        mock_pdf.generate_signatures_page_pdf.return_value = sig_stub
+
+        payload = {
+            "signer_name": "Value Key Signer",
+            "signature_data": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA",
+            "user_agent": "Mozilla/5.0",
+            "field_values": {"n1": "Jane Doe"},
+        }
+
+        # Patch S3 and the signatures-page helper; let generate_overlay_pdf run real
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service.generate_signatures_page_pdf",
+                new=mock_pdf.generate_signatures_page_pdf,
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "success"
+
+        # Verify S3 upload was called (signing produced an artifact)
+        upload_calls = mock_s3.upload_file.call_args_list
+        assert len(upload_calls) >= 1
+        # upload_file is called with keyword arg file_content=<bytes>
+        uploaded_bytes = upload_calls[0].kwargs.get("file_content")
+        assert uploaded_bytes is not None
+        assert len(uploaded_bytes) > 0
+        assert uploaded_bytes[:4] == b"%PDF"
+
+    @pytest.mark.asyncio
+    async def test_sign_pdf_overlay_with_value_key_field_values_stored(
+        self, client: AsyncClient, db
+    ):
+        """Field values submitted by the signer are stored on the agreement."""
+        from unittest.mock import MagicMock, patch
+
+        from fleetmule_core.models.esign import RendererType
+
+        test_carrier = Client(
+            name="Value Key Store Co",
+            usdot_number="5662002",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await test_carrier.save(db)
+
+        overlay_config = {
+            "fields": {
+                "primary_name": {"page": 0, "x": 72, "y": 700, "font_size": 10},
+                "linked_name": {
+                    "page": 0,
+                    "x": 72,
+                    "y": 650,
+                    "font_size": 10,
+                    "value_key": "primary_name",
+                },
+            }
+        }
+
+        template = EsignTemplate(
+            client_id=test_carrier.id,
+            name="Store Test Template",
+            category="contract",
+            s3_key="docs/store-test.pdf",
+            renderer_type=RendererType.pdf_overlay,
+            overlay_config=overlay_config,
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "main",
+                        "title": "Main",
+                        "fields": [
+                            {
+                                "id": "primary_name",
+                                "label": "Name",
+                                "type": "text",
+                                "required": False,
+                                "signer_role": "driver",
+                            }
+                        ],
+                    }
+                ],
+                "signer_roles": [{"role": "driver", "order": 1}],
+            },
+        )
+        await template.save(db)
+
+        agreement = EsignAgreement(
+            client_id=test_carrier.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Store Signer",
+            email="store@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        base_pdf = _make_base_pdf_bytes()
+        sig_stub = _make_minimal_pdf_bytes()
+        mock_s3 = _mock_s3_for_value_key_test(base_pdf)
+        mock_pdf = MagicMock()
+        mock_pdf.generate_signatures_page_pdf.return_value = sig_stub
+
+        payload = {
+            "signer_name": "Store Signer",
+            "signature_data": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA",
+            "user_agent": "Mozilla/5.0",
+            "field_values": {"primary_name": "Alice Wonder"},
+        }
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service.generate_signatures_page_pdf",
+                new=mock_pdf.generate_signatures_page_pdf,
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+
+        # Reload from DB to verify persistence
+        await db.refresh(agreement)
+        assert agreement.field_values is not None
+        assert agreement.field_values.get("primary_name") == "Alice Wonder"
