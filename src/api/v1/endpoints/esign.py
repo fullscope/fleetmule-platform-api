@@ -1232,6 +1232,7 @@ async def send_preview(
                     auto_fill_value=auto_fill_value,
                     auto_fill_source=auto_fill_source,
                     signer_role=field.get("signer_role"),
+                    description=field.get("description"),
                 )
             )
             total_fields += 1
