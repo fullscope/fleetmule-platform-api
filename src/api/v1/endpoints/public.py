@@ -1504,12 +1504,50 @@ def _get_signer_role(signer: "EsignSigner", fields_definition: dict | None) -> s
     return "signer"
 
 
+def _build_overlay_roles(overlay_config: dict | None) -> dict[str, str]:
+    """Build a field_id -> signer_role map from overlay_config placements.
+
+    For pdf_overlay templates the authoritative role lives on the overlay_config
+    placement (``fields``, ``checkboxes``, ``signatures`` sub-dicts), NOT on the
+    fields_definition field def.  This helper extracts those roles so callers can
+    fall back to them when the def lacks ``signer_role``.
+
+    Radio composite keys use the format ``radio_1::Yes``; we also store the bare
+    prefix (``radio_1``) so it matches the field def's ``id``.
+    """
+    if not overlay_config:
+        return {}
+    overlay_roles: dict[str, str] = {}
+    for section_key in ("fields", "checkboxes", "signatures"):
+        for fid, cfg in (overlay_config.get(section_key) or {}).items():
+            if not isinstance(cfg, dict):
+                continue
+            role = cfg.get("signer_role")
+            if not role:
+                continue
+            overlay_roles[fid] = role
+            # Strip composite key suffix so radio_1::Yes maps to radio_1 too
+            bare = fid.split("::", 1)[0]
+            if bare != fid:
+                overlay_roles[bare] = role
+    return overlay_roles
+
+
 def _filter_sections_for_signer(
-    fields_definition: dict | None, signer_role: str, existing_values: dict
+    fields_definition: dict | None,
+    signer_role: str,
+    existing_values: dict,
+    overlay_config: dict | None = None,
 ) -> list[dict]:
-    """Filter template sections to only include fields for this signer's role."""
+    """Filter template sections to only include fields for this signer's role.
+
+    For pdf_overlay templates the authoritative role lives on overlay_config, not
+    on the field def.  Pass ``overlay_config`` so role-less defs are resolved
+    correctly and not leaked to every signer.
+    """
     if not fields_definition:
         return []
+    overlay_roles = _build_overlay_roles(overlay_config)
     sections = fields_definition.get("sections", [])
     filtered = []
     for section in sections:
@@ -1518,6 +1556,9 @@ def _filter_sections_for_signer(
             # Handle repeatable groups separately — they carry their own role info
             if field.get("type") == "repeatable_group":
                 group_role = field.get("signer_role") or field.get("filled_by")
+                # Resolve via overlay_config when def lacks the role
+                if not group_role:
+                    group_role = overlay_roles.get(field.get("id", ""))
                 if group_role == signer_role or (
                     not group_role and field.get("id") not in existing_values
                 ):
@@ -1536,9 +1577,12 @@ def _filter_sections_for_signer(
             if field.get("auto_filled") and field.get("filled_by") != "sender":
                 continue
 
-            field_role = field.get("signer_role")
+            # Resolve role: prefer def's own signer_role, fall back to overlay_config
+            field_role = field.get("signer_role") or overlay_roles.get(
+                field.get("id", "")
+            )
             # Include if: field is assigned to this signer's role,
-            # OR field has no role and hasn't been filled yet
+            # OR field has no role (on def AND overlay) and hasn't been filled yet
             if field_role == signer_role or (
                 not field_role and field.get("id") not in existing_values
             ):
@@ -2072,7 +2116,10 @@ async def get_esign_document(
     existing_values = agreement.field_values or {}
     signer_role = _get_signer_role(signer, template.fields_definition)
     sections_for_signer = _filter_sections_for_signer(
-        template.fields_definition, signer_role, existing_values
+        template.fields_definition,
+        signer_role,
+        existing_values,
+        template.overlay_config,
     )
 
     compiled_html_preview: str | None = None
@@ -2098,9 +2145,10 @@ async def get_esign_document(
         "content_html": compiled_html_preview,
         "signer_role": signer_role,
         "attachments": attachment_urls,
-        # Inline signing: overlay positions (null for non-PDF templates)
-        # TODO: restore once fleetmule-core v0.7.34 is tagged + migration c9f1a2b3d4e5
-        #       applied to prod:  "signing_mode": template.signing_mode,
+        # Inline signing: per-template signing mode + overlay positions.
+        # The c9f1a2b3d4e5 migration runs via the CI migrate job BEFORE the deploy
+        # job switches traffic, so the signing_mode column always exists here.
+        "signing_mode": template.signing_mode,
         "overlay_config": template.overlay_config
         if template.renderer_type == RendererType.pdf_overlay
         else None,
@@ -2485,6 +2533,9 @@ async def sign_esign_document(
         # Validate required fields for this signer's role
         if form_template and form_template.fields_definition:
             signer_role = _get_signer_role(signer, form_template.fields_definition)
+            # Resolve roles from overlay_config for pdf_overlay templates whose
+            # field defs lack signer_role (overlay_config is authoritative)
+            submit_overlay_roles = _build_overlay_roles(form_template.overlay_config)
             sections = form_template.fields_definition.get("sections", [])
             for section in sections:
                 for field_def in section.get("fields", []):
@@ -2525,7 +2576,11 @@ async def sign_esign_document(
                                         )
                         continue  # Skip normal field validation
 
-                    field_role = field_def.get("signer_role")
+                    # Resolve role: prefer def's own signer_role, fall back to
+                    # overlay_config (authoritative for pdf_overlay templates)
+                    field_role = field_def.get(
+                        "signer_role"
+                    ) or submit_overlay_roles.get(field_def.get("id", ""))
                     if field_role and field_role != signer_role:
                         continue  # Skip fields for other signers
                     if field_def.get("filled_by") == "sender":
