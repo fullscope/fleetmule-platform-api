@@ -1945,7 +1945,6 @@ async def run_psp(
                     pdf_bytes = await psp_svc.download_report_pdf(
                         order.auth_code,
                         dot_number=client.usdot_number,
-                        driver=candidate,
                     )
                     if pdf_bytes:
                         logger.info(
@@ -2084,7 +2083,6 @@ async def regenerate_psp_pdf(
                     pdf_bytes = await _get_psp().download_report_pdf(
                         auth_code,
                         dot_number=client.usdot_number,
-                        driver=candidate,
                     )
                     if pdf_bytes:
                         logger.info(
