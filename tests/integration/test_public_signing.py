@@ -3081,9 +3081,7 @@ class TestPdfOverlaySignerRoleLeak:
         assert data["signer_role"] == "driver"
 
         all_field_ids = [
-            field["id"]
-            for section in data["sections"]
-            for field in section["fields"]
+            field["id"] for section in data["sections"] for field in section["fields"]
         ]
         # driver_name belongs to driver — must appear
         assert "driver_name" in all_field_ids
@@ -3154,9 +3152,7 @@ class TestPdfOverlaySignerRoleLeak:
         assert data["signer_role"] == "company_rep"
 
         all_field_ids = [
-            field["id"]
-            for section in data["sections"]
-            for field in section["fields"]
+            field["id"] for section in data["sections"] for field in section["fields"]
         ]
         # company_rep_name belongs to company_rep — must appear
         assert "company_rep_name" in all_field_ids
@@ -3271,9 +3267,7 @@ class TestPdfOverlaySignerRoleLeak:
         assert driver_resp.status_code == 200
         driver_data = driver_resp.json()
         driver_field_ids = [
-            f["id"]
-            for sec in driver_data["sections"]
-            for f in sec["fields"]
+            f["id"] for sec in driver_data["sections"] for f in sec["fields"]
         ]
         # shared_notes has no role anywhere — must appear for driver
         assert "shared_notes" in driver_field_ids
@@ -3289,11 +3283,7 @@ class TestPdfOverlaySignerRoleLeak:
 
         assert rep_resp.status_code == 200
         rep_data = rep_resp.json()
-        rep_field_ids = [
-            f["id"]
-            for sec in rep_data["sections"]
-            for f in sec["fields"]
-        ]
+        rep_field_ids = [f["id"] for sec in rep_data["sections"] for f in sec["fields"]]
         # shared_notes has no role anywhere — must appear for rep too
         assert "shared_notes" in rep_field_ids
         # driver_only has overlay role=driver — must NOT appear for rep

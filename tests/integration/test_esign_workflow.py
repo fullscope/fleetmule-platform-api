@@ -3109,7 +3109,10 @@ class TestSigningModeCRUD:
         # Create template with default (guided) mode
         create_resp = await client.post(
             f"/api/v1/carriers/{test_client.id}/esign/templates",
-            json={"name": "Patch To Choice Template", "s3_key": "docs/patch-choice.pdf"},
+            json={
+                "name": "Patch To Choice Template",
+                "s3_key": "docs/patch-choice.pdf",
+            },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert create_resp.status_code == 201
