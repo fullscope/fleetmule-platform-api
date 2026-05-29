@@ -2099,7 +2099,8 @@ async def get_esign_document(
         "signer_role": signer_role,
         "attachments": attachment_urls,
         # Inline signing: overlay positions (null for non-PDF templates)
-        # signing_mode omitted until fleetmule-core v0.7.34 migration is applied
+        # TODO: restore once fleetmule-core v0.7.34 is tagged + migration c9f1a2b3d4e5
+        #       applied to prod:  "signing_mode": template.signing_mode,
         "overlay_config": template.overlay_config
         if template.renderer_type == RendererType.pdf_overlay
         else None,
