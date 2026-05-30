@@ -285,13 +285,23 @@ async def update_task(
         )
 
     # Build changes diff BEFORE applying updates
+    def _json_safe(v: Any) -> Any:
+        """Convert a value to a JSON-serializable form for audit metadata."""
+        if v is None:
+            return None
+        if hasattr(v, "value"):  # enum
+            return v.value
+        if hasattr(v, "isoformat"):  # date / datetime
+            return v.isoformat()
+        return v
+
     changes: dict[str, Any] = {}
     for field, new_value in update_data.items():
         old_value = getattr(task, field)
-        old_str = old_value.value if hasattr(old_value, "value") else old_value
-        new_str = new_value.value if hasattr(new_value, "value") else new_value
-        if str(old_str) != str(new_str):
-            changes[field] = {"before": old_str, "after": new_str}
+        old_safe = _json_safe(old_value)
+        new_safe = _json_safe(new_value)
+        if str(old_safe) != str(new_safe):
+            changes[field] = {"before": old_safe, "after": new_safe}
 
     for field, value in update_data.items():
         setattr(task, field, value)
