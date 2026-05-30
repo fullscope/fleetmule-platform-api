@@ -8,6 +8,11 @@ import pytest
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_integration import (
+    CarrierIntegration,
+    IntegrationStatus,
+    TelematicsProvider,
+)
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.driver_application import (
@@ -251,7 +256,9 @@ class TestAdvanceCandidateStage:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert data["lifecycle_stage"] == "active"
+        assert data["driver"]["lifecycle_stage"] == "active"
+        # No Datatruck integration → no push attempted.
+        assert data["datatruck"] is None
 
         # Verify document entity_type was migrated in the DB
         result = await db.exec(
@@ -372,6 +379,165 @@ class TestAdvanceCandidateStage:
             select(EntityDocument).where(EntityDocument.id == doc_b.id)
         )
         assert result_b.one().entity_type == EntityType.candidate
+
+
+async def _make_datatruck_integration(
+    db: AsyncSession, client_id: int
+) -> CarrierIntegration:
+    ci = CarrierIntegration(
+        client_id=client_id,
+        provider=TelematicsProvider.datatruck,
+        status=IntegrationStatus.active,
+        api_token_encrypted="enc-token",
+        settings={"company_name": "acme"},
+    )
+    await ci.save(db)
+    return ci
+
+
+class TestAdvanceCandidateDatatruck:
+    """DataTruck driver creation on hire (POST .../advance with
+    create_in_datatruck=true)."""
+
+    @pytest.mark.asyncio
+    async def test_hire_with_datatruck_creates_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="CADT0001")
+        c.mc_number = "MC-654321"
+        await c.save(db)
+        await _make_datatruck_integration(db, c.id)
+        candidate = await _make_candidate(db, c.id, first_name="Dana", last_name="Rio")
+
+        push = AsyncMock(
+            return_value={
+                "attempted": True,
+                "created": True,
+                "datatruck_id": 9001,
+                "error": None,
+            }
+        )
+        with patch(
+            "fleetmule_core.services.datatruck_sync_service.push_driver_to_datatruck",
+            push,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"stage": "active", "create_in_datatruck": True},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["driver"]["lifecycle_stage"] == "active"
+        assert data["datatruck"]["created"] is True
+        assert data["datatruck"]["datatruck_id"] == 9001
+        # Push was invoked with the parsed integer MC number.
+        push.assert_awaited_once()
+        assert push.await_args.kwargs["mc_number"] == 654321
+
+    @pytest.mark.asyncio
+    async def test_hire_with_datatruck_missing_mc_blocks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="CADT0002")
+        # No mc_number set on the carrier.
+        await _make_datatruck_integration(db, c.id)
+        candidate = await _make_candidate(db, c.id, first_name="No", last_name="Mc")
+
+        push = AsyncMock()
+        with patch(
+            "fleetmule_core.services.datatruck_sync_service.push_driver_to_datatruck",
+            push,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"stage": "active", "create_in_datatruck": True},
+            )
+
+        assert resp.status_code == 400
+        assert "MC number" in resp.json()["detail"]
+        push.assert_not_awaited()
+        # The hire must NOT have happened.
+        result = await db.exec(select(Driver).where(Driver.id == candidate.id))
+        assert result.one().lifecycle_stage != LifecycleStage.active
+
+    @pytest.mark.asyncio
+    async def test_hire_with_datatruck_api_failure_is_non_blocking(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="CADT0003")
+        c.mc_number = "654321"
+        await c.save(db)
+        await _make_datatruck_integration(db, c.id)
+        candidate = await _make_candidate(db, c.id, first_name="Soft", last_name="Fail")
+
+        push = AsyncMock(
+            return_value={
+                "attempted": True,
+                "created": False,
+                "datatruck_id": None,
+                "error": "boom",
+            }
+        )
+        with patch(
+            "fleetmule_core.services.datatruck_sync_service.push_driver_to_datatruck",
+            push,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"stage": "active", "create_in_datatruck": True},
+            )
+
+        # Hire still succeeds; the datatruck failure is reported, not raised.
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["driver"]["lifecycle_stage"] == "active"
+        assert data["datatruck"]["created"] is False
+        assert data["datatruck"]["error"] == "boom"
+
+    @pytest.mark.asyncio
+    async def test_hire_without_integration_skips_datatruck(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="CADT0004")
+        c.mc_number = "654321"
+        await c.save(db)
+        # No DataTruck integration created.
+        candidate = await _make_candidate(db, c.id, first_name="No", last_name="Integ")
+
+        push = AsyncMock()
+        with patch(
+            "fleetmule_core.services.datatruck_sync_service.push_driver_to_datatruck",
+            push,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"stage": "active", "create_in_datatruck": True},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["datatruck"] is None
+        push.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

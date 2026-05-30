@@ -50,6 +50,26 @@ class SendConsentsResponse(SQLModel):
     warnings: list[str] = []
 
 
+class DatatruckHireResult(SQLModel):
+    """Outcome of pushing a newly hired driver to Datatruck."""
+
+    attempted: bool = False
+    created: bool = False
+    datatruck_id: int | None = None
+    error: str | None = None
+
+
+class AdvanceResult(SQLModel):
+    """Response for the candidate advance endpoint.
+
+    ``driver`` is the updated candidate/driver record; ``datatruck`` carries
+    the Datatruck push outcome when creation was requested (else ``None``).
+    """
+
+    driver: DriverRead
+    datatruck: DatatruckHireResult | None = None
+
+
 class CandidateDetailRead(DriverRead):
     activities: list[CandidateActivityRead] = []
 

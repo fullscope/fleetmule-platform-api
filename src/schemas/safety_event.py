@@ -66,6 +66,7 @@ class SyncResult(SQLModel):
     fetched: int
     created: int
     updated: int
+    summary: str | None = None
 
 
 class AutoMatchResult(SQLModel):
