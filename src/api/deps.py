@@ -18,6 +18,7 @@ from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, Work
 from fleetmule_core.models.insurance_contact import InsuranceContact
 from fleetmule_core.models.payment_card import ClientPaymentCard
 from fleetmule_core.models.permit import VehiclePermit
+from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task
 from fleetmule_core.models.task_attachment import TaskAttachment
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -649,6 +650,23 @@ async def get_task_attachment(
 
 
 TaskAttachmentDep = Annotated[TaskAttachment, Depends(get_task_attachment)]
+
+
+async def get_subtask(
+    task: TaskDep,
+    db: AsyncSessionDep,
+    subtask_id: int,
+) -> Subtask:
+    """Dependency for ensuring subtask exists and belongs to the task."""
+    subtask = await Subtask.find(db, subtask_id)
+    if subtask is None or subtask.task_id != task.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Subtask not found"
+        )
+    return subtask
+
+
+SubtaskDep = Annotated[Subtask, Depends(get_subtask)]
 
 
 async def get_credential(

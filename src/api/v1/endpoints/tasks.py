@@ -6,11 +6,12 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
+from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.task_attachment import TaskAttachment
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services import audit_service, notification_service
-from sqlalchemy import or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
@@ -18,6 +19,7 @@ from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
+    SubtaskDep,
     TaskAttachmentDep,
     TaskDep,
 )
@@ -26,6 +28,10 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.document import _ALLOWED_CONTENT_TYPES
 from src.schemas.task import (
     AuditLogRead,
+    SubtaskCreate,
+    SubtaskRead,
+    SubtaskReorderRequest,
+    SubtaskUpdate,
     TaskAttachmentPresignRequest,
     TaskAttachmentRead,
     TaskAttachmentRecordRequest,
@@ -39,6 +45,20 @@ from src.utils.filenames import sanitize_filename
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
+
+
+async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
+    """Set subtask_count and subtask_completed_count on a task for serialization."""
+    count_stmt = select(
+        func.count().label("total"),
+        func.sum(case((Subtask.is_completed == True, 1), else_=0)).label(  # noqa: E712
+            "completed"
+        ),
+    ).where(Subtask.task_id == task.id)
+    result = await db.exec(count_stmt)
+    row = result.one()
+    object.__setattr__(task, "subtask_count", row.total or 0)
+    object.__setattr__(task, "subtask_completed_count", row.completed or 0)
 
 
 async def _ensure_task_visible(
@@ -118,7 +138,32 @@ async def list_tasks(
         },
         default_column=Task.created_at,
     )
-    return await paginate(db, stmt)
+    result = await paginate(db, stmt)
+
+    # Inject subtask counts for each task in the page
+    if result.items:
+        task_ids = [t.id for t in result.items]
+        count_stmt = (
+            select(
+                Subtask.task_id,
+                func.count().label("total"),
+                func.sum(
+                    case((Subtask.is_completed == True, 1), else_=0)  # noqa: E712
+                ).label("completed"),
+            )
+            .where(Subtask.task_id.in_(task_ids))
+            .group_by(Subtask.task_id)
+        )
+        count_result = await db.exec(count_stmt)
+        counts_map = {
+            row.task_id: (row.total, row.completed or 0) for row in count_result.all()
+        }
+        for item in result.items:
+            total, completed = counts_map.get(item.id, (0, 0))
+            object.__setattr__(item, "subtask_count", total)
+            object.__setattr__(item, "subtask_completed_count", completed)
+
+    return result
 
 
 @router.post(
@@ -177,6 +222,7 @@ async def create_task(
 
     await db.commit()
 
+    await _inject_subtask_counts(db, task)
     return task
 
 
@@ -196,10 +242,21 @@ async def get_task(
     await _ensure_task_visible(db, task, current_user, client.id)
 
     stmt = (
-        select(Task).where(Task.id == task.id).options(selectinload(Task.attachments))
+        select(Task)
+        .where(Task.id == task.id)
+        .options(selectinload(Task.attachments), selectinload(Task.subtasks))
     )
     result = await db.exec(stmt)
-    return result.one()
+    task_detail = result.one()
+    # Set subtask counts
+    subtasks = task_detail.subtasks if task_detail.subtasks else []
+    object.__setattr__(task_detail, "subtask_count", len(subtasks))
+    object.__setattr__(
+        task_detail,
+        "subtask_completed_count",
+        sum(1 for s in subtasks if s.is_completed),
+    )
+    return task_detail
 
 
 @router.put(
@@ -250,6 +307,19 @@ async def update_task(
         elif new_status != TaskStatus.done:
             task.completed_at = None
             task.completed_by = None
+
+    if _just_completed:
+        # Auto-close all remaining subtasks (Linear-style)
+        sub_stmt = select(Subtask).where(
+            Subtask.task_id == task.id,
+            Subtask.is_completed == False,  # noqa: E712
+        )
+        sub_result = await db.exec(sub_stmt)
+        for subtask in sub_result.all():
+            subtask.is_completed = True
+            subtask.completed_at = datetime.now(UTC)
+            subtask.completed_by = current_user.id
+            db.add(subtask)
 
     await task.save(db)
 
@@ -307,6 +377,7 @@ async def update_task(
     if changes:
         await db.commit()
 
+    await _inject_subtask_counts(db, task)
     return task
 
 
@@ -360,6 +431,19 @@ async def complete_task(
     task.status = TaskStatus.done
     task.completed_at = datetime.now(UTC)
     task.completed_by = current_user.id
+
+    # Auto-close all remaining subtasks (Linear-style)
+    sub_stmt = select(Subtask).where(
+        Subtask.task_id == task.id,
+        Subtask.is_completed == False,  # noqa: E712
+    )
+    sub_result = await db.exec(sub_stmt)
+    for subtask in sub_result.all():
+        subtask.is_completed = True
+        subtask.completed_at = datetime.now(UTC)
+        subtask.completed_by = current_user.id
+        db.add(subtask)
+
     await task.save(db)
 
     await audit_service.record(
@@ -390,6 +474,7 @@ async def complete_task(
 
     await db.commit()
 
+    await _inject_subtask_counts(db, task)
     return task
 
 
@@ -667,6 +752,336 @@ async def delete_task_attachment(
     # (CRUDMixin.delete commits internally, which would split the transaction)
     await db.delete(attachment)
     await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Subtasks
+# ---------------------------------------------------------------------------
+
+
+async def _check_auto_close_parent(
+    db: AsyncSessionDep,
+    task: Task,
+    current_user: CurrentUser,
+) -> None:
+    """If all subtasks are completed, auto-complete the parent task (Linear-style)."""
+    stmt = select(Subtask).where(Subtask.task_id == task.id)
+    result = await db.exec(stmt)
+    subtasks = result.all()
+    if not subtasks:
+        return
+    all_done = all(s.is_completed for s in subtasks)
+    if all_done and task.status != TaskStatus.done:
+        task.status = TaskStatus.done
+        task.completed_at = datetime.now(UTC)
+        task.completed_by = current_user.id
+        await task.save(db)
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="task.auto_completed",
+            target_type="task",
+            target_id=task.id,
+            metadata={"reason": "all_subtasks_completed"},
+        )
+
+
+@router.get(
+    "/{task_id}/subtasks",
+    response_model=list[SubtaskRead],
+    dependencies=[Depends(require_carrier_permission("tasks.view"))],
+)
+async def list_subtasks(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    task: TaskDep,
+) -> Any:
+    """List subtasks for a task, ordered by sort_order."""
+    await _ensure_task_visible(db, task, current_user, client.id)
+    stmt = (
+        select(Subtask)
+        .where(Subtask.task_id == task.id)
+        .order_by(Subtask.sort_order.asc(), Subtask.id.asc())
+    )
+    result = await db.exec(stmt)
+    return result.all()
+
+
+@router.post(
+    "/{task_id}/subtasks",
+    response_model=SubtaskRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("tasks.edit"))],
+)
+async def create_subtask(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    task: TaskDep,
+    body: SubtaskCreate,
+) -> Any:
+    """Create a new subtask under a task."""
+    await _ensure_task_visible(db, task, current_user, client.id)
+
+    # Auto-assign sort_order = max + 1
+    max_stmt = select(func.max(Subtask.sort_order)).where(Subtask.task_id == task.id)
+    max_result = await db.exec(max_stmt)
+    max_order = max_result.one()
+    next_order = (max_order or 0) + 1
+
+    subtask = Subtask(
+        task_id=task.id,
+        client_id=client.id,
+        title=body.title,
+        assignee_id=body.assignee_id,
+        sort_order=next_order,
+        created_by=current_user.id,
+    )
+    await subtask.save(db)
+
+    # If parent task is done, reopen it (Linear-style)
+    if task.status == TaskStatus.done:
+        task.status = TaskStatus.in_progress
+        task.completed_at = None
+        task.completed_by = None
+        await task.save(db)
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="task.reopened",
+            target_type="task",
+            target_id=task.id,
+            metadata={"reason": "subtask_added"},
+        )
+
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="subtask.created",
+        target_type="task",
+        target_id=task.id,
+        metadata={"subtask_id": subtask.id, "subtask_title": subtask.title},
+    )
+    await db.commit()
+
+    return subtask
+
+
+@router.put(
+    "/{task_id}/subtasks/{subtask_id}",
+    response_model=SubtaskRead,
+    dependencies=[Depends(require_carrier_permission("tasks.edit"))],
+)
+async def update_subtask(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    task: TaskDep,
+    subtask: SubtaskDep,
+    body: SubtaskUpdate,
+) -> Any:
+    """Update a subtask."""
+    await _ensure_task_visible(db, task, current_user, client.id)
+    update_data = body.model_dump(exclude_unset=True)
+
+    old_completed = subtask.is_completed
+
+    for field, value in update_data.items():
+        setattr(subtask, field, value)
+
+    # Handle completion state changes
+    if "is_completed" in update_data:
+        if subtask.is_completed and not old_completed:
+            subtask.completed_at = datetime.now(UTC)
+            subtask.completed_by = current_user.id
+        elif not subtask.is_completed and old_completed:
+            subtask.completed_at = None
+            subtask.completed_by = None
+
+    await subtask.save(db)
+
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="subtask.updated",
+        target_type="task",
+        target_id=task.id,
+        metadata={
+            "subtask_id": subtask.id,
+            "changes": update_data,
+        },
+    )
+
+    # Check if all subtasks done → auto-close parent
+    if subtask.is_completed and not old_completed:
+        await _check_auto_close_parent(db, task, current_user)
+        # Refresh subtask after parent auto-close (same reason as in toggle_subtask).
+        await db.refresh(subtask)
+
+    # If subtask unchecked and parent was auto-completed, reopen parent
+    if not subtask.is_completed and old_completed and task.status == TaskStatus.done:
+        task.status = TaskStatus.in_progress
+        task.completed_at = None
+        task.completed_by = None
+        await task.save(db)
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="task.reopened",
+            target_type="task",
+            target_id=task.id,
+            metadata={"reason": "subtask_unchecked"},
+        )
+        await db.refresh(subtask)
+
+    await db.commit()
+    return subtask
+
+
+@router.patch(
+    "/{task_id}/subtasks/{subtask_id}/toggle",
+    response_model=SubtaskRead,
+    dependencies=[Depends(require_carrier_permission("tasks.edit"))],
+)
+async def toggle_subtask(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    task: TaskDep,
+    subtask: SubtaskDep,
+) -> Any:
+    """Toggle subtask completion."""
+    await _ensure_task_visible(db, task, current_user, client.id)
+
+    was_completed = subtask.is_completed
+    subtask.is_completed = not subtask.is_completed
+
+    if subtask.is_completed:
+        subtask.completed_at = datetime.now(UTC)
+        subtask.completed_by = current_user.id
+    else:
+        subtask.completed_at = None
+        subtask.completed_by = None
+
+    await subtask.save(db)
+
+    action = "subtask.completed" if subtask.is_completed else "subtask.reopened"
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action=action,
+        target_type="task",
+        target_id=task.id,
+        metadata={"subtask_id": subtask.id, "subtask_title": subtask.title},
+    )
+
+    # Check if all subtasks done → auto-close parent
+    if subtask.is_completed and not was_completed:
+        await _check_auto_close_parent(db, task, current_user)
+        # Refresh subtask after parent auto-close to avoid MissingGreenlet
+        # errors during response serialization: _check_auto_close_parent calls
+        # task.save(db) which commits and refreshes task, potentially expiring
+        # the subtask object in the session identity map.
+        await db.refresh(subtask)
+
+    # If subtask unchecked and parent was auto-completed, reopen parent
+    if not subtask.is_completed and was_completed and task.status == TaskStatus.done:
+        task.status = TaskStatus.in_progress
+        task.completed_at = None
+        task.completed_by = None
+        await task.save(db)
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="task.reopened",
+            target_type="task",
+            target_id=task.id,
+            metadata={"reason": "subtask_unchecked"},
+        )
+        await db.refresh(subtask)
+
+    await db.commit()
+    return subtask
+
+
+@router.delete(
+    "/{task_id}/subtasks/{subtask_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("tasks.edit"))],
+)
+async def delete_subtask(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    task: TaskDep,
+    subtask: SubtaskDep,
+) -> None:
+    """Delete a subtask."""
+    await _ensure_task_visible(db, task, current_user, client.id)
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="subtask.deleted",
+        target_type="task",
+        target_id=task.id,
+        metadata={"subtask_id": subtask.id, "subtask_title": subtask.title},
+    )
+    await db.delete(subtask)
+    await db.commit()
+
+
+@router.post(
+    "/{task_id}/subtasks/reorder",
+    response_model=list[SubtaskRead],
+    dependencies=[Depends(require_carrier_permission("tasks.edit"))],
+)
+async def reorder_subtasks(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    task: TaskDep,
+    body: SubtaskReorderRequest,
+) -> Any:
+    """Reorder subtasks for a task."""
+    await _ensure_task_visible(db, task, current_user, client.id)
+
+    # Fetch all subtasks for this task
+    stmt = select(Subtask).where(Subtask.task_id == task.id)
+    result = await db.exec(stmt)
+    subtasks = {s.id: s for s in result.all()}
+
+    # Validate: no duplicate IDs
+    if len(body.subtask_ids) != len(set(body.subtask_ids)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Duplicate subtask IDs in reorder list",
+        )
+
+    # Validate: all provided IDs must belong to this task
+    for sid in body.subtask_ids:
+        if sid not in subtasks:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Subtask {sid} not found in this task",
+            )
+
+    # Validate: must include all subtask IDs (complete permutation)
+    if set(body.subtask_ids) != set(subtasks.keys()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Must include all subtask IDs for this task",
+        )
+
+    # Apply new order
+    for idx, sid in enumerate(body.subtask_ids):
+        subtasks[sid].sort_order = idx
+        db.add(subtasks[sid])
+
+    await db.commit()
+
+    # Return updated list in new order
+    return sorted(subtasks.values(), key=lambda s: s.sort_order)
 
 
 # ---------------------------------------------------------------------------
