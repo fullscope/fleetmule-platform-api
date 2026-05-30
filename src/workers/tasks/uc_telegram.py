@@ -83,7 +83,10 @@ async def _process_telegram_event_async(payload: dict):
             )
         ).first()
 
-        if not inbox:
+        if not inbox and chat_type == "private":
+            # Only direct messages fall back to the platform primary inbox.
+            # Group/supergroup messages without a matching custom inbox are
+            # ignored rather than dumped into the shared primary inbox.
             inbox = (
                 await db.exec(
                     select(UcInbox).where(UcInbox.type == UcInboxType.primary)
