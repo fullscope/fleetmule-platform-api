@@ -41,6 +41,8 @@ class VehicleListItem(SQLModel):
     created_at: datetime | None = None
     current_driver: DriverBrief | None = None
     co_driver: DriverBrief | None = None
+    datatruck_id: int | None = None
+    quickmanage_id: str | None = None
 
 
 class VehicleRead(SQLModel):

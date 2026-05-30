@@ -1,13 +1,26 @@
-"""Carrier integration endpoints (Samsara telematics)."""
+"""Carrier integration endpoints (Samsara telematics, Datatruck TMS, QuickManage TMS)."""
 
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.integrations.datatruck.datatruck_service import (
+    get_datatruck_service,
+)
+from fleetmule_core.integrations.quickmanage.quickmanage_service import (
+    get_quickmanage_service,
+)
 from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
-from fleetmule_core.models.carrier_integration import CarrierIntegration
-from fleetmule_core.services import safety_event_service
+from fleetmule_core.models.carrier_integration import (
+    CarrierIntegration,
+    TelematicsProvider,
+)
+from fleetmule_core.services import (
+    datatruck_sync_service,
+    quickmanage_sync_service,
+    safety_event_service,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
@@ -44,6 +57,30 @@ async def _get_integration(
             detail="Integration not found",
         )
     return integration
+
+
+def _set_company_name(
+    integration: CarrierIntegration, company_name: str | None
+) -> None:
+    """Persist company_name on the integration's settings JSON column."""
+    settings = dict(integration.settings or {})
+    if company_name is None:
+        settings.pop("company_name", None)
+    else:
+        settings["company_name"] = company_name.strip()
+    integration.settings = settings or None
+
+
+def _set_quickmanage_client_id(
+    integration: CarrierIntegration, qm_client_id: str | None
+) -> None:
+    """Persist QuickManage client_id on the integration's settings JSON column."""
+    settings = dict(integration.settings or {})
+    if qm_client_id is None:
+        settings.pop("quickmanage_client_id", None)
+    else:
+        settings["quickmanage_client_id"] = qm_client_id.strip()
+    integration.settings = settings or None
 
 
 @router.get(
@@ -86,6 +123,9 @@ async def create_integration(
         region=integration_in.region,
         sync_interval_minutes=integration_in.sync_interval_minutes,
     )
+    _set_company_name(integration, integration_in.company_name)
+    _set_quickmanage_client_id(integration, integration_in.quickmanage_client_id)
+
     try:
         await integration.save(db)
     except IntegrityError:
@@ -141,6 +181,14 @@ async def update_integration(
             update_data.pop("api_token")
         )
 
+    if "company_name" in update_data:
+        _set_company_name(integration, update_data.pop("company_name"))
+
+    if "quickmanage_client_id" in update_data:
+        _set_quickmanage_client_id(
+            integration, update_data.pop("quickmanage_client_id")
+        )
+
     for field, value in update_data.items():
         setattr(integration, field, value)
 
@@ -187,20 +235,40 @@ async def validate_integration(
     client: ClientDep,
     integration_id: int,
 ) -> Any:
-    """Validate the stored API token against the Samsara API."""
+    """Validate the stored API credentials against the upstream provider."""
     integration = await _get_integration(db, client, integration_id)
     encryption_svc = get_encryption_service()
     token = encryption_svc.decrypt(integration.api_token_encrypted)
 
-    samsara_svc = get_samsara_service()
     try:
-        valid = await samsara_svc.validate_token(token, integration.region.value)
+        if integration.provider == TelematicsProvider.datatruck:
+            company_name = (integration.settings or {}).get("company_name")
+            if not company_name:
+                return ValidateResult(
+                    valid=False, error="company_name missing from integration settings"
+                )
+            valid = await get_datatruck_service().validate_token(company_name, token)
+        elif integration.provider == TelematicsProvider.quickmanage:
+            qm_client_id = (integration.settings or {}).get("quickmanage_client_id")
+            if not qm_client_id:
+                return ValidateResult(
+                    valid=False,
+                    error="quickmanage_client_id missing from integration settings",
+                )
+            valid = await get_quickmanage_service().validate_credentials(
+                qm_client_id, token
+            )
+        else:
+            valid = await get_samsara_service().validate_token(
+                token, integration.region.value
+            )
     except Exception as e:
         logger.warning(
             "integration_validation_failed",
             integration_id=integration.id,
             client_id=client.id,
             user_id=current_user.id,
+            provider=integration.provider,
             error=str(e),
         )
         return ValidateResult(valid=False, error=str(e))
@@ -209,10 +277,11 @@ async def validate_integration(
         "integration_validated",
         integration_id=integration.id,
         client_id=client.id,
+        provider=integration.provider,
         valid=valid,
         user_id=current_user.id,
     )
-    return ValidateResult(valid=True)
+    return ValidateResult(valid=valid)
 
 
 @router.post(
@@ -226,11 +295,59 @@ async def trigger_sync(
     client: ClientDep,
     integration_id: int,
 ) -> Any:
-    """Manually trigger a safety-event sync for this integration."""
+    """Manually trigger a sync for this integration. Dispatches per provider:
+    Samsara → safety events; Datatruck → trucks/trailers/drivers."""
     integration = await _get_integration(db, client, integration_id)
-    samsara_svc = get_samsara_service()
     encryption_svc = get_encryption_service()
 
+    if integration.provider == TelematicsProvider.datatruck:
+        datatruck_svc = get_datatruck_service()
+        result = await datatruck_sync_service.sync_fleet(
+            db, integration, datatruck_svc, encryption_svc
+        )
+        logger.info(
+            "integration_sync_triggered",
+            integration_id=integration.id,
+            client_id=client.id,
+            user_id=current_user.id,
+            provider="datatruck",
+            fetched=result["fetched"],
+            created=result["created"],
+            updated=result["updated"],
+            error_count=len(result.get("errors", [])),
+        )
+        # SyncResult is fetched/created/updated — drop extras to fit schema.
+        return {
+            "fetched": result["fetched"],
+            "created": result["created"],
+            "updated": result["updated"],
+            "summary": integration.last_sync_summary,
+        }
+
+    if integration.provider == TelematicsProvider.quickmanage:
+        quickmanage_svc = get_quickmanage_service()
+        result = await quickmanage_sync_service.sync_fleet(
+            db, integration, quickmanage_svc, encryption_svc
+        )
+        logger.info(
+            "integration_sync_triggered",
+            integration_id=integration.id,
+            client_id=client.id,
+            user_id=current_user.id,
+            provider="quickmanage",
+            fetched=result["fetched"],
+            created=result["created"],
+            updated=result["updated"],
+            error_count=len(result.get("errors", [])),
+        )
+        return {
+            "fetched": result["fetched"],
+            "created": result["created"],
+            "updated": result["updated"],
+            "summary": integration.last_sync_summary,
+        }
+
+    samsara_svc = get_samsara_service()
     result = await safety_event_service.sync_safety_events(
         db,
         integration,
@@ -242,10 +359,10 @@ async def trigger_sync(
         integration_id=integration.id,
         client_id=client.id,
         user_id=current_user.id,
+        provider="samsara",
         **{k: v for k, v in result.items() if k != "new_events"},
     )
 
-    # Dispatch notifications for newly created events
     new_events = result.get("new_events", [])
     if new_events:
         try:
@@ -294,4 +411,7 @@ async def trigger_sync(
             integration_id=integration.id,
         )
 
-    return {k: v for k, v in result.items() if k != "new_events"}
+    return {
+        **{k: v for k, v in result.items() if k != "new_events"},
+        "summary": integration.last_sync_summary,
+    }

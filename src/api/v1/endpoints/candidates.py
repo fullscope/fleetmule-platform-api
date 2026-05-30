@@ -16,8 +16,12 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.integrations.datatruck.datatruck_service import (
+    get_datatruck_service,
+)
 from fleetmule_core.integrations.sms import (
     SmsAuthenticationError,
     SmsDeliveryError,
@@ -26,11 +30,17 @@ from fleetmule_core.integrations.sms import (
     get_sms_service,
 )
 from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.carrier_integration import (
+    CarrierIntegration,
+    IntegrationStatus,
+    TelematicsProvider,
+)
 from fleetmule_core.models.driver import (
     ClearinghouseQueryType,
     ClearinghouseStatus,
     ClearinghouseSubmissionStatus,
     Driver,
+    LifecycleStage,
 )
 from fleetmule_core.models.driver_application import (
     Accident,
@@ -40,7 +50,7 @@ from fleetmule_core.models.driver_application import (
     UnemploymentPeriod,
     Violation,
 )
-from fleetmule_core.services import hiring_service
+from fleetmule_core.services import datatruck_sync_service, hiring_service
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -56,12 +66,14 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.candidate import (
+    AdvanceResult,
     AiReviewAcceptedResponse,
     CandidateDetailRead,
     CdlDocumentItem,
     CdlReviewUpdate,
     ClearinghouseQueryRequest,
     ClearinghouseTaskStatusResponse,
+    DatatruckHireResult,
     DrugTestResultRequest,
     DrugTestScheduleRequest,
     HiringFlagCreate,
@@ -123,6 +135,32 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     if "not configured" in msg:
         raise HTTPException(status_code=503, detail=msg) from exc
     raise HTTPException(status_code=400, detail=msg) from exc
+
+
+def _parse_mc_number(raw: str | None) -> int | None:
+    """Extract the integer MC number Datatruck requires from a stored string.
+
+    Carrier MC numbers are stored as free-form strings (e.g. "MC-123456");
+    Datatruck wants a bare integer. Returns ``None`` when no digits are present.
+    """
+    if not raw:
+        return None
+    digits = "".join(ch for ch in str(raw) if ch.isdigit())
+    return int(digits) if digits else None
+
+
+async def _get_active_datatruck_integration(
+    db: AsyncSession, client_id: int
+) -> CarrierIntegration | None:
+    """Return the carrier's active Datatruck integration, if any."""
+    result = await db.exec(
+        select(CarrierIntegration).where(
+            CarrierIntegration.client_id == client_id,
+            CarrierIntegration.provider == TelematicsProvider.datatruck,
+            CarrierIntegration.status == IntegrationStatus.active,
+        )
+    )
+    return result.one_or_none()
 
 
 async def _persist_progress(candidate, app, db: AsyncSession) -> None:
@@ -366,7 +404,7 @@ async def restore_candidate(
 
 @router.post(
     "/{candidate_id}/advance",
-    response_model=DriverRead,
+    response_model=AdvanceResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
 )
 async def advance_stage(
@@ -376,7 +414,31 @@ async def advance_stage(
     client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
-    """Advance candidate to next stage (with gating checks)."""
+    """Advance candidate to next stage (with gating checks).
+
+    When ``stage_in.create_in_datatruck`` is set and the candidate is being
+    hired (stage=active) for a carrier with an active Datatruck integration,
+    the driver is also created in Datatruck. A missing carrier MC number blocks
+    the hire (Datatruck requires it); any other Datatruck failure is
+    non-blocking — the hire still completes and the failure is reported back.
+    """
+    # --- DataTruck pre-checks (before any writes, so a hard error blocks the
+    #     hire entirely) ---
+    datatruck_integration: CarrierIntegration | None = None
+    mc_number: int | None = None
+    if stage_in.create_in_datatruck and stage_in.stage == LifecycleStage.active:
+        datatruck_integration = await _get_active_datatruck_integration(db, client.id)
+        if datatruck_integration is not None:
+            mc_number = _parse_mc_number(client.mc_number)
+            if mc_number is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Carrier MC number is required to create a driver in "
+                        "DataTruck. Set the carrier's MC number first."
+                    ),
+                )
+
     old_stage = candidate.lifecycle_stage
     result = await hiring_service.advance_stage(
         db,
@@ -409,8 +471,23 @@ async def advance_stage(
             candidate_id=candidate.id,
         )
 
+    # Commit the hire first so it is durable regardless of the Datatruck push.
     await db.commit()
-    return result
+
+    # --- Best-effort Datatruck driver creation ---
+    datatruck_result: DatatruckHireResult | None = None
+    if datatruck_integration is not None and mc_number is not None:
+        push = await datatruck_sync_service.push_driver_to_datatruck(
+            db,
+            integration=datatruck_integration,
+            driver=candidate,
+            mc_number=mc_number,
+            datatruck_svc=get_datatruck_service(),
+            encryption_svc=get_encryption_service(),
+        )
+        datatruck_result = DatatruckHireResult(**push)
+
+    return AdvanceResult(driver=result, datatruck=datatruck_result)
 
 
 @router.post(

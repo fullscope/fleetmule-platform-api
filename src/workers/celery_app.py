@@ -56,6 +56,14 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.safety_event_poll.poll_safety_event_sync",
         "schedule": 1800.0,  # every 30 minutes
     },
+    "poll-datatruck-sync": {
+        "task": "src.workers.tasks.datatruck_poll.poll_datatruck_sync",
+        "schedule": 1800.0,  # every 30 minutes
+    },
+    "poll-quickmanage-sync": {
+        "task": "src.workers.tasks.quickmanage_poll.poll_quickmanage_sync",
+        "schedule": 1800.0,  # every 30 minutes
+    },
 }
 
 app.conf.include = [
@@ -87,6 +95,12 @@ app.conf.include = [
     "src.workers.tasks.safety_event_poll",
     # Safety event video delivery (separate task — slow network-bound downloads)
     "src.workers.tasks.safety_event_video_dispatch",
+    # Datatruck TMS fleet sync (trucks, trailers, drivers)
+    "src.workers.tasks.datatruck_sync",
+    "src.workers.tasks.datatruck_poll",
+    # QuickManage TMS fleet sync (trucks, trailers, drivers)
+    "src.workers.tasks.quickmanage_sync",
+    "src.workers.tasks.quickmanage_poll",
 ]
 
 app.conf.task_routes = {
