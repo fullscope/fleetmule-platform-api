@@ -378,14 +378,32 @@ async def _get_document_browser(
                 "message": "Linked credential not found",
             }
 
-        # Build common vehicle data dict for enrollment
+        # Load the carrier so we can fall back to its base state for the
+        # vehicle's registered state when the vehicle record is missing one
+        # (KY KYU enrollment requires a RegisteredState).
+        from fleetmule_core.models.carrier import Carrier as Client
+
+        carrier = await db.get(Client, carrier_id)
+
+        # Resolve the registered (plate) state.  KY KYU's AddOutOfStateVehicle
+        # form requires this field; an empty value triggers a
+        # "State Registered is required" validation error.  Prefer the
+        # vehicle's own plate state, then the carrier's base state.
+        registered_state = (
+            (vehicle.license_plate_state or "").strip()
+            or (getattr(carrier, "state", "") or "").strip()
+        )
+
+        # Build common vehicle data dict for enrollment.
+        # NOTE: Country must be "USA" (not "US") — the KY KYU form's
+        # Country dropdown accepts only USA / Canada / Mexico.
         vehicle_data = {
             "VIN": vehicle.vin,
             "UnitNumber": vehicle.unit_number or "",
             "PlateNumber": vehicle.license_plate or "",
-            "RegisteredState": vehicle.license_plate_state or "",
+            "RegisteredState": registered_state,
             "CombinedGrossWeight": "80000",
-            "Country": "US",
+            "Country": "USA",
             "ModelYear": str(vehicle.year or ""),
             "Make": vehicle.make or "",
             "BodyClass": vehicle.body_class or "",
@@ -760,13 +778,21 @@ async def _get_document_browser(
                     or (carrier.zip_code if carrier else ""),
                 }
 
+                # Resolve registration/title state.  OSCAR's Title State and
+                # Plate Jurisdiction selects are required; fall back to the
+                # carrier base state when the vehicle has no plate state.
+                ny_reg_state = (
+                    (vehicle.license_plate_state or "").strip()
+                    or (getattr(carrier, "state", "") or "").strip()
+                )
+
                 # Build vehicle_info for the NY purchase wizard.
                 # Vehicle type "TT" = Tractor (OSCAR code).  "TK" (Truck) would
                 # require a mandatory sub-type dropdown on the portal.
                 ny_vehicle_info = {
                     "vin": vehicle.vin,
                     "license_plate": vehicle.license_plate or "",
-                    "registration_state": vehicle.license_plate_state or "",
+                    "registration_state": ny_reg_state,
                     "year": str(vehicle.year) if vehicle.year else "",
                     "vehicle_type": "TT",
                     "num_axles": str(vehicle.number_of_axles or 5),
