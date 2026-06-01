@@ -378,14 +378,31 @@ async def _get_document_browser(
                 "message": "Linked credential not found",
             }
 
-        # Build common vehicle data dict for enrollment
+        # Load the carrier so we can fall back to its base state for the
+        # vehicle's registered state when the vehicle record is missing one
+        # (KY KYU enrollment requires a RegisteredState).
+        from fleetmule_core.models.carrier import Carrier as Client
+
+        carrier = await db.get(Client, carrier_id)
+
+        # Resolve the registered (plate) state.  KY KYU's AddOutOfStateVehicle
+        # form requires this field; an empty value triggers a
+        # "State Registered is required" validation error.  Prefer the
+        # vehicle's own plate state, then the carrier's base state.
+        registered_state = (vehicle.license_plate_state or "").strip() or (
+            getattr(carrier, "state", "") or ""
+        ).strip()
+
+        # Build common vehicle data dict for enrollment.
+        # NOTE: Country must be "USA" (not "US") — the KY KYU form's
+        # Country dropdown accepts only USA / Canada / Mexico.
         vehicle_data = {
             "VIN": vehicle.vin,
             "UnitNumber": vehicle.unit_number or "",
             "PlateNumber": vehicle.license_plate or "",
-            "RegisteredState": vehicle.license_plate_state or "",
+            "RegisteredState": registered_state,
             "CombinedGrossWeight": "80000",
-            "Country": "US",
+            "Country": "USA",
             "ModelYear": str(vehicle.year or ""),
             "Make": vehicle.make or "",
             "BodyClass": vehicle.body_class or "",
@@ -396,6 +413,15 @@ async def _get_document_browser(
         # Track whether we had to enroll
         action = "fetched"
         pdf_bytes: bytes | None = None
+        # Proof-of-enrollment artifact captured from the portal when a
+        # structured certificate/permit cannot be retrieved.  Per product
+        # requirement, the Get Permit flow must never come back empty-handed
+        # after a successful enrollment — we attach this proof as a fallback.
+        # NY yields a PNG confirmation screenshot; OR yields a rendered PDF of
+        # the vehicle-inventory page.
+        proof_bytes: bytes | None = None
+        proof_content_type: str = "image/png"
+        proof_ext: str = "png"
 
         # Kentucky and Oregon use BaseHTTPPermitClient subclasses with a
         # different constructor than the BasePermitAutomation classes.
@@ -588,6 +614,17 @@ async def _get_document_browser(
                                 attempt=attempt + 1,
                             )
                             break
+                    # Temporary Enrollment doc not propagated yet — capture a
+                    # proof-of-enrollment PDF of the vehicle inventory so the
+                    # Get Permit flow always attaches an artifact.
+                    if not pdf_bytes:
+                        proof_pdf = await portal_client.get_inventory_proof_pdf(
+                            vehicle.vin, unit_number=known_unit or None
+                        )
+                        if proof_pdf:
+                            proof_bytes = proof_pdf
+                            proof_content_type = "application/pdf"
+                            proof_ext = "pdf"
                 elif op_result.error == "duplicate_enrollment":
                     # Vehicle IS on the portal — the initial VIN search
                     # failed but the enrollment form detected a duplicate.
@@ -627,6 +664,16 @@ async def _get_document_browser(
                                 attempt=attempt + 1,
                             )
                             break
+                    # Capture an inventory proof PDF if the formal document is
+                    # still unavailable on an already-enrolled vehicle.
+                    if not pdf_bytes:
+                        proof_pdf = await portal_client.get_inventory_proof_pdf(
+                            vehicle.vin, unit_number=known_unit or None
+                        )
+                        if proof_pdf:
+                            proof_bytes = proof_pdf
+                            proof_content_type = "application/pdf"
+                            proof_ext = "pdf"
                 elif op_result.error in (
                     "cart_empty_after_enroll",
                     "cart_checkout_unavailable",
@@ -760,13 +807,20 @@ async def _get_document_browser(
                     or (carrier.zip_code if carrier else ""),
                 }
 
+                # Resolve registration/title state.  OSCAR's Title State and
+                # Plate Jurisdiction selects are required; fall back to the
+                # carrier base state when the vehicle has no plate state.
+                ny_reg_state = (vehicle.license_plate_state or "").strip() or (
+                    getattr(carrier, "state", "") or ""
+                ).strip()
+
                 # Build vehicle_info for the NY purchase wizard.
                 # Vehicle type "TT" = Tractor (OSCAR code).  "TK" (Truck) would
                 # require a mandatory sub-type dropdown on the portal.
                 ny_vehicle_info = {
                     "vin": vehicle.vin,
                     "license_plate": vehicle.license_plate or "",
-                    "registration_state": vehicle.license_plate_state or "",
+                    "registration_state": ny_reg_state,
                     "year": str(vehicle.year) if vehicle.year else "",
                     "vehicle_type": "TT",
                     "num_axles": str(vehicle.number_of_axles or 5),
@@ -806,6 +860,12 @@ async def _get_document_browser(
                     action = "enrolled_and_fetched"
                     # Use the document bytes from the purchase flow directly
                     pdf_bytes = purchase_result.document_bytes
+                    # Keep the confirmation screenshot (PNG) as a proof
+                    # fallback in case the certificate PDF cannot be downloaded.
+                    if purchase_result.screenshot_bytes:
+                        proof_bytes = purchase_result.screenshot_bytes
+                        proof_content_type = "image/png"
+                        proof_ext = "png"
                     if not pdf_bytes:
                         # Fallback: re-fetch from View/Print page
                         pdf_bytes = await automation.get_permit_document(vehicle.vin)
@@ -854,7 +914,29 @@ async def _get_document_browser(
                             "message": f"Vehicle not on portal. NY permit purchase failed: {purchase_result.error or purchase_result.message}",
                         }
 
-        if not pdf_bytes:
+        # Decide what to attach.  Prefer the structured PDF/certificate; if
+        # the portal did not yield one but we DID enroll, fall back to a
+        # proof-of-enrollment screenshot so the Get Permit flow always
+        # produces something the user can see on the vehicle's documents.
+        if pdf_bytes:
+            doc_bytes = pdf_bytes
+            file_ext = "pdf"
+            content_type = "application/pdf"
+            is_proof_only = False
+        elif proof_bytes and action != "fetched":
+            logger.info(
+                "permit_document_browser_using_proof_artifact",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                vin=vehicle.vin,
+                proof_content_type=proof_content_type,
+            )
+            doc_bytes = proof_bytes
+            file_ext = proof_ext
+            content_type = proof_content_type
+            is_proof_only = True
+        else:
             logger.warning(
                 "permit_document_browser_no_pdf",
                 carrier_id=carrier_id,
@@ -882,14 +964,14 @@ async def _get_document_browser(
             }
 
         # Upload to S3
-        filename = f"{permit_type}_permit_{date.today().isoformat()}.pdf"
+        filename = f"{permit_type}_permit_{date.today().isoformat()}.{file_ext}"
         s3_key = f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{filename}"
 
         s3_service = get_s3_service()
         upload_ok = s3_service.upload_file(
-            file_content=pdf_bytes,
+            file_content=doc_bytes,
             object_name=s3_key,
-            content_type="application/pdf",
+            content_type=content_type,
         )
         if not upload_ok:
             logger.error(
@@ -900,7 +982,7 @@ async def _get_document_browser(
             return {
                 "success": False,
                 "error": "s3_upload_failed",
-                "message": "Failed to upload PDF to storage",
+                "message": "Failed to upload permit document to storage",
             }
 
         # Determine portal display name for doc metadata
@@ -958,11 +1040,19 @@ async def _get_document_browser(
             }
 
         # Create EntityDocument record
-        doc_notes = (
-            f"Fetched from {portal_name} portal via browser automation"
-            if action == "fetched"
-            else f"Vehicle auto-enrolled on {portal_name} portal and permit document fetched"
-        )
+        if is_proof_only:
+            doc_notes = (
+                f"Vehicle auto-enrolled on {portal_name} portal. Certificate PDF "
+                "was not available, so a screenshot of the portal confirmation "
+                "was saved as proof of enrollment."
+            )
+        elif action == "fetched":
+            doc_notes = f"Fetched from {portal_name} portal via browser automation"
+        else:
+            doc_notes = (
+                f"Vehicle auto-enrolled on {portal_name} portal and permit "
+                "document fetched"
+            )
         document = EntityDocument(
             client_id=carrier_id,
             entity_type=EntityType.vehicle,
@@ -977,8 +1067,8 @@ async def _get_document_browser(
             document_id=document.id,
             s3_key=s3_key,
             filename=filename,
-            mime_type="application/pdf",
-            size_bytes=len(pdf_bytes),
+            mime_type=content_type,
+            size_bytes=len(doc_bytes),
             uploaded_by_id=str(user_id),
         )
         await file_record.save(db)
@@ -998,6 +1088,7 @@ async def _get_document_browser(
             "document_id": document.id,
             "s3_key": s3_key,
             "filename": filename,
+            "proof_only": is_proof_only,
         }
 
 
