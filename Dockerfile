@@ -63,13 +63,17 @@ RUN --mount=type=secret,id=gh_token \
 RUN apt-get purge -y --auto-remove gcc git pkg-config libcairo2-dev libffi-dev \
     && rm -rf /var/lib/apt/lists/* /root/.gitconfig
 
-# Create non-root user. Only the writable runtime dir (data/) needs to be owned
-# by `app` — the venv and src are read-only at runtime and stay root-owned
-# (world-readable). Chowning all of /application would force an overlayfs
-# copy-up of the entire venv into a new ~1-2GB layer, which exhausts the
-# build runner's disk and gets the job killed ("operation was canceled").
+# Create non-root user. We chown the /application directory itself (so the app
+# can write CWD files at runtime, e.g. celery beat's celerybeat-schedule) plus
+# the data/ runtime dir, but NOT recursively into the venv/src. The venv and src
+# stay root-owned (world-readable) and are read-only at runtime. A recursive
+# `chown -R app:app /application` would force an overlayfs copy-up of the entire
+# venv into a new ~1-2GB layer, which exhausts the build runner's disk and gets
+# the job killed ("operation was canceled"); chowning just the two dir inodes is
+# cheap and avoids that.
 RUN useradd --create-home --uid 1000 app \
     && mkdir -p /application/data/logs \
+    && chown app:app /application \
     && chown -R app:app /application/data
 
 USER app
