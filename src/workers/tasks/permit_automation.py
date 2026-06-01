@@ -43,6 +43,13 @@ _CLEAN_MESSAGES = {
         "We couldn't sign in to the {p} portal. Please double-check the saved "
         "portal credentials, or try again in a few minutes."
     ),
+    "kyid_setup_required": (
+        "Kentucky moved to a new KYID sign-in that needs a one-time account "
+        "setup before permits can be pulled automatically. An administrator "
+        "must sign in once at kyid.ky.gov with the saved credentials and "
+        "complete the first-time setup (email verification code + account "
+        "recovery method). After that, this will work automatically."
+    ),
     "portal_unavailable": (
         "The {p} portal is temporarily unavailable. Please try again later."
     ),
@@ -587,6 +594,11 @@ async def _get_document_browser(
                 ky_login_shot = getattr(
                     portal_client, "_last_login_screenshot", None
                 )
+                _ky_err = (
+                    "kyid_setup_required"
+                    if "KENTUCKY_KYID_SETUP_REQUIRED" in str(login_exc)
+                    else "login_failed"
+                )
                 return await _save_failure_proof(
                     db,
                     carrier_id=carrier_id,
@@ -594,8 +606,8 @@ async def _get_document_browser(
                     user_id=user_id,
                     permit_type=permit_type,
                     portal_name="Kentucky KYU",
-                    error="login_failed",
-                    message=_user_message(permit_type, "login_failed"),
+                    error=_ky_err,
+                    message=_user_message(permit_type, _ky_err),
                     proof_bytes=ky_login_shot,
                     content_type="image/png",
                 )
