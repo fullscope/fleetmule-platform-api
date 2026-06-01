@@ -93,7 +93,7 @@ jobs:
   # Runs in parallel with build-browser-worker.
   build-api:
     needs: check
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-22.04-arm
     timeout-minutes: 20
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
 
@@ -146,7 +146,7 @@ jobs:
   build-browser-worker:
     needs: check
     if: needs.check.outputs.has_browser_worker_changes == 'true' && github.ref_name == 'production'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-22.04-arm
     timeout-minutes: 25
     environment: production
 
