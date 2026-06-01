@@ -6,6 +6,9 @@ here so that legacy imports remain valid through RBV2.7 (policy §5).
 
 ``CarrierMemberRead``, ``CarrierMemberAssignRole``, ``CarrierMemberInvite``
 support the new member-management endpoints.
+
+``CarrierRoleRead``, ``CarrierRoleCreate``, ``CarrierRoleUpdate``,
+``CarrierPermissionRead`` support the custom-role management endpoints.
 """
 
 from datetime import datetime
@@ -88,6 +91,49 @@ class AdminCarrierRead(CarrierRead):
     """Extended carrier schema for admin listing with member count."""
 
     member_count: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Carrier role schemas (custom roles)
+# ---------------------------------------------------------------------------
+
+
+class CarrierRoleRead(BaseModel):
+    """Response schema for a carrier role (built-in or custom)."""
+
+    id: int
+    name: str
+    description: str | None = None
+    is_system: bool
+    carrier_id: int | None = None
+    permissions: list[str]
+
+
+class CarrierRoleCreate(BaseModel):
+    """Body for POST /carriers/{carrier_id}/roles."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    description: str | None = None
+    permission_keys: list[str]
+
+
+class CarrierRoleUpdate(BaseModel):
+    """Body for PUT /carriers/{carrier_id}/roles/{role_id}."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    description: str | None = None
+    permission_keys: list[str]
+
+
+class CarrierPermissionRead(BaseModel):
+    """Response schema for a single carrier permission catalog entry."""
+
+    key: str
+    description: str | None = None
+    category: str
 
 
 # ---------------------------------------------------------------------------
