@@ -95,16 +95,12 @@ _CLEAN_MESSAGES = {
         "The vehicle was registered on {p}, but the permit document isn't "
         "available yet. Please try again in a few minutes."
     ),
-    "not_found_on_portal": (
-        "This vehicle isn't registered on the {p} portal yet."
-    ),
+    "not_found_on_portal": ("This vehicle isn't registered on the {p} portal yet."),
     "no_payment_card": (
         "A payment card is required to purchase this permit. Please add one in "
         "Permits settings and try again."
     ),
-    "no_vin": (
-        "This vehicle doesn't have a VIN, which is required to fetch a permit."
-    ),
+    "no_vin": ("This vehicle doesn't have a VIN, which is required to fetch a permit."),
     "s3_upload_failed": (
         "We retrieved the permit but couldn't save it. Please try again."
     ),
@@ -591,9 +587,7 @@ async def _get_document_browser(
                     permit_type=permit_type,
                     error=str(login_exc),
                 )
-                ky_login_shot = getattr(
-                    portal_client, "_last_login_screenshot", None
-                )
+                ky_login_shot = getattr(portal_client, "_last_login_screenshot", None)
                 _ky_err = (
                     "kyid_setup_required"
                     if "KENTUCKY_KYID_SETUP_REQUIRED" in str(login_exc)
@@ -1326,7 +1320,11 @@ async def _save_failure_proof(
             EntityType,
         )
 
-        ext = "png" if "png" in content_type else ("pdf" if "pdf" in content_type else "bin")
+        ext = (
+            "png"
+            if "png" in content_type
+            else ("pdf" if "pdf" in content_type else "bin")
+        )
         filename = f"{permit_type}_permit_attempt_{date.today().isoformat()}.{ext}"
         s3_key = f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{filename}"
         s3_service = get_s3_service()
