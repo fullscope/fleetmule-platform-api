@@ -1005,9 +1005,15 @@ async def _get_document_browser(
                     # Vehicle Details page fields (discovered 2026-05-17)
                     "make": vehicle.make or "",
                     "fuel_type": vehicle.fuel_type or "Diesel",
-                    "unloaded_weight": str(vehicle.unloaded_weight_lbs)
-                    if vehicle.unloaded_weight_lbs
-                    else "",
+                    # OSCAR's Vehicle Details page REQUIRES Unloaded Weight; an
+                    # empty value stalls enrollment ("Enter Unloaded Weight").
+                    # Fall back to a typical Class-8 tractor unloaded weight
+                    # when the vehicle record doesn't have one.
+                    "unloaded_weight": (
+                        str(vehicle.unloaded_weight_lbs)
+                        if vehicle.unloaded_weight_lbs
+                        else "18000"
+                    ),
                 }
 
                 purchase_automation = automation_class(
