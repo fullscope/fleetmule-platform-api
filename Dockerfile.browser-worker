@@ -67,9 +67,14 @@ RUN apt-get purge -y --auto-remove gcc git pkg-config libcairo2-dev libffi-dev \
 
 RUN mkdir -p /application/data/logs
 
-# Run as non-root user
+# Run as non-root user. Only the writable runtime dir (data/) needs celery
+# ownership — the venv and src are read-only at runtime and stay root-owned
+# (world-readable). Chromium lives at /opt/ms-playwright (755) and runtime temp
+# goes to $HOME (/home/celery) and /tmp. Chowning all of /application would force
+# an overlayfs copy-up of the entire venv into a new ~1-2GB layer, exhausting the
+# build runner's disk and getting the job killed ("operation was canceled").
 RUN useradd --system --create-home --shell /bin/bash celery \
-  && chown -R celery:celery /application
+  && chown -R celery:celery /application/data
 USER celery
 
 CMD ["celery", "-A", "src.workers.celery_app", "worker", "--loglevel=info", "--pool=solo", "--queues=clearinghouse,permits"]

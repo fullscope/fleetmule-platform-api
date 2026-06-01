@@ -63,10 +63,14 @@ RUN --mount=type=secret,id=gh_token \
 RUN apt-get purge -y --auto-remove gcc git pkg-config libcairo2-dev libffi-dev \
     && rm -rf /var/lib/apt/lists/* /root/.gitconfig
 
-# Create non-root user and give it ownership of the app directory.
+# Create non-root user. Only the writable runtime dir (data/) needs to be owned
+# by `app` — the venv and src are read-only at runtime and stay root-owned
+# (world-readable). Chowning all of /application would force an overlayfs
+# copy-up of the entire venv into a new ~1-2GB layer, which exhausts the
+# build runner's disk and gets the job killed ("operation was canceled").
 RUN useradd --create-home --uid 1000 app \
     && mkdir -p /application/data/logs \
-    && chown -R app:app /application
+    && chown -R app:app /application/data
 
 USER app
 
