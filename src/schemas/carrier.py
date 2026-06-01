@@ -6,12 +6,15 @@ here so that legacy imports remain valid through RBV2.7 (policy §5).
 
 ``CarrierMemberRead``, ``CarrierMemberAssignRole``, ``CarrierMemberInvite``
 support the new member-management endpoints.
+
+``CarrierRoleRead``, ``CarrierRoleCreate``, ``CarrierRoleUpdate``,
+``CarrierPermissionRead`` support the custom-role management endpoints.
 """
 
 from datetime import datetime
 
 from fleetmule_core.models.carrier import AuthorityStatus
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
@@ -88,6 +91,64 @@ class AdminCarrierRead(CarrierRead):
     """Extended carrier schema for admin listing with member count."""
 
     member_count: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Carrier role schemas (custom roles)
+# ---------------------------------------------------------------------------
+
+
+class CarrierRoleRead(BaseModel):
+    """Response schema for a carrier role (built-in or custom)."""
+
+    id: int
+    name: str
+    description: str | None = None
+    is_system: bool
+    carrier_id: int | None = None
+    permissions: list[str]
+
+
+class CarrierRoleCreate(BaseModel):
+    """Body for POST /carriers/{carrier_id}/roles."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = Field(min_length=1, max_length=50)
+    description: str | None = None
+    permission_keys: list[str]
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def strip_and_reject_blank_name(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("name must not be blank or whitespace-only")
+        return v
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def strip_description(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return v.strip() or None
+
+
+class CarrierRoleUpdate(BaseModel):
+    """Body for PUT /carriers/{carrier_id}/roles/{role_id}."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    description: str | None = None
+    permission_keys: list[str]
+
+
+class CarrierPermissionRead(BaseModel):
+    """Response schema for a single carrier permission catalog entry."""
+
+    key: str
+    description: str | None = None
+    category: str
 
 
 # ---------------------------------------------------------------------------
