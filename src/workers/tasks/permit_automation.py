@@ -413,11 +413,15 @@ async def _get_document_browser(
         # Track whether we had to enroll
         action = "fetched"
         pdf_bytes: bytes | None = None
-        # Proof-of-enrollment screenshot (PNG) captured from the portal when a
-        # structured PDF/certificate cannot be retrieved.  Per product
+        # Proof-of-enrollment artifact captured from the portal when a
+        # structured certificate/permit cannot be retrieved.  Per product
         # requirement, the Get Permit flow must never come back empty-handed
-        # after a successful enrollment — we attach a screenshot as fallback.
-        proof_image_bytes: bytes | None = None
+        # after a successful enrollment — we attach this proof as a fallback.
+        # NY yields a PNG confirmation screenshot; OR yields a rendered PDF of
+        # the vehicle-inventory page.
+        proof_bytes: bytes | None = None
+        proof_content_type: str = "image/png"
+        proof_ext: str = "png"
 
         # Kentucky and Oregon use BaseHTTPPermitClient subclasses with a
         # different constructor than the BasePermitAutomation classes.
@@ -610,6 +614,17 @@ async def _get_document_browser(
                                 attempt=attempt + 1,
                             )
                             break
+                    # Temporary Enrollment doc not propagated yet — capture a
+                    # proof-of-enrollment PDF of the vehicle inventory so the
+                    # Get Permit flow always attaches an artifact.
+                    if not pdf_bytes:
+                        proof_pdf = await portal_client.get_inventory_proof_pdf(
+                            vehicle.vin, unit_number=known_unit or None
+                        )
+                        if proof_pdf:
+                            proof_bytes = proof_pdf
+                            proof_content_type = "application/pdf"
+                            proof_ext = "pdf"
                 elif op_result.error == "duplicate_enrollment":
                     # Vehicle IS on the portal — the initial VIN search
                     # failed but the enrollment form detected a duplicate.
@@ -649,6 +664,16 @@ async def _get_document_browser(
                                 attempt=attempt + 1,
                             )
                             break
+                    # Capture an inventory proof PDF if the formal document is
+                    # still unavailable on an already-enrolled vehicle.
+                    if not pdf_bytes:
+                        proof_pdf = await portal_client.get_inventory_proof_pdf(
+                            vehicle.vin, unit_number=known_unit or None
+                        )
+                        if proof_pdf:
+                            proof_bytes = proof_pdf
+                            proof_content_type = "application/pdf"
+                            proof_ext = "pdf"
                 elif op_result.error in (
                     "cart_empty_after_enroll",
                     "cart_checkout_unavailable",
@@ -835,9 +860,12 @@ async def _get_document_browser(
                     action = "enrolled_and_fetched"
                     # Use the document bytes from the purchase flow directly
                     pdf_bytes = purchase_result.document_bytes
-                    # Keep the confirmation screenshot as a proof fallback in
-                    # case the certificate PDF cannot be downloaded.
-                    proof_image_bytes = purchase_result.screenshot_bytes
+                    # Keep the confirmation screenshot (PNG) as a proof
+                    # fallback in case the certificate PDF cannot be downloaded.
+                    if purchase_result.screenshot_bytes:
+                        proof_bytes = purchase_result.screenshot_bytes
+                        proof_content_type = "image/png"
+                        proof_ext = "png"
                     if not pdf_bytes:
                         # Fallback: re-fetch from View/Print page
                         pdf_bytes = await automation.get_permit_document(vehicle.vin)
@@ -895,17 +923,18 @@ async def _get_document_browser(
             file_ext = "pdf"
             content_type = "application/pdf"
             is_proof_only = False
-        elif proof_image_bytes and action != "fetched":
+        elif proof_bytes and action != "fetched":
             logger.info(
-                "permit_document_browser_using_screenshot_proof",
+                "permit_document_browser_using_proof_artifact",
                 carrier_id=carrier_id,
                 permit_type=permit_type,
                 vehicle_id=vehicle_id,
                 vin=vehicle.vin,
+                proof_content_type=proof_content_type,
             )
-            doc_bytes = proof_image_bytes
-            file_ext = "png"
-            content_type = "image/png"
+            doc_bytes = proof_bytes
+            file_ext = proof_ext
+            content_type = proof_content_type
             is_proof_only = True
         else:
             logger.warning(
