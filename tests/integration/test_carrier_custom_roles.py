@@ -657,9 +657,7 @@ class TestUpdateCustomRole:
             headers={"Authorization": f"Bearer {token}"},
         )
         assert list_resp.status_code == 200
-        viewer_role = next(
-            r for r in list_resp.json() if r["name"] == "viewer"
-        )
+        viewer_role = next(r for r in list_resp.json() if r["name"] == "viewer")
         viewer_id = viewer_role["id"]
 
         resp = await client.put(
