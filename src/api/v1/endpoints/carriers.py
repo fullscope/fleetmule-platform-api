@@ -23,13 +23,25 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_admin_service import (
+    create_custom_carrier_role,
+    delete_custom_carrier_role,
+    list_carrier_permission_catalog,
+    list_carrier_roles,
+    update_custom_carrier_role,
+)
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
     list_carrier_members,
     revoke_carrier_role,
 )
-from fleetmule_core.rbac.errors import PermissionDenied, RoleNotFound
+from fleetmule_core.rbac.errors import (
+    PermissionDenied,
+    RoleConflict,
+    RoleInUse,
+    RoleNotFound,
+)
 from fleetmule_core.services.client_service import list_clients_for_user
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -49,7 +61,11 @@ from src.schemas.carrier import (
     CarrierMemberAssignRole,
     CarrierMemberInvite,
     CarrierMemberRead,
+    CarrierPermissionRead,
     CarrierRead,
+    CarrierRoleCreate,
+    CarrierRoleRead,
+    CarrierRoleUpdate,
 )
 from src.schemas.client import (
     ClientSettingsRead,
@@ -837,6 +853,253 @@ async def revoke_member_role(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=str(exc),
             ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+    await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Custom role management
+# ---------------------------------------------------------------------------
+
+
+def _derive_category(key: str) -> str:
+    """Derive a display category from a permission key's namespace prefix.
+
+    ``drivers.create`` → ``"drivers"``.  Keys without a dot → key itself.
+    """
+    dot_pos = key.find(".")
+    return key[:dot_pos] if dot_pos != -1 else key
+
+
+@router.get(
+    "/{carrier_id}/roles",
+    response_model=list[CarrierRoleRead],
+    dependencies=[Depends(require_carrier_permission("users.view"))],
+)
+async def list_roles(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier_id: int = Path(...),
+) -> Any:
+    """List all roles visible to the carrier (built-in + custom).
+
+    Gated by ``users.view`` so the Team page and role-assign dialogs can
+    read the list without requiring elevated ``roles.manage``.
+    """
+    pairs = await list_carrier_roles(db, carrier_id)
+    return [
+        CarrierRoleRead(
+            id=role.id,
+            name=role.name,
+            description=role.description,
+            is_system=role.is_system,
+            carrier_id=role.carrier_id,
+            permissions=perm_keys,
+        )
+        for role, perm_keys in pairs
+    ]
+
+
+@router.get(
+    "/{carrier_id}/permissions-catalog",
+    response_model=list[CarrierPermissionRead],
+    dependencies=[Depends(require_carrier_permission("roles.manage"))],
+)
+async def list_permissions_catalog(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier_id: int = Path(...),
+) -> Any:
+    """Return all available carrier permissions for the role editor.
+
+    Gated by ``roles.manage`` — only users who can manage custom roles need
+    to see the full catalog.
+    """
+    permissions = await list_carrier_permission_catalog(db)
+    return [
+        CarrierPermissionRead(
+            key=p.key,
+            description=p.description,
+            category=_derive_category(p.key),
+        )
+        for p in permissions
+    ]
+
+
+@router.post(
+    "/{carrier_id}/roles",
+    response_model=CarrierRoleRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("roles.manage"))],
+)
+async def create_role(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    data: CarrierRoleCreate,
+    carrier_id: int = Path(...),
+) -> Any:
+    """Create a new custom role scoped to the carrier.
+
+    Returns 409 on name conflict (built-in or existing custom role),
+    422 if an unknown permission key is supplied.
+    """
+    try:
+        role = await create_custom_carrier_role(
+            db,
+            carrier_id=carrier_id,
+            name=data.name,
+            description=data.description,
+            permission_keys=data.permission_keys,
+            actor=current_user,
+        )
+    except RoleConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except PermissionDenied as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    await db.commit()
+
+    # Re-fetch permissions for the response (flush populated the ID; permissions
+    # were inserted in the same flush so they are visible in this session).
+    pairs = await list_carrier_roles(db, carrier_id)
+    for r, perm_keys in pairs:
+        if r.id == role.id:
+            return CarrierRoleRead(
+                id=r.id,
+                name=r.name,
+                description=r.description,
+                is_system=r.is_system,
+                carrier_id=r.carrier_id,
+                permissions=perm_keys,
+            )
+
+    # Fallback: return with empty permissions list (should not happen).
+    return CarrierRoleRead(
+        id=role.id,
+        name=role.name,
+        description=role.description,
+        is_system=role.is_system,
+        carrier_id=role.carrier_id,
+        permissions=[],
+    )
+
+
+@router.put(
+    "/{carrier_id}/roles/{role_id}",
+    response_model=CarrierRoleRead,
+    dependencies=[Depends(require_carrier_permission("roles.manage"))],
+)
+async def update_role(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    data: CarrierRoleUpdate,
+    carrier_id: int = Path(...),
+    role_id: int = Path(...),
+) -> Any:
+    """Update the description and/or permission set of a custom role.
+
+    Returns 403 if the role is built-in or belongs to a different carrier,
+    404 if the role does not exist, 422 on unknown permission keys.
+    """
+    try:
+        role = await update_custom_carrier_role(
+            db,
+            carrier_id=carrier_id,
+            role_id=role_id,
+            description=data.description,
+            permission_keys=data.permission_keys,
+            actor=current_user,
+        )
+    except RoleNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except PermissionDenied as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    await db.commit()
+
+    # Re-fetch permissions for the response.
+    pairs = await list_carrier_roles(db, carrier_id)
+    for r, perm_keys in pairs:
+        if r.id == role.id:
+            return CarrierRoleRead(
+                id=r.id,
+                name=r.name,
+                description=r.description,
+                is_system=r.is_system,
+                carrier_id=r.carrier_id,
+                permissions=perm_keys,
+            )
+
+    return CarrierRoleRead(
+        id=role.id,
+        name=role.name,
+        description=role.description,
+        is_system=role.is_system,
+        carrier_id=role.carrier_id,
+        permissions=[],
+    )
+
+
+@router.delete(
+    "/{carrier_id}/roles/{role_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("roles.manage"))],
+)
+async def delete_role(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier_id: int = Path(...),
+    role_id: int = Path(...),
+) -> None:
+    """Delete a custom carrier role.
+
+    Returns 204 on success, 403 if built-in or cross-carrier,
+    404 if not found, 409 if the role has active member assignments.
+    """
+    try:
+        await delete_custom_carrier_role(
+            db,
+            carrier_id=carrier_id,
+            role_id=role_id,
+            actor=current_user,
+        )
+    except RoleNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except RoleInUse as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except PermissionDenied as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=str(exc),
