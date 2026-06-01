@@ -14,7 +14,7 @@ support the new member-management endpoints.
 from datetime import datetime
 
 from fleetmule_core.models.carrier import AuthorityStatus
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
@@ -114,9 +114,24 @@ class CarrierRoleCreate(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    name: str
+    name: str = Field(min_length=1, max_length=50)
     description: str | None = None
     permission_keys: list[str]
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def strip_and_reject_blank_name(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("name must not be blank or whitespace-only")
+        return v
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def strip_description(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return v.strip() or None
 
 
 class CarrierRoleUpdate(BaseModel):
