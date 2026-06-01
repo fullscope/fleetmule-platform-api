@@ -19,6 +19,136 @@ from src.workers.celery_app import app
 
 logger = structlog.get_logger(__name__)
 
+# ---------------------------------------------------------------------------
+# User-facing message sanitization
+#
+# The frontend "Get Permit" toast shows the returned ``message`` field.  It
+# must NEVER contain raw automation internals (Playwright timeouts, selector
+# errors, tracebacks, Celery noise).  Build messages from clean templates per
+# error code, and only append a portal's own flash/alert text when that text
+# is itself free of technical markers.
+# ---------------------------------------------------------------------------
+
+_PORTAL_DISPLAY_NAMES = {
+    "kentucky": "Kentucky KYU",
+    "oregon": "Oregon Trucking Online",
+    "new_york": "New York OSCAR",
+    "new_mexico": "New Mexico TAP",
+    "connecticut": "Connecticut",
+    "california_ctc": "California CTC",
+}
+
+_CLEAN_MESSAGES = {
+    "login_failed": (
+        "We couldn't sign in to the {p} portal. Please double-check the saved "
+        "portal credentials, or try again in a few minutes."
+    ),
+    "portal_unavailable": (
+        "The {p} portal is temporarily unavailable. Please try again later."
+    ),
+    "enrollment_failed": (
+        "We couldn't register this vehicle on the {p} portal automatically. "
+        "Please review the vehicle's details (VIN, make, weight, plate/state) "
+        "and try again."
+    ),
+    "verify_page_not_reached": (
+        "The {p} portal didn't respond as expected during enrollment. Please "
+        "try again in a few minutes."
+    ),
+    "transaction_summary_not_reached": (
+        "The {p} portal didn't respond as expected during enrollment. Please "
+        "try again in a few minutes."
+    ),
+    "payment_options_not_reached": (
+        "The {p} portal didn't reach the payment step. Please try again in a "
+        "few minutes."
+    ),
+    "vehicle_details_not_reached": (
+        "The {p} portal didn't respond as expected during enrollment. Please "
+        "try again in a few minutes."
+    ),
+    "converge_not_reached": (
+        "The {p} payment page didn't load. Please try again in a few minutes."
+    ),
+    "converge_checkout_not_found": (
+        "The {p} payment page didn't load. Please try again in a few minutes."
+    ),
+    "cart_checkout_failed": (
+        "The {p} enrollment didn't complete checkout. Please try again in a "
+        "few minutes."
+    ),
+    "cart_empty_after_enroll": (
+        "The {p} enrollment didn't complete. Please try again in a few minutes."
+    ),
+    "step2_validation_failed": (
+        "The {p} portal rejected the vehicle details during enrollment. Please "
+        "review the vehicle's make, weight and plate/state and try again."
+    ),
+    "enrolled_but_no_pdf": (
+        "The vehicle was registered on {p}, but the permit document isn't "
+        "available yet. Please try again in a few minutes."
+    ),
+    "not_found_on_portal": (
+        "This vehicle isn't registered on the {p} portal yet."
+    ),
+    "no_payment_card": (
+        "A payment card is required to purchase this permit. Please add one in "
+        "Permits settings and try again."
+    ),
+    "no_vin": (
+        "This vehicle doesn't have a VIN, which is required to fetch a permit."
+    ),
+    "s3_upload_failed": (
+        "We retrieved the permit but couldn't save it. Please try again."
+    ),
+    "default": (
+        "We couldn't complete the permit request on the {p} portal. Please try "
+        "again in a few minutes."
+    ),
+}
+
+_TECH_MARKERS = (
+    "timeout",
+    "locator",
+    "selector",
+    "playwright",
+    "traceback",
+    "wait_for",
+    "net::",
+    "exceeded",
+    "element is not",
+    "strict mode",
+    "elementhandle",
+    "page.",
+    "frame",
+    "asyncio",
+    "exception",
+)
+
+
+def _is_clean_message(text: str | None) -> bool:
+    """True if *text* is safe to show a user (no technical markers)."""
+    if not text or not text.strip():
+        return False
+    low = text.lower()
+    return not any(marker in low for marker in _TECH_MARKERS)
+
+
+def _user_message(
+    permit_type: str, error_code: str, portal_flash: str | None = None
+) -> str:
+    """Build a clean, user-facing message for *error_code*.
+
+    Appends the portal's own flash/alert text only when it is itself clean.
+    """
+    portal = _PORTAL_DISPLAY_NAMES.get(
+        permit_type, permit_type.replace("_", " ").title()
+    )
+    base = _CLEAN_MESSAGES.get(error_code, _CLEAN_MESSAGES["default"]).format(p=portal)
+    if portal_flash and _is_clean_message(portal_flash):
+        return f"{base} Portal said: “{portal_flash.strip()[:200]}”"
+    return base
+
 
 @app.task(
     name="src.workers.tasks.permit_automation.run_permit_automation",
@@ -454,11 +584,21 @@ async def _get_document_browser(
                     permit_type=permit_type,
                     error=str(login_exc),
                 )
-                return {
-                    "success": False,
-                    "error": "login_failed",
-                    "message": f"Portal login failed: {str(login_exc)[:200]}",
-                }
+                ky_login_shot = getattr(
+                    portal_client, "_last_login_screenshot", None
+                )
+                return await _save_failure_proof(
+                    db,
+                    carrier_id=carrier_id,
+                    vehicle_id=vehicle_id,
+                    user_id=user_id,
+                    permit_type=permit_type,
+                    portal_name="Kentucky KYU",
+                    error="login_failed",
+                    message=_user_message(permit_type, "login_failed"),
+                    proof_bytes=ky_login_shot,
+                    content_type="image/png",
+                )
             finally:
                 if cache and hasattr(cache, "_redis"):
                     await cache._redis.aclose()
@@ -484,7 +624,9 @@ async def _get_document_browser(
                 else:
                     # If the portal says "already registered", the vehicle IS on
                     # the portal — retry fetching the PDF instead of failing.
-                    if op_result.error == "duplicate_enrollment":
+                    # KY's add_vehicle reports an existing VIN as "duplicate_vin";
+                    # accept both that and the generic "duplicate_enrollment".
+                    if op_result.error in ("duplicate_enrollment", "duplicate_vin"):
                         import asyncio
 
                         logger.info(
@@ -519,10 +661,17 @@ async def _get_document_browser(
                             vin=vehicle.vin,
                             error=op_result.error or op_result.message,
                         )
+                        _flash = (
+                            op_result.message
+                            if _is_clean_message(op_result.message)
+                            else None
+                        )
                         return {
                             "success": False,
                             "error": "enrollment_failed",
-                            "message": f"Vehicle not on portal. Enrollment failed: {op_result.error or op_result.message}",
+                            "message": _user_message(
+                                permit_type, "enrollment_failed", portal_flash=_flash
+                            ),
                         }
 
         elif permit_type == "oregon":
@@ -552,7 +701,7 @@ async def _get_document_browser(
                 return {
                     "success": False,
                     "error": "login_failed",
-                    "message": f"Oregon portal login failed: {str(login_exc)[:200]}",
+                    "message": _user_message(permit_type, "login_failed"),
                 }
 
             # Auto-enroll if vehicle not found on portal
@@ -690,10 +839,22 @@ async def _get_document_browser(
                         error=op_result.error,
                         message=op_result.message,
                     )
+                    _code = (
+                        op_result.error
+                        if op_result.error in _CLEAN_MESSAGES
+                        else "enrollment_failed"
+                    )
+                    _flash = (
+                        op_result.message
+                        if _is_clean_message(op_result.message)
+                        else None
+                    )
                     return {
                         "success": False,
                         "error": op_result.error,
-                        "message": op_result.message,
+                        "message": _user_message(
+                            permit_type, _code, portal_flash=_flash
+                        ),
                     }
                 else:
                     logger.warning(
@@ -702,10 +863,17 @@ async def _get_document_browser(
                         vin=vehicle.vin,
                         error=op_result.error or op_result.message,
                     )
+                    _flash = (
+                        op_result.message
+                        if _is_clean_message(op_result.message)
+                        else None
+                    )
                     return {
                         "success": False,
                         "error": "enrollment_failed",
-                        "message": f"Vehicle not on portal. Enrollment failed: {op_result.error or op_result.message}",
+                        "message": _user_message(
+                            permit_type, "enrollment_failed", portal_flash=_flash
+                        ),
                     }
 
         else:
@@ -908,11 +1076,30 @@ async def _get_document_browser(
                             vin=vehicle.vin,
                             error=purchase_result.error,
                         )
-                        return {
-                            "success": False,
-                            "error": "enrollment_failed",
-                            "message": f"Vehicle not on portal. NY permit purchase failed: {purchase_result.error or purchase_result.message}",
-                        }
+                        _ny_code = (
+                            purchase_result.error
+                            if purchase_result.error in _CLEAN_MESSAGES
+                            else "enrollment_failed"
+                        )
+                        _ny_flash = (
+                            purchase_result.message
+                            if _is_clean_message(purchase_result.message)
+                            else None
+                        )
+                        return await _save_failure_proof(
+                            db,
+                            carrier_id=carrier_id,
+                            vehicle_id=vehicle_id,
+                            user_id=user_id,
+                            permit_type=permit_type,
+                            portal_name="New York OSCAR",
+                            error=_ny_code,
+                            message=_user_message(
+                                permit_type, _ny_code, portal_flash=_ny_flash
+                            ),
+                            proof_bytes=purchase_result.screenshot_bytes,
+                            content_type="image/png",
+                        )
 
         # Decide what to attach.  Prefer the structured PDF/certificate; if
         # the portal did not yield one but we DID enroll, fall back to a
@@ -1090,6 +1277,88 @@ async def _get_document_browser(
             "filename": filename,
             "proof_only": is_proof_only,
         }
+
+
+async def _save_failure_proof(
+    db,
+    *,
+    carrier_id: int,
+    vehicle_id: int,
+    user_id: int,
+    permit_type: str,
+    portal_name: str,
+    error: str,
+    message: str,
+    proof_bytes: bytes | None,
+    content_type: str = "image/png",
+) -> dict:
+    """Attach a last-page screenshot/PDF to the vehicle when a permit attempt
+    fails, then return the failure dict.
+
+    Per product requirement, a failed "Get Permit" must still leave the user
+    something to look at (a screenshot of where the portal stopped).  The
+    artifact is filed under a distinct ``"<Portal> permit attempt"`` document
+    type so it is visible on the vehicle but does NOT masquerade as a valid
+    permit in the compliance checklist.
+    """
+    base = {"success": False, "error": error, "message": message}
+    if not proof_bytes:
+        return base
+    try:
+        from datetime import date
+
+        from fleetmule_core.integrations.s3 import get_s3_service
+        from fleetmule_core.models.document import (
+            EntityDocument,
+            EntityDocumentFile,
+            EntityType,
+        )
+
+        ext = "png" if "png" in content_type else ("pdf" if "pdf" in content_type else "bin")
+        filename = f"{permit_type}_permit_attempt_{date.today().isoformat()}.{ext}"
+        s3_key = f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{filename}"
+        s3_service = get_s3_service()
+        upload_ok = s3_service.upload_file(
+            file_content=proof_bytes,
+            object_name=s3_key,
+            content_type=content_type,
+        )
+        if not upload_ok:
+            logger.warning("permit_failure_proof_upload_failed", s3_key=s3_key)
+            return base
+
+        document = EntityDocument(
+            client_id=carrier_id,
+            entity_type=EntityType.vehicle,
+            entity_id=vehicle_id,
+            document_type=f"{portal_name} permit attempt",
+            notes=(
+                f"Permit attempt did not complete (error: {error}). A screenshot "
+                f"of the last portal page is attached for reference. {message}"
+            ),
+        )
+        await document.save(db)
+        file_record = EntityDocumentFile(
+            document_id=document.id,
+            s3_key=s3_key,
+            filename=filename,
+            mime_type=content_type,
+            size_bytes=len(proof_bytes),
+            uploaded_by_id=str(user_id),
+        )
+        await file_record.save(db)
+        logger.info(
+            "permit_failure_proof_attached",
+            carrier_id=carrier_id,
+            vehicle_id=vehicle_id,
+            permit_type=permit_type,
+            error=error,
+            document_id=document.id,
+        )
+        return {**base, "proof_document_id": document.id}
+    except Exception as exc:
+        logger.warning("permit_failure_proof_save_failed", error=str(exc))
+        return base
 
 
 def _get_automation_class(permit_type: str):
