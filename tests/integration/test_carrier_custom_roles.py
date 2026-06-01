@@ -514,6 +514,46 @@ class TestCreateCustomRole:
         )
         assert resp.status_code == 422
 
+    @pytest.mark.asyncio
+    async def test_create_role_blank_name_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Blank or whitespace-only name returns 422 Unprocessable Entity."""
+        carrier = await _make_carrier(db, name="Blank Name Carrier")
+        owner, token = await _setup_owner(
+            db, email="cr_blankowner@example.com", carrier=carrier
+        )
+
+        for bad_name in ("", "   ", "\t\n"):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/roles",
+                json={"name": bad_name, "permission_keys": ["drivers.read"]},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert resp.status_code == 422, f"expected 422 for name={bad_name!r}"
+
+    @pytest.mark.asyncio
+    async def test_create_role_name_exceeds_50_chars_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Name longer than 50 characters returns 422 Unprocessable Entity."""
+        carrier = await _make_carrier(db, name="Long Name Carrier")
+        owner, token = await _setup_owner(
+            db, email="cr_longowner@example.com", carrier=carrier
+        )
+
+        long_name = "A" * 51
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/roles",
+            json={"name": long_name, "permission_keys": ["drivers.read"]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 422
+
 
 # ---------------------------------------------------------------------------
 # Class: PUT /carriers/{id}/roles/{role_id} — update custom role
