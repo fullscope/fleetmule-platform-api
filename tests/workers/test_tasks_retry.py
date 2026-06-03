@@ -58,30 +58,59 @@ class TestTaskRetryConfig:
 
         assert _get_max_retries(process_pev_retries) == 3
 
-    def test_execute_automation_has_autoretry(self):
+    def test_execute_automation_no_autoretry_on_exception(self):
+        """execute_automation must NOT autoretry on generic exceptions.
+
+        A retry with the same run_id would hit the idempotency guard
+        (status=running) and be silently skipped, leaving the run stuck forever.
+        Errors are written to the run record instead; the scheduler creates a
+        fresh run on the next poll.  Hard SIGKILL is handled by reap_zombie_runs.
+        """
         from src.workers.tasks.automation_runner import execute_automation
 
-        assert Exception in _get_autoretry_for(execute_automation)
+        dont_retry = getattr(execute_automation, "dont_autoretry_for", ())
+        assert Exception in dont_retry, (
+            "execute_automation must set dont_autoretry_for=(Exception,) "
+            "to prevent retries that collide with the idempotency guard"
+        )
 
-    def test_execute_automation_max_retries(self):
+    def test_execute_automation_max_retries_is_0(self):
+        """max_retries=0 ensures no retry attempts are made on any exception."""
         from src.workers.tasks.automation_runner import execute_automation
 
-        assert _get_max_retries(execute_automation) == 3
+        assert _get_max_retries(execute_automation) == 0
 
-    def test_execute_cron_agent_has_autoretry(self):
+    def test_execute_automation_acks_late(self):
+        """acks_late=True so the message is not acked until the task completes."""
+        from src.workers.tasks.automation_runner import execute_automation
+
+        assert getattr(execute_automation, "acks_late", False) is True
+
+    def test_execute_cron_agent_no_autoretry_on_exception(self):
+        """execute_cron_agent must NOT autoretry on generic exceptions.
+
+        Same reasoning as execute_automation: a retry with the same run_id
+        would collide with the idempotency guard (status=running), leaving the
+        run stuck at 'running' forever.
+        """
         from src.workers.tasks.agent_runner import execute_cron_agent
 
-        assert Exception in _get_autoretry_for(execute_cron_agent)
+        dont_retry = getattr(execute_cron_agent, "dont_autoretry_for", ())
+        assert Exception in dont_retry, (
+            "execute_cron_agent must set dont_autoretry_for=(Exception,)"
+        )
 
-    def test_execute_cron_agent_max_retries(self):
+    def test_execute_cron_agent_max_retries_is_0(self):
+        """max_retries=0 ensures no retry attempts are made on any exception."""
         from src.workers.tasks.agent_runner import execute_cron_agent
 
-        assert _get_max_retries(execute_cron_agent) == 3
+        assert _get_max_retries(execute_cron_agent) == 0
 
-    def test_execute_cron_agent_retry_backoff(self):
+    def test_execute_cron_agent_acks_late(self):
+        """acks_late=True so the message is not acked until the task completes."""
         from src.workers.tasks.agent_runner import execute_cron_agent
 
-        assert _get_retry_backoff(execute_cron_agent) is True
+        assert getattr(execute_cron_agent, "acks_late", False) is True
 
     def test_clearinghouse_browser_has_retry_config(self):
         """clearinghouse_browser already had manual retry — verify it still has max_retries."""

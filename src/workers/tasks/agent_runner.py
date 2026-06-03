@@ -123,12 +123,17 @@ async def _run_agent_with_retry(agent, prompt: str, *, deps):
     name="src.workers.tasks.agent_runner.execute_cron_agent",
     soft_time_limit=240,
     time_limit=300,
-    autoretry_for=(Exception,),
-    retry_backoff=True,
-    retry_backoff_max=600,
-    retry_jitter=True,
-    max_retries=3,
-    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+    # Same retry policy as execute_automation: no autoretry on generic exceptions.
+    # A retry with the same run_id would hit the idempotency guard (status=running)
+    # and be silently skipped, leaving the run stuck at 'running' forever.
+    # Failures are written to the run record; the scheduler creates a fresh run
+    # on the next poll interval.  Hard SIGKILL is handled by the zombie-reaper
+    # beat task (reap_zombie_runs) in automation_runner.py — agent runs share the
+    # same scheduled_task_runs table and are reaped by the same job.
+    dont_autoretry_for=(Exception,),
+    max_retries=0,
+    acks_late=True,
+    reject_on_worker_lost=True,
 )
 def execute_cron_agent(task_id: int, run_id: int):
     """Execute an AI-powered cron agent."""
@@ -151,6 +156,9 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
     from pydantic_ai import Agent
     from sqlalchemy import text
 
+    # Zombie threshold mirrors automation_runner — must exceed task time_limit (300s).
+    _zombie_threshold = 360
+
     async with get_async_db() as db:
         task = await db.get(ScheduledTask, task_id)
 
@@ -161,10 +169,14 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         # Idempotency guard — use SELECT FOR UPDATE SKIP LOCKED to prevent
         # a redelivered Celery task from re-executing an already-running or
         # completed run (e.g. after SIGTERM on a rolling deploy).
+        # IMPORTANT: the real Postgres table is "scheduled_task_runs" (plural,
+        # snake_case).  The original code used "scheduledtaskrun" which caused
+        # UndefinedTableError on every Postgres call, triggering a rollback that
+        # expired all ORM objects and ultimately left every run stuck at "running".
         try:
             row = await db.execute(
                 text(
-                    "SELECT status FROM scheduledtaskrun "
+                    "SELECT status FROM scheduled_task_runs "
                     "WHERE id = :run_id FOR UPDATE SKIP LOCKED"
                 ),
                 {"run_id": run_id},
@@ -173,7 +185,17 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         except Exception:
             # SQLite (tests) doesn't support FOR UPDATE SKIP LOCKED — fall back
             # to a plain read so tests still exercise the rest of the function.
+            # Roll back any aborted transaction first so subsequent queries
+            # don't raise InFailedSQLTransactionError on asyncpg.
+            await db.rollback()
             run_obj = await db.get(ScheduledTaskRun, run_id)
+            # Re-fetch task because rollback() expires all in-session objects.
+            task = await db.get(ScheduledTask, task_id)
+            if task is None:
+                logger.error(
+                    "cron_agent_missing_records", task_id=task_id, run_id=run_id
+                )
+                return
             result_row = (run_obj.status,) if run_obj else None
 
         if result_row is None:
@@ -186,7 +208,9 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             return
 
         current_status = result_row[0]
-        if current_status in (RunStatus.running, RunStatus.success):
+
+        if current_status == RunStatus.success:
+            # Already completed successfully — skip.
             logger.info(
                 "cron_agent_run_already_processed",
                 task_id=task_id,
@@ -200,11 +224,59 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             logger.error("cron_agent_missing_records", task_id=task_id, run_id=run_id)
             return
 
+        if current_status == RunStatus.running:
+            # Could be a live worker or a zombie left by a killed ECS task.
+            # Reclaim the run if it has been stuck longer than the hard time limit.
+            started_at = run.started_at
+            elapsed = (
+                (
+                    datetime.now(UTC)
+                    - (
+                        started_at.replace(tzinfo=UTC)
+                        if started_at.tzinfo is None
+                        else started_at
+                    )
+                ).total_seconds()
+                if started_at
+                else _zombie_threshold + 1
+            )
+            if elapsed < _zombie_threshold:
+                logger.info(
+                    "cron_agent_run_locked_active",
+                    task_id=task_id,
+                    run_id=run_id,
+                    elapsed_s=int(elapsed),
+                )
+                return
+            logger.warning(
+                "cron_agent_run_zombie_reclaimed",
+                task_id=task_id,
+                run_id=run_id,
+                elapsed_s=int(elapsed),
+            )
+            run.status = RunStatus.failed
+            run.finished_at = datetime.now(UTC)
+            run.error_message = (
+                f"Auto-reclaimed: worker was killed after {int(elapsed)}s "
+                "(ECS task replaced or OOM). Re-executing now."
+            )
+            db.add(run)
+            await db.commit()
+            # Fall through to re-execute below
+
+        if current_status == RunStatus.failed:
+            logger.info(
+                "cron_agent_run_retrying",
+                task_id=task_id,
+                run_id=run_id,
+            )
+
         run.status = RunStatus.running
         run.started_at = datetime.now(UTC)
         db.add(run)
         await db.commit()
 
+        deps: CronAgentDeps | None = None
         try:
             # Get client info
             client = await db.get(Client, task.client_id)
@@ -263,26 +335,59 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             logger.error(
                 "cron_agent_error", task_id=task_id, run_id=run_id, exc_info=True
             )
+            # Roll back any partial DB writes from the failed agent before
+            # writing the failure status — asyncpg leaves the session in a
+            # broken state after any error and raises InFailedSQLTransactionError
+            # on every subsequent query until an explicit ROLLBACK.
+            error_message = str(exc)
+            await db.rollback()
+            # Re-fetch run and task after rollback: rollback() expires ALL
+            # in-session objects regardless of expire_on_commit.  Reading an
+            # expired attribute in an async context raises MissingGreenlet.
+            run = await db.get(ScheduledTaskRun, run_id)
+            task = await db.get(ScheduledTask, task_id)
+            if run is None:
+                logger.error(
+                    "cron_agent_run_missing_after_rollback",
+                    task_id=task_id,
+                    run_id=run_id,
+                )
+                return
             run.status = RunStatus.failed
-            run.error_message = str(exc)
+            run.error_message = error_message
 
         run.finished_at = datetime.now(UTC)
-        if run.started_at:
+        started = run.started_at  # read once — safe on the freshly-fetched object
+        if started:
+            started_aware = (
+                started.replace(tzinfo=UTC) if started.tzinfo is None else started
+            )
             run.duration_ms = int(
-                (run.finished_at - run.started_at).total_seconds() * 1000
+                (run.finished_at - started_aware).total_seconds() * 1000
             )
 
-        db.add(run)
-        await db.commit()
+        try:
+            db.add(run)
+            await db.commit()
 
-        # Update task stats
-        task.last_run_at = run.started_at
-        task.run_count = (task.run_count or 0) + 1
-        db.add(task)
-        await db.commit()
+            # Update task stats (task may be None if re-fetch failed)
+            if task is not None:
+                task.last_run_at = started
+                task.run_count = (task.run_count or 0) + 1
+                db.add(task)
+                await db.commit()
+        except Exception:
+            logger.error(
+                "cron_agent_commit_error",
+                task_id=task_id,
+                run_id=run_id,
+                exc_info=True,
+            )
+            await db.rollback()
+            raise
 
         # Deliver output if successful (for channels not handled by agent tools)
-        if run.status == RunStatus.success:
+        if run.status == RunStatus.success and deps is not None:
             try:
                 from fleetmule_core.services.tasks_service import deliver_output
 
