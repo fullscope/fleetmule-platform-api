@@ -72,6 +72,9 @@ async def list_vehicles(
             "unit_number": Vehicle.unit_number,
             "type": Vehicle.type,
             "status": Vehicle.status,
+            "vin": Vehicle.vin,
+            "odometer_miles": Vehicle.odometer_miles,
+            "archived_at": Vehicle.archived_at,
         },
         default_column=Vehicle.created_at,
     )
