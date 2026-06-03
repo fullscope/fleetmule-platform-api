@@ -344,9 +344,13 @@ async def list_work_orders(
         stmt,
         sort,
         allowed_columns={
+            "id": WorkOrder.id,
             "created_at": WorkOrder.created_at,
+            "title": WorkOrder.title,
             "status": WorkOrder.status,
             "priority": WorkOrder.priority,
+            "assigned_to": WorkOrder.assigned_to,
+            "estimated_cost": WorkOrder.estimated_cost,
         },
         default_column=WorkOrder.created_at,
     )

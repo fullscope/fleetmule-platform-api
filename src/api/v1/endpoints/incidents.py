@@ -495,6 +495,8 @@ async def list_incidents(
             "created_at": Incident.created_at,
             "status": Incident.status,
             "severity": Incident.severity,
+            "incident_number": Incident.incident_number,
+            "cargo_type": Incident.cargo_type,
         },
         default_column=Incident.incident_datetime,
     )

@@ -267,6 +267,8 @@ async def list_candidates(
             "first_name": Driver.first_name,
             "last_name": Driver.last_name,
             "lifecycle_stage": Driver.lifecycle_stage,
+            "source": Driver.source,
+            "archived_at": Driver.archived_at,
         },
         default_column=Driver.created_at,
     )

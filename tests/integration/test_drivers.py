@@ -169,6 +169,64 @@ class TestDriversListEndpoint:
         # Should return at least the active drivers (filtered by lifecycle_stage)
         assert len(data["items"]) >= 2  # At least 2 active status drivers created
 
+    @pytest.mark.asyncio
+    async def test_list_drivers_sort_by_license_number(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Server-side sorting honors a whitelisted column (license_number)."""
+        test_client = Client(
+            name="Sort Drivers Test",
+            usdot_number="2929292",
+            driver_count=3,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=admin_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        # Create out of alphabetical order so default created_at ordering differs
+        for first_name, license_number in [
+            ("Bravo", "B200"),
+            ("Charlie", "C300"),
+            ("Alpha", "A100"),
+        ]:
+            driver = Driver(
+                client_id=test_client.id,
+                first_name=first_name,
+                last_name="Sort",
+                email=f"{first_name.lower()}@example.com",
+                license_number=license_number,
+                status="active",
+                driver_type="company",
+                lifecycle_stage=LifecycleStage.active,
+            )
+            await driver.save(db)
+
+        # Ascending
+        resp_asc = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            params={"sort_by": "license_number", "sort_order": "asc"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp_asc.status_code == 200
+        asc_numbers = [d["license_number"] for d in resp_asc.json()["items"]]
+        assert asc_numbers == ["A100", "B200", "C300"]
+
+        # Descending
+        resp_desc = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            params={"sort_by": "license_number", "sort_order": "desc"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp_desc.status_code == 200
+        desc_numbers = [d["license_number"] for d in resp_desc.json()["items"]]
+        assert desc_numbers == ["C300", "B200", "A100"]
+
 
 class TestDriversCreateEndpoint:
     """Test POST /api/v1/carriers/{client_id}/drivers/ endpoint"""
