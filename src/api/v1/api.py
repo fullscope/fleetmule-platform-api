@@ -46,9 +46,11 @@ from src.api.v1.endpoints import (
     uc_conversations,
     uc_inboxes,
     uc_messages,
+    uc_ringcentral_voice,
     uc_twilio_voice,
     uc_webhook_agentmail,
     uc_webhook_calls,
+    uc_webhook_ringcentral,
     uc_webhook_sms,
     uc_webhook_telegram,
     uc_ws,
@@ -445,6 +447,14 @@ api_router.include_router(
     tags=["unifiedchat-webhooks", "mcp_exclude"],
     dependencies=_uc_gate,
 )
+# RingCentral — single endpoint per inbox handles SMS, telephony, and
+# recording events. Validation handshake is performed on the same path.
+api_router.include_router(
+    uc_webhook_ringcentral.router,
+    prefix="/unifiedchat/webhooks/ringcentral",
+    tags=["unifiedchat-webhooks", "mcp_exclude"],
+    dependencies=_uc_gate,
+)
 
 # UnifiedChat — Twilio Voice SDK browser access tokens (operator browsers
 # registering as Twilio Devices for the unified voice channel).  Gated by
@@ -453,6 +463,15 @@ api_router.include_router(
 api_router.include_router(
     uc_twilio_voice.router,
     prefix="/unifiedchat/voice",
+    tags=["unifiedchat-voice", "mcp_exclude"],
+    dependencies=_uc_gate,
+)
+# RingCentral Web Phone SDK browser credentials — analogous to
+# ``uc_twilio_voice``. Returned credentials are scoped to inboxes whose
+# phone provider is ``ringcentral``.
+api_router.include_router(
+    uc_ringcentral_voice.router,
+    prefix="/unifiedchat/voice/ringcentral",
     tags=["unifiedchat-voice", "mcp_exclude"],
     dependencies=_uc_gate,
 )

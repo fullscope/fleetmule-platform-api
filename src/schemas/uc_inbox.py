@@ -139,24 +139,61 @@ class TelegramChannelUpdate(BaseModel):
     secret_key: str | None = None
 
 
+PhoneProvider = Literal["twilio", "ringcentral"]
+
+
 class PhoneChannelRead(BaseModel):
+    """Masked read view of the phone channel.
+
+    ``provider`` is the discriminator the modal uses to pick which provider
+    form to render. Both providers' fields are present on the type so the
+    same response shape covers either configuration — only the ones for the
+    active provider will be populated.
+    """
+
     model_config = ConfigDict(extra="ignore")
 
+    provider: PhoneProvider = "twilio"
+
+    # Twilio
     twilio_account_sid: str | None = None
     twilio_phone_number: str | None = None
     twilio_api_key_sid: str | None = None
     twilio_api_key_secret: str | None = None  # masked
     twilio_auth_token: str | None = None  # masked
 
+    # RingCentral
+    ringcentral_server_url: str | None = None
+    ringcentral_client_id: str | None = None
+    ringcentral_client_secret: str | None = None  # masked
+    ringcentral_jwt: str | None = None  # masked
+    ringcentral_phone_number: str | None = None
+    ringcentral_extension: str | None = None
+    ringcentral_webhook_verification_token: str | None = None  # masked
+    # Read-only: populated server-side after the first webhook auto-subscribe.
+    ringcentral_subscription_id: str | None = None
+
 
 class PhoneChannelUpdate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    provider: PhoneProvider | None = None
+
+    # Twilio
     twilio_account_sid: str | None = None
     twilio_phone_number: str | None = None
     twilio_api_key_sid: str | None = None
     twilio_api_key_secret: str | None = None
     twilio_auth_token: str | None = None
+
+    # RingCentral
+    ringcentral_server_url: str | None = None
+    ringcentral_client_id: str | None = None
+    ringcentral_client_secret: str | None = None
+    ringcentral_jwt: str | None = None
+    ringcentral_phone_number: str | None = None
+    ringcentral_extension: str | None = None
+    ringcentral_webhook_verification_token: str | None = None
 
 
 ChannelName = Literal["email", "telegram", "phone"]

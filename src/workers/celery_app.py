@@ -56,6 +56,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.safety_event_poll.poll_safety_event_sync",
         "schedule": 1800.0,  # every 30 minutes
     },
+    "renew-ringcentral-subscriptions": {
+        "task": "src.workers.tasks.uc_ringcentral_subscriptions.renew_ringcentral_subscriptions",
+        # Every 6 hours — RC subscriptions max at 7 days and we renew
+        # anything with <24h left, so 4 chances to recover from a failure
+        # before any inbox goes silent.
+        "schedule": 6 * 60 * 60.0,
+    },
     "poll-datatruck-sync": {
         "task": "src.workers.tasks.datatruck_poll.poll_datatruck_sync",
         "schedule": 1800.0,  # every 30 minutes
@@ -82,6 +89,7 @@ app.conf.include = [
     "src.workers.tasks.uc_calls",
     "src.workers.tasks.uc_conversations",
     "src.workers.tasks.uc_email",
+    "src.workers.tasks.uc_ringcentral_subscriptions",
     "src.workers.tasks.uc_sms",
     "src.workers.tasks.uc_telegram",
     # Notification dispatch (email, Telegram, automation rules)

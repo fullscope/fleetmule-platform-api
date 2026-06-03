@@ -32,7 +32,14 @@ from src.api.deps import (
 from src.events.types import UcEventType
 from src.schemas.uc_message import MessageCreate, MessageRead
 from src.services.unifiedchat_service.email.send import SendEmailService
+from src.services.unifiedchat_service.inbox_channels import (
+    PHONE_PROVIDER_RINGCENTRAL,
+    get_phone_provider,
+)
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
+from src.services.unifiedchat_service.ringcentral_sms.send import (
+    RingCentralSendSmsService,
+)
 from src.services.unifiedchat_service.sms.send import SendSmsService
 from src.services.unifiedchat_service.telegram.send import SendTelegramService
 
@@ -181,24 +188,40 @@ async def _create_sms_message(
     db: AsyncSession,
     dispatcher,
 ) -> MessageRead:
-    """Send an SMS via Twilio and persist the outgoing message."""
+    """Send an SMS via the inbox's configured provider (Twilio or RingCentral)."""
     transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
-    service = SendSmsService(
-        db=db,
-        inbox=inbox,
-        conversation=conversation,
-        transport_inbox=transport_inbox,
-    )
     fallback_name, fallback_email = _resolve_sender_info(current_user)
 
-    message = await service.send_text(
-        content=body.content or "",
-        sender_id=current_user.id,
-        content_attributes=body.content_attributes or {},
-        private=body.private,
-        sender_name=body.sender_name or fallback_name,
-        sender_email=body.sender_email or fallback_email,
-    )
+    if get_phone_provider(transport_inbox) == PHONE_PROVIDER_RINGCENTRAL:
+        rc_service = RingCentralSendSmsService(
+            db=db,
+            inbox=inbox,
+            conversation=conversation,
+            transport_inbox=transport_inbox,
+        )
+        message = await rc_service.send_text(
+            content=body.content or "",
+            sender_id=current_user.id,
+            content_attributes=body.content_attributes or {},
+            private=body.private,
+            sender_name=body.sender_name or fallback_name,
+            sender_email=body.sender_email or fallback_email,
+        )
+    else:
+        service = SendSmsService(
+            db=db,
+            inbox=inbox,
+            conversation=conversation,
+            transport_inbox=transport_inbox,
+        )
+        message = await service.send_text(
+            content=body.content or "",
+            sender_id=current_user.id,
+            content_attributes=body.content_attributes or {},
+            private=body.private,
+            sender_name=body.sender_name or fallback_name,
+            sender_email=body.sender_email or fallback_email,
+        )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
     await _dispatch_message_events(dispatcher, conversation, message)

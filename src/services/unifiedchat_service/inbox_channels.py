@@ -44,11 +44,27 @@ CHANNEL_PHONE = "phone"
 # encrypted value rather than overwriting it with the mask.
 SECRET_MASK = "********"
 
+# Phone provider discriminator stored on the phone channel config.
+# ``"twilio"`` (default) preserves all pre-existing behaviour; ``"ringcentral"``
+# switches send/incoming/voice-token routing to the RingCentral adapter.
+PHONE_PROVIDER_TWILIO = "twilio"
+PHONE_PROVIDER_RINGCENTRAL = "ringcentral"
+PHONE_PROVIDERS: tuple[str, ...] = (PHONE_PROVIDER_TWILIO, PHONE_PROVIDER_RINGCENTRAL)
+
 # Sensitive sub-keys per channel (without the ``_encrypted`` suffix).
+# Phone holds both Twilio and RingCentral secrets so a single mask/encrypt
+# pass covers either provider — only the fields the operator filled in are
+# ever non-empty for a given inbox.
 _SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     CHANNEL_EMAIL: ("smtp_password",),
     CHANNEL_TELEGRAM: ("bot_token", "secret_key"),
-    CHANNEL_PHONE: ("twilio_auth_token", "twilio_api_key_secret"),
+    CHANNEL_PHONE: (
+        "twilio_auth_token",
+        "twilio_api_key_secret",
+        "ringcentral_client_secret",
+        "ringcentral_jwt",
+        "ringcentral_webhook_verification_token",
+    ),
 }
 
 
@@ -292,6 +308,79 @@ def get_phone_credentials(inbox: UcInbox) -> dict[str, str]:
     }
 
 
+def get_phone_provider(inbox: UcInbox) -> str:
+    """Return the phone provider configured on this inbox.
+
+    The discriminator lives at ``additional_attributes.channels.phone.provider``.
+    Defaults to ``"twilio"`` so existing inboxes with no explicit provider
+    keep using the Twilio code paths.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_PHONE)
+    provider = (cfg.get("provider") or PHONE_PROVIDER_TWILIO).lower()
+    if provider not in PHONE_PROVIDERS:
+        return PHONE_PROVIDER_TWILIO
+    return provider
+
+
+def get_ringcentral_credentials(inbox: UcInbox) -> dict[str, str]:
+    """Return the inbox's decrypted RingCentral credentials.
+
+    The keys mirror :func:`get_phone_credentials` but cover the RC-side
+    fields. Empty strings indicate the operator hasn't configured that
+    value yet.
+
+    Returns a dict with:
+      - ``ringcentral_server_url``
+      - ``ringcentral_client_id``
+      - ``ringcentral_client_secret``  (decrypted)
+      - ``ringcentral_jwt``             (decrypted)
+      - ``ringcentral_phone_number``
+      - ``ringcentral_extension``       — usually "~" for primary extension
+      - ``ringcentral_webhook_verification_token`` (decrypted)
+      - ``ringcentral_subscription_id`` — populated after first auto-subscribe
+    """
+    cfg = get_channel_config(inbox, CHANNEL_PHONE)
+    return {
+        "ringcentral_server_url": cfg.get("ringcentral_server_url") or "",
+        "ringcentral_client_id": cfg.get("ringcentral_client_id") or "",
+        "ringcentral_client_secret": decrypt_secret(
+            cfg.get("ringcentral_client_secret_encrypted")
+        ),
+        "ringcentral_jwt": decrypt_secret(cfg.get("ringcentral_jwt_encrypted")),
+        "ringcentral_phone_number": cfg.get("ringcentral_phone_number") or "",
+        "ringcentral_extension": cfg.get("ringcentral_extension") or "~",
+        "ringcentral_webhook_verification_token": decrypt_secret(
+            cfg.get("ringcentral_webhook_verification_token_encrypted")
+        ),
+        "ringcentral_subscription_id": cfg.get("ringcentral_subscription_id") or "",
+        "ringcentral_subscription_expires_at": (
+            cfg.get("ringcentral_subscription_expires_at") or ""
+        ),
+    }
+
+
+def update_ringcentral_subscription_id(
+    inbox: UcInbox,
+    subscription_id: str,
+    expires_at: str | None = None,
+) -> None:
+    """Persist the RingCentral subscription id (and optional expiry) on the inbox.
+
+    Called after auto-subscribe / renewal so the renewal job can find the
+    same subscription later. ``expires_at`` is the ISO 8601 string RC
+    returns in the ``expirationTime`` field; storing it lets the renewal
+    job target only inboxes whose subscriptions are nearing the 7-day cap.
+    Both values are non-sensitive plaintext.
+    """
+    channels = _channels(inbox)
+    phone_cfg = dict(channels.get(CHANNEL_PHONE) or {})
+    phone_cfg["ringcentral_subscription_id"] = subscription_id or ""
+    if expires_at is not None:
+        phone_cfg["ringcentral_subscription_expires_at"] = expires_at or ""
+    channels[CHANNEL_PHONE] = phone_cfg
+    _set_channels(inbox, channels)
+
+
 def ensure_email_carrier_uid(inbox: UcInbox) -> str:
     """Ensure the inbox has an email carrier UID and return it.
 
@@ -324,6 +413,9 @@ __all__ = [
     "CHANNEL_PHONE",
     "CHANNEL_TELEGRAM",
     "CHANNELS_KEY",
+    "PHONE_PROVIDER_RINGCENTRAL",
+    "PHONE_PROVIDER_TWILIO",
+    "PHONE_PROVIDERS",
     "SECRET_MASK",
     "build_forwarding_address",
     "decrypt_secret",
@@ -333,6 +425,9 @@ __all__ = [
     "get_channel_config",
     "get_channels_view",
     "get_phone_credentials",
+    "get_phone_provider",
+    "get_ringcentral_credentials",
     "parse_carrier_uid_from_address",
     "set_channel_config",
+    "update_ringcentral_subscription_id",
 ]

@@ -1,0 +1,264 @@
+"""Process inbound SMS/MMS pushed by a RingCentral webhook subscription.
+
+The RC ``message-store/instant`` event payload looks like::
+
+    {
+      "uuid": "...",
+      "event": "/restapi/v1.0/account/~/extension/~/message-store/instant?type=SMS",
+      "body": {
+        "id": 12345,
+        "type": "SMS",
+        "direction": "Inbound",
+        "from": {"phoneNumber": "+1..."},
+        "to": [{"phoneNumber": "+1..."}],
+        "subject": "Hello",
+        "attachments": [{"id": ..., "type": "Text", "contentType": "text/plain"}]
+      }
+    }
+
+For MMS the attachments include ``Image`` / ``AudioRecording`` types with
+``contentType`` and a ``uri`` we can fetch via the RC API.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import structlog
+from fleetmule_core.integrations.sms.base import BaseSmsService
+from fleetmule_core.models.carrier import Carrier
+from fleetmule_core.models.uc_channel_phone import ChannelPhone
+from fleetmule_core.models.uc_conversation import ConversationStatus
+from fleetmule_core.models.uc_inbox import UcInbox
+from fleetmule_core.models.uc_message import ChannelType, ContentType
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.events.dispatcher import UcEventDispatcher
+from src.events.types import UcEventType
+from src.services.unifiedchat_service.builders.contact_inbox_builder import (
+    ContactInboxBuilder,
+)
+from src.services.unifiedchat_service.builders.conversation_builder import (
+    ConversationBuilder,
+)
+from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
+from src.services.unifiedchat_service.usage_tracking import track_sms_incoming
+
+logger = structlog.get_logger(__name__)
+
+
+def _format_e164(phone: str | None) -> str | None:
+    if not phone:
+        return None
+    return BaseSmsService.format_phone_number(phone)
+
+
+class RingCentralSmsIncomingService:
+    """Process an inbound SMS/MMS from a RingCentral webhook."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        inbox: UcInbox,
+        dispatcher: UcEventDispatcher,
+    ):
+        self.db = db
+        self.inbox = inbox
+        self.dispatcher = dispatcher
+
+    async def process(self, payload: dict[str, Any]) -> None:
+        body = payload.get("body") or payload
+        if not isinstance(body, dict):
+            logger.warning("rc_sms_incoming_invalid_payload")
+            return
+
+        direction = (body.get("direction") or "").lower()
+        if direction and direction != "inbound":
+            # Outbound echo of our own send — already persisted at send time.
+            return
+
+        from_field = body.get("from") or {}
+        from_phone = _format_e164(from_field.get("phoneNumber"))
+        if not from_phone:
+            logger.warning("rc_sms_incoming_missing_from", body_keys=list(body))
+            return
+
+        message_id = str(body.get("id") or "")
+        contact, _ = await self._set_contact(from_phone, None)
+
+        record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
+
+        builder = ConversationBuilder(
+            db=self.db,
+            inbox_id=record_inbox.id,
+            contact_id=contact.id,
+            carrier_id=record_inbox.carrier_id,
+            lock_to_single=record_inbox.lock_to_single_conversation,
+        )
+        conversation, created = await builder.find_or_create()
+
+        if not created and conversation.status == ConversationStatus.archived:
+            logger.info(
+                "rc_sms_incoming_ignored_archived",
+                conversation_id=conversation.id,
+                from_phone=from_phone,
+            )
+            return
+
+        await self._ensure_channel_phone(from_phone)
+
+        content, content_type, content_attributes = self._extract_content(body)
+
+        msg_builder = MessageBuilder(
+            db=self.db,
+            conversation_id=conversation.id,
+            inbox_id=record_inbox.id,
+            carrier_id=record_inbox.carrier_id,
+        )
+        message = await msg_builder.create(
+            content=content,
+            content_type=content_type,
+            source_id=message_id or None,
+            contact_id=contact.id,
+            channel_type=ChannelType.sms,
+            content_attributes=content_attributes,
+            sender_name=contact.name,
+        )
+
+        await track_sms_incoming(
+            self.db,
+            carrier_id=record_inbox.carrier_id,
+            transport_inbox=self.inbox,
+            inbox_id=record_inbox.id,
+            message_id=message.id,
+        )
+
+        await self._dispatch_events(
+            conversation=conversation,
+            record_inbox=record_inbox,
+            message=message,
+            contact=contact,
+            from_phone=from_phone,
+            content=content,
+            content_attributes=content_attributes,
+            created=created,
+        )
+
+    async def _set_contact(self, phone_number: str, name: str | None):
+        builder = ContactInboxBuilder(
+            db=self.db,
+            inbox_id=self.inbox.id,
+            source_id=phone_number,
+            carrier_id=self.inbox.carrier_id,
+        )
+        return await builder.find_or_create(
+            name=name,
+            phone_number=phone_number,
+        )
+
+    async def _ensure_channel_phone(self, phone_number: str) -> None:
+        result = await self.db.exec(
+            select(ChannelPhone).where(
+                ChannelPhone.inbox_id == self.inbox.id,
+                ChannelPhone.phone_number == phone_number,
+            )
+        )
+        if result.first():
+            return
+        channel = ChannelPhone(phone_number=phone_number, inbox_id=self.inbox.id)
+        await channel.save(self.db)
+
+    def _extract_content(
+        self, body: dict[str, Any]
+    ) -> tuple[str | None, str, dict[str, Any]]:
+        text = body.get("subject") or body.get("text") or body.get("body") or None
+        attachments_raw = body.get("attachments") or []
+
+        media: list[dict[str, Any]] = []
+        for att in attachments_raw:
+            if not isinstance(att, dict):
+                continue
+            att_type = (att.get("type") or "").lower()
+            if att_type == "text":
+                # Text attachments duplicate the body; keep the body field instead.
+                continue
+            url = att.get("uri") or att.get("contentUri")
+            mime = att.get("contentType") or ""
+            if not url:
+                continue
+            media.append({"url": url, "mime_type": mime})
+
+        if not media:
+            return text, ContentType.text, {}
+
+        first_mime = media[0]["mime_type"]
+        if first_mime.startswith("image/"):
+            content_type = ContentType.image
+        elif first_mime.startswith("audio/"):
+            content_type = ContentType.audio
+        elif first_mime.startswith("video/"):
+            content_type = ContentType.video
+        else:
+            content_type = ContentType.file
+
+        return (
+            text,
+            content_type,
+            {"attachments": media, "num_media": len(media)},
+        )
+
+    async def _dispatch_events(
+        self,
+        *,
+        conversation,
+        record_inbox: UcInbox,
+        message,
+        contact,
+        from_phone: str,
+        content: str | None,
+        content_attributes: dict[str, Any],
+        created: bool,
+    ) -> None:
+        preview_source = content or (
+            "[Media]" if content_attributes.get("attachments") else ""
+        )
+        content_preview = (
+            preview_source[:140] + "…" if len(preview_source) > 140 else preview_source
+        ) or None
+        carrier_name: str | None = None
+        if conversation.carrier_id is not None:
+            carrier_obj = await Carrier.find(self.db, conversation.carrier_id)
+            carrier_name = carrier_obj.name if carrier_obj else None
+
+        event_payload = {
+            "carrier_id": conversation.carrier_id,
+            "carrier_name": carrier_name,
+            "inbox_id": record_inbox.id,
+            "conversation_id": conversation.id,
+            "message_id": message.id,
+            "message_type": "incoming",
+            "channel_type": ChannelType.sms,
+            "contact_id": contact.id,
+            "contact_name": contact.name,
+            "contact_identifier": from_phone,
+            "content_preview": content_preview,
+            "event": UcEventType.MESSAGE_CREATED.value,
+        }
+        await self.dispatcher.dispatch(UcEventType.MESSAGE_CREATED, event_payload)
+
+        if created:
+            event_payload["event"] = UcEventType.CONVERSATION_CREATED.value
+            await self.dispatcher.dispatch(
+                UcEventType.CONVERSATION_CREATED, event_payload
+            )
+
+        await self.dispatcher.dispatch(
+            UcEventType.INBOX_UPDATED,
+            {
+                "carrier_id": conversation.carrier_id,
+                "inbox_id": record_inbox.id,
+                "event": UcEventType.INBOX_UPDATED.value,
+            },
+        )
