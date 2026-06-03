@@ -12,7 +12,7 @@ Endpoints tested:
 """
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
@@ -179,10 +179,19 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
     app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as ac:
-        yield ac, mock_dispatcher, admin_token
+    # These CRUD tests use a permissive scope override instead of real
+    # ``user_carrier_roles`` rows (see docstring above). The per-role channel
+    # access check resolves ``inboxes.manage`` from those rows, so treat the
+    # permissive admin as an unrestricted inbox manager here. Real per-role
+    # enforcement is covered in ``test_uc_channel_permissions.py``.
+    with patch(
+        "src.services.unifiedchat_service.channel_permissions.has_carrier_permission",
+        new=AsyncMock(return_value=True),
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            yield ac, mock_dispatcher, admin_token
 
     app.dependency_overrides.clear()
 

@@ -34,6 +34,14 @@ from src.schemas.uc_message import MessageRead
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
+from src.services.unifiedchat_service.channel_permissions import (
+    assert_can_send_channel,
+    conversation_visible,
+    get_allowed_channels,
+    get_conversation_channels,
+    is_unrestricted,
+    message_channel_allowed,
+)
 from src.services.unifiedchat_service.contact_resolver import (
     find_contact_for_carrier,
     normalize_email,
@@ -451,12 +459,31 @@ async def list_conversations(
         inbox_result = await db.exec(select(UcInbox).where(UcInbox.id.in_(inbox_ids)))
         inbox_map = {i.id: i for i in inbox_result.all()}
 
+    # Per-role channel access: restricted roles only see conversations whose
+    # channel they may view, and never the last-message preview of a channel
+    # they can't view. Owner/admin (inboxes.manage) are unrestricted.
+    allowed_by_inbox: dict[int, set[str]] = {
+        iid: await get_allowed_channels(db, current_user, ibx)
+        for iid, ibx in inbox_map.items()
+    }
+    needs_channel_filter = any(
+        not is_unrestricted(a) for a in allowed_by_inbox.values()
+    )
+    conv_channels = (
+        await get_conversation_channels(db, conv_ids) if needs_channel_filter else {}
+    )
+
     items = []
     for conv in conversations:
+        allowed = allowed_by_inbox.get(conv.inbox_id, set())
+        if not is_unrestricted(allowed) and not conversation_visible(
+            allowed, conv_channels.get(conv.id, set())
+        ):
+            continue
         data = _validate_conversation(conv)
         data.unread_count = unread_map.get(conv.id, 0)
         msg = last_msg_map.get(conv.id)
-        if msg:
+        if msg and message_channel_allowed(allowed, msg.channel_type):
             data.last_message = MessageRead.model_validate(msg)
         # Embed related contact and inbox
         contact = contact_map.get(conv.contact_id)
@@ -472,7 +499,7 @@ async def list_conversations(
     logger.info(
         "conversations_listed",
         user_id=current_user.id,
-        count=len(conversations),
+        count=len(items),
         carrier_id=carrier_id,
         status_filter=status_filter,
         contact_type=contact_type,
@@ -530,6 +557,10 @@ async def start_conversation(
                 "This inbox is not configured for Voice Call and SMS",
             )
         channel_type = ChannelType.sms
+
+    # Per-role channel access: a restricted role can't open a conversation on
+    # a channel it isn't allowed to send on.
+    await assert_can_send_channel(db, current_user, inbox, channel_type)
 
     contact = await _find_or_create_contact(
         db=db,
@@ -659,9 +690,6 @@ async def get_conversation(
     )
     data = _validate_conversation(conversation)
     data.unread_count = unread_map.get(conversation.id, 0)
-    msg = last_msg_map.get(conversation.id)
-    if msg:
-        data.last_message = MessageRead.model_validate(msg)
     # Embed related contact and inbox
     contact = await UcContact.find(db, conversation.contact_id)
     if contact:
@@ -669,6 +697,16 @@ async def get_conversation(
     inbox = await UcInbox.find(db, conversation.inbox_id)
     if inbox:
         data.inbox = InboxRead.model_validate(inbox)
+    # Per-role channel access: don't leak a last-message preview on a channel
+    # the caller can't view.
+    allowed = (
+        await get_allowed_channels(db, current_user, inbox)
+        if inbox is not None
+        else set()
+    )
+    msg = last_msg_map.get(conversation.id)
+    if msg and (inbox is None or message_channel_allowed(allowed, msg.channel_type)):
+        data.last_message = MessageRead.model_validate(msg)
     return data
 
 

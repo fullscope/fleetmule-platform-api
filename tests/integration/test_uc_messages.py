@@ -6,6 +6,7 @@ Endpoints tested:
 """
 
 from datetime import timedelta
+from unittest.mock import AsyncMock, patch
 
 import pytest_asyncio
 from fleetmule_core.models.carrier import Carrier as Client
@@ -179,10 +180,18 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     app.dependency_overrides[get_uc_db] = override_get_uc_db
     app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as ac:
-        yield ac, admin_token
+    # Permissive scope override stands in for real ``user_carrier_roles`` rows
+    # (see docstring). The per-role channel access check reads ``inboxes.manage``
+    # from those rows, so treat this admin as an unrestricted inbox manager.
+    # Real per-role enforcement is covered in ``test_uc_channel_permissions.py``.
+    with patch(
+        "src.services.unifiedchat_service.channel_permissions.has_carrier_permission",
+        new=AsyncMock(return_value=True),
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            yield ac, admin_token
 
     app.dependency_overrides.clear()
 

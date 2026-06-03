@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from typing import Any
 
+import sqlalchemy as sa
 import structlog
 from fastapi import (
     APIRouter,
@@ -31,6 +32,12 @@ from src.api.deps import (
 )
 from src.events.types import UcEventType
 from src.schemas.uc_message import MessageCreate, MessageRead
+from src.services.unifiedchat_service.channel_permissions import (
+    allowed_channel_types,
+    assert_can_send_channel,
+    get_allowed_channels,
+    is_unrestricted,
+)
 from src.services.unifiedchat_service.email.send import SendEmailService
 from src.services.unifiedchat_service.inbox_channels import (
     PHONE_PROVIDER_RINGCENTRAL,
@@ -90,10 +97,24 @@ async def list_messages(
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
+    # Per-role channel access: a restricted role only sees messages on the
+    # channels it may view (activity / NULL-channel entries always show).
+    # Owner/admin and platform-inbox callers are unrestricted — no filter.
+    stmt = select(UcMessage).where(UcMessage.conversation_id == conversation_id)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if inbox is not None:
+        allowed = await get_allowed_channels(db, current_user, inbox)
+        if not is_unrestricted(allowed):
+            types = allowed_channel_types(allowed)
+            stmt = stmt.where(
+                sa.or_(
+                    UcMessage.channel_type.is_(None),
+                    UcMessage.channel_type.in_(types),
+                )
+            )
+
     result = await db.exec(
-        select(UcMessage)
-        .where(UcMessage.conversation_id == conversation_id)
-        .order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
+        stmt.order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
         .limit(limit)
         .offset(offset)
     )
@@ -133,6 +154,7 @@ async def create_message(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
     channel_type = _resolve_channel_type(inbox, body.channel_type)
+    await assert_can_send_channel(db, current_user, inbox, channel_type)
 
     if channel_type == ChannelType.telegram:
         return await _create_telegram_message(
@@ -307,6 +329,7 @@ async def create_file_message(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
     channel_type = _resolve_channel_type(inbox, channel_type)
+    await assert_can_send_channel(db, current_user, inbox, channel_type)
     if channel_type == ChannelType.email:
         return await _create_email_file_message(
             conversation, inbox, current_user, file, caption, db, dispatcher
