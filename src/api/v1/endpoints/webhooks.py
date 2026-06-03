@@ -419,6 +419,35 @@ async def _process_tazworks_order_completed(
                     exc_info=True,
                 )
 
+        # Auto-advance stage after MVR result
+        if normalized_status in ("clear", "review"):
+            try:
+                from fleetmule_core.services import hiring_service
+
+                await hiring_service.maybe_auto_advance(
+                    db,
+                    candidate=driver,
+                    trigger_step="mvr",
+                )
+            except Exception:
+                logger.warning(
+                    "auto_advance_failed_after_mvr",
+                    driver_id=driver.id,
+                    exc_info=True,
+                )
+
+        # Opportunistic composite score recompute after MVR result
+        try:
+            from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+            recompute_driver_score.delay(driver.id)
+        except Exception:
+            logger.warning(
+                "composite_score_recompute_dispatch_failed_after_mvr",
+                driver_id=driver.id,
+                exc_info=True,
+            )
+
         logger.info(
             "tazworks_bg_order_processed",
             driver_id=driver.id,

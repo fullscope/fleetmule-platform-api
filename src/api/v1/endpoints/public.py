@@ -528,6 +528,23 @@ async def patch_consents(
                 driver_id=driver.id,
             )
 
+    # Auto-advance stage after consent submitted (only on first submission)
+    if not _was_consents_submitted:
+        try:
+            from fleetmule_core.services import hiring_service as _hiring_service
+
+            await _hiring_service.maybe_auto_advance(
+                db,
+                candidate=driver,
+                trigger_step="consent",
+            )
+        except Exception:
+            logger.warning(
+                "auto_advance_failed_after_consent_submitted",
+                driver_id=driver.id,
+                exc_info=True,
+            )
+
     # Send consent confirmation email with PDF in background
     async def _send_consent_email() -> None:
         try:
@@ -1320,6 +1337,22 @@ async def sign_application(
             "failed to send application-completed notification",
             driver_id=driver.id,
             client_id=driver.client_id,
+            exc_info=True,
+        )
+
+    # Auto-advance stage after application submitted
+    try:
+        from fleetmule_core.services import hiring_service as _hiring_service
+
+        await _hiring_service.maybe_auto_advance(
+            db,
+            candidate=driver,
+            trigger_step="application",
+        )
+    except Exception:
+        logger.warning(
+            "auto_advance_failed_after_application_submitted",
+            driver_id=driver.id,
             exc_info=True,
         )
 
@@ -3062,6 +3095,36 @@ async def sign_esign_document(
         except Exception:
             logger.exception(
                 "pev_completed_notification_failed", agreement_id=agreement.id
+            )
+
+        # Auto-advance stage after contract signed (agreement fully completed)
+        try:
+            from fleetmule_core.models.esign import EsignAgreementEntityType
+
+            if (
+                agreement.entity_type
+                in (
+                    EsignAgreementEntityType.candidate,
+                    EsignAgreementEntityType.driver,
+                )
+                and agreement.entity_id
+            ):
+                _contract_driver = await Driver.find(db, agreement.entity_id)
+                if (
+                    _contract_driver
+                    and _contract_driver.client_id == agreement.client_id
+                ):
+                    from fleetmule_core.services import hiring_service as _hs
+
+                    await _hs.maybe_auto_advance(
+                        db,
+                        candidate=_contract_driver,
+                        trigger_step="contracts",
+                    )
+        except Exception:
+            logger.exception(
+                "auto_advance_failed_after_contract_signed",
+                agreement_id=agreement.id,
             )
 
         # === ATOMIC COMMIT ===

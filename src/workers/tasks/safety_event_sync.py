@@ -161,6 +161,7 @@ async def _sync(integration_id: int) -> dict:
         # --- END auto-match ---
 
         # --- Sync driver safety scores from Samsara ---
+        score_result: dict = {}
         try:
             score_result = await safety_event_service.sync_driver_safety_scores(
                 db,
@@ -182,6 +183,43 @@ async def _sync(integration_id: int) -> dict:
                 integration_id=integration_id,
             )
         # --- END safety score sync ---
+
+        # --- Opportunistic composite score recompute after Samsara sync ---
+        # When any Samsara scores were updated, enqueue per-driver recompute so the
+        # composite overall_driver_score stays fresh.  Best-effort — failures must
+        # never surface or affect the Samsara sync result.
+        if score_result.get("updated", 0) > 0:
+            try:
+                from fleetmule_core.models.telematics_driver_mapping import (
+                    TelematicsDriverMapping,
+                )
+                from sqlmodel import select as _select
+
+                from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+                async with get_async_db() as _db:
+                    _mappings = await _db.exec(
+                        _select(TelematicsDriverMapping.driver_id).where(
+                            TelematicsDriverMapping.integration_id == integration_id
+                        )
+                    )
+                    mapped_driver_ids = list(_mappings.all())
+
+                for _driver_id in mapped_driver_ids:
+                    recompute_driver_score.delay(_driver_id)
+
+                logger.info(
+                    "composite_score_recompute_dispatched_after_samsara",
+                    integration_id=integration_id,
+                    driver_count=len(mapped_driver_ids),
+                )
+            except Exception:
+                logger.warning(
+                    "composite_score_recompute_dispatch_failed",
+                    integration_id=integration_id,
+                    exc_info=True,
+                )
+        # --- END opportunistic recompute ---
 
         logger.info(
             "safety_event_sync_task_complete",

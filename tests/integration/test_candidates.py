@@ -1864,3 +1864,468 @@ class TestCandidateRecruiterFilter:
         items = resp.json()["items"]
         names = sorted(c["first_name"] for c in items)
         assert names == ["Alpha", "Beta"]
+
+
+# ---------------------------------------------------------------------------
+# Auto-advance engine (unit-style integration tests on hiring_service directly)
+# ---------------------------------------------------------------------------
+
+
+async def _make_carrier_with_settings(
+    db: AsyncSession,
+    *,
+    usdot: str,
+    settings: dict | None = None,
+) -> "Client":
+    """Create a minimal carrier with optional settings dict."""
+    from fleetmule_core.models.carrier import Carrier as Client
+
+    carrier = Client(
+        name="Auto Advance Test Carrier",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+        settings=settings or {},
+    )
+    await carrier.save(db)
+    return carrier
+
+
+class TestMaybeAutoAdvance:
+    """Direct unit tests for hiring_service.maybe_auto_advance."""
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_fires_on_step_completion_and_moves_stage(
+        self,
+        db: AsyncSession,
+    ):
+        """maybe_auto_advance advances the stage when a step completes."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100001",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Auto",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.offer,
+        )
+        await candidate.save(db)
+        # Satisfy the drug_test step so enforce_order doesn't block
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result == LifecycleStage.onboarding
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_writes_activity_with_auto_metadata(
+        self,
+        db: AsyncSession,
+    ):
+        """After auto-advance, a CandidateActivity with metadata.auto==True exists."""
+        from sqlmodel import select
+
+        from fleetmule_core.models.candidate import CandidateActivity
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100002",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Meta",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.offer,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        stmt = (
+            select(CandidateActivity)
+            .where(CandidateActivity.driver_id == candidate.id)
+            .where(CandidateActivity.type == "stage_change")
+        )
+        result = await db.exec(stmt)
+        activities = list(result.all())
+        assert activities, "Expected at least one stage_change activity"
+        auto_activities = [
+            a
+            for a in activities
+            if a.metadata_ and a.metadata_.get("auto") is True
+        ]
+        assert auto_activities, "Expected a stage_change activity with metadata.auto==True"
+        assert auto_activities[0].metadata_["trigger_step"] == "drug_test"
+        # HIGH 4: auto-advance must NOT be attributed to a random super_admin;
+        # actor_id must be None (system action).
+        assert auto_activities[0].actor_id is None, (
+            "Auto-advance stage-change activity must have actor_id=None (system action), "
+            f"got: {auto_activities[0].actor_id!r}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_disabled_returns_none(
+        self,
+        db: AsyncSession,
+    ):
+        """maybe_auto_advance returns None when auto_advance.enabled is False."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100003",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": False},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Disabled",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.offer,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        old_stage = candidate.lifecycle_stage
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result is None
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == old_stage
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_default_on_when_config_absent(
+        self,
+        db: AsyncSession,
+    ):
+        """When no auto_advance block is configured, the default is enabled (True)."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100004",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    # No auto_advance key — defaults to enabled
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="DefaultOn",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.offer,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        # Should advance to onboarding by default rule
+        assert result == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_blocked_when_active_stage(
+        self,
+        db: AsyncSession,
+    ):
+        """maybe_auto_advance is a no-op when candidate is already active."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100005",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Already",
+            last_name="Active",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result is None
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == LifecycleStage.active
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_blocked_by_enforce_order(
+        self,
+        db: AsyncSession,
+    ):
+        """When enforce_order=True, an incomplete PRIOR step blocks; a later incomplete step does NOT.
+
+        Pipeline: mvr (pos 0) → drug_test (pos 1) → background (pos 2).
+        Trigger step: drug_test (pos 1).
+        mvr (pos 0, prior) is NOT complete → blocked.
+        background (pos 2, later) is also NOT complete → must NOT block.
+        """
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100006",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "mvr", "enabled": True, "position": 0},
+                        {"id": "drug_test", "enabled": True, "position": 1},
+                        {"id": "background", "enabled": True, "position": 2},
+                    ],
+                    "enforce_order": True,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Blocked",
+            last_name="ByOrder",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await candidate.save(db)
+        # drug_test (trigger, pos 1) is complete; mvr (pos 0, prior) is NOT;
+        # background (pos 2, later) is also NOT complete.
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        # Should be blocked because mvr (prior step) is incomplete
+        assert result is None
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == LifecycleStage.screening
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_fires_when_only_prior_steps_complete_later_incomplete(
+        self,
+        db: AsyncSession,
+    ):
+        """Enforce-order only checks PRIOR steps: later incomplete steps do NOT block.
+
+        Pipeline: mvr (pos 0) → drug_test (pos 1) → background (pos 2).
+        Trigger step: drug_test (pos 1).
+        mvr (pos 0, prior) IS complete; background (pos 2, later) is NOT.
+        Auto-advance should FIRE because only prior steps must be complete.
+        """
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100006B",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "mvr", "enabled": True, "position": 0},
+                        {"id": "drug_test", "enabled": True, "position": 1},
+                        {"id": "background", "enabled": True, "position": 2},
+                    ],
+                    "enforce_order": True,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="PriorOnly",
+            last_name="Complete",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await candidate.save(db)
+        # mvr (pos 0, prior) complete; drug_test (trigger) complete;
+        # background (pos 2, later) NOT complete — must not block.
+        candidate.mvr_status = "clear"
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        # Should advance because only prior steps (mvr) are checked and mvr is complete
+        assert result == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_passes_with_enforce_order_all_prior_complete(
+        self,
+        db: AsyncSession,
+    ):
+        """When enforce_order=True and all prior steps complete, auto-advance fires."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100007",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "mvr", "enabled": True, "position": 0},
+                        {"id": "drug_test", "enabled": True, "position": 1},
+                    ],
+                    "enforce_order": True,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="AllPrior",
+            last_name="Complete",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await candidate.save(db)
+        # Both steps complete
+        candidate.mvr_status = "clear"
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_no_op_when_already_at_or_past_target(
+        self,
+        db: AsyncSession,
+    ):
+        """Auto-advance is a no-op when candidate is already at or past the target stage."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100008",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        # Candidate is already in onboarding (target for drug_test)
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Already",
+            last_name="There",
+            lifecycle_stage=LifecycleStage.onboarding,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result is None
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_uses_custom_rules(
+        self,
+        db: AsyncSession,
+    ):
+        """Custom rules in auto_advance.rules override the default map."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100009",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {
+                        "enabled": True,
+                        "rules": {"drug_test": "active"},  # override default onboarding->active
+                    },
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Custom",
+            last_name="Rules",
+            lifecycle_stage=LifecycleStage.onboarding,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result == LifecycleStage.active
