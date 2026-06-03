@@ -11,6 +11,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, uc_scope_filter
 from src.schemas.uc_inbox import (
     ChannelDefaultsMap,
+    ChannelRolePermissions,
     ChannelUpdateBody,
     InboxChannelsRead,
     InboxChannelsUpdate,
@@ -56,6 +57,11 @@ class InboxCreate(SQLModel):
     telegram_id: str | None = None
     # Per-channel preferences merged into ``additional_attributes.channel_defaults``.
     channel_defaults: ChannelDefaultsMap | None = None
+    # Per-channel, per-role send+view access merged into
+    # ``additional_attributes.channel_role_permissions``. Owner/admin always
+    # have full access (via ``inboxes.manage``); every other role is disabled
+    # by default until toggled on here.
+    channel_role_permissions: ChannelRolePermissions | None = None
     # Per-channel config (SMTP / Twilio / Telegram bot creds) applied
     # atomically with the create — saves the modal a second round-trip.
     channels: InboxChannelsUpdate | None = None
@@ -77,6 +83,9 @@ class InboxUpdate(SQLModel):
     # so toggling one channel doesn't clobber the others or the encrypted
     # channel config that lives in the same JSON column.
     channel_defaults: ChannelDefaultsMap | None = None
+    # Per-channel, per-role send+view access merged (not clobbered) into
+    # ``additional_attributes.channel_role_permissions``.
+    channel_role_permissions: ChannelRolePermissions | None = None
     # Same per-channel config payload accepted on create — apply atomically
     # so the settings modal can save the whole form in one PATCH.
     channels: InboxChannelsUpdate | None = None
@@ -152,10 +161,12 @@ async def create_inbox(
 
     payload = body.model_dump(exclude_unset=True)
     incoming_defaults = payload.pop("channel_defaults", None)
+    incoming_role_perms = payload.pop("channel_role_permissions", None)
     incoming_channels = payload.pop("channels", None)
 
     inbox = UcInbox(type=UcInboxType.custom, **payload)
     _merge_channel_defaults(inbox, incoming_defaults)
+    _merge_channel_role_permissions(inbox, incoming_role_perms)
     channels_touched = _apply_channel_updates(inbox, incoming_channels)
 
     # Always derive the email forwarding address so the modal can render it
@@ -267,9 +278,11 @@ async def update_inbox(
 
     updates = body.model_dump(exclude_unset=True)
     incoming_defaults = updates.pop("channel_defaults", None)
+    incoming_role_perms = updates.pop("channel_role_permissions", None)
     incoming_channels = updates.pop("channels", None)
 
     _merge_channel_defaults(inbox, incoming_defaults)
+    _merge_channel_role_permissions(inbox, incoming_role_perms)
 
     for field, value in updates.items():
         setattr(inbox, field, value)
@@ -449,6 +462,31 @@ def _merge_channel_defaults(inbox: UcInbox, incoming: dict[str, Any] | None) -> 
             **channel_prefs,
         }
     attrs["channel_defaults"] = existing_defaults
+    inbox.additional_attributes = attrs
+
+
+def _merge_channel_role_permissions(
+    inbox: UcInbox, incoming: dict[str, Any] | None
+) -> None:
+    """Merge ``incoming`` per-role channel access into ``additional_attributes``.
+
+    ``channel_role_permissions`` is a ``{channel: {role_name: bool}}`` map that
+    lives inside the ``additional_attributes`` JSON column, so we merge per
+    channel rather than overwriting — toggling one channel leaves the others
+    (and the encrypted channel config under ``["channels"]``) untouched.
+    """
+    if not incoming:
+        return
+    attrs = dict(inbox.additional_attributes or {})
+    existing = dict(attrs.get("channel_role_permissions") or {})
+    for channel_name, role_map in incoming.items():
+        if role_map is None:
+            continue
+        existing[channel_name] = {
+            **(existing.get(channel_name) or {}),
+            **role_map,
+        }
+    attrs["channel_role_permissions"] = existing
     inbox.additional_attributes = attrs
 
 

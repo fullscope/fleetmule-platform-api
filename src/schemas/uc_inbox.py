@@ -30,6 +30,24 @@ class ChannelDefaultsMap(BaseModel):
     phone: ChannelDefaults | None = None
 
 
+class ChannelRolePermissions(BaseModel):
+    """Per-channel, per-role send+view access for non-owner/admin roles.
+
+    Each channel maps a carrier *role name* (built-in or custom) to a
+    boolean: ``True`` grants that role send + view access on the channel.
+    Roles absent from a channel's map — and every role on a channel with no
+    map — are denied.  Channels are disabled by default for every role
+    except carrier owner/admin, who always have full access via the
+    ``inboxes.manage`` permission and are never listed here.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    email: dict[str, bool] | None = None
+    telegram: dict[str, bool] | None = None
+    phone: dict[str, bool] | None = None
+
+
 class InboxRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -44,29 +62,36 @@ class InboxRead(BaseModel):
     phone_number: str | None = None
     telegram_id: str | None = None
     channel_defaults: ChannelDefaultsMap | None = None
+    channel_role_permissions: ChannelRolePermissions | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def _extract_channel_defaults(cls, value: Any) -> Any:
+    def _extract_json_fields(cls, value: Any) -> Any:
         # When validating a SQLModel row (``from_attributes=True``), pull the
-        # per-channel defaults out of the JSON ``additional_attributes`` blob
-        # so callers see a typed, narrow surface instead of the raw bag (which
-        # also holds the encrypted channel config).
+        # per-channel defaults and role permissions out of the JSON
+        # ``additional_attributes`` blob so callers see a typed, narrow surface
+        # instead of the raw bag (which also holds the encrypted channel config).
         if not hasattr(value, "additional_attributes"):
             return value
         attrs = getattr(value, "additional_attributes", None) or {}
-        defaults = attrs.get("channel_defaults") if isinstance(attrs, dict) else None
-        if not defaults:
+        if not isinstance(attrs, dict):
+            return value
+        defaults = attrs.get("channel_defaults")
+        role_perms = attrs.get("channel_role_permissions")
+        if not defaults and not role_perms:
             return value
         # Return a dict so Pydantic continues populating the rest of the
-        # fields from the model attributes; the synthesised ``channel_defaults``
-        # entry overrides the absent default.
+        # fields from the model attributes; the synthesised entries override
+        # the absent defaults.
         data = {
             field: getattr(value, field, None)
             for field in cls.model_fields
-            if field != "channel_defaults"
+            if field not in ("channel_defaults", "channel_role_permissions")
         }
-        data["channel_defaults"] = defaults
+        if defaults:
+            data["channel_defaults"] = defaults
+        if role_perms:
+            data["channel_role_permissions"] = role_perms
         return data
 
 
