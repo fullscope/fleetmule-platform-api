@@ -8,7 +8,10 @@ using replace-all semantics. Attachments (S3-backed) are uploaded via the
 dedicated ``/attachments`` route after the parent exists.
 """
 
-from datetime import UTC, datetime
+import csv
+import io
+from datetime import UTC, date, datetime, time
+from decimal import Decimal
 from typing import Any
 
 import structlog
@@ -19,9 +22,11 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Response,
     UploadFile,
     status,
 )
+from fastapi.responses import StreamingResponse
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.driver import Driver, Vehicle
@@ -38,6 +43,7 @@ from fleetmule_core.models.incident import (
     IncidentVehicleRole,
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.services.docs.pdf import pdf_service
 from sqlmodel import func, select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
@@ -111,6 +117,50 @@ def _driver_display_name(driver: Driver | None) -> str | None:
         if p
     ]
     return " ".join(parts) if parts else None
+
+
+def _apply_incident_filters(
+    stmt,
+    *,
+    status_filter: IncidentStatus | None = None,
+    is_resolved: bool | None = None,
+    driver_id: int | None = None,
+    search: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+):
+    """Apply the shared incident list/export filters to a select statement.
+
+    Single-sourced so the list endpoint and the export endpoint stay in sync.
+    ``date_from``/``date_to`` bound ``incident_datetime`` inclusively (whole
+    days, UTC).
+    """
+    if status_filter is not None:
+        stmt = stmt.where(Incident.status == status_filter)
+    if is_resolved is True:
+        stmt = stmt.where(Incident.status == IncidentStatus.resolved)
+    elif is_resolved is False:
+        stmt = stmt.where(Incident.status != IncidentStatus.resolved)
+    if driver_id is not None:
+        stmt = stmt.where(
+            (Incident.driver_id == driver_id) | (Incident.co_driver_id == driver_id)
+        )
+    if search:
+        escaped = escape_ilike(search)
+        stmt = stmt.where(
+            Incident.incident_number.ilike(f"%{escaped}%")
+            | Incident.location.ilike(f"%{escaped}%")
+            | Incident.description.ilike(f"%{escaped}%")
+        )
+    if date_from is not None:
+        stmt = stmt.where(
+            Incident.incident_datetime >= datetime.combine(date_from, time.min, UTC)
+        )
+    if date_to is not None:
+        stmt = stmt.where(
+            Incident.incident_datetime <= datetime.combine(date_to, time.max, UTC)
+        )
+    return stmt
 
 
 async def _serialize_incident(db: AsyncSessionDep, incident: Incident) -> IncidentRead:
@@ -468,25 +518,18 @@ async def list_incidents(
     is_resolved: bool | None = Query(default=None),
     driver_id: int | None = None,
     search: str | None = Query(None, max_length=200),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
 ):
-    stmt = select(Incident).where(Incident.client_id == client.id)
-    if status_filter is not None:
-        stmt = stmt.where(Incident.status == status_filter)
-    if is_resolved is True:
-        stmt = stmt.where(Incident.status == IncidentStatus.resolved)
-    elif is_resolved is False:
-        stmt = stmt.where(Incident.status != IncidentStatus.resolved)
-    if driver_id is not None:
-        stmt = stmt.where(
-            (Incident.driver_id == driver_id) | (Incident.co_driver_id == driver_id)
-        )
-    if search:
-        escaped = escape_ilike(search)
-        stmt = stmt.where(
-            Incident.incident_number.ilike(f"%{escaped}%")
-            | Incident.location.ilike(f"%{escaped}%")
-            | Incident.description.ilike(f"%{escaped}%")
-        )
+    stmt = _apply_incident_filters(
+        select(Incident).where(Incident.client_id == client.id),
+        status_filter=status_filter,
+        is_resolved=is_resolved,
+        driver_id=driver_id,
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+    )
     stmt = apply_sorting(
         stmt,
         sort,
@@ -590,6 +633,481 @@ async def list_incidents(
         return out
 
     return await paginate(db, stmt, transformer=transform)
+
+
+# ──────────────────────────────────────────────────────────────────
+# Export (CSV / PDF)
+# ──────────────────────────────────────────────────────────────────
+
+# Incidents are streamed/loaded in chunks so large carriers don't blow memory.
+_EXPORT_CHUNK_SIZE = 500
+# A formatted PDF report builds the whole document in memory, so it's capped;
+# CSV (streamed) has no cap.
+_PDF_MAX_ROWS = 5000
+
+# Full field set for the CSV export: (header, row-dict key). Claims are
+# flattened into per-incident summary columns.
+_CSV_COLUMNS: list[tuple[str, str]] = [
+    ("Incident Number", "incident_number"),
+    ("Incident Date/Time", "incident_datetime"),
+    ("Timezone", "timezone"),
+    ("Status", "status"),
+    ("Driver", "driver_name"),
+    ("Driver Condition", "driver_condition"),
+    ("Co-Driver", "co_driver_name"),
+    ("Co-Driver Condition", "co_driver_condition"),
+    ("Location", "location"),
+    ("City", "city"),
+    ("State", "state"),
+    ("Zipcode", "zipcode"),
+    ("Tractor Unit #", "tractor_unit_number"),
+    ("Tractor Condition", "tractor_condition"),
+    ("Trailer Unit #", "trailer_unit_number"),
+    ("Trailer Condition", "trailer_condition"),
+    ("Cargo Type", "cargo_type"),
+    ("Cargo Condition", "cargo_condition"),
+    ("Description", "description"),
+    ("Claim Count", "claim_count"),
+    ("Claim Types", "claim_types"),
+    ("Claim Stages", "claim_stages"),
+    ("Total Coverage Limit", "total_coverage_limit"),
+    ("Total Deductible", "total_deductible"),
+    ("Total Settlement", "total_settlement"),
+    ("Resolved At", "resolved_at"),
+    ("Created At", "created_at"),
+]
+
+
+def _enum_value(v: Any) -> Any:
+    """Return ``.value`` for enums, otherwise the value unchanged."""
+    return getattr(v, "value", v)
+
+
+def _sum_claim_amounts(claims: list[IncidentClaim], attr: str) -> Decimal | None:
+    """Sum a Decimal attribute across claims, or None when none are set."""
+    vals = [getattr(c, attr) for c in claims if getattr(c, attr) is not None]
+    return sum(vals, Decimal(0)) if vals else None
+
+
+def _format_export_value_csv(value: Any) -> str:
+    """Render a value for a CSV cell (machine-readable: ISO dates, raw decimals)."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return f"{value:.2f}"
+    if isinstance(value, (list, tuple)):
+        return "; ".join(str(_enum_value(v)) for v in value)
+    return str(_enum_value(value))
+
+
+def _format_export_value_pdf(value: Any) -> str:
+    """Render a value for a PDF table cell (human-readable, em-dash for blanks)."""
+    if value is None:
+        return "—"
+    if isinstance(value, datetime):
+        return value.strftime("%b %d, %Y %H:%M")
+    if isinstance(value, Decimal):
+        return f"${value:,.2f}"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(_enum_value(v)) for v in value) or "—"
+    return str(_enum_value(value))
+
+
+# The granular claim ``stage`` collapses to three report statuses.
+_CLAIM_STAGE_TO_STATUS: dict[str, str] = {
+    "intake": "open",
+    "investigation": "in-progress",
+    "adjuster_engagement": "in-progress",
+    "estimating": "in-progress",
+    "negotiation": "in-progress",
+    "resolution": "in-progress",
+    "closed": "closed",
+}
+
+
+def _claim_status(stage: Any) -> str:
+    """Map a claim's granular stage to open / in-progress / closed."""
+    return _CLAIM_STAGE_TO_STATUS.get(str(_enum_value(stage)), "in-progress")
+
+
+def _format_claim_cost(value: Decimal | None) -> str:
+    """Net claim cost: ``+`` for money in, ``-`` for money out, em-dash if unset.
+
+    The claim's ``coverage_limit`` field holds the running net of payments
+    (Σ received − Σ made), so a positive value is money received and a negative
+    value is money paid out.
+    """
+    if value is None:
+        return "—"
+    if value > 0:
+        return f"+${value:,.2f}"
+    if value < 0:
+        return f"-${abs(value):,.2f}"
+    return f"${value:,.2f}"
+
+
+async def _load_incident_relations(
+    db: AsyncSessionDep, incidents: list[Incident]
+) -> tuple[
+    dict[int, str | None],
+    dict[int, dict[str, Any]],
+    dict[int, dict[str, Any]],
+    dict[int, list[IncidentClaim]],
+]:
+    """Batch-load the relations both export formats need.
+
+    Returns ``(name_map, tractor_map, trailer_map, claims_map)`` for the given
+    incidents in a fixed number of queries (no per-incident N+1).
+    """
+    name_map: dict[int, str | None] = {}
+    tractor_map: dict[int, dict[str, Any]] = {}
+    trailer_map: dict[int, dict[str, Any]] = {}
+    claims_map: dict[int, list[IncidentClaim]] = {}
+    if not incidents:
+        return name_map, tractor_map, trailer_map, claims_map
+
+    driver_ids: set[int] = set()
+    for inc in incidents:
+        if inc.driver_id:
+            driver_ids.add(inc.driver_id)
+        if inc.co_driver_id:
+            driver_ids.add(inc.co_driver_id)
+    if driver_ids:
+        rows = (
+            await db.exec(
+                select(Driver.id, Driver.first_name, Driver.last_name).where(
+                    Driver.id.in_(driver_ids)
+                )
+            )
+        ).all()
+        for row in rows:
+            parts = [p for p in (row[1], row[2]) if p]
+            name_map[row[0]] = " ".join(parts) if parts else None
+
+    incident_ids = [inc.id for inc in incidents if inc.id is not None]
+    if incident_ids:
+        veh_rows = (
+            await db.exec(
+                select(
+                    IncidentVehicle.incident_id,
+                    IncidentVehicle.role,
+                    IncidentVehicle.condition,
+                    Vehicle.unit_number,
+                )
+                .join(Vehicle, Vehicle.id == IncidentVehicle.vehicle_id, isouter=True)
+                .where(IncidentVehicle.incident_id.in_(incident_ids))
+            )
+        ).all()
+        for incident_id, role, condition, unit_number in veh_rows:
+            payload = {"condition": condition, "unit_number": unit_number}
+            if role == IncidentVehicleRole.tractor:
+                tractor_map.setdefault(incident_id, payload)
+            elif role == IncidentVehicleRole.trailer:
+                trailer_map.setdefault(incident_id, payload)
+
+        claim_rows = (
+            await db.exec(
+                select(IncidentClaim).where(IncidentClaim.incident_id.in_(incident_ids))
+            )
+        ).all()
+        for c in claim_rows:
+            claims_map.setdefault(c.incident_id, []).append(c)
+
+    return name_map, tractor_map, trailer_map, claims_map
+
+
+async def _build_incident_export_rows(
+    db: AsyncSessionDep, incidents: list[Incident]
+) -> list[dict[str, Any]]:
+    """Enrich a chunk of incidents into flat export rows for the CSV.
+
+    Claims are aggregated into per-incident summary columns.
+    """
+    if not incidents:
+        return []
+
+    name_map, tractor_map, trailer_map, claims_map = await _load_incident_relations(
+        db, incidents
+    )
+
+    out: list[dict[str, Any]] = []
+    for inc in incidents:
+        claims = claims_map.get(inc.id, [])
+        claim_types = sorted({c.claim_type for c in claims if c.claim_type})
+        claim_stages = sorted({str(_enum_value(c.stage)) for c in claims if c.stage})
+        tractor = tractor_map.get(inc.id) or {}
+        trailer = trailer_map.get(inc.id) or {}
+        out.append(
+            {
+                "incident_number": inc.incident_number,
+                "incident_datetime": inc.incident_datetime,
+                "timezone": inc.timezone,
+                "status": inc.status,
+                "severity": inc.severity,
+                "driver_name": name_map.get(inc.driver_id) if inc.driver_id else None,
+                "driver_condition": inc.driver_condition,
+                "co_driver_name": (
+                    name_map.get(inc.co_driver_id) if inc.co_driver_id else None
+                ),
+                "co_driver_condition": inc.co_driver_condition,
+                "location": inc.location,
+                "city": inc.city,
+                "state": inc.state,
+                "zipcode": inc.zipcode,
+                "tractor_unit_number": tractor.get("unit_number"),
+                "tractor_condition": tractor.get("condition"),
+                "trailer_unit_number": trailer.get("unit_number"),
+                "trailer_condition": trailer.get("condition"),
+                "cargo_type": inc.cargo_type,
+                "cargo_condition": inc.cargo_condition,
+                "description": inc.description,
+                "claim_count": len(claims),
+                "claim_types": claim_types,
+                "claim_stages": claim_stages,
+                "total_coverage_limit": _sum_claim_amounts(claims, "coverage_limit"),
+                "total_deductible": _sum_claim_amounts(claims, "deductible_amount"),
+                "total_settlement": _sum_claim_amounts(claims, "settlement_amount"),
+                "resolved_at": inc.resolved_at,
+                "created_at": inc.created_at,
+            }
+        )
+    return out
+
+
+def _join_nonempty(parts: list[Any], sep: str = ", ") -> str:
+    """Join the non-empty string parts, em-dash if all are blank."""
+    vals = [str(_enum_value(p)).strip() for p in parts if p not in (None, "")]
+    return sep.join(vals) if vals else "—"
+
+
+def _vehicle_line(veh: dict[str, Any]) -> str:
+    """Render a tractor/trailer as ``unit (condition)``."""
+    unit = veh.get("unit_number")
+    condition = veh.get("condition")
+    if not unit and not condition:
+        return "—"
+    if condition:
+        return f"{unit or '—'} ({_enum_value(condition)})"
+    return str(unit)
+
+
+async def _build_incident_report_data(
+    db: AsyncSessionDep, incidents: list[Incident]
+) -> list[dict[str, Any]]:
+    """Build a structured, per-incident representation for the PDF report.
+
+    Each incident carries a full label/value field list plus one detail block
+    per claim — so the report stands on its own without the source UI.
+    """
+    if not incidents:
+        return []
+
+    name_map, tractor_map, trailer_map, claims_map = await _load_incident_relations(
+        db, incidents
+    )
+
+    fmt = _format_export_value_pdf
+    out: list[dict[str, Any]] = []
+    for inc in incidents:
+        claims = claims_map.get(inc.id, [])
+        tractor = tractor_map.get(inc.id) or {}
+        trailer = trailer_map.get(inc.id) or {}
+        driver_name = name_map.get(inc.driver_id) if inc.driver_id else None
+        co_driver_name = name_map.get(inc.co_driver_id) if inc.co_driver_id else None
+
+        fields: list[tuple[str, str]] = [
+            ("Date / Time", fmt(inc.incident_datetime)),
+            ("Timezone", fmt(inc.timezone)),
+            ("Status", fmt(inc.status)),
+            ("Severity", fmt(inc.severity)),
+            ("Driver", driver_name or "—"),
+            ("Driver Condition", fmt(inc.driver_condition)),
+            ("Co-Driver", co_driver_name or "—"),
+            ("Co-Driver Condition", fmt(inc.co_driver_condition)),
+            ("Location", fmt(inc.location)),
+            ("City / State / Zip", _join_nonempty([inc.city, inc.state, inc.zipcode])),
+            ("Tractor", _vehicle_line(tractor)),
+            ("Trailer", _vehicle_line(trailer)),
+            ("Cargo Type", fmt(inc.cargo_type)),
+            ("Cargo Condition", fmt(inc.cargo_condition)),
+            ("Created", fmt(inc.created_at)),
+            ("Resolved", fmt(inc.resolved_at)),
+        ]
+
+        claim_blocks: list[dict[str, Any]] = []
+        for idx, c in enumerate(claims, start=1):
+            label = f"Claim {idx}"
+            if c.claim_type:
+                label += f" — {c.claim_type}"
+            claim_blocks.append(
+                {
+                    "title": label,
+                    "fields": [
+                        ("Type", fmt(c.claim_type)),
+                        ("Status", _claim_status(c.stage)),
+                        ("Liability", fmt(c.liability)),
+                        ("Handling", fmt(c.handling)),
+                        ("Claim Cost", _format_claim_cost(c.coverage_limit)),
+                    ],
+                }
+            )
+
+        out.append(
+            {
+                "title": _join_nonempty(
+                    [inc.incident_number, _enum_value(inc.status)], sep="  ·  "
+                ),
+                "description": inc.description or None,
+                "fields": fields,
+                "claims": claim_blocks,
+            }
+        )
+    return out
+
+
+def _incident_export_filter_summary(
+    *,
+    status_filter: IncidentStatus | None,
+    is_resolved: bool | None,
+    driver_id: int | None,
+    search: str | None,
+    date_from: date | None,
+    date_to: date | None,
+) -> list[tuple[str, str]]:
+    """Human-readable list of the filters applied, for the PDF summary block."""
+    summary: list[tuple[str, str]] = []
+    if status_filter is not None:
+        summary.append(("Status filter", str(_enum_value(status_filter))))
+    if is_resolved is not None:
+        summary.append(("Resolved filter", "Yes" if is_resolved else "No"))
+    if driver_id is not None:
+        summary.append(("Driver ID filter", str(driver_id)))
+    if search:
+        summary.append(("Search", search))
+    if date_from is not None:
+        summary.append(("From date", date_from.isoformat()))
+    if date_to is not None:
+        summary.append(("To date", date_to.isoformat()))
+    if not summary:
+        summary.append(("Filters", "None (all incidents)"))
+    return summary
+
+
+@router.get(
+    "/incidents/export",
+    dependencies=[Depends(require_carrier_permission("incidents.view"))],
+)
+async def export_incidents(
+    client: ClientDep,
+    db: AsyncSessionDep,
+    export_format: str = Query(default="csv", alias="format", pattern="^(csv|pdf)$"),
+    status_filter: IncidentStatus | None = Query(default=None, alias="status"),
+    is_resolved: bool | None = Query(default=None),
+    driver_id: int | None = None,
+    search: str | None = Query(None, max_length=200),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+):
+    """Download incidents & claims as CSV or PDF.
+
+    Honors the same filters as the list endpoint. CSV is a flat, streamed table
+    (claims summarized per incident). PDF is a formatted per-incident report
+    with a full detail block for each incident and claim (capped at
+    ``_PDF_MAX_ROWS``).
+    """
+    base_stmt = _apply_incident_filters(
+        select(Incident).where(Incident.client_id == client.id),
+        status_filter=status_filter,
+        is_resolved=is_resolved,
+        driver_id=driver_id,
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+    ).order_by(Incident.incident_datetime.desc())
+
+    timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+
+    if export_format == "pdf":
+        incidents = (await db.exec(base_stmt.limit(_PDF_MAX_ROWS + 1))).all()
+        truncated = len(incidents) > _PDF_MAX_ROWS
+        if truncated:
+            incidents = incidents[:_PDF_MAX_ROWS]
+            logger.warning(
+                "incident_pdf_export_truncated",
+                client_id=client.id,
+                cap=_PDF_MAX_ROWS,
+            )
+        report_incidents = await _build_incident_report_data(db, incidents)
+        summary = [
+            ("Carrier", getattr(client, "name", None) or f"Carrier {client.id}"),
+            ("Generated", datetime.now(UTC).strftime("%b %d, %Y %H:%M UTC")),
+            ("Total Incidents", str(len(report_incidents))),
+        ]
+        summary.extend(
+            _incident_export_filter_summary(
+                status_filter=status_filter,
+                is_resolved=is_resolved,
+                driver_id=driver_id,
+                search=search,
+                date_from=date_from,
+                date_to=date_to,
+            )
+        )
+        if truncated:
+            summary.append(("Note", f"Truncated to first {_PDF_MAX_ROWS} incidents"))
+        pdf_bytes = pdf_service.generate_incidents_report_pdf(
+            title="Incidents & Claims Report",
+            summary=summary,
+            incidents=report_incidents,
+        )
+        filename = sanitize_filename(f"incidents_export_{timestamp}.pdf")
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    async def _iter_csv():
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+
+        def _flush() -> str:
+            data = buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate(0)
+            return data
+
+        writer.writerow([header for header, _ in _CSV_COLUMNS])
+        yield _flush()
+
+        offset = 0
+        while True:
+            chunk = (
+                await db.exec(base_stmt.offset(offset).limit(_EXPORT_CHUNK_SIZE))
+            ).all()
+            if not chunk:
+                break
+            for row in await _build_incident_export_rows(db, chunk):
+                writer.writerow(
+                    [_format_export_value_csv(row.get(key)) for _, key in _CSV_COLUMNS]
+                )
+            yield _flush()
+            if len(chunk) < _EXPORT_CHUNK_SIZE:
+                break
+            offset += _EXPORT_CHUNK_SIZE
+
+    filename = sanitize_filename(f"incidents_export_{timestamp}.csv")
+    return StreamingResponse(
+        _iter_csv(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.post(
