@@ -80,6 +80,13 @@ async def list_drivers(
             "first_name": Driver.first_name,
             "last_name": Driver.last_name,
             "lifecycle_stage": Driver.lifecycle_stage,
+            "license_number": Driver.license_number,
+            "license_state": Driver.license_state,
+            "status": Driver.status,
+            "driver_type": Driver.driver_type,
+            "source": Driver.source,
+            "date_of_hire": Driver.date_of_hire,
+            "archived_at": Driver.archived_at,
         },
         default_column=Driver.created_at,
     )

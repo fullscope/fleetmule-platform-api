@@ -132,6 +132,7 @@ async def list_tasks(
         sort,
         allowed_columns={
             "created_at": Task.created_at,
+            "title": Task.title,
             "priority": Task.priority,
             "status": Task.status,
             "due_date": Task.due_date,

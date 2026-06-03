@@ -43,6 +43,7 @@ from fleetmule_core.services.docs.esign import (
 )
 from fleetmule_core.services.docs.pdf.utils import format_field_label
 from sqlalchemy import delete as sa_delete
+from sqlalchemy import func
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
 
@@ -1483,12 +1484,21 @@ async def list_template_packages(
         pattern = f"%{escape_ilike(search)}%"
         stmt = stmt.where(EsignTemplatePackage.name.ilike(pattern))
 
+    # Correlated count of package items so the "Templates" column is sortable
+    # server-side (template_count = number of templates in the package).
+    template_count_expr = (
+        select(func.count(EsignTemplatePackageItem.id))
+        .where(EsignTemplatePackageItem.package_id == EsignTemplatePackage.id)
+        .correlate(EsignTemplatePackage)
+        .scalar_subquery()
+    )
     stmt = apply_sorting(
         stmt,
         sort,
         allowed_columns={
             "created_at": EsignTemplatePackage.created_at,
             "name": EsignTemplatePackage.name,
+            "template_count": template_count_expr,
         },
         default_column=EsignTemplatePackage.created_at,
     )
