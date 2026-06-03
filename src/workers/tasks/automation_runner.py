@@ -3,12 +3,17 @@
 from datetime import UTC, datetime, timedelta
 
 import structlog
+from celery.exceptions import SoftTimeLimitExceeded
 from fleetmule_core.models.scheduled_task import ScheduledTaskType
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
 logger = structlog.get_logger()
+
+# A run in "running" status older than this many seconds is considered a zombie
+# (worker was killed mid-execution). Must be greater than task time_limit (300s).
+_ZOMBIE_THRESHOLD_SECONDS = 360
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -20,16 +25,28 @@ def _ensure_utc(dt: datetime) -> datetime:
     name="src.workers.tasks.automation_runner.execute_automation",
     soft_time_limit=240,
     time_limit=300,
-    autoretry_for=(Exception,),
-    retry_backoff=True,
-    retry_backoff_max=600,
-    retry_jitter=True,
-    max_retries=3,
-    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+    # Only retry on SoftTimeLimitExceeded — hard kills (SIGKILL) are handled
+    # by the zombie-run reclaim path in the idempotency guard on re-dispatch.
+    # Exception is NOT listed here because a generic retry with the same run_id
+    # would immediately bail on the idempotency guard (status=running).
+    # Instead, errors are written to the run record and the scheduler creates
+    # a fresh run on the next poll.
+    dont_autoretry_for=(Exception,),
+    max_retries=0,
+    acks_late=True,
+    reject_on_worker_lost=True,
 )
 def execute_automation(task_id: int, run_id: int):
     """Execute a deterministic (Tier 1) automation."""
-    run_async(_execute_automation_async(task_id, run_id))
+    try:
+        run_async(_execute_automation_async(task_id, run_id))
+    except SoftTimeLimitExceeded:
+        # SoftTimeLimitExceeded is raised in the sync wrapper, interrupting
+        # run_until_complete before the async exception handler can write
+        # status=failed. Mark the run as timed-out now, then re-raise so
+        # Celery records the task as failed (not retried).
+        run_async(_mark_run_timeout(run_id))
+        raise
 
 
 async def _execute_automation_async(task_id: int, run_id: int):
@@ -57,7 +74,7 @@ async def _execute_automation_async(task_id: int, run_id: int):
         try:
             row = await db.execute(
                 text(
-                    "SELECT status FROM scheduledtaskrun "
+                    "SELECT status FROM scheduled_task_runs "
                     "WHERE id = :run_id FOR UPDATE SKIP LOCKED"
                 ),
                 {"run_id": run_id},
@@ -69,6 +86,17 @@ async def _execute_automation_async(task_id: int, run_id: int):
             # Roll back any aborted transaction first so subsequent queries
             # don't raise InFailedSQLTransactionError on asyncpg.
             await db.rollback()
+            # Re-fetch task after rollback: rollback() expires ALL in-session
+            # objects regardless of expire_on_commit. Reading an expired attribute
+            # (e.g. task.task_type) in an async context raises MissingGreenlet.
+            task = await db.get(ScheduledTask, task_id)
+            if task is None:
+                logger.error(
+                    "automation_runner_missing_records",
+                    task_id=task_id,
+                    run_id=run_id,
+                )
+                return
             run_obj = await db.get(ScheduledTaskRun, run_id)
             result_row = (run_obj.status,) if run_obj else None
 
@@ -82,7 +110,9 @@ async def _execute_automation_async(task_id: int, run_id: int):
             return
 
         current_status = result_row[0]
-        if current_status in (RunStatus.running, RunStatus.success):
+
+        if current_status == RunStatus.success:
+            # Already completed successfully — skip.
             logger.info(
                 "automation_runner_run_already_processed",
                 task_id=task_id,
@@ -99,6 +129,48 @@ async def _execute_automation_async(task_id: int, run_id: int):
                 run_id=run_id,
             )
             return
+
+        if current_status == RunStatus.running:
+            # Could be a live worker or a zombie left by a killed ECS task.
+            # Reclaim the run if it has been stuck longer than the hard time limit.
+            elapsed = (
+                (datetime.now(UTC) - _ensure_utc(run.started_at)).total_seconds()
+                if run.started_at
+                else _ZOMBIE_THRESHOLD_SECONDS + 1
+            )
+            if elapsed < _ZOMBIE_THRESHOLD_SECONDS:
+                # Another worker appears to be actively executing — skip.
+                logger.info(
+                    "automation_runner_run_locked_active",
+                    task_id=task_id,
+                    run_id=run_id,
+                    elapsed_s=int(elapsed),
+                )
+                return
+            # Zombie run — reclaim it as failed so we can re-execute.
+            logger.warning(
+                "automation_runner_run_zombie_reclaimed",
+                task_id=task_id,
+                run_id=run_id,
+                elapsed_s=int(elapsed),
+            )
+            run.status = RunStatus.failed
+            run.finished_at = datetime.now(UTC)
+            run.error_message = (
+                f"Auto-reclaimed: worker was killed after {int(elapsed)}s "
+                "(ECS task replaced or OOM). Re-executing now."
+            )
+            db.add(run)
+            await db.commit()
+            # Fall through to re-execute below
+
+        if current_status == RunStatus.failed:
+            # Previously failed — re-execute (e.g. manual retry via Trigger Now).
+            logger.info(
+                "automation_runner_run_retrying",
+                task_id=task_id,
+                run_id=run_id,
+            )
 
         run.status = RunStatus.running
         run.started_at = datetime.now(UTC)
@@ -127,30 +199,47 @@ async def _execute_automation_async(task_id: int, run_id: int):
             # writing the failure status — asyncpg leaves the session in a
             # broken state after any DB error and every subsequent query will
             # raise InFailedSQLTransactionError until an explicit ROLLBACK.
+            error_message = str(exc)
             await db.rollback()
+            # Re-fetch run and task after rollback: SQLAlchemy expires ALL
+            # in-session objects on rollback() regardless of expire_on_commit.
+            # Reading an expired attribute (e.g. run.started_at) in an async
+            # context raises MissingGreenlet — the root cause of the stuck-run
+            # bug.  Fresh fetches guarantee clean, non-expired objects.
+            run = await db.get(ScheduledTaskRun, run_id)
+            task = await db.get(ScheduledTask, task_id)
+            if run is None:
+                logger.error(
+                    "automation_runner_run_missing_after_rollback",
+                    task_id=task_id,
+                    run_id=run_id,
+                )
+                return
             run.status = RunStatus.failed
-            run.error_message = str(exc)
+            run.error_message = error_message
 
         run.finished_at = datetime.now(UTC)
-        if run.started_at:
+        started = run.started_at  # read once — safe on the freshly-fetched object
+        if started:
             run.duration_ms = int(
-                (run.finished_at - run.started_at).total_seconds() * 1000
+                (run.finished_at - _ensure_utc(started)).total_seconds() * 1000
             )
 
         try:
             db.add(run)
             await db.commit()
 
-            # Update task stats
-            task.last_run_at = run.started_at
-            task.run_count = (task.run_count or 0) + 1
-            db.add(task)
-            await db.commit()
+            # Update task stats (task may be None if re-fetch failed above)
+            if task is not None:
+                task.last_run_at = started
+                task.run_count = (task.run_count or 0) + 1
+                db.add(task)
+                await db.commit()
         except Exception:
             # A commit failure here (e.g. a serialisation error or connection
             # drop) must not leave the session permanently broken.  Roll back
             # so the context-manager can close cleanly, then re-raise so
-            # Celery marks the task as failed and schedules a retry.
+            # Celery marks the task as failed.
             logger.error(
                 "automation_runner_commit_error",
                 task_id=task_id,
@@ -173,6 +262,81 @@ async def _execute_automation_async(task_id: int, run_id: int):
                     run_id=run_id,
                     exc_info=True,
                 )
+
+
+@app.task(
+    name="src.workers.tasks.automation_runner.reap_zombie_runs",
+    soft_time_limit=60,
+    time_limit=90,
+    max_retries=0,
+)
+def reap_zombie_runs():
+    """Periodic beat task: reset runs stuck in 'running' for > time_limit seconds.
+
+    Workers killed with SIGKILL (OOM, ECS replace) cannot write their own
+    failure status. This task catches those orphans every 5 minutes and marks
+    them as 'failed' so they appear correctly in the UI and don't block future
+    runs via the idempotency guard.
+    """
+    run_async(_reap_zombie_runs_async())
+
+
+async def _reap_zombie_runs_async() -> None:
+    from sqlalchemy import text
+
+    cutoff = datetime.now(UTC) - timedelta(seconds=_ZOMBIE_THRESHOLD_SECONDS)
+
+    async with get_async_db() as db:
+        result = await db.execute(
+            text(
+                "UPDATE scheduled_task_runs "
+                "SET status = 'failed', "
+                "    finished_at = NOW(), "
+                "    error_message = 'Auto-reclaimed by zombie reaper: worker killed before completion' "
+                "WHERE status = 'running' "
+                "  AND (started_at IS NULL OR started_at < :cutoff) "
+                "RETURNING id"
+            ),
+            {"cutoff": cutoff},
+        )
+        reaped_ids = [row[0] for row in result.fetchall()]
+        if reaped_ids:
+            await db.commit()
+            logger.warning(
+                "automation_runner_zombie_runs_reaped",
+                count=len(reaped_ids),
+                run_ids=reaped_ids,
+            )
+
+
+async def _mark_run_timeout(run_id: int) -> None:
+    """Best-effort: mark a run as timed-out after SoftTimeLimitExceeded."""
+    from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskRun
+
+    try:
+        async with get_async_db() as db:
+            run = await db.get(ScheduledTaskRun, run_id)
+            if run and run.status == RunStatus.running:
+                run.status = RunStatus.timeout
+                run.finished_at = datetime.now(UTC)
+                run.error_message = "Timed out: exceeded 240s soft limit"
+                if run.started_at:
+                    run.duration_ms = int(
+                        (run.finished_at - _ensure_utc(run.started_at)).total_seconds()
+                        * 1000
+                    )
+                db.add(run)
+                await db.commit()
+                logger.warning(
+                    "automation_runner_run_timed_out",
+                    run_id=run_id,
+                )
+    except Exception:
+        logger.error(
+            "automation_runner_timeout_mark_failed",
+            run_id=run_id,
+            exc_info=True,
+        )
 
 
 # ---------------------------------------------------------------------------

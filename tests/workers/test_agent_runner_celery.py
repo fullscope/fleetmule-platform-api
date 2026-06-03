@@ -90,15 +90,35 @@ class TestBuildSystemPrompt:
 
 
 class TestCronAgentCeleryMetadata:
-    def test_execute_cron_agent_has_autoretry(self):
+    def test_execute_cron_agent_has_no_autoretry_for_generic_exception(self):
+        """execute_cron_agent must NOT autoretry on generic exceptions.
+
+        A retry with the same run_id hits the idempotency guard (status=running)
+        and silently skips, leaving the run stuck forever.  Failures are written
+        to the run record; the scheduler creates a fresh run on the next poll.
+        """
         from src.workers.tasks.agent_runner import execute_cron_agent
 
-        assert Exception in getattr(execute_cron_agent, "autoretry_for", ())
+        dont_retry = getattr(execute_cron_agent, "dont_autoretry_for", ())
+        assert Exception in dont_retry
 
-    def test_execute_cron_agent_max_retries(self):
+    def test_execute_cron_agent_max_retries_0(self):
+        """max_retries must be 0 — retries are deliberately disabled."""
         from src.workers.tasks.agent_runner import execute_cron_agent
 
-        assert getattr(execute_cron_agent, "max_retries", None) == 3
+        assert getattr(execute_cron_agent, "max_retries", None) == 0
+
+    def test_execute_cron_agent_acks_late(self):
+        """acks_late=True so the message is not acked until the task completes."""
+        from src.workers.tasks.agent_runner import execute_cron_agent
+
+        assert getattr(execute_cron_agent, "acks_late", False) is True
+
+    def test_execute_cron_agent_reject_on_worker_lost(self):
+        """reject_on_worker_lost=True so SIGKILL'd tasks are requeued by the broker."""
+        from src.workers.tasks.agent_runner import execute_cron_agent
+
+        assert getattr(execute_cron_agent, "reject_on_worker_lost", False) is True
 
     def test_execute_cron_agent_soft_time_limit(self):
         from src.workers.tasks.agent_runner import execute_cron_agent
@@ -109,18 +129,6 @@ class TestCronAgentCeleryMetadata:
         from src.workers.tasks.agent_runner import execute_cron_agent
 
         assert getattr(execute_cron_agent, "time_limit", None) == 300
-
-    def test_execute_cron_agent_does_not_retry_system_exit(self):
-        from src.workers.tasks.agent_runner import execute_cron_agent
-
-        dont_retry = getattr(execute_cron_agent, "dont_autoretry_for", ())
-        assert SystemExit in dont_retry
-        assert KeyboardInterrupt in dont_retry
-
-    def test_execute_cron_agent_has_retry_backoff(self):
-        from src.workers.tasks.agent_runner import execute_cron_agent
-
-        assert getattr(execute_cron_agent, "retry_backoff", False) is True
 
     def test_entry_point_delegates_to_run_async(self):
         def _close_coro(coro):
