@@ -194,6 +194,10 @@ async def list_carriers(
         allowed_columns={
             "created_at": Client.created_at,
             "name": Client.name,
+            "usdot_number": Client.usdot_number,
+            "authority_status": Client.authority_status,
+            "driver_count": Client.driver_count,
+            "vehicle_count": Client.vehicle_count,
         },
         default_column=Client.created_at,
     )

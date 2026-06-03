@@ -80,7 +80,12 @@ async def list_client_users(
     stmt = apply_sorting(
         stmt,
         sort,
-        allowed_columns={"created_at": User.created_at},
+        allowed_columns={
+            "created_at": User.created_at,
+            "first_name": User.first_name,
+            "last_name": User.last_name,
+            "email": User.email,
+        },
         default_column=User.created_at,
     )
 

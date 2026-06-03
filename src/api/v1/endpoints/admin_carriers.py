@@ -128,6 +128,8 @@ async def list_all_carriers(
         allowed_columns={
             "created_at": Client.created_at,
             "name": Client.name,
+            "mc_number": Client.mc_number,
+            "usdot_number": Client.usdot_number,
         },
         default_column=Client.created_at,
     )
