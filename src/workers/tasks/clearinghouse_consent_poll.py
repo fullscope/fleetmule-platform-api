@@ -236,6 +236,22 @@ async def _poll_clearinghouse_consents() -> None:
                         )
                         await activity.save(db)
 
+                        # Auto-advance stage after clearinghouse consent resolved
+                        try:
+                            from fleetmule_core.services import hiring_service
+
+                            await hiring_service.maybe_auto_advance(
+                                db,
+                                candidate=driver,
+                                trigger_step="clearinghouse",
+                            )
+                        except Exception:
+                            logger.warning(
+                                "auto_advance_failed_after_clearinghouse_consent",
+                                driver_id=driver.id,
+                                exc_info=True,
+                            )
+
                         # Enqueue AI review + notification
                         from src.workers.tasks.screening_ai_review import (
                             run_screening_ai_review,

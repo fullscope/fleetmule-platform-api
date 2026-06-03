@@ -2096,6 +2096,18 @@ async def run_psp(
             document_id=getattr(candidate, "psp_report_document_id", None),
         )
 
+    # Opportunistic composite score recompute after PSP result
+    try:
+        from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+        recompute_driver_score.delay(candidate.id)
+    except Exception:
+        logger.warning(
+            "composite_score_recompute_dispatch_failed_after_psp",
+            candidate_id=candidate.id,
+            exc_info=True,
+        )
+
     return candidate
 
 

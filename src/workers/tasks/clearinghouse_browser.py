@@ -267,6 +267,23 @@ async def _run_check(
         )
         await activity.save(db)
 
+        # Auto-advance stage after clearinghouse result
+        if result.submission_status == "completed":
+            try:
+                from fleetmule_core.services import hiring_service
+
+                await hiring_service.maybe_auto_advance(
+                    db,
+                    candidate=driver,
+                    trigger_step="clearinghouse",
+                )
+            except Exception:
+                logger.warning(
+                    "auto_advance_failed_after_clearinghouse",
+                    driver_id=driver.id,
+                    exc_info=True,
+                )
+
         return {
             "success": result.success,
             "message": result.message,

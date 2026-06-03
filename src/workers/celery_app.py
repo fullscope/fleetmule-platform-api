@@ -36,6 +36,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.scheduler.poll_due_tasks",
         "schedule": 60.0,
     },
+    "reap-zombie-automation-runs": {
+        # Reset runs stuck in `running` longer than the hard time_limit.
+        # Handles the case where a worker was SIGKILL'd before it could write
+        # status=failed (e.g. ECS rolling deploy or OOM kill).
+        "task": "src.workers.tasks.automation_runner.reap_zombie_runs",
+        "schedule": 300.0,  # every 5 minutes
+    },
     "process-pev-retries": {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
@@ -70,6 +77,10 @@ app.conf.beat_schedule = {
     "poll-quickmanage-sync": {
         "task": "src.workers.tasks.quickmanage_poll.poll_quickmanage_sync",
         "schedule": 1800.0,  # every 30 minutes
+    },
+    "nightly-driver-score-recompute": {
+        "task": "src.workers.tasks.driver_scoring_sync.nightly_recompute_driver_scores",
+        "schedule": crontab(hour=2, minute=0),  # Run daily at 2:00 AM UTC
     },
 }
 
@@ -109,6 +120,8 @@ app.conf.include = [
     # QuickManage TMS fleet sync (trucks, trailers, drivers)
     "src.workers.tasks.quickmanage_sync",
     "src.workers.tasks.quickmanage_poll",
+    # Driver composite score recompute (nightly batch + on-demand single-driver)
+    "src.workers.tasks.driver_scoring_sync",
 ]
 
 app.conf.task_routes = {

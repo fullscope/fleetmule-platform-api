@@ -2,7 +2,11 @@ from datetime import datetime
 from typing import Literal
 
 from fleetmule_core.models.carrier import AuthorityStatus
-from fleetmule_core.schemas.pipeline import VALID_STEP_IDS, HiringPipelineStepConfig
+from fleetmule_core.schemas.pipeline import (
+    VALID_STEP_IDS,
+    AutoAdvanceConfig,
+    HiringPipelineStepConfig,
+)
 from pydantic import ConfigDict, field_validator, model_validator
 from sqlmodel import Field, SQLModel
 
@@ -102,6 +106,7 @@ class HiringPipelineSettings(SQLModel):
 
     steps: list[HiringPipelineStepConfig] | None = None
     enforce_order: bool = True
+    auto_advance: AutoAdvanceConfig | None = None
 
     @field_validator("steps")
     @classmethod
@@ -135,16 +140,57 @@ _VALID_HIRING_STEP_IDS = {
 class DriverScoreWeights(SQLModel):
     """Per-carrier driver score weight configuration.
 
-    Weights must sum to 100.
+    Weights must sum to 100.  Defaults reflect Akbar's spec: 60/10/10/20.
+    The ``roadside`` weight is new in F2 — existing carrier settings that
+    omit it default to 0, preserving backward compatibility.  When migrating
+    existing carriers, set ``roadside=20`` and reduce the others accordingly.
+
+    Backward-compatibility note
+    ---------------------------
+    Old stored configs (pre-F2) contain only samsara/mvr/psp weights and
+    do NOT include ``roadside_weight``.  Loading such a dict with the F2
+    default of ``roadside_weight=20`` would break the ``validate_weights_sum``
+    check (sum would be 120 for a 70/15/15 split).  The ``before`` validator
+    below detects this case and backfills ``roadside_weight=0`` so that the
+    existing sum is preserved.  Brand-new carriers that omit the entire
+    ``driver_score_weights`` key get the new defaults (60/10/10/20) via field
+    defaults.
     """
 
-    samsara_weight: int = Field(default=70, ge=0, le=100)
-    mvr_weight: int = Field(default=15, ge=0, le=100)
-    psp_weight: int = Field(default=15, ge=0, le=100)
+    samsara_weight: int = Field(default=60, ge=0, le=100)
+    mvr_weight: int = Field(default=10, ge=0, le=100)
+    psp_weight: int = Field(default=10, ge=0, le=100)
+    roadside_weight: int = Field(default=20, ge=0, le=100)
+
+    @model_validator(mode="before")
+    @classmethod
+    def backfill_roadside_weight(cls, values: object) -> object:
+        """Backfill roadside_weight=0 for legacy 3-weight stored configs.
+
+        When the input is a dict that includes at least one of the other weight
+        keys (samsara_weight / mvr_weight / psp_weight) but omits
+        ``roadside_weight``, inject 0.  This preserves the stored sum for
+        existing carriers and prevents validate_weights_sum from raising.
+
+        When no weight keys are present (e.g. constructing with no args),
+        the field defaults kick in normally (60/10/10/20).
+        """
+        if not isinstance(values, dict):
+            return values
+        other_weight_keys = {"samsara_weight", "mvr_weight", "psp_weight"}
+        if other_weight_keys & values.keys() and "roadside_weight" not in values:
+            values = dict(values)
+            values["roadside_weight"] = 0
+        return values
 
     @model_validator(mode="after")
     def validate_weights_sum(self) -> "DriverScoreWeights":
-        total = self.samsara_weight + self.mvr_weight + self.psp_weight
+        total = (
+            self.samsara_weight
+            + self.mvr_weight
+            + self.psp_weight
+            + self.roadside_weight
+        )
         if total != 100:
             raise ValueError(f"Weights must sum to 100 (got {total})")
         return self

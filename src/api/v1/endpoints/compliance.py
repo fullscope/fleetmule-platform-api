@@ -570,6 +570,19 @@ async def link_driver_to_inspection(
     inspection.linked_at = datetime.now(UTC)
     await inspection.save(db)
 
+    # Opportunistic composite score recompute after inspection linked to a driver
+    try:
+        from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+        recompute_driver_score.delay(body.driver_id)
+    except Exception:
+        logger.warning(
+            "composite_score_recompute_dispatch_failed_after_inspection_link",
+            driver_id=body.driver_id,
+            inspection_id=inspection_id,
+            exc_info=True,
+        )
+
     return _enrich_inspection(
         inspection,
         first_name=driver.first_name,
