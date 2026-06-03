@@ -7,6 +7,11 @@ from fleetmule_core.models.uc_inbox import UcInbox
 from src.services.unifiedchat_service.providers.agentmail_provider import (
     AgentMailEmailService,
 )
+from src.services.unifiedchat_service.providers.ringcentral_provider import (
+    RingCentralService,
+    build_ringcentral_service_for_inbox,
+    has_ringcentral_phone_config,
+)
 from src.services.unifiedchat_service.providers.smtp_provider import (
     SmtpEmailService,
     has_smtp_config,
@@ -58,11 +63,23 @@ def get_smtp_email_service() -> SmtpEmailService:
     return _smtp_instance
 
 
+def get_ringcentral_service_for_inbox(inbox: UcInbox) -> RingCentralService:
+    """RingCentral service bound to ``inbox``'s carrier credentials.
+
+    RC has no platform-level account — every call is per-inbox. Not
+    cached: credentials live on the inbox row and may be edited via the
+    settings modal.
+    """
+    return build_ringcentral_service_for_inbox(inbox)
+
+
 __all__ = [
     "get_agentmail_email_service",
+    "get_ringcentral_service_for_inbox",
     "get_smtp_email_service",
     "get_twilio_service",
     "get_twilio_service_for_inbox",
     "has_phone_config",
+    "has_ringcentral_phone_config",
     "has_smtp_config",
 ]

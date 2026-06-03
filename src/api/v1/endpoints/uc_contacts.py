@@ -905,7 +905,14 @@ async def initiate_contact_call(
     from src.api.v1.endpoints.uc_twilio_voice import is_user_busy
     from src.events.types import UcEventType as _Evt
     from src.services.unifiedchat_service.calls.send import InitiateCallService
+    from src.services.unifiedchat_service.inbox_channels import (
+        PHONE_PROVIDER_RINGCENTRAL,
+        get_phone_provider,
+    )
     from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
+    from src.services.unifiedchat_service.ringcentral_calls.send import (
+        RingCentralInitiateCallService,
+    )
 
     caller_id = body.sender_id or current_user.id
     if await is_user_busy(redis, caller_id):
@@ -931,12 +938,6 @@ async def initiate_contact_call(
     # scoped to the carrier's own ``inbox``.
     transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
 
-    service = InitiateCallService(
-        db=db,
-        inbox=inbox,
-        contact=contact,
-        transport_inbox=transport_inbox,
-    )
     parts = [
         getattr(current_user, "first_name", None),
         getattr(current_user, "last_name", None),
@@ -944,11 +945,30 @@ async def initiate_contact_call(
     sender_name = " ".join(p for p in parts if p) or None
     sender_email = getattr(current_user, "email", None)
 
-    conversation, message = await service.initiate(
-        sender_id=caller_id,
-        sender_name=sender_name,
-        sender_email=sender_email,
-    )
+    if get_phone_provider(transport_inbox) == PHONE_PROVIDER_RINGCENTRAL:
+        rc_service = RingCentralInitiateCallService(
+            db=db,
+            inbox=inbox,
+            contact=contact,
+            transport_inbox=transport_inbox,
+        )
+        conversation, message = await rc_service.initiate_browser_call(
+            sender_id=caller_id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+    else:
+        service = InitiateCallService(
+            db=db,
+            inbox=inbox,
+            contact=contact,
+            transport_inbox=transport_inbox,
+        )
+        conversation, message = await service.initiate(
+            sender_id=caller_id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
 
     base_event = {
         "carrier_id": conversation.carrier_id,

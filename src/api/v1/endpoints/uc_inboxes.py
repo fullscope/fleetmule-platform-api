@@ -22,9 +22,14 @@ from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     CHANNEL_PHONE,
     CHANNEL_TELEGRAM,
+    PHONE_PROVIDER_RINGCENTRAL,
     ensure_email_carrier_uid,
     get_channels_view,
+    get_phone_provider,
     set_channel_config,
+)
+from src.services.unifiedchat_service.ringcentral_calls.subscription import (
+    provision_ringcentral_subscription,
 )
 from src.settings import get_settings
 
@@ -391,9 +396,13 @@ async def update_inbox_channel(
     # Email channel mutation can change ``inbox.email`` (forwarding address)
     # and may need voice provisioning if the operator updates phone metadata.
     if channel == CHANNEL_PHONE:
-        # Mirror the Twilio number into the canonical column so existing
-        # voice provisioning continues to work without a schema change.
-        new_phone = incoming.get("twilio_phone_number")
+        # Mirror the provider-specific number into the canonical column so
+        # existing voice provisioning continues to work without a schema
+        # change. The RC field wins when present (the operator just edited
+        # an RC inbox); otherwise we fall back to the Twilio field.
+        new_phone = incoming.get("ringcentral_phone_number") or incoming.get(
+            "twilio_phone_number"
+        )
         if isinstance(new_phone, str) and new_phone:
             inbox.phone_number = new_phone
 
@@ -461,7 +470,10 @@ def _apply_channel_updates(inbox: UcInbox, incoming: dict[str, Any] | None) -> s
         set_channel_config(inbox, channel, cfg)
         touched.add(channel)
         if channel == CHANNEL_PHONE:
-            new_phone = cfg.get("twilio_phone_number")
+            # Either provider's phone field can drive the canonical column.
+            new_phone = cfg.get("ringcentral_phone_number") or cfg.get(
+                "twilio_phone_number"
+            )
             if isinstance(new_phone, str) and new_phone:
                 inbox.phone_number = new_phone
     return touched
@@ -480,11 +492,11 @@ def _to_inbox_with_channels(inbox: UcInbox) -> InboxReadWithChannels:
 
 
 async def _provision_if_applicable(db: AsyncSession, inbox: UcInbox) -> None:
-    """Provision voice for voice-capable custom inboxes (phone + carrier_id).
+    """Provision voice for the inbox's active phone provider.
 
-    Best-effort: all errors are swallowed and logged so a Twilio outage
-    doesn't block inbox CRUD. The inbox row is saved with whatever SID
-    was resolved (or left NULL on failure, recoverable by re-PATCH).
+    Best-effort: all errors are swallowed and logged so a provider outage
+    doesn't block inbox CRUD. The inbox row is saved with whatever
+    provisioning state was resolved; the operator can re-save to retry.
     """
     settings = get_settings()
     base_url = settings.API_BASE_URL
@@ -495,6 +507,16 @@ async def _provision_if_applicable(db: AsyncSession, inbox: UcInbox) -> None:
             inbox_id=inbox.id,
         )
         return
+
+    if get_phone_provider(inbox) == PHONE_PROVIDER_RINGCENTRAL:
+        await provision_ringcentral_subscription(
+            db=db,
+            inbox=inbox,
+            settings=settings,
+            base_url=base_url,
+        )
+        return
+
     await provision_voice_for_inbox(
         db=db,
         inbox=inbox,

@@ -113,6 +113,21 @@ def process_call_summary(payload: dict):
     run_async(_process_call_summary_async(payload))
 
 
+@app.task(
+    name="src.workers.tasks.uc_calls.process_ringcentral_call_transcription",
+    soft_time_limit=600,
+    time_limit=900,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def process_ringcentral_call_transcription(payload: dict):
+    run_async(_process_ringcentral_call_transcription_async(payload))
+
+
 async def _process_incoming_call_async(payload: dict):
     to_number = payload.get("To")
     from_number = payload.get("From")
@@ -434,6 +449,62 @@ async def _process_call_summary_async(payload: dict):
             service = CallSummaryService(db=db, dispatcher=dispatcher)
             await service.process(payload)
             logger.info("call_summary_task_completed", call_sid=call_sid)
+        finally:
+            await redis.aclose()
+
+
+async def _process_ringcentral_call_transcription_async(payload: dict):
+    """Transcribe a RingCentral recording with Gemini and persist the dialogue.
+
+    RingCentral has no out-of-band Voice Intelligence equivalent, so unlike
+    the Twilio path (which kicks off VI and waits for a completion webhook)
+    this task runs the whole transcription inline. The inbox is resolved from
+    the call message so the RC provider can mint the OAuth token needed to
+    download the recording audio.
+    """
+    call_sid = payload.get("CallSid") or payload.get("session_id")
+
+    logger.info("rc_call_transcript_task_started", call_sid=call_sid)
+
+    if not call_sid:
+        logger.info("rc_call_transcript_task_skipped", call_sid=call_sid)
+        return
+
+    from fleetmule_core.models.uc_inbox import UcInbox
+    from fleetmule_core.models.uc_message import UcMessage
+    from redis.asyncio import Redis
+    from sqlmodel import select
+
+    from src.events.dispatcher import UcEventDispatcher
+    from src.events.listeners import register_listeners
+    from src.services.unifiedchat_service.ringcentral_calls.transcription import (
+        RingCentralTranscriptionService,
+    )
+    from src.settings import settings
+
+    async with get_async_db_with_factory() as (db, session_factory):
+        result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+        message = result.first()
+        if not message:
+            logger.info("rc_call_transcript_task_no_message", call_sid=call_sid)
+            return
+        inbox = await UcInbox.find(db, message.inbox_id) if message.inbox_id else None
+        if inbox is None:
+            logger.info("rc_call_transcript_task_no_inbox", call_sid=call_sid)
+            return
+
+        redis = Redis.from_url(settings.REDIS_URL)
+        dispatcher = UcEventDispatcher(
+            redis=redis, db_session_factory=session_factory, celery=None
+        )
+        register_listeners(dispatcher)
+
+        try:
+            service = RingCentralTranscriptionService(
+                db=db, inbox=inbox, dispatcher=dispatcher
+            )
+            await service.process(payload)
+            logger.info("rc_call_transcript_task_completed", call_sid=call_sid)
         finally:
             await redis.aclose()
 

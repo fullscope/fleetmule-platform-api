@@ -518,6 +518,15 @@ async def get_call_recording(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
+
+    # RingCentral path: the recording lives behind RC's media API and needs an
+    # OAuth Bearer token (not Twilio Basic auth), so we proxy it through the RC
+    # provider instead. ``recording_url`` is RC's ``contentUri``; Twilio calls
+    # never set it, so the field presence is a safe provider discriminator.
+    rc_recording_url = data.get("recording_url")
+    if not data.get("call_recording_url") and rc_recording_url:
+        return await _proxy_ringcentral_recording(db, message, data, call_sid)
+
     recording_url = data.get("call_recording_url")
     if not recording_url:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
@@ -546,6 +555,44 @@ async def get_call_recording(
     return Response(
         content=resp.content,
         media_type="audio/wav",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+async def _proxy_ringcentral_recording(
+    db: AsyncSession,
+    message: UcMessage,
+    data: dict,
+    call_sid: str,
+) -> Response:
+    """Stream a RingCentral recording to the browser via the RC provider.
+
+    Resolves the message's inbox so the RC provider can mint the OAuth token,
+    downloads the audio bytes, and returns them with the recording's stored
+    media type. Tenant isolation is already enforced by the caller.
+    """
+    from src.services.unifiedchat_service.providers import (
+        get_ringcentral_service_for_inbox,
+    )
+
+    recording_url = data.get("recording_url")
+    inbox = await UcInbox.find(db, message.inbox_id) if message.inbox_id else None
+    if inbox is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    try:
+        service = get_ringcentral_service_for_inbox(inbox)
+        audio = await service.fetch_recording_media(recording_url)
+    except Exception as exc:  # noqa: BLE001 — upstream RC/network failure
+        logger.warning(
+            "ringcentral_recording_proxy_failed", call_sid=call_sid, error=str(exc)
+        )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY) from None
+
+    media_type = data.get("recording_content_type") or "audio/mpeg"
+    return Response(
+        content=audio,
+        media_type=media_type,
         headers={"Cache-Control": "private, max-age=300"},
     )
 
@@ -589,7 +636,13 @@ async def trigger_call_transcription(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
-    if not data.get("call_recording_url"):
+    # Either provider's recording field is enough to transcribe — Twilio sets
+    # ``call_recording_url`` (+ a VI-eligible ``call_recording_sid``), while
+    # RingCentral sets ``recording_url`` (its media ``contentUri``).
+    is_ringcentral = not data.get("call_recording_url") and bool(
+        data.get("recording_url")
+    )
+    if not data.get("call_recording_url") and not data.get("recording_url"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="No recording is attached to this call yet.",
@@ -624,15 +677,21 @@ async def trigger_call_transcription(
                 "transcript_status": "processing",
             }
 
-    celery_app.send_task(
-        "src.workers.tasks.uc_calls.process_call_transcription",
-        args=[{"CallSid": call_sid}],
+    # RingCentral has no Voice Intelligence equivalent — transcribe the
+    # recording audio with Gemini instead (the task downloads the media via
+    # the RC provider). Twilio keeps its out-of-band VI pipeline.
+    task_name = (
+        "src.workers.tasks.uc_calls.process_ringcentral_call_transcription"
+        if is_ringcentral
+        else "src.workers.tasks.uc_calls.process_call_transcription"
     )
+    celery_app.send_task(task_name, args=[{"CallSid": call_sid}])
     logger.info(
         "call_transcription_triggered",
         call_sid=call_sid,
         user_id=current_user.id,
         regenerate=regenerate,
+        provider="ringcentral" if is_ringcentral else "twilio",
     )
     return {"ok": True, "call_sid": call_sid, "transcript_status": "queued"}
 
