@@ -1788,11 +1788,12 @@ class TestReapZombieRuns:
 
         assert len(call_params) == 1
         cutoff = call_params[0]["cutoff"]
-        # cutoff must be at least _ZOMBIE_THRESHOLD_SECONDS before now
+        # cutoff is now() - threshold, evaluated between `before` and `after`,
+        # so it falls in [before - threshold, after - threshold].
         cutoff_aware = cutoff.replace(tzinfo=UTC) if cutoff.tzinfo is None else cutoff
-        max_cutoff = before - timedelta(seconds=_ZOMBIE_THRESHOLD_SECONDS)
-        min_cutoff = after - timedelta(seconds=_ZOMBIE_THRESHOLD_SECONDS)
-        assert min_cutoff <= cutoff_aware <= max_cutoff
+        earliest_cutoff = before - timedelta(seconds=_ZOMBIE_THRESHOLD_SECONDS)
+        latest_cutoff = after - timedelta(seconds=_ZOMBIE_THRESHOLD_SECONDS)
+        assert earliest_cutoff <= cutoff_aware <= latest_cutoff
 
 
 # ---------------------------------------------------------------------------

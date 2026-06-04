@@ -81,6 +81,7 @@ class SendTelegramService:
         private: bool = False,
         sender_name: str | None = None,
         sender_email: str | None = None,
+        transport_content: str | None = None,
     ) -> UcMessage:
         """Send a text message to Telegram and persist the outgoing message."""
         bot_token = self._require_bot_token()
@@ -97,7 +98,8 @@ class SendTelegramService:
         source_id = await share_service.send_and_get_message_id(
             send_url,
             chat_id,
-            content,
+            # Transmit the name-appended text but persist plain ``content``.
+            transport_content or content,
             "Markdown",
             reply_to_message_id=reply_to_message_id,
         )

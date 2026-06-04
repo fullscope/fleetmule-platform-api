@@ -16,6 +16,12 @@ class MessageCreate(BaseModel):
     # Top-level convenience field that the email send path merges into
     # ``content_attributes["subject"]``. Ignored on non-email channels.
     subject: str | None = None
+    # When True, the sender's name (and ``sender_role`` below) is appended as a
+    # signature to the text transmitted to the external channel only — the
+    # plain ``content`` is still what gets persisted and shown in the platform.
+    include_sender_name: bool = False
+    # Sender's role label, used as the second line of the appended signature.
+    sender_role: str | None = None
 
 
 class MessageRead(BaseModel):

@@ -20,7 +20,6 @@ from fleetmule_core.services.driver_scoring_service import (
     compute_roadside_inspection_score,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -519,7 +518,9 @@ class TestComputeOverallDriverScore:
 
     def test_score_clamped_between_0_and_100(self):
         """Score is always in [0, 100]."""
-        driver = _make_driver(safety_score_samsara=0, mvr_result=None, psp_inspection_count=None)
+        driver = _make_driver(
+            safety_score_samsara=0, mvr_result=None, psp_inspection_count=None
+        )
         result = compute_overall_driver_score(driver, roadside=0)
         assert result == 0
 

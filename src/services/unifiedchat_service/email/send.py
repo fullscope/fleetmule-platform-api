@@ -72,6 +72,7 @@ class SendEmailService:
         sender_name: str | None = None,
         sender_email: str | None = None,
         attachments: list[dict] | None = None,
+        transport_content: str | None = None,
     ) -> UcMessage:
         """Send an email and persist the outgoing message.
 
@@ -89,7 +90,11 @@ class SendEmailService:
             or conv_attrs.get("last_subject")
             or "(no subject)"
         )
+        # ``body_html`` is the plain body that gets persisted and displayed;
+        # ``outbound_html`` carries the sender's signature (when "include me" is
+        # on) and is sent to the email provider only.
         body_html = request_attrs.get("body_html") or content or ""
+        outbound_html = transport_content or body_html
 
         last_msg_attrs = conv_attrs.get("last_message_attributes") or {}
         in_reply_to = (
@@ -102,7 +107,7 @@ class SendEmailService:
             result, sent_attachments, transport_attrs = await self._dispatch_send(
                 to=to_email,
                 subject=subject,
-                body_html=body_html,
+                body_html=outbound_html,
                 attachments=attachments,
                 in_reply_to=in_reply_to,
             )

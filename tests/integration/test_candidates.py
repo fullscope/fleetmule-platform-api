@@ -1940,10 +1940,9 @@ class TestMaybeAutoAdvance:
         db: AsyncSession,
     ):
         """After auto-advance, a CandidateActivity with metadata.auto==True exists."""
-        from sqlmodel import select
-
         from fleetmule_core.models.candidate import CandidateActivity
         from fleetmule_core.services import hiring_service
+        from sqlmodel import select
 
         carrier = await _make_carrier_with_settings(
             db,
@@ -1981,11 +1980,11 @@ class TestMaybeAutoAdvance:
         activities = list(result.all())
         assert activities, "Expected at least one stage_change activity"
         auto_activities = [
-            a
-            for a in activities
-            if a.metadata_ and a.metadata_.get("auto") is True
+            a for a in activities if a.metadata_ and a.metadata_.get("auto") is True
         ]
-        assert auto_activities, "Expected a stage_change activity with metadata.auto==True"
+        assert auto_activities, (
+            "Expected a stage_change activity with metadata.auto==True"
+        )
         assert auto_activities[0].metadata_["trigger_step"] == "drug_test"
         # HIGH 4: auto-advance must NOT be attributed to a random super_admin;
         # actor_id must be None (system action).
@@ -2309,7 +2308,9 @@ class TestMaybeAutoAdvance:
                     "enforce_order": False,
                     "auto_advance": {
                         "enabled": True,
-                        "rules": {"drug_test": "active"},  # override default onboarding->active
+                        "rules": {
+                            "drug_test": "active"
+                        },  # override default onboarding->active
                     },
                 }
             },

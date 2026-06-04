@@ -733,7 +733,12 @@ class TestDriverScoreWeightsSchema:
         from src.schemas.client import DriverScoreWeights
 
         w = DriverScoreWeights.model_validate(
-            {"samsara_weight": 60, "mvr_weight": 10, "psp_weight": 10, "roadside_weight": 20}
+            {
+                "samsara_weight": 60,
+                "mvr_weight": 10,
+                "psp_weight": 10,
+                "roadside_weight": 20,
+            }
         )
         assert w.roadside_weight == 20
 
