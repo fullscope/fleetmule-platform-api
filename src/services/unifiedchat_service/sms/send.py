@@ -52,6 +52,7 @@ class SendSmsService:
         private: bool = False,
         sender_name: str | None = None,
         sender_email: str | None = None,
+        transport_content: str | None = None,
     ) -> UcMessage:
         to_phone = await self._resolve_to_phone()
 
@@ -60,7 +61,8 @@ class SendSmsService:
                 self.transport_inbox
             ).send_sms(
                 to_phone=to_phone,
-                body=content,
+                # Transmit the name-appended text but persist plain ``content``.
+                body=transport_content or content,
                 from_phone=self.transport_inbox.phone_number,
             )
         except TwilioNotConfiguredError as exc:

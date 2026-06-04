@@ -47,6 +47,7 @@ from src.services.unifiedchat_service.inbox_resolver import resolve_transport_in
 from src.services.unifiedchat_service.ringcentral_sms.send import (
     RingCentralSendSmsService,
 )
+from src.services.unifiedchat_service.sender_signature import build_signed_content
 from src.services.unifiedchat_service.sms.send import SendSmsService
 from src.services.unifiedchat_service.telegram.send import SendTelegramService
 
@@ -156,17 +157,30 @@ async def create_message(
     channel_type = _resolve_channel_type(inbox, body.channel_type)
     await assert_can_send_channel(db, current_user, inbox, channel_type)
 
+    # When "include me" is on, build the name-appended text that goes out to the
+    # external channel. The plain ``body.content`` is still what gets persisted,
+    # so the platform only shows the message body.
+    transport_content: str | None = None
+    if body.include_sender_name:
+        fallback_name, _ = _resolve_sender_info(current_user)
+        transport_content = build_signed_content(
+            body.content or "",
+            channel_type,
+            body.sender_name or fallback_name,
+            body.sender_role,
+        )
+
     if channel_type == ChannelType.telegram:
         return await _create_telegram_message(
-            conversation, inbox, current_user, body, db, dispatcher
+            conversation, inbox, current_user, body, db, dispatcher, transport_content
         )
     if channel_type == ChannelType.email:
         return await _create_email_message(
-            conversation, inbox, current_user, body, db, dispatcher
+            conversation, inbox, current_user, body, db, dispatcher, transport_content
         )
     if channel_type == ChannelType.sms:
         return await _create_sms_message(
-            conversation, inbox, current_user, body, db, dispatcher
+            conversation, inbox, current_user, body, db, dispatcher, transport_content
         )
 
     raise HTTPException(
@@ -182,6 +196,7 @@ async def _create_telegram_message(
     body: MessageCreate,
     db: AsyncSession,
     dispatcher,
+    transport_content: str | None = None,
 ) -> MessageRead:
     """Send a text message to a Telegram conversation via SendTelegramService."""
     service = SendTelegramService(db=db, inbox=inbox, conversation=conversation)
@@ -194,6 +209,7 @@ async def _create_telegram_message(
         private=body.private,
         sender_name=body.sender_name or fallback_name,
         sender_email=body.sender_email or fallback_email,
+        transport_content=transport_content,
     )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
@@ -209,6 +225,7 @@ async def _create_sms_message(
     body: MessageCreate,
     db: AsyncSession,
     dispatcher,
+    transport_content: str | None = None,
 ) -> MessageRead:
     """Send an SMS via the inbox's configured provider (Twilio or RingCentral)."""
     transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
@@ -228,6 +245,7 @@ async def _create_sms_message(
             private=body.private,
             sender_name=body.sender_name or fallback_name,
             sender_email=body.sender_email or fallback_email,
+            transport_content=transport_content,
         )
     else:
         service = SendSmsService(
@@ -243,6 +261,7 @@ async def _create_sms_message(
             private=body.private,
             sender_name=body.sender_name or fallback_name,
             sender_email=body.sender_email or fallback_email,
+            transport_content=transport_content,
         )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
@@ -258,6 +277,7 @@ async def _create_email_message(
     body: MessageCreate,
     db: AsyncSession,
     dispatcher,
+    transport_content: str | None = None,
 ) -> MessageRead:
     """Send a text message via AgentMail and persist the outgoing message."""
     transport_inbox = await resolve_transport_inbox(db, inbox, "email")
@@ -285,6 +305,7 @@ async def _create_email_message(
         private=body.private,
         sender_name=body.sender_name or fallback_name,
         sender_email=body.sender_email or fallback_email,
+        transport_content=transport_content,
     )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
