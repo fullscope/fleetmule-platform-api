@@ -187,6 +187,62 @@ class TestSendSmsHappyPath:
         assert call_kwargs["from_phone"] is None
 
 
+class TestSendSmsTransportContent:
+    """``transport_content`` (the signed text) is sent; plain ``content`` is
+    persisted."""
+
+    async def test_signed_text_sent_but_plain_content_persisted(self):
+        svc = _service()
+        contact = MagicMock()
+        contact.phone_number = "+15551234567"
+        twilio_svc = _twilio_service(send_sms_return=MagicMock(sid="SMx"))
+        create_mock = AsyncMock(return_value=make_message())
+
+        with (
+            patch.object(
+                UcContact, "find", new_callable=AsyncMock, return_value=contact
+            ),
+            patch.object(
+                send_module, "get_twilio_service_for_inbox", return_value=twilio_svc
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+        ):
+            await svc.send_text(
+                content="hi",
+                sender_id=1,
+                transport_content="hi\n\nAlice\nRecruiter",
+            )
+
+        # The signed body goes over the wire...
+        assert twilio_svc.send_sms.call_args.kwargs["body"] == "hi\n\nAlice\nRecruiter"
+        # ...the persisted message stays plain.
+        assert create_mock.call_args[1]["content"] == "hi"
+
+    async def test_falls_back_to_content_when_no_transport_content(self):
+        svc = _service()
+        contact = MagicMock()
+        contact.phone_number = "+15551234567"
+        twilio_svc = _twilio_service(send_sms_return=MagicMock(sid="SMy"))
+
+        with (
+            patch.object(
+                UcContact, "find", new_callable=AsyncMock, return_value=contact
+            ),
+            patch.object(
+                send_module, "get_twilio_service_for_inbox", return_value=twilio_svc
+            ),
+            patch.object(
+                MessageBuilder,
+                "create",
+                new_callable=AsyncMock,
+                return_value=make_message(),
+            ),
+        ):
+            await svc.send_text(content="hi", sender_id=1)
+
+        assert twilio_svc.send_sms.call_args.kwargs["body"] == "hi"
+
+
 class TestSendSmsTwilioErrors:
     async def test_maps_auth_failure_to_502(self):
         svc = _service()

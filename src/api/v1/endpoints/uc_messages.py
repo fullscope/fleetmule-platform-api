@@ -47,7 +47,10 @@ from src.services.unifiedchat_service.inbox_resolver import resolve_transport_in
 from src.services.unifiedchat_service.ringcentral_sms.send import (
     RingCentralSendSmsService,
 )
-from src.services.unifiedchat_service.sender_signature import build_signed_content
+from src.services.unifiedchat_service.sender_signature import (
+    build_email_signature_html,
+    build_signed_content,
+)
 from src.services.unifiedchat_service.sms.send import SendSmsService
 from src.services.unifiedchat_service.telegram.send import SendTelegramService
 
@@ -157,18 +160,31 @@ async def create_message(
     channel_type = _resolve_channel_type(inbox, body.channel_type)
     await assert_can_send_channel(db, current_user, inbox, channel_type)
 
-    # When "include me" is on, build the name-appended text that goes out to the
+    # When "include me" is on, build the name signature that goes out to the
     # external channel. The plain ``body.content`` is still what gets persisted,
     # so the platform only shows the message body.
+    #
+    # telegram/sms transmit plain text, so we sign the whole body here. Email's
+    # outbound body is rich HTML resolved inside the send service (the endpoint
+    # only sees ``body.content``), so we hand the service an HTML signature it
+    # appends to the real body — otherwise rich HTML would be clobbered by the
+    # plain-text content. See ``_create_email_message``.
     transport_content: str | None = None
+    email_signature_html: str | None = None
     if body.include_sender_name:
         fallback_name, _ = _resolve_sender_info(current_user)
-        transport_content = build_signed_content(
-            body.content or "",
-            channel_type,
-            body.sender_name or fallback_name,
-            body.sender_role,
-        )
+        sender_name = body.sender_name or fallback_name
+        if channel_type == ChannelType.email:
+            email_signature_html = build_email_signature_html(
+                sender_name, body.sender_role
+            )
+        else:
+            transport_content = build_signed_content(
+                body.content or "",
+                channel_type,
+                sender_name,
+                body.sender_role,
+            )
 
     if channel_type == ChannelType.telegram:
         return await _create_telegram_message(
@@ -176,7 +192,13 @@ async def create_message(
         )
     if channel_type == ChannelType.email:
         return await _create_email_message(
-            conversation, inbox, current_user, body, db, dispatcher, transport_content
+            conversation,
+            inbox,
+            current_user,
+            body,
+            db,
+            dispatcher,
+            email_signature_html,
         )
     if channel_type == ChannelType.sms:
         return await _create_sms_message(
@@ -277,7 +299,7 @@ async def _create_email_message(
     body: MessageCreate,
     db: AsyncSession,
     dispatcher,
-    transport_content: str | None = None,
+    signature_html: str | None = None,
 ) -> MessageRead:
     """Send a text message via AgentMail and persist the outgoing message."""
     transport_inbox = await resolve_transport_inbox(db, inbox, "email")
@@ -305,7 +327,7 @@ async def _create_email_message(
         private=body.private,
         sender_name=body.sender_name or fallback_name,
         sender_email=body.sender_email or fallback_email,
-        transport_content=transport_content,
+        signature_html=signature_html,
     )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
