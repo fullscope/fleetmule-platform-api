@@ -1,7 +1,12 @@
 from datetime import datetime
 
 from fleetmule_core.models.uc_message import ContentType, MessageType
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+
+# Upper bound for the free-text signature fields appended to outbound messages.
+# Values longer than this are silently truncated rather than rejected so a long
+# job title never fails an otherwise-valid send.
+_SIGNATURE_FIELD_MAX_LEN = 100
 
 
 class MessageCreate(BaseModel):
@@ -22,6 +27,19 @@ class MessageCreate(BaseModel):
     include_sender_name: bool = False
     # Sender's role label, used as the second line of the appended signature.
     sender_role: str | None = None
+
+    @field_validator("sender_name", "sender_role")
+    @classmethod
+    def _cap_signature_fields(cls, value: str | None) -> str | None:
+        """Trim and length-cap the attacker-influenced signature fields.
+
+        These get appended to outbound messages, so bound them here rather than
+        trusting the client. Truncate instead of reject so a long value just
+        gets clipped rather than failing the whole send.
+        """
+        if value is None:
+            return None
+        return value.strip()[:_SIGNATURE_FIELD_MAX_LEN]
 
 
 class MessageRead(BaseModel):
