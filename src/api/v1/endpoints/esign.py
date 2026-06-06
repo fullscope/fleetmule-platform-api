@@ -1888,6 +1888,8 @@ async def create_agreement(
     email_service = get_email_service()
 
     first_signer = None
+    # Track every created signer so we can delete them on email-bounce cleanup.
+    created_signers: list[EsignSigner] = []
 
     for signer_data in sorted(agreement_in.signers, key=lambda x: x.get("order", 1)):
         resolved_signer_data = dict(signer_data)
@@ -1910,6 +1912,7 @@ async def create_agreement(
         # Fallback: if name is not provided or is just the email prefix, keep as-is
         signer = EsignSigner(agreement_id=agreement.id, **resolved_signer_data)
         await signer.save(db)
+        created_signers.append(signer)
         if first_signer is None:
             first_signer = signer
 
@@ -1920,15 +1923,48 @@ async def create_agreement(
         signing_url = (
             f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{first_signer.token}"
         )
+        from agentmail.messages.errors.message_rejected_error import (
+            MessageRejectedError,
+        )
+
         from src.utils.email_compat import idem_kwargs
 
-        email_service.send_esign_request(
-            signer_name=first_signer.name,
-            signer_email=first_signer.email,
-            agreement_title=agreement_title,
-            signing_url=signing_url,
-            **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{first_signer.id}:req"),
-        )
+        try:
+            email_service.send_esign_request(
+                signer_name=first_signer.name,
+                signer_email=first_signer.email,
+                agreement_title=agreement_title,
+                signing_url=signing_url,
+                **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{first_signer.id}:req"),
+            )
+        except MessageRejectedError as exc:
+            logger.warning(
+                "esign_email_bounced",
+                signer_email=first_signer.email,
+                error_body=str(exc.body),
+            )
+            # Clean up the already-committed signers and agreement so the
+            # 422 response leaves no orphaned rows.  Audit events are created
+            # AFTER the email send (below), so nothing else needs cleanup here.
+            # Wrap cleanup in its own try/except: a cleanup failure must not
+            # suppress the 422 — the caller still gets the actionable error.
+            try:
+                for s in created_signers:
+                    await s.delete(db)
+                await agreement.delete(db)
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "esign_email_bounce_cleanup_failed",
+                    agreement_id=agreement.id,
+                    error=str(cleanup_exc),
+                )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"Email could not be delivered to {first_signer.email} — recipient "
+                    "address has bounced. Please update the driver's email address."
+                ),
+            ) from exc
         email_event = EsignEvent(
             agreement_id=agreement.id,
             type=EsignEventType.email_sent,
@@ -2782,17 +2818,35 @@ async def create_package(
         f"/{package.uuid}/{package.signer_token}"
     )
     if signer_email:
+        from agentmail.messages.errors.message_rejected_error import (
+            MessageRejectedError,
+        )
+
         from src.utils.email_compat import idem_kwargs
 
-        email_service.send_esign_package_request(
-            signer_name=signer_name,
-            signer_email=signer_email,
-            package_name=package_name,
-            document_count=len(resolved_template_ids),
-            document_names=template_names,
-            signing_url=signing_url,
-            **idem_kwargs(f"esign:pkg:{package.id}:req"),
-        )
+        try:
+            email_service.send_esign_package_request(
+                signer_name=signer_name,
+                signer_email=signer_email,
+                package_name=package_name,
+                document_count=len(resolved_template_ids),
+                document_names=template_names,
+                signing_url=signing_url,
+                **idem_kwargs(f"esign:pkg:{package.id}:req"),
+            )
+        except MessageRejectedError as exc:
+            logger.warning(
+                "esign_package_email_bounced",
+                signer_email=signer_email,
+                error_body=str(exc.body),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"Email could not be delivered to {signer_email} — recipient "
+                    "address has bounced. Please update the driver's email address."
+                ),
+            ) from exc
         # Log email_sent event for each agreement in the package
         await db.flush()  # ensure all agreements are visible for the query
         pkg_agreements_result = await db.exec(
