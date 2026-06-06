@@ -6,13 +6,17 @@ import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.subtask import Subtask
+from fleetmule_core.models.task import Task
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
+from fleetmule_core.schemas.task import TaskRead
 from pydantic import BaseModel, model_validator
-from sqlmodel import select
+from sqlalchemy import case, func
+from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import (
@@ -708,6 +712,59 @@ async def get_conversation(
     if msg and (inbox is None or message_channel_allowed(allowed, msg.channel_type)):
         data.last_message = MessageRead.model_validate(msg)
     return data
+
+
+@router.get("/{conversation_id}/tasks", response_model=list[TaskRead])
+async def list_conversation_tasks(
+    conversation_id: int,
+    carrier_scope: UcCarrierScope,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """List tasks created from this conversation (AI-created and any human
+    tasks back-linked to it), newest first. Powers the conversation header's
+    task-history button.
+    """
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+
+    result = await db.exec(
+        select(Task)
+        .where(Task.source_conversation_id == conversation_id)
+        .order_by(desc(Task.created_at), desc(Task.id))
+    )
+    tasks = list(result.all())
+
+    items = [TaskRead.model_validate(t, from_attributes=True) for t in tasks]
+
+    # Inject subtask counts (mirrors tasks.py:list_tasks).
+    if tasks:
+        task_ids = [t.id for t in tasks]
+        count_stmt = (
+            select(
+                Subtask.task_id,
+                func.count().label("total"),
+                func.sum(
+                    case((Subtask.is_completed == True, 1), else_=0)  # noqa: E712
+                ).label("completed"),
+            )
+            .where(Subtask.task_id.in_(task_ids))
+            .group_by(Subtask.task_id)
+        )
+        count_result = await db.exec(count_stmt)
+        counts_map = {
+            row.task_id: (row.total, row.completed or 0) for row in count_result.all()
+        }
+        for item in items:
+            total, completed = counts_map.get(item.id, (0, 0))
+            item.subtask_count = total
+            item.subtask_completed_count = completed
+
+    return items
 
 
 @router.patch("/{conversation_id}", response_model=ConversationRead)

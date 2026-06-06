@@ -60,6 +60,7 @@ _CATEGORY_DISPLAY_NAMES: dict[str, str] = {
     "uc_call_outgoing": "Call Minutes (Outgoing)",
     "uc_call_transcription": "Transcription Minutes",
     "uc_call_summary": "AI Call Summary",
+    "uc_conversation_analysis": "AI Conversation Analysis",
 }
 
 # Categories that report row-count usage (one row per event).
@@ -78,8 +79,11 @@ _UC_MINUTE_CATEGORIES: tuple[str, ...] = (
     "uc_call_transcription",
 )
 
-# Categories whose credits are token-weighted (existing semantics).
-_UC_CREDIT_CATEGORIES: tuple[str, ...] = ("uc_call_summary",)
+# Categories whose credits are token-weighted, mapped to their limit column.
+_UC_CREDIT_LIMIT_KEYS: dict[str, str] = {
+    "uc_call_summary": "uc_call_summary_credits_limit",
+    "uc_conversation_analysis": "uc_conversation_analysis_credits_limit",
+}
 
 
 def _resolve_category_source(category: str) -> tuple[str, str | None]:
@@ -260,10 +264,10 @@ async def get_usage_summary(
             )
         )
 
-    for cat_key in _UC_CREDIT_CATEGORIES:
+    for cat_key, limit_key in _UC_CREDIT_LIMIT_KEYS.items():
         cat_data = categories_raw.get(cat_key, {"credits": 0, "count": 0})
         used_credits = cat_data["credits"]
-        credit_limit = limits.get("uc_call_summary_credits_limit")
+        credit_limit = limits.get(limit_key)
         pct = (
             round((used_credits / credit_limit) * 100, 2)
             if credit_limit and credit_limit > 0

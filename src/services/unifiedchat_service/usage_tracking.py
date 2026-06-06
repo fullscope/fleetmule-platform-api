@@ -32,7 +32,7 @@ from src.services.unifiedchat_service.usage_categories import (
     CATEGORY_UC_CALL_OUTGOING,
     CATEGORY_UC_CALL_SUMMARY,
     CATEGORY_UC_CALL_TRANSCRIPTION,
-    CATEGORY_UC_CONVERSATION_SUMMARY,
+    CATEGORY_UC_CONVERSATION_ANALYSIS,
     CATEGORY_UC_EMAIL_INCOMING,
     CATEGORY_UC_EMAIL_OUTGOING,
     CATEGORY_UC_SMS_INCOMING,
@@ -267,7 +267,7 @@ async def track_call_summary_tokens(
     )
 
 
-async def track_conversation_summary_tokens(
+async def track_conversation_analysis_tokens(
     db: AsyncSession,
     *,
     carrier_id: int | None,
@@ -280,7 +280,8 @@ async def track_conversation_summary_tokens(
     user_id: int | None = None,
     message_id: int | None = None,
 ) -> None:
-    """Record AI conversation-summary tokens. Always tracked regardless of inbox config."""
+    """Record the conversation-analysis bot's LLM tokens (one combined
+    summary + task-creation call). Always tracked regardless of inbox config."""
     if carrier_id is None:
         return
     if input_tokens <= 0 and output_tokens <= 0:
@@ -289,7 +290,7 @@ async def track_conversation_summary_tokens(
         db,
         carrier_id=carrier_id,
         user_id=user_id,
-        category=CATEGORY_UC_CONVERSATION_SUMMARY,
+        category=CATEGORY_UC_CONVERSATION_ANALYSIS,
         source=SOURCE_UC,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -346,7 +347,7 @@ __all__ = [
     "track_call_completed",
     "track_call_summary_tokens",
     "track_call_transcription",
-    "track_conversation_summary_tokens",
+    "track_conversation_analysis_tokens",
     "track_email_incoming",
     "track_email_outgoing",
     "track_sms_incoming",

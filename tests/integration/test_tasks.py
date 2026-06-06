@@ -325,6 +325,10 @@ class TestTasksCreateEndpoint:
         assert data["created_by"] == admin_user.id
         assert data["completed_at"] is None
         assert data["completed_by"] is None
+        # Human-created tasks default to the human provenance with no
+        # conversation backlink.
+        assert data["created_source"] == "human"
+        assert data["source_conversation_id"] is None
 
     @pytest.mark.asyncio
     async def test_create_task_all_fields(
