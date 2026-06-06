@@ -7,6 +7,7 @@ Handler functions use ``carrier_id`` path parameters. Service-layer kwargs
 still use ``client_id=`` naming (DB column rename deferred to RBV2.8).
 """
 
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -381,13 +382,19 @@ async def delete_carrier(
     current_user: CurrentUser,
     carrier_id: int,
 ) -> None:
-    """Delete a carrier."""
+    """Soft-delete a carrier by setting deleted_at.
+
+    The carrier row and all linked data (drivers, documents, etc.) are
+    retained in the database.  Subsequent lookups treat the carrier as
+    non-existent (404).
+    """
     carrier = await Client.find(db, carrier_id)
-    if carrier is None:
+    if carrier is None or carrier.deleted_at is not None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Carrier not found"
         )
-    await carrier.delete(db)
+    carrier.deleted_at = datetime.now(UTC)
+    await carrier.save(db)
     log.info("carrier_deleted", carrier_id=carrier.id, user_id=current_user.id)
 
 
