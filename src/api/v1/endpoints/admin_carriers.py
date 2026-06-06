@@ -113,7 +113,7 @@ async def list_all_carriers(
     carrier membership — super admins can see every carrier.
     Supports full-text search on name and USDOT number.
     """
-    stmt = select(Client)
+    stmt = select(Client).where(Client.deleted_at.is_(None))
 
     if search:
         search_term = f"%{escape_ilike(search)}%"
@@ -154,7 +154,9 @@ async def get_platform_statistics(
     - Total active, non-archived drivers across all carriers
     - Total active, non-archived vehicles across all carriers
     """
-    carriers_stmt = select(func.count()).select_from(Client)
+    carriers_stmt = (
+        select(func.count()).select_from(Client).where(Client.deleted_at.is_(None))
+    )
     users_stmt = select(func.count()).select_from(User)
     active_drivers_stmt = (
         select(func.count())
