@@ -285,6 +285,8 @@ class IncidentCreate(IncidentBase):
 class IncidentUpdate(IncidentBase):
     model_config = ConfigDict(extra="ignore")
 
+    incident_number: str | None = None
+
     claims: list[IncidentClaimCreate] | None = None
     vehicles: list[IncidentVehicleCreate] | None = None
     other_participants: list[IncidentOtherParticipantCreate] | None = None
