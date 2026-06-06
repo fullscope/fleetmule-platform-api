@@ -271,6 +271,12 @@ class ThirdPartySettings(BaseSettings):
         SecretStr(""), validation_alias="TELEGRAM_BOT_TOKEN"
     )
     TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")
+    # Bot username (without @) used to build "Connect Telegram" deep links:
+    # https://t.me/<TELEGRAM_BOT_USERNAME>?start=<token>
+    # Hardcoded default for now; override via env when the bot username changes.
+    TELEGRAM_BOT_USERNAME: str = Field(
+        "fleetmule_bot", validation_alias="TELEGRAM_BOT_USERNAME"
+    )
     # Webhook secret for validating X-Telegram-Bot-Api-Secret-Token header
     TELEGRAM_WEBHOOK_SECRET: SecretStr = Field(
         SecretStr(""), validation_alias="TELEGRAM_WEBHOOK_SECRET"

@@ -10,6 +10,8 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import get_carrier_permissions_for
 from fleetmule_core.rbac.seed import _CARRIER_PERMISSIONS
 from fleetmule_core.rbac.system_role_service import get_system_permissions_for
+from fleetmule_core.services import user_service
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -20,6 +22,7 @@ from src.core.security import (
     verify_password,
 )
 from src.schemas.user import UserPublic, UserUpdate
+from src.settings import get_settings
 
 router = APIRouter()  # Self-management (write) — UNTAGGED for agents
 context_router = APIRouter()  # Context-only (read) — agent:hiring tagged
@@ -154,4 +157,42 @@ async def update_user_me(
 
     await current_user.save(db)
 
+    return await _build_user_response(current_user, db)
+
+
+class TelegramLinkResponse(BaseModel):
+    deep_link: str
+    expires_at: datetime
+
+
+@router.post("/me/telegram/link-token", response_model=TelegramLinkResponse)
+async def create_telegram_link(
+    current_user: CurrentUser, db: AsyncSessionDep
+) -> TelegramLinkResponse:
+    """Mint a one-time deep link the user taps to connect their Telegram account.
+
+    Opening the returned ``deep_link`` starts the bot with a ``/start <token>``
+    command; the bot consumes the token and links the user's Telegram chat id
+    automatically — no manual chat-id entry required.
+    """
+    settings = get_settings()
+    bot_username = settings.TELEGRAM_BOT_USERNAME
+    if not bot_username:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telegram connection is not configured",
+        )
+    token = await user_service.generate_telegram_link_token(db, current_user)
+    return TelegramLinkResponse(
+        deep_link=f"https://t.me/{bot_username}?start={token}",
+        expires_at=current_user.telegram_link_token_expires_at,
+    )
+
+
+@router.delete("/me/telegram", response_model=UserPublic)
+async def disconnect_telegram_me(
+    current_user: CurrentUser, db: AsyncSessionDep
+) -> Any:
+    """Unlink the current user's Telegram account."""
+    await user_service.disconnect_telegram(db, current_user)
     return await _build_user_response(current_user, db)
