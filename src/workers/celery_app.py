@@ -2,7 +2,10 @@ import ssl
 
 from celery import Celery
 from celery.schedules import crontab
-from celery.signals import worker_process_init  # noqa: F401 — used by decorator
+from celery.signals import (  # noqa: F401 — used by decorators
+    setup_logging,
+    worker_process_init,
+)
 
 from src.settings import settings
 
@@ -135,10 +138,46 @@ app.conf.task_routes = {
 }
 
 
+@setup_logging.connect
+def configure_celery_logging(**_kwargs):
+    """Own logging config in the worker, taking it away from Celery.
+
+    Connecting *any* receiver to ``setup_logging`` disables Celery's built-in
+    logging setup, which otherwise hijacks the root logger (``worker_hijack_
+    root_logger`` defaults to True) and clobbers our handlers — so structlog
+    records, now routed through stdlib via ``setup_global_logging``, would land
+    on Celery's handler and silently vanish.
+
+    This also fixes the locals leak: the worker never ran ``setup_global_logging``
+    before (only the API does, via the FastAPI lifespan), so structlog fell back
+    to its default config — a ``PrintLogger`` plus a rich traceback formatter
+    with ``show_locals=True``. That printed straight to stdout (so logs showed)
+    but dumped every frame's locals on ``logger.exception()``, leaking the full
+    LLM prompt/transcript, message bodies, and PII. Our config uses a plain,
+    locals-free traceback renderer.
+
+    Runs once in the main worker process before forking; children inherit it.
+    """
+    from src.utils.logging import setup_global_logging
+
+    setup_global_logging()
+
+
 @worker_process_init.connect
 def init_worker_logging(**_kwargs):
-    """Silence httpx/httpcore loggers in Celery workers to prevent bot token leakage."""
+    """Re-apply logging in each worker process and silence noisy loggers.
+
+    Re-running ``setup_global_logging`` covers the ``spawn`` pool (which does not
+    inherit the parent's config); it is a harmless no-op-equivalent under
+    ``fork``.
+    """
     import logging
 
+    from src.utils.logging import setup_global_logging
+
+    setup_global_logging()
+
+    # Extra hardening (kept even when setup_global_logging's DEBUG-only silencing
+    # is off): never let httpx/httpcore log request URLs that carry bot tokens.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)

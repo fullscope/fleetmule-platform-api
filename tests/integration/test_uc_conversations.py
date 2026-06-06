@@ -862,3 +862,105 @@ class TestDeleteConversation:
             assert response.status_code == 403
         finally:
             app.dependency_overrides.pop(get_uc_carrier_scope, None)
+
+
+# ---------------------------------------------------------------------------
+# TestListConversationTasks
+# ---------------------------------------------------------------------------
+
+
+class TestListConversationTasks:
+    """GET /{id}/tasks — tasks back-linked to a conversation (header history)."""
+
+    async def test_returns_tasks_for_conversation_with_subtask_counts(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        from fleetmule_core.models.subtask import Subtask
+        from fleetmule_core.models.task import Task, TaskCreatedSource
+
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        task = Task(
+            client_id=_DEFAULT_CARRIER_ID,
+            title="Upload CDL",
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key="upload-cdl",
+        )
+        await task.save(db)
+        await Subtask(
+            task_id=task.id, client_id=_DEFAULT_CARRIER_ID, title="front", sort_order=0
+        ).save(db)
+        await Subtask(
+            task_id=task.id,
+            client_id=_DEFAULT_CARRIER_ID,
+            title="back",
+            sort_order=1,
+            is_completed=True,
+        ).save(db)
+
+        # A task linked to a *different* conversation must not appear.
+        other = await _make_conversation(db, inbox.id, contact.id)
+        await Task(
+            client_id=_DEFAULT_CARRIER_ID,
+            title="Other",
+            source_conversation_id=other.id,
+        ).save(db)
+
+        response = await ac.get(
+            BASE + f"/{conv.id}/tasks",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert len(body) == 1
+        assert body[0]["title"] == "Upload CDL"
+        assert body[0]["created_source"] == "ai_agent"
+        assert body[0]["source_conversation_id"] == conv.id
+        assert body[0]["subtask_count"] == 2
+        assert body[0]["subtask_completed_count"] == 1
+
+    async def test_empty_when_no_tasks(self, uc_client: tuple, db: AsyncSession):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        response = await ac.get(
+            BASE + f"/{conv.id}/tasks",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        assert response.json() == []
+
+    async def test_404_for_missing_conversation(self, uc_client: tuple):
+        ac, _, token = uc_client
+        response = await ac.get(
+            BASE + "/999999/tasks",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 404
+
+    async def test_403_when_carrier_out_of_scope(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=42)
+
+        async def override_carrier_scope():
+            return UcScope(carrier_ids=[999], include_null=False)
+
+        app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
+        try:
+            response = await ac.get(
+                BASE + f"/{conv.id}/tasks",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 403
+        finally:
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)

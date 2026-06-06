@@ -138,12 +138,13 @@ class TestUsageSummaryEndpoint:
         assert "billing_period_start" in data
         assert "billing_period_end" in data
 
-        # Fifteen categories: molly_agent, document_ai, bulk_intake;
+        # Sixteen categories: molly_agent, document_ai, bulk_intake;
         # UnifiedChat: uc_email_{incoming,outgoing}, uc_sms_{incoming,outgoing},
-        # uc_call_{incoming,outgoing,transcription,summary};
+        # uc_call_{incoming,outgoing,transcription,summary},
+        # uc_conversation_analysis;
         # domain stats: mvr_checks, clearinghouse_queries, psp_checks,
         # agreements_signed.
-        assert len(data["categories"]) == 15
+        assert len(data["categories"]) == 16
         cat_keys = {c["category"] for c in data["categories"]}
         assert "molly_agent" in cat_keys
         assert "document_ai" in cat_keys

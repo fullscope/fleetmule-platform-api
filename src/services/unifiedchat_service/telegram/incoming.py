@@ -1,3 +1,5 @@
+from dataclasses import dataclass, field
+
 import httpx
 import structlog
 from fleetmule_core.models.carrier import Carrier
@@ -25,6 +27,19 @@ logger = structlog.get_logger(__name__)
 _GROUP_CHAT_TYPES = {"group", "supergroup"}
 
 
+@dataclass
+class PreparedMessage:
+    """Pre-built message content, bypassing ``_extract_content``.
+
+    Used by the media-group finalize path to create one grouped message whose
+    ``content_attributes.attachments`` holds every album image.
+    """
+
+    content: str | None
+    content_type: str
+    content_attributes: dict = field(default_factory=dict)
+
+
 class TelegramIncomingMessageService:
     """Process an incoming Telegram message into the unified inbox."""
 
@@ -45,7 +60,9 @@ class TelegramIncomingMessageService:
         self.dispatcher = dispatcher
         self.is_group = chat_type in _GROUP_CHAT_TYPES
 
-    async def process(self, message_data: dict):
+    async def process(
+        self, message_data: dict, *, prepared: PreparedMessage | None = None
+    ):
         sender = message_data.get("from", {})
         if not sender.get("id"):
             logger.warning(
@@ -108,7 +125,16 @@ class TelegramIncomingMessageService:
         await self._ensure_channel_telegram()
 
         # Step 4: create message
-        content, content_type, media_attrs = await self._extract_content(message_data)
+        if prepared is not None:
+            # Media-group finalize supplies the content + attachments array.
+            content = prepared.content
+            content_type = prepared.content_type
+            base_attrs = dict(prepared.content_attributes)
+        else:
+            content, content_type, media_attrs = await self._extract_content(
+                message_data
+            )
+            base_attrs = media_attrs or {}
         message_id = str(message_data.get("message_id", ""))
 
         # For group chats, resolve sender name and store extra info
@@ -124,9 +150,9 @@ class TelegramIncomingMessageService:
             content_attributes["sender_username"] = sender.get("username")
             content_attributes["sender_telegram_id"] = sender_id_str
 
-        # Merge media attributes (photo file_id, etc.)
-        if media_attrs:
-            content_attributes.update(media_attrs)
+        # Merge media attributes (photo file_id, album attachments, etc.)
+        if base_attrs:
+            content_attributes.update(base_attrs)
 
         # Extract reply-to and quote data from Telegram message
         reply_to = message_data.get("reply_to_message")
@@ -180,7 +206,19 @@ class TelegramIncomingMessageService:
         )
 
         # Step 5: dispatch events
-        preview_source = content or ("[Media]" if media_attrs else "")
+        attachments = content_attributes.get("attachments")
+        if content:
+            preview_source = content
+        elif attachments:
+            all_images = all(
+                str(a.get("mime_type", "")).startswith("image/") for a in attachments
+            )
+            label = "photos" if all_images else "items"
+            preview_source = f"[Album: {len(attachments)} {label}]"
+        elif base_attrs:
+            preview_source = "[Media]"
+        else:
+            preview_source = ""
         content_preview = (
             preview_source[:140] + "…" if len(preview_source) > 140 else preview_source
         ) or None

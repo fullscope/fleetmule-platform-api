@@ -1,0 +1,532 @@
+"""Tool-calling LLM helper that analyses a conversation in a single pass.
+
+Pure helper — no DB writes and no event dispatch. Called by
+``ConversationAnalysisService`` once it has loaded the conversation's message
+history (with attachment markers and voice-call dialogue), the most-recent
+prior summary, and the list of tasks already auto-created for the conversation.
+
+It folds together what used to be two separate Gemini calls:
+
+1. A current-status **summary** of a driver/candidate conversation (the model
+   decides significance, returning ``is_significant=False`` for greetings,
+   acknowledgements, and content already reflected in the prior summary).
+2. A list of follow-up **tasks** for concrete, actionable work, with entities
+   linked to platform ids. The owning carrier and the conversation's default
+   linked driver/candidate are pre-resolved into the prompt (they are small and
+   always relevant), but the carrier's full driver and candidate rosters are
+   exposed as **tools** (``list_carrier_drivers`` / ``list_carrier_candidates``)
+   that the model fetches on demand — so a greeting that needs no entity link
+   never pulls the roster. Proposed tasks are de-duplicated against the tasks
+   already created for the conversation.
+
+The agent is capped at ``_MAX_AGENT_REQUESTS`` (2) model requests, i.e. exactly
+one optional tool-call round: the model may fetch the rosters in a single step
+(both list tools at once) and must then emit the structured output. This keeps
+the run short and predictable — it can never loop through many tool rounds.
+
+The caller supplies the prior summary, the open-task list, the small entity
+context, the roster-fetching callables (in ``AnalysisDeps``), and only the
+conversation's new messages (incoming and outgoing) since the last summary.
+The caller decides which half of the output to persist: the summary only when
+the conversation is driver-linked, the tasks whenever there is an owning
+carrier.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import date
+
+import structlog
+from fleetmule_core.models.task import TaskPriority
+from fleetmule_core.settings import get_settings
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.providers.google import GoogleProvider
+from pydantic_ai.usage import UsageLimits
+
+logger = structlog.get_logger(__name__)
+
+
+ANALYSIS_MODEL_SPEC = "gemini-2.5-flash"
+
+# Gemini 429 retry configuration (mirrors src/workers/tasks/agent_runner.py).
+_GEMINI_MAX_RETRIES = 1
+_GEMINI_BACKOFF_BASE = 3
+
+# Hard cap on the number of model requests per analysis run. Two requests allow
+# exactly one tool-call round: request 1 may call the roster tools, request 2
+# must emit the structured output. This keeps the agent short-running — it can
+# never loop through repeated tool rounds.
+_MAX_AGENT_REQUESTS = 2
+
+
+@dataclass
+class AnalysisDeps:
+    """Per-run dependencies the roster tools call back into.
+
+    The caller (``ConversationAnalysisService``) owns the DB session, so it
+    supplies two zero-arg async callables that fetch + format the carrier's
+    driver and candidate rosters. The agent invokes them lazily via the tools,
+    so a conversation that needs no entity link never triggers a roster query.
+    """
+
+    list_drivers: Callable[[], Awaitable[str]]
+    list_candidates: Callable[[], Awaitable[str]]
+
+
+class ConversationAnalysisError(RuntimeError):
+    """A model call failed during conversation analysis.
+
+    Carries a deliberately compact, log-safe message. A Gemini 4xx echoes the
+    ENTIRE request — i.e. the full LLM prompt (transcript, prior summary, known
+    entities) — back inside ``ModelHTTPError.body``, and that body is part of
+    the exception's message. Logging the raw error (or its traceback) would dump
+    the whole prompt into the logs, so we wrap it in this error and never let the
+    original surface.
+    """
+
+
+def _sanitize_model_error(exc: Exception) -> str:
+    """Return a short, log-safe description of a model error.
+
+    Pulls only the HTTP status and the provider's brief error message, dropping
+    the response body/details that echo the full request prompt. Falls back to
+    the exception class name — never ``str(exc)``, which includes the body for
+    ``ModelHTTPError``.
+    """
+    parts: list[str] = []
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        parts.append(f"status_code={status}")
+
+    message: str | None = None
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            message = err.get("message") or err.get("status")
+    if message is None:
+        message = type(exc).__name__
+
+    parts.append(str(message)[:300])
+    return ", ".join(parts)
+
+
+class ProposedSubtask(BaseModel):
+    title: str = Field(description="Short, actionable checklist item.")
+
+
+class ProposedTaskAttachment(BaseModel):
+    source_message_id: int = Field(
+        description=(
+            "The message id (from the [ATTACHMENTS msg=...] marker in the "
+            "transcript) that carries the file to attach."
+        )
+    )
+    attachment_ref: str = Field(
+        description=(
+            "The exact attachment reference from the transcript marker — the "
+            "email attachment_id or the telegram_file_id."
+        )
+    )
+
+
+class ProposedTask(BaseModel):
+    title: str = Field(description="Concise imperative task title.")
+    description: str | None = Field(
+        default=None,
+        description=(
+            "What needs to be done and why, grounded in the conversation. "
+            "Name the person involved even if you could not resolve them to a "
+            "platform entity."
+        ),
+    )
+    notes: str | None = Field(
+        default=None, description="Optional extra context or caveats."
+    )
+    due_date: date | None = Field(
+        default=None,
+        description=(
+            "ISO 'YYYY-MM-DD'. Derive from explicit or relative dates in the "
+            "conversation ('by Friday', 'tomorrow') using today's date. Omit "
+            "if no date is implied."
+        ),
+    )
+    priority: TaskPriority = Field(default=TaskPriority.normal)
+    linked_entity_type: str | None = Field(
+        default=None,
+        description=(
+            "One of 'driver', 'candidate', 'carrier' — the kind of platform "
+            "entity this task is about. Null if no entity could be resolved."
+        ),
+    )
+    linked_entity_id: int | None = Field(
+        default=None,
+        description=(
+            "The platform id of the linked entity, resolved via the search "
+            "tools. Null if you could not confidently resolve one — never "
+            "guess an id."
+        ),
+    )
+    dedup_key: str = Field(
+        description=(
+            "A short, stable, normalized slug describing the task's intent "
+            "(lowercase, hyphen-separated), e.g. 'upload-cdl-andrew-smith' or "
+            "'schedule-road-test-jdoe'. Re-use the SAME slug for the same "
+            "underlying work so it is never created twice."
+        )
+    )
+    subtasks: list[ProposedSubtask] = Field(default_factory=list)
+    attachments: list[ProposedTaskAttachment] = Field(default_factory=list)
+    source_message_id: int | None = Field(
+        default=None,
+        description="The message id that most directly motivates this task.",
+    )
+
+
+class ConversationAnalysisOutput(BaseModel):
+    # --- Summary half (persisted only for driver-linked conversations) ---
+    is_significant: bool = Field(
+        description=(
+            "True only when the most recent content materially advances the "
+            "story beyond the previous summary. False for greetings, "
+            "acknowledgements, simple thanks, read receipts, or any exchange "
+            "that does not change what we know about the driver."
+        )
+    )
+    summary: str | None = Field(
+        default=None,
+        description=(
+            "3-4 sentence current-status summary describing what is happening "
+            "with this driver/candidate right now. Required when "
+            "is_significant=True; omit otherwise."
+        ),
+    )
+    topics: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Up to 5 short topic tags (1-3 words each) describing the themes "
+            "of the current state, e.g. 'scheduling', 'documents pending', "
+            "'pay question'."
+        ),
+    )
+    reason_skipped: str | None = Field(
+        default=None,
+        description=(
+            "When is_significant=False, a brief reason describing why the new "
+            "content does not warrant updating the summary."
+        ),
+    )
+
+    # --- Task half (persisted whenever there is an owning carrier) ---
+    task: ProposedTask | None = Field(
+        default=None,
+        description=(
+            "The SINGLE follow-up task to create, or null when the conversation "
+            "contains no concrete actionable work (or it is already covered by an "
+            "existing open task). When several actionable items appear in the "
+            "content, do NOT emit multiple tasks — capture the overall goal in "
+            "this one task and break the individual items into its subtasks."
+        ),
+    )
+    reasoning: str | None = Field(
+        default=None,
+        description="Brief note on what was found or why nothing was created.",
+    )
+
+
+_SYSTEM_PROMPT = (
+    "You are an operations assistant for a trucking carrier (DOT-regulated "
+    "commercial driving). You read a conversation between the carrier's staff "
+    "and outside parties (drivers, candidates, contacts) and produce TWO "
+    "things in one structured output: a current-status SUMMARY and a list of "
+    "follow-up TASKS.\n\n"
+    "=== SUMMARY ===\n"
+    "Produce a 3-4 sentence CURRENT-STATUS summary describing what is "
+    "happening with this driver right now — open questions, agreed next "
+    "steps, blockers, schedule changes, decisions, document requests, or "
+    "escalations.\n\n"
+    "Significance rules — set is_significant=false when the latest content "
+    "adds NO meaningful information beyond the previous summary:\n"
+    "- Greetings, small talk, social pleasantries ('hi', 'thanks').\n"
+    "- Bare acknowledgements ('ok', 'got it', 'sounds good').\n"
+    "- Read receipts and delivery status updates.\n"
+    "- Pure repeats of what's already in the previous summary.\n"
+    "- Empty or near-empty messages (single emoji, etc.).\n"
+    "Set is_significant=true ONLY when the latest content adds something the "
+    "operator should know — a schedule change, an answer to a pending "
+    "question, a new question raised, a problem reported, an agreement "
+    "reached, a document mention, a refusal, an availability update, an "
+    "escalation, or any concrete fact not already reflected.\n"
+    "Summary style (only when significant): 3-4 short sentences, neutral "
+    "tone, no bullet lists; describe the CURRENT state, not the history; lead "
+    "with the most operationally relevant fact; never invent facts; never "
+    "quote PII (SSN, license numbers); refer to the driver by name when "
+    "available, else 'the driver'/'the candidate'. When is_significant=false, "
+    "leave summary=null and populate reason_skipped with a short reason.\n\n"
+    "=== TASKS ===\n"
+    "Create a task whenever the content carries concrete actionable work — "
+    "document requests ('send your CDL', 'upload medical card'), scheduling "
+    "(road test, orientation, drug test), follow-ups and commitments ('when "
+    "you send your medical card I will check it', \"I'll verify your MVR\"), "
+    "checking or verifying an external system or record (FMCSA Clearinghouse, "
+    "MVR / driving record, background-check status, license verification) — "
+    "even when phrased as an internal note to oneself — answering a pending "
+    "question, fixing a problem, or escalations. BIAS TOWARD CREATING a task: "
+    "if the content names a concrete next step or deliverable, create it. "
+    "Return task=null ONLY when the content is genuinely non-actionable: "
+    "greetings, small talk, bare acknowledgements ('hi', 'thanks', 'ok', "
+    "'got it', 'bye'), read receipts, or messages unrelated to carrier "
+    "operations. The summary and the task are independent: a conversation can "
+    "be significant for the summary while producing no task, or vice versa.\n\n"
+    "ONE TASK ONLY (critical): produce AT MOST ONE task per run — set the "
+    "single 'task' field, never a list. When the content describes SEVERAL "
+    "actionable items (e.g. 'send your CDL, medical card, and SSN card'), do "
+    "NOT split them into multiple tasks: create ONE task whose title captures "
+    "the overall goal (e.g. 'Collect onboarding documents from Andrew') and "
+    "put each individual item in that task's SUBTASKS. Reserve the single task "
+    "for the most important actionable thread when unrelated asks appear.\n\n"
+    "DEDUPLICATION (critical): you are given the list of tasks already "
+    "auto-created for this conversation. Return task=null ONLY when an "
+    "existing open task already covers the SAME SPECIFIC action or "
+    "deliverable — compare the concrete work, not the general topic. A broad "
+    "or umbrella task (e.g. 'Process the candidate's application', 'Onboard "
+    "the driver') does NOT cover a specific, distinct follow-up (e.g. 'Check "
+    "Arnold's medical card when it arrives', 'Verify the MVR result'): create "
+    "the specific task in that case. Suppress only when the new work IS the "
+    "same concrete deliverable as an existing task — never because a broader "
+    "task might loosely include it. Give each task a stable normalized "
+    "'dedup_key' slug for its specific intent.\n\n"
+    "ENTITY LINKING: the prompt gives you the owning carrier and the contact "
+    "this conversation is linked to (the default person). For the carrier's "
+    "wider roster, you have TWO tools: 'list_carrier_drivers' returns the "
+    "active drivers and 'list_carrier_candidates' returns the hiring-pipeline "
+    "candidates, each with ids, names, email/phone, and status. IMPORTANT: you "
+    "get only ONE tool-calling step, so if a task is about a specific person "
+    "who is NOT obviously the default contact, call BOTH tools together in that "
+    "single step, then produce your final output — you cannot fetch the roster "
+    "again afterwards. If every task is about the default contact (or there are "
+    "no tasks at all), do not call the tools. To link a task, find the person "
+    "in the returned roster — match on the name (and email/phone when the "
+    "message gives one) — then copy that entry's id, using "
+    "linked_entity_type='driver' for a roster driver, 'candidate' for a roster "
+    "candidate, and 'carrier' for carrier-level work. When the message just "
+    "refers to the contact generically, use the linked default entity. If the "
+    "named person is NOT in the roster, or several entries match and you "
+    "cannot tell which, leave linked_entity_id null (still create the task and "
+    "name the person in the description) — NEVER guess an id.\n\n"
+    "ATTACHMENTS: when a message asks to upload/send/attach a file (e.g. "
+    "'upload this CDL front and back to Andrew'), look at the "
+    "[ATTACHMENTS msg=<id> files=...] marker on that message in the "
+    "transcript and add each relevant file to the task's 'attachments' using "
+    "the exact source_message_id and attachment_ref shown.\n\n"
+    "Fill due_date from explicit or relative dates using today's date. Break "
+    "multi-step asks into subtasks. Never invent facts and never put PII "
+    "(SSN, full license numbers) in titles."
+)
+
+
+async def _list_carrier_drivers(ctx: RunContext[AnalysisDeps]) -> str:
+    """List the carrier's active drivers for entity linking.
+
+    Returns one line per driver with id, name, email, phone, and status. Use a
+    returned id as linked_entity_id (with linked_entity_type='driver') when a
+    task is about that driver. Call this together with list_carrier_candidates
+    in your single tool-calling step if you need to look anyone up — you cannot
+    call tools again after that step.
+    """
+    return await ctx.deps.list_drivers()
+
+
+async def _list_carrier_candidates(ctx: RunContext[AnalysisDeps]) -> str:
+    """List the carrier's hiring-pipeline candidates for entity linking.
+
+    Returns one line per candidate with id, name, email, phone, and status. Use
+    a returned id as linked_entity_id (with linked_entity_type='candidate') when
+    a task is about that candidate. Call this together with list_carrier_drivers
+    in your single tool-calling step if you need to look anyone up — you cannot
+    call tools again after that step.
+    """
+    return await ctx.deps.list_candidates()
+
+
+_agent_singleton: Agent[AnalysisDeps, ConversationAnalysisOutput] | None = None
+
+
+def _get_agent() -> Agent[AnalysisDeps, ConversationAnalysisOutput]:
+    global _agent_singleton
+    if _agent_singleton is not None:
+        return _agent_singleton
+    s = get_settings()
+    if not s.GOOGLE_API_KEY:
+        raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
+    provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
+    # The carrier roster is exposed as two tools rather than dumped into the
+    # prompt, so the model only fetches it when a task needs an entity link. The
+    # run is capped at _MAX_AGENT_REQUESTS (see _run_agent_with_retry), giving at
+    # most one tool-call round before the structured output.
+    _agent_singleton = Agent(
+        GoogleModel(ANALYSIS_MODEL_SPEC, provider=provider),
+        deps_type=AnalysisDeps,
+        output_type=ConversationAnalysisOutput,
+        tools=[_list_carrier_drivers, _list_carrier_candidates],
+        system_prompt=_SYSTEM_PROMPT,
+    )
+    return _agent_singleton
+
+
+async def _run_agent_with_retry(
+    agent: Agent[AnalysisDeps, ConversationAnalysisOutput],
+    prompt: str,
+    deps: AnalysisDeps,
+):
+    """Run the agent with exponential backoff on Gemini 429 rate-limit errors.
+
+    Mirrors ``src/workers/tasks/agent_runner.py``: retries on
+    RESOURCE_EXHAUSTED (429) with increasing delay, otherwise propagates. The
+    run is capped at ``_MAX_AGENT_REQUESTS`` model requests so the agent can
+    perform at most one tool-call round before it must emit its output.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(_GEMINI_MAX_RETRIES):
+        try:
+            return await agent.run(
+                prompt,
+                deps=deps,
+                usage_limits=UsageLimits(request_limit=_MAX_AGENT_REQUESTS),
+            )
+        except Exception as exc:
+            last_exc = exc
+            exc_str = str(exc)
+            is_rate_limit = "429" in exc_str and "RESOURCE_EXHAUSTED" in exc_str
+            is_last_attempt = attempt >= _GEMINI_MAX_RETRIES - 1
+            if is_rate_limit and not is_last_attempt:
+                delay = _GEMINI_BACKOFF_BASE * (2**attempt)
+                logger.warning(
+                    "conversation_analysis_rate_limited_retrying",
+                    attempt=attempt + 1,
+                    max_retries=_GEMINI_MAX_RETRIES,
+                    delay_seconds=delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            # Re-raise as a sanitized error with the chain broken (``from None``)
+            # so the original ModelHTTPError — whose message embeds the echoed
+            # request prompt in its body — never reaches the logs.
+            raise ConversationAnalysisError(_sanitize_model_error(exc)) from None
+    raise ConversationAnalysisError(_sanitize_model_error(last_exc)) from None  # type: ignore[arg-type]
+
+
+def _format_prompt(
+    transcript: str,
+    prior_summary: str | None,
+    existing_tasks_summary: str,
+    entity_context: str,
+    today: date,
+) -> str:
+    parts = [f"Today's date is {today.isoformat()}."]
+    if prior_summary:
+        parts.append(
+            "Previous summary (the current understanding of this driver's "
+            "status, covering everything up to the messages below):\n"
+            f"{prior_summary}"
+        )
+    else:
+        parts.append(
+            "Previous summary: (none — either this is the first time we are "
+            "summarising this conversation, or it is not driver-linked)"
+        )
+    if existing_tasks_summary:
+        parts.append(
+            "Tasks already auto-created for this conversation (do NOT recreate "
+            "equivalent work):\n" + existing_tasks_summary
+        )
+    else:
+        parts.append("No tasks have been auto-created for this conversation yet.")
+    if entity_context:
+        parts.append(
+            "Known entities (link tasks to these exact ids; do not invent "
+            "others). For anyone beyond the contact below, call "
+            "list_carrier_drivers / list_carrier_candidates:\n" + entity_context
+        )
+    parts.append(
+        "New messages since the previous summary (oldest first; each line is "
+        "one message tagged with channel, direction, timestamp, and sender — "
+        "incoming is from the contact, outgoing is the carrier's operator. "
+        "Lines with files carry an [ATTACHMENTS msg=<id> files=...] marker). "
+        "The prior summary and open tasks above already reflect everything "
+        "before these messages — analyse what these add:\n\n"
+        f"{transcript}"
+    )
+    parts.append(
+        "Produce the structured output: the current-status summary (with its "
+        "significance decision) AND at most ONE concrete, non-duplicate "
+        "actionable task (fold multiple actionable items into its subtasks). If "
+        "the task is about someone other than the contact above, call the roster "
+        "tools (both at once) BEFORE producing output — you get only one "
+        "tool-calling step."
+    )
+    return "\n\n".join(parts)
+
+
+async def analyse_conversation(
+    *,
+    transcript: str,
+    prior_summary: str | None,
+    existing_tasks_summary: str,
+    entity_context: str,
+    deps: AnalysisDeps,
+    today: date,
+) -> tuple[ConversationAnalysisOutput, dict]:
+    """Run the combined analysis agent and return ``(output, usage)``.
+
+    The caller supplies the prior summary, the open-task list, the small
+    ``entity_context`` (owning carrier + default linked person), the
+    roster-fetching ``deps``, and the conversation's new incoming
+    ``transcript``. The agent makes at most ``_MAX_AGENT_REQUESTS`` model
+    requests: one optional tool-call round (the roster tools in ``deps``) and a
+    final structured-output request.
+
+    ``usage`` is the LLM token usage dict::
+
+        {"input_tokens": int, "output_tokens": int, "model_spec": str}
+
+    Raises whatever the underlying agent call raises so the caller can decide
+    whether to retry or fail the task.
+    """
+    agent = _get_agent()
+    prompt = _format_prompt(
+        transcript, prior_summary, existing_tasks_summary, entity_context, today
+    )
+    result = await _run_agent_with_retry(agent, prompt, deps)
+    output = result.output
+
+    input_tokens = 0
+    output_tokens = 0
+    try:
+        usage = result.usage()
+        input_tokens = getattr(usage, "input_tokens", 0) or 0
+        output_tokens = getattr(usage, "output_tokens", 0) or 0
+    except Exception:
+        logger.warning("conversation_analysis_usage_extract_failed", exc_info=True)
+
+    if output.is_significant and not (output.summary and output.summary.strip()):
+        # Defensive: the model claimed significance but produced no summary.
+        # Treat it as not-significant rather than writing an empty activity row.
+        logger.info("conversation_analysis_significant_but_empty")
+        output = output.model_copy(
+            update={
+                "is_significant": False,
+                "reason_skipped": "model returned empty summary",
+            }
+        )
+
+    return output, {
+        "input_tokens": int(input_tokens),
+        "output_tokens": int(output_tokens),
+        "model_spec": ANALYSIS_MODEL_SPEC,
+    }

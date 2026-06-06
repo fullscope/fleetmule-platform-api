@@ -128,6 +128,7 @@ class CarrierUsageLimitRead(SQLModel):
     uc_call_outgoing_minutes_limit: int
     uc_call_transcription_minutes_limit: int
     uc_call_summary_credits_limit: int
+    uc_conversation_analysis_credits_limit: int
     updated_at: datetime | None = None
 
 
@@ -156,6 +157,7 @@ class CarrierUsageLimitUpdate(SQLModel):
     uc_call_outgoing_minutes_limit: int | None = Field(default=None, ge=0)
     uc_call_transcription_minutes_limit: int | None = Field(default=None, ge=0)
     uc_call_summary_credits_limit: int | None = Field(default=None, ge=0)
+    uc_conversation_analysis_credits_limit: int | None = Field(default=None, ge=0)
 
 
 class AuditLogAdminRead(SQLModel):
