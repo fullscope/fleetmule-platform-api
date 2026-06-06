@@ -131,12 +131,38 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
         idempotency_key = f"notif:{event_type.value}:{user_id}:{entity_id}"
 
         email_service = get_default_email_service()
-        email_service.send_notification_email(
-            to=user.email,
-            subject=subject,
-            html=html,
-            idempotency_key=idempotency_key,
-        )
+        try:
+            email_service.send_notification_email(
+                to=user.email,
+                subject=subject,
+                html=html,
+                idempotency_key=idempotency_key,
+            )
+        except Exception as exc:
+            # Import ApiError lazily to avoid a hard dependency on agentmail at
+            # module-level (provider may be resend or mock in some environments).
+            try:
+                from agentmail.core.api_error import ApiError as AgentMailApiError
+
+                if isinstance(exc, AgentMailApiError):
+                    logger.error(
+                        "notification_email_send_failed",
+                        user_id=user_id,
+                        event_type=event_type.value,
+                        api_error_status=exc.status_code,
+                        api_error_body=str(exc.body),
+                        error=str(exc),
+                    )
+                    raise
+            except ImportError:
+                pass
+            logger.error(
+                "notification_email_send_failed",
+                user_id=user_id,
+                event_type=event_type.value,
+                error=str(exc),
+            )
+            raise
         logger.debug(
             "notification_email_sent",
             user_id=user_id,

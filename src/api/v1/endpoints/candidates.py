@@ -502,7 +502,6 @@ async def send_application(
     current_user: CurrentUser,
     client: ClientDep,
     candidate: DriverDep,
-    background_tasks: BackgroundTasks,
     body: SendApplicationRequest | None = None,
 ) -> Any:
     """Send application link to candidate via email and/or SMS."""
@@ -523,23 +522,32 @@ async def send_application(
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    # Dispatch SMS via BackgroundTasks (FastAPI-layer concern)
+    # Send SMS inline so delivery errors surface as actionable 4xx responses
     if send_sms and "sms_pending" in result.get("channels", []):
         application_link = (
             f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
         )
         sms_service = get_sms_service()
         if sms_service.is_configured():
-            background_tasks.add_task(
-                sms_service.send_hiring_sms,
-                candidate,
-                "application_link",
-                {
-                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                    "clientName": client.name,
-                    "applicationLink": application_link,
-                },
-            )
+            try:
+                await sms_service.send_hiring_sms(
+                    candidate,
+                    "application_link",
+                    {
+                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                        "clientName": client.name,
+                        "applicationLink": application_link,
+                    },
+                )
+            except SmsInvalidNumberError as exc:
+                phone = candidate.phone or "unknown"
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"SMS could not be sent — the phone number {phone} appears to be "
+                        "invalid. Please update the candidate's phone number."
+                    ),
+                ) from exc
 
     warnings = result.get("warnings", [])
     return SendApplicationResponse(candidate=candidate, warnings=warnings)
@@ -555,7 +563,6 @@ async def send_consents(
     current_user: CurrentUser,
     client: ClientDep,
     candidate: DriverDep,
-    background_tasks: BackgroundTasks,
     body: SendConsentsRequest | None = None,
 ) -> Any:
     """Send consent request to candidate via email and/or SMS."""
@@ -576,21 +583,30 @@ async def send_consents(
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    # Dispatch SMS via BackgroundTasks (FastAPI-layer concern)
+    # Send SMS inline so delivery errors surface as actionable 4xx responses
     if send_sms and "sms_pending" in result.get("channels", []):
         consent_url = result.get("consent_url", "")
         sms_service = get_sms_service()
         if sms_service.is_configured():
-            background_tasks.add_task(
-                sms_service.send_hiring_sms,
-                candidate,
-                "consent_link",
-                {
-                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                    "clientName": client.name,
-                    "applicationLink": consent_url,
-                },
-            )
+            try:
+                await sms_service.send_hiring_sms(
+                    candidate,
+                    "consent_link",
+                    {
+                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                        "clientName": client.name,
+                        "applicationLink": consent_url,
+                    },
+                )
+            except SmsInvalidNumberError as exc:
+                phone = candidate.phone or "unknown"
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"SMS could not be sent — the phone number {phone} appears to be "
+                        "invalid. Please update the candidate's phone number."
+                    ),
+                ) from exc
 
     warnings = result.get("warnings", [])
     return SendConsentsResponse(candidate=candidate, warnings=warnings)
