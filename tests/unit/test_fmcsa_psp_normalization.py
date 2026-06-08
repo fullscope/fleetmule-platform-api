@@ -2,7 +2,7 @@
 
 Covers three production failure modes:
 1. Driver license numbers rejected (statusDetail 24) — dashes, spaces, whitespace
-2. PDF download payload missing dotNumber (statusDetail 18)
+2. /Records payload sends motorCarrierId (PSP account number) + blank dotNumber
 3. StatusDetail 18 vs 24 mapping to user-actionable error messages
 """
 
@@ -71,10 +71,14 @@ def _make_success_response() -> list[dict]:
     ]
 
 
+_TEST_MOTOR_CARRIER_ID = "5170822"
+
+
 def _make_fmcsa_service() -> FmcsaPSPService:
     with patch("fleetmule_core.settings.get_settings") as ms:
         ms.return_value.fmcsa_psp.api_key = "test-key"
         ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
+        ms.return_value.fmcsa_psp.motor_carrier_id = _TEST_MOTOR_CARRIER_ID
         return FmcsaPSPService()
 
 
@@ -162,7 +166,7 @@ class TestPayloadNormalization:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            await svc.order_psp(driver, dot_number="1234567")
+            await svc.order_psp(driver)
 
         lq = captured[0]["licenseQueries"][0]
         assert lq["dlNum"] == "B234780144000"
@@ -187,7 +191,7 @@ class TestPayloadNormalization:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            await svc.order_psp(driver, dot_number="1234567")
+            await svc.order_psp(driver)
 
         lq = captured[0]["licenseQueries"][0]
         assert lq["dlNum"] == "D251894911750"
@@ -212,7 +216,7 @@ class TestPayloadNormalization:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            await svc.order_psp(driver, dot_number="1234567")
+            await svc.order_psp(driver)
 
         payload = captured[0]
         assert payload["driverFirstName"] == "WINSTON"
@@ -241,23 +245,95 @@ class TestPayloadNormalization:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            await svc.order_psp(driver, dot_number="1234567")
+            await svc.order_psp(driver)
 
         lq = captured[0]["licenseQueries"][0]
         assert lq["dlNum"] == "ABC123DEF"
 
 
 # ===========================================================================
-# FAILURE MODE 2: PDF download payload includes dotNumber
+# RECORDS PAYLOAD: motorCarrierId + blank dotNumber
+# ===========================================================================
+
+
+class TestRecordsPayloadMotorCarrierId:
+    """Verify /Records payload uses motorCarrierId and blank dotNumber."""
+
+    @pytest.mark.asyncio
+    async def test_records_payload_has_motor_carrier_id(self):
+        """The /Records payload must include motorCarrierId from config."""
+        driver = _make_driver()
+        captured: list[dict] = []
+
+        async def mock_post(url, headers, json):
+            captured.extend(json)
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = _make_success_response()
+            return mock_resp
+
+        svc = _make_fmcsa_service()
+        mock_client = _make_mock_http_client(mock_post)
+
+        with patch(
+            "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
+            return_value=mock_client,
+        ):
+            await svc.order_psp(driver)
+
+        payload = captured[0]
+        assert payload["motorCarrierId"] == _TEST_MOTOR_CARRIER_ID
+
+    @pytest.mark.asyncio
+    async def test_records_payload_has_blank_dot_number(self):
+        """The /Records payload must have dotNumber set to empty string."""
+        driver = _make_driver()
+        captured: list[dict] = []
+
+        async def mock_post(url, headers, json):
+            captured.extend(json)
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = _make_success_response()
+            return mock_resp
+
+        svc = _make_fmcsa_service()
+        mock_client = _make_mock_http_client(mock_post)
+
+        with patch(
+            "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
+            return_value=mock_client,
+        ):
+            await svc.order_psp(driver)
+
+        payload = captured[0]
+        assert payload["dotNumber"] == ""
+
+    @pytest.mark.asyncio
+    async def test_missing_motor_carrier_id_raises(self):
+        """order_psp raises RuntimeError when motor_carrier_id is empty."""
+        with patch("fleetmule_core.settings.get_settings") as ms:
+            ms.return_value.fmcsa_psp.api_key = "test-key"
+            ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
+            ms.return_value.fmcsa_psp.motor_carrier_id = ""
+            svc = FmcsaPSPService()
+
+        driver = _make_driver()
+        with pytest.raises(RuntimeError, match="MOTOR_CARRIER_ID"):
+            await svc.order_psp(driver)
+
+
+# ===========================================================================
+# PDF download payload: authCode + returnType only
 # ===========================================================================
 
 
 class TestPdfDownloadPayload:
-    """Verify download_report_pdf includes dotNumber in the payload."""
+    """Verify download_report_pdf sends only authCode + returnType."""
 
     @pytest.mark.asyncio
-    async def test_download_payload_includes_dot_number(self):
-        """The /Record PDF download payload must include dotNumber."""
+    async def test_download_payload_is_auth_code_and_return_type_only(self):
+        """The /Record PDF download payload must have only authCode + returnType."""
         captured_payload: dict = {}
 
         async def mock_post(url, headers, json):
@@ -275,40 +351,13 @@ class TestPdfDownloadPayload:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            result = await svc.download_report_pdf(
-                "AUTH123456789",
-                dot_number="1234567",
-            )
+            result = await svc.download_report_pdf("AUTH123456789")
 
         assert result is not None
-        assert captured_payload["authCode"] == "AUTH123456789"
-        assert captured_payload["returnType"] == "PDF"
-        assert captured_payload["dotNumber"] == "1234567"
-
-    @pytest.mark.asyncio
-    async def test_download_payload_without_dot_number(self):
-        """When dot_number is empty, dotNumber should not be in the payload."""
-        captured_payload: dict = {}
-
-        async def mock_post(url, headers, json):
-            captured_payload.update(json)
-            mock_resp = MagicMock()
-            mock_resp.status_code = 200
-            mock_resp.content = b"%PDF-1.4 fake pdf content"
-            mock_resp.headers = {"content-type": "application/pdf"}
-            return mock_resp
-
-        svc = _make_fmcsa_service()
-        mock_client = _make_mock_http_client(mock_post)
-
-        with patch(
-            "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
-            return_value=mock_client,
-        ):
-            result = await svc.download_report_pdf("AUTH123456789", dot_number="")
-
-        assert result is not None
-        assert "dotNumber" not in captured_payload
+        assert captured_payload == {
+            "authCode": "AUTH123456789",
+            "returnType": "PDF",
+        }
 
     @pytest.mark.asyncio
     async def test_download_returns_none_on_http_error(self):
@@ -317,7 +366,9 @@ class TestPdfDownloadPayload:
         async def mock_post(url, headers, json):
             mock_resp = MagicMock()
             mock_resp.status_code = 400
-            mock_resp.text = json_module.dumps({"status": "Error", "statusDetail": 18})
+            mock_resp.text = json_module.dumps(
+                {"status": "Error", "statusDetail": 18}
+            )
             return mock_resp
 
         import json as json_module
@@ -329,9 +380,7 @@ class TestPdfDownloadPayload:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            result = await svc.download_report_pdf(
-                "AUTH123456789", dot_number="1234567"
-            )
+            result = await svc.download_report_pdf("AUTH123456789")
 
         assert result is None
 
@@ -389,8 +438,8 @@ class TestStatusDetailErrorMessages:
     """Verify HTTP 400 responses with statusDetail produce actionable errors."""
 
     @pytest.mark.asyncio
-    async def test_status_detail_18_raises_dot_error(self):
-        """statusDetail 18 should raise a DOT-specific error message."""
+    async def test_status_detail_18_raises_account_error(self):
+        """statusDetail 18 should raise a PSP account error message."""
         error_body = json.dumps(
             {
                 "status": "Error",
@@ -412,9 +461,9 @@ class TestStatusDetailErrorMessages:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            with pytest.raises(ValueError, match="DOT number is not valid"):
+            with pytest.raises(ValueError, match="PSP account"):
                 driver = _make_driver()
-                await svc.order_psp(driver, dot_number="3452293")
+                await svc.order_psp(driver)
 
     @pytest.mark.asyncio
     async def test_status_detail_24_raises_license_error(self):
@@ -442,7 +491,7 @@ class TestStatusDetailErrorMessages:
         ):
             with pytest.raises(ValueError, match="license number"):
                 driver = _make_driver()
-                await svc.order_psp(driver, dot_number="1234567")
+                await svc.order_psp(driver)
 
     @pytest.mark.asyncio
     async def test_unknown_status_detail_raises_generic_error(self):
@@ -470,7 +519,7 @@ class TestStatusDetailErrorMessages:
         ):
             with pytest.raises(ValueError, match="PSP provider returned an error"):
                 driver = _make_driver()
-                await svc.order_psp(driver, dot_number="1234567")
+                await svc.order_psp(driver)
 
     @pytest.mark.asyncio
     async def test_non_json_error_body_raises_generic_error(self):
@@ -491,4 +540,4 @@ class TestStatusDetailErrorMessages:
         ):
             with pytest.raises(ValueError, match="PSP provider returned an error"):
                 driver = _make_driver()
-                await svc.order_psp(driver, dot_number="1234567")
+                await svc.order_psp(driver)

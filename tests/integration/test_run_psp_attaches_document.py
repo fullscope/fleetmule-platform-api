@@ -530,7 +530,7 @@ class TestRunPspAttachesDocument:
 
         # Verify download_report_pdf was called with the auth code
         mock_psp.download_report_pdf.assert_called_once_with(
-            "TESTAUTH", dot_number=carrier.usdot_number
+            "TESTAUTH",
         )
 
         # Verify document was created
@@ -577,7 +577,7 @@ class TestRunPspAttachesDocument:
 
         assert resp.status_code == 200
         mock_psp.download_report_pdf.assert_called_once_with(
-            "TESTAUTH", dot_number=carrier.usdot_number
+            "TESTAUTH",
         )
 
         await db.refresh(candidate)
