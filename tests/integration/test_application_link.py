@@ -1,0 +1,599 @@
+"""Integration tests for the universal driver application link feature.
+
+Covers:
+- Admin management endpoints (GET/PATCH /application-link)
+- Public intake endpoints (GET/POST /public/apply/start/{carrier_token})
+- RBAC enforcement (viewer gets 403, recruiter/carrier_admin get 200)
+- Duplicate detection
+- Interaction with the existing GET /apply/{token} gate
+"""
+
+import secrets
+
+import pytest
+from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.driver import Driver, HiringSource, LifecycleStage
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from src.core.security import create_access_token, get_password_hash
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_carrier(db: AsyncSession, *, usdot: str, name: str = "Test Carrier") -> Client:
+    carrier = Client(
+        name=name,
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await carrier.save(db)
+    return carrier
+
+
+async def _make_user(
+    db: AsyncSession,
+    *,
+    email: str,
+    role: SystemRoleEnum = SystemRoleEnum.user,
+) -> User:
+    user = User(
+        email=email,
+        first_name="Test",
+        last_name="User",
+        hashed_password=get_password_hash("password123"),
+        role=role,
+        is_active=True,
+    )
+    await user.save(db)
+    return user
+
+
+def _token_for(user: User) -> str:
+    from datetime import timedelta
+
+    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+
+
+async def _give_carrier_role(
+    db: AsyncSession, user: User, carrier: Client, role_name: str, *, actor: User | None = None
+) -> None:
+    """Give membership + a specific carrier role."""
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+    # assign_carrier_role needs an actor for audit; use user itself if none
+    await assign_carrier_role(db, user, carrier.id, role_name, actor or user)
+
+
+async def _give_owner_access(db: AsyncSession, user: User, carrier: Client) -> None:
+    """Give membership + carrier_owner role."""
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+
+
+# ---------------------------------------------------------------------------
+# Admin endpoints: GET /application-link
+# ---------------------------------------------------------------------------
+
+
+class TestGetApplicationLink:
+    """Tests for GET /api/v1/carriers/{client_id}/candidates/application-link"""
+
+    @pytest.mark.asyncio
+    async def test_get_application_link_as_carrier_owner_lazily_creates_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="AL100001")
+        await _give_owner_access(db, admin_user, carrier)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["enabled"] is False
+        assert data["token"]  # non-empty
+        assert "/apply/start/" in data["url"]
+        assert data["token"] in data["url"]
+
+    @pytest.mark.asyncio
+    async def test_get_application_link_returns_existing_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="AL100002")
+        carrier.public_application_token = "existing-token-123"
+        carrier.public_application_enabled = True
+        await carrier.save(db)
+        await _give_owner_access(db, admin_user, carrier)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["enabled"] is True
+        assert data["token"] == "existing-token-123"
+
+    @pytest.mark.asyncio
+    async def test_get_application_link_as_recruiter_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+    ):
+        carrier = await _make_carrier(db, usdot="AL100003")
+        recruiter = await _make_user(db, email="recruiter_al@test.com")
+        await _give_carrier_role(db, recruiter, carrier, "recruiter", actor=super_admin_user)
+
+        token = _token_for(recruiter)
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_get_application_link_as_viewer_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+    ):
+        carrier = await _make_carrier(db, usdot="AL100004")
+        viewer = await _make_user(db, email="viewer_al@test.com")
+        await _give_carrier_role(db, viewer, carrier, "viewer", actor=super_admin_user)
+
+        token = _token_for(viewer)
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Admin endpoints: PATCH /application-link
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateApplicationLink:
+    """Tests for PATCH /api/v1/carriers/{client_id}/candidates/application-link"""
+
+    @pytest.mark.asyncio
+    async def test_patch_toggles_enabled(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="AL200001")
+        await _give_owner_access(db, admin_user, carrier)
+
+        # Enable
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"enabled": True},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["enabled"] is True
+
+        # Disable
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"enabled": False},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["enabled"] is False
+
+    @pytest.mark.asyncio
+    async def test_patch_regenerate_returns_different_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="AL200002")
+        carrier.public_application_token = "old-token-to-replace"
+        await carrier.save(db)
+        await _give_owner_access(db, admin_user, carrier)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"regenerate": True},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["token"] != "old-token-to-replace"
+        assert len(data["token"]) > 10  # urlsafe token is ~43 chars
+
+    @pytest.mark.asyncio
+    async def test_patch_as_viewer_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+    ):
+        carrier = await _make_carrier(db, usdot="AL200003")
+        viewer = await _make_user(db, email="viewer_al2@test.com")
+        await _give_carrier_role(db, viewer, carrier, "viewer", actor=super_admin_user)
+
+        token = _token_for(viewer)
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"enabled": True},
+        )
+
+        assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Public endpoints: GET /public/apply/start/{carrier_token}
+# ---------------------------------------------------------------------------
+
+
+class TestPublicGetUniversalLanding:
+    """Tests for GET /api/v1/public/apply/start/{carrier_token}"""
+
+    @pytest.mark.asyncio
+    async def test_landing_returns_carrier_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier = await _make_carrier(db, usdot="PUB100001", name="Acme Trucking")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "landing-token-1"
+        await carrier.save(db)
+
+        resp = await client.get("/api/v1/public/apply/start/landing-token-1")
+
+        assert resp.status_code == 200
+        assert resp.json()["client_name"] == "Acme Trucking"
+
+    @pytest.mark.asyncio
+    async def test_landing_bad_token_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        resp = await client.get("/api/v1/public/apply/start/nonexistent-token-xyz")
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_landing_disabled_link_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier = await _make_carrier(db, usdot="PUB100002")
+        carrier.public_application_enabled = False
+        carrier.public_application_token = "disabled-token-1"
+        await carrier.save(db)
+
+        resp = await client.get("/api/v1/public/apply/start/disabled-token-1")
+        assert resp.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Public endpoints: POST /public/apply/start/{carrier_token}
+# ---------------------------------------------------------------------------
+
+
+class TestPublicStartUniversalApplication:
+    """Tests for POST /api/v1/public/apply/start/{carrier_token}"""
+
+    @pytest.mark.asyncio
+    async def test_start_creates_lead_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier = await _make_carrier(db, usdot="PUB200001", name="Acme Trucking Co")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "start-token-1"
+        await carrier.save(db)
+
+        resp = await client.post(
+            "/api/v1/public/apply/start/start-token-1",
+            json={
+                "first_name": "John",
+                "last_name": "Doe",
+                "email": "john.doe@example.com",
+                "phone": "+15551234567",
+            },
+        )
+
+        assert resp.status_code == 201
+        data = resp.json()
+        assert "application_token" in data
+
+        # Verify the driver was created correctly
+        result = await db.exec(
+            select(Driver).where(Driver.application_token == data["application_token"])
+        )
+        driver = result.one_or_none()
+        assert driver is not None
+        assert driver.first_name == "John"
+        assert driver.last_name == "Doe"
+        assert driver.email == "john.doe@example.com"
+        assert driver.phone == "+15551234567"
+        assert driver.lifecycle_stage == LifecycleStage.lead
+        assert driver.source == HiringSource.universal_link
+        assert driver.client_id == carrier.id
+        assert driver.application_link_last_sent_at is not None
+        assert driver.application_link_sent_count == 1
+        assert driver.application_link_last_sent_via == "universal_link"
+        assert driver.application_token_expires_at is not None
+
+    @pytest.mark.asyncio
+    async def test_start_disabled_link_returns_403_and_no_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier = await _make_carrier(db, usdot="PUB200002")
+        carrier.public_application_enabled = False
+        carrier.public_application_token = "disabled-start-token"
+        await carrier.save(db)
+
+        resp = await client.post(
+            "/api/v1/public/apply/start/disabled-start-token",
+            json={
+                "first_name": "Jane",
+                "last_name": "Smith",
+                "email": "jane@example.com",
+            },
+        )
+
+        assert resp.status_code == 403
+
+        # Verify no driver was created
+        result = await db.exec(
+            select(Driver).where(
+                Driver.client_id == carrier.id,
+                Driver.email == "jane@example.com",
+            )
+        )
+        assert result.one_or_none() is None
+
+    @pytest.mark.asyncio
+    async def test_start_requires_email_or_phone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier = await _make_carrier(db, usdot="PUB200003")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "validation-token"
+        await carrier.save(db)
+
+        resp = await client.post(
+            "/api/v1/public/apply/start/validation-token",
+            json={
+                "first_name": "Missing",
+                "last_name": "Contact",
+            },
+        )
+
+        assert resp.status_code == 422  # Validation error
+
+    @pytest.mark.asyncio
+    async def test_returned_application_token_works_with_existing_apply_flow(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """The returned application_token should pass the GET /apply/{token} gate."""
+        carrier = await _make_carrier(db, usdot="PUB200004", name="Gate Test Co")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "gate-test-token"
+        await carrier.save(db)
+
+        # Start application
+        resp = await client.post(
+            "/api/v1/public/apply/start/gate-test-token",
+            json={
+                "first_name": "Alice",
+                "last_name": "Gate",
+                "email": "alice.gate@example.com",
+            },
+        )
+
+        assert resp.status_code == 201
+        app_token = resp.json()["application_token"]
+
+        # The existing GET /apply/{token} should return 200 (not 404)
+        # because application_link_last_sent_at is set
+        resp2 = await client.get(f"/api/v1/public/apply/{app_token}")
+        assert resp2.status_code == 200
+        data = resp2.json()
+        assert data["client_name"] == "Gate Test Co"
+        assert data["application_link_sent"] is True
+
+    @pytest.mark.asyncio
+    async def test_start_with_duplicate_email_creates_lead_with_note(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier = await _make_carrier(db, usdot="PUB200005")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "dup-test-token"
+        await carrier.save(db)
+
+        # Create an existing driver with the same email
+        existing = Driver(
+            client_id=carrier.id,
+            first_name="Existing",
+            last_name="Candidate",
+            email="dup@example.com",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await existing.save(db)
+
+        # Now apply with the same email
+        resp = await client.post(
+            "/api/v1/public/apply/start/dup-test-token",
+            json={
+                "first_name": "Duplicate",
+                "last_name": "Applicant",
+                "email": "dup@example.com",
+            },
+        )
+
+        assert resp.status_code == 201
+        app_token = resp.json()["application_token"]
+
+        # The new driver should have a duplicate note
+        result = await db.exec(
+            select(Driver).where(Driver.application_token == app_token)
+        )
+        new_driver = result.one()
+        assert new_driver.notes is not None
+        assert f"#{existing.id}" in new_driver.notes
+        assert "Possible duplicate" in new_driver.notes
+
+        # A duplicate activity should be recorded
+        result = await db.exec(
+            select(CandidateActivity).where(
+                CandidateActivity.driver_id == new_driver.id,
+                CandidateActivity.type == "possible_duplicate_detected",
+            )
+        )
+        dup_activity = result.one_or_none()
+        assert dup_activity is not None
+
+    @pytest.mark.asyncio
+    async def test_start_creates_candidate_and_client_activities(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier = await _make_carrier(db, usdot="PUB200006")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "activity-token"
+        await carrier.save(db)
+
+        resp = await client.post(
+            "/api/v1/public/apply/start/activity-token",
+            json={
+                "first_name": "ActivityTest",
+                "last_name": "User",
+                "phone": "+15559999999",
+            },
+        )
+
+        assert resp.status_code == 201
+        app_token = resp.json()["application_token"]
+
+        # Fetch the created driver
+        result = await db.exec(
+            select(Driver).where(Driver.application_token == app_token)
+        )
+        driver = result.one()
+
+        # Check candidate activity exists
+        result = await db.exec(
+            select(CandidateActivity).where(
+                CandidateActivity.driver_id == driver.id,
+                CandidateActivity.type == "applied_via_universal_link",
+            )
+        )
+        activity = result.one_or_none()
+        assert activity is not None
+        assert "universal application link" in activity.description
+
+    @pytest.mark.asyncio
+    async def test_start_bad_token_returns_404(
+        self,
+        client: AsyncClient,
+    ):
+        resp = await client.post(
+            "/api/v1/public/apply/start/totally-bad-token",
+            json={
+                "first_name": "Nobody",
+                "last_name": "Cares",
+                "email": "nobody@example.com",
+            },
+        )
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_start_with_sms_consent(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        carrier = await _make_carrier(db, usdot="PUB200007")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "sms-consent-token"
+        await carrier.save(db)
+
+        resp = await client.post(
+            "/api/v1/public/apply/start/sms-consent-token",
+            json={
+                "first_name": "Consent",
+                "last_name": "Tester",
+                "phone": "+15558887777",
+                "sms_consent": True,
+            },
+        )
+
+        assert resp.status_code == 201
+        app_token = resp.json()["application_token"]
+
+        # Check activity metadata includes sms_consent
+        result = await db.exec(
+            select(Driver).where(Driver.application_token == app_token)
+        )
+        driver = result.one()
+
+        result = await db.exec(
+            select(CandidateActivity).where(
+                CandidateActivity.driver_id == driver.id,
+                CandidateActivity.type == "applied_via_universal_link",
+            )
+        )
+        activity = result.one()
+        assert activity.metadata_["sms_consent"] is True
