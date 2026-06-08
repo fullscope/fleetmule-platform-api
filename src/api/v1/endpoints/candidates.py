@@ -1,4 +1,5 @@
 import asyncio
+import secrets
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Never
@@ -30,6 +31,7 @@ from fleetmule_core.integrations.sms import (
     get_sms_service,
 )
 from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.carrier_integration import (
     CarrierIntegration,
     IntegrationStatus,
@@ -65,6 +67,7 @@ from src.api.deps import (
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
+from src.schemas.application_link import ApplicationLinkRead, ApplicationLinkUpdate
 from src.schemas.candidate import (
     AdvanceResult,
     AiReviewAcceptedResponse,
@@ -296,6 +299,75 @@ async def create_candidate(
         client_id=client.id,
         data=data,
     )
+
+
+# ──────────────────────────────────────────────
+# Universal application link management
+# IMPORTANT: these static /application-link routes MUST appear before any
+# /{candidate_id} dynamic routes to avoid path shadowing.
+# ──────────────────────────────────────────────
+
+
+def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
+    """Build the ApplicationLinkRead response from a carrier."""
+    settings = get_settings()
+    url = f"{settings.FRONTEND_BASE_URL}/apply/start/{carrier.public_application_token}"
+    return ApplicationLinkRead(
+        enabled=carrier.public_application_enabled,
+        token=carrier.public_application_token,
+        url=url,
+    )
+
+
+@router.get(
+    "/application-link",
+    response_model=ApplicationLinkRead,
+    dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
+)
+async def get_application_link(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get the carrier's universal application link.
+
+    Lazily generates a token on first access if one does not exist yet.
+    """
+    if client.public_application_token is None:
+        client.public_application_token = secrets.token_urlsafe(32)
+        await client.save(db)
+
+    return _build_application_link_read(client)
+
+
+@router.patch(
+    "/application-link",
+    response_model=ApplicationLinkRead,
+    dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
+)
+async def update_application_link(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: ApplicationLinkUpdate,
+) -> Any:
+    """Update the carrier's universal application link settings.
+
+    - ``enabled``: toggle the link on/off.
+    - ``regenerate``: issue a new token, invalidating the old shared URL.
+    """
+    if body.enabled is not None:
+        client.public_application_enabled = body.enabled
+
+    if body.regenerate:
+        client.public_application_token = secrets.token_urlsafe(32)
+
+    # Lazily generate a token if one doesn't exist yet
+    if client.public_application_token is None:
+        client.public_application_token = secrets.token_urlsafe(32)
+
+    await client.save(db)
+    return _build_application_link_read(client)
 
 
 @router.get("/{candidate_id}", response_model=CandidateDetailRead)

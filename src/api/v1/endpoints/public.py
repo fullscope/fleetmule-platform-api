@@ -1,6 +1,6 @@
 import html as html_module
 import re
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -23,7 +23,7 @@ from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
-from fleetmule_core.models.carrier import Activity, AlertSeverity
+from fleetmule_core.models.carrier import Activity, AlertSeverity, Carrier
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
@@ -34,6 +34,7 @@ from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
     Driver,
+    HiringSource,
     LifecycleStage,
 )
 from fleetmule_core.models.esign import (
@@ -69,6 +70,7 @@ from starlette.responses import StreamingResponse
 from src.api.deps import AsyncSessionDep
 from src.api.v1.endpoints.auth import limiter
 from src.schemas.application import ApplicationSignatureCreate
+from src.schemas.application_link import UniversalApplicationStart, UniversalLandingInfo
 from src.schemas.driver_application import (
     AccidentCreate,
     AddressHistoryCreate,
@@ -130,6 +132,198 @@ class ConsentType(StrEnum):
     drug_alcohol_policy_receipt = "drug_alcohol_policy_receipt"
     sms_consent = "sms_consent"
     all = "all"
+
+
+# ──────────────────────────────────────────────
+# Universal application link — public intake
+# ──────────────────────────────────────────────
+
+
+async def _get_carrier_by_public_token(db: AsyncSession, carrier_token: str) -> Carrier:
+    """Look up a carrier by its public_application_token.
+
+    Raises 404 if not found, 403 if the link is disabled.
+    """
+    result = await db.exec(
+        select(Carrier).where(Carrier.public_application_token == carrier_token)
+    )
+    carrier = result.one_or_none()
+    if not carrier:
+        raise HTTPException(status_code=404, detail="Application link not found")
+    if not carrier.public_application_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="This application link is not currently active.",
+        )
+    return carrier
+
+
+@router.get("/apply/start/{carrier_token}", response_model=UniversalLandingInfo)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
+async def get_universal_application_landing(
+    request: Request,
+    db: AsyncSessionDep,
+    carrier_token: str,
+) -> Any:
+    """Public landing page info for the universal application link.
+
+    Returns the carrier name so the frontend can render a branded intake form.
+    """
+    carrier = await _get_carrier_by_public_token(db, carrier_token)
+    return UniversalLandingInfo(client_name=carrier.name)
+
+
+@router.post("/apply/start/{carrier_token}", status_code=status.HTTP_201_CREATED)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
+async def start_universal_application(
+    request: Request,
+    db: AsyncSessionDep,
+    carrier_token: str,
+    body: UniversalApplicationStart,
+) -> Any:
+    """Create a new lead via the universal application link.
+
+    Creates a Driver in the ``lead`` stage tagged ``source=universal_link``,
+    sets the fields required for the existing ``GET /apply/{token}`` gate to
+    pass, checks for duplicates, and returns the driver's application_token
+    so the frontend can redirect into the standard application flow.
+    """
+    carrier = await _get_carrier_by_public_token(db, carrier_token)
+
+    now = datetime.now(UTC)
+    notes_lines: list[str] = []
+
+    # ── Duplicate detection ──────────────────────────────────────────────
+    active_hiring_stages = {
+        LifecycleStage.lead,
+        LifecycleStage.screening,
+        LifecycleStage.background_check,
+        LifecycleStage.offer,
+        LifecycleStage.onboarding,
+    }
+
+    duplicate_ids: list[int] = []
+    if body.email:
+        result = await db.exec(
+            select(Driver).where(
+                Driver.client_id == carrier.id,
+                Driver.email == body.email,
+                Driver.lifecycle_stage.in_(active_hiring_stages),  # type: ignore[attr-defined]
+            )
+        )
+        for dup in result.all():
+            if dup.id not in duplicate_ids:
+                duplicate_ids.append(dup.id)
+
+    if body.phone:
+        result = await db.exec(
+            select(Driver).where(
+                Driver.client_id == carrier.id,
+                Driver.phone == body.phone,
+                Driver.lifecycle_stage.in_(active_hiring_stages),  # type: ignore[attr-defined]
+            )
+        )
+        for dup in result.all():
+            if dup.id not in duplicate_ids:
+                duplicate_ids.append(dup.id)
+
+    if duplicate_ids:
+        ids_str = ", ".join(f"#{did}" for did in duplicate_ids)
+        notes_lines.append(
+            f"Possible duplicate of candidate {ids_str} (email/phone match)"
+        )
+
+    # ── Create the new lead ──────────────────────────────────────────────
+    driver = Driver(
+        client_id=carrier.id,
+        first_name=body.first_name,
+        last_name=body.last_name,
+        email=body.email,
+        phone=body.phone,
+        lifecycle_stage=LifecycleStage.lead,
+        source=HiringSource.universal_link,
+        application_status=ApplicationStatus.not_started,
+        application_token_expires_at=now + timedelta(days=30),
+        application_link_last_sent_at=now,
+        application_link_sent_count=1,
+        application_link_last_sent_via="universal_link",
+        notes="\n".join(notes_lines) if notes_lines else None,
+    )
+
+    # Handle IntegrityError on the unique application_token defensively:
+    # regenerate and retry once.
+    import secrets
+
+    for attempt in range(2):
+        try:
+            await driver.save(db)
+            break
+        except IntegrityError:
+            await db.rollback()
+            if attempt == 0:
+                driver.application_token = secrets.token_urlsafe(32)
+            else:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Failed to generate a unique application token. Please try again.",
+                ) from None
+
+    # ── Activity: applied via universal link ──────────────────────────────
+    safe_first = html_module.escape(driver.first_name)
+    safe_last = html_module.escape(driver.last_name)
+
+    candidate_activity = CandidateActivity(
+        driver_id=driver.id,
+        type="applied_via_universal_link",
+        description=(
+            f"Applied via universal application link: <b>{safe_first} {safe_last}</b>"
+        ),
+        metadata_={
+            "source": "universal_link",
+            "carrier_token": carrier_token,
+            "email": body.email,
+            "phone": body.phone,
+            "sms_consent": body.sms_consent,
+        },
+    )
+    await candidate_activity.save(db)
+
+    # Client-wide activity
+    client_activity = Activity(
+        client_id=carrier.id,
+        text=(f"New application via universal link: {safe_first} {safe_last}"),
+        type="universal_link_application",
+        category="hiring",
+        severity=AlertSeverity.info,
+        entity_type="driver",
+        entity_id=driver.id,
+        entity_name=f"{safe_first} {safe_last}",
+        metadata_={
+            "source": "universal_link",
+            "email": body.email,
+            "phone": body.phone,
+        },
+    )
+    await client_activity.save(db)
+
+    # ── Duplicate flag activity ──────────────────────────────────────────
+    if duplicate_ids:
+        ids_str = ", ".join(f"#{did}" for did in duplicate_ids)
+        dup_activity = CandidateActivity(
+            driver_id=driver.id,
+            type="possible_duplicate_detected",
+            description=(
+                f"Possible duplicate of candidate {ids_str} "
+                f"(email/phone match via universal link)"
+            ),
+            metadata_={
+                "duplicate_candidate_ids": duplicate_ids,
+                "match_type": "email/phone",
+            },
+        )
+        await dup_activity.save(db)
+
+    return {"application_token": driver.application_token}
 
 
 @router.get("/apply/{token}")
