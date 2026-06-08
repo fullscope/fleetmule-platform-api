@@ -108,12 +108,15 @@ async def _download_telegram(
 async def fetch_email_attachment_bytes(
     db: AsyncSession, message: UcMessage, attachment_id: str
 ) -> tuple[bytes, str, str]:
-    """Download an AgentMail email attachment. Returns ``(content, mime, filename)``."""
+    """Download an email attachment from its owning provider (AgentMail or
+    Resend). Returns ``(content, mime, filename)``."""
     attrs = message.content_attributes or {}
+    resend_email_id = attrs.get("resend_email_id")
     agentmail_inbox_id = attrs.get("agentmail_inbox_id")
     agentmail_message_id = attrs.get("agentmail_message_id")
-    if not agentmail_inbox_id or not agentmail_message_id:
-        raise AttachmentFetchError("Missing AgentMail metadata for attachment")
+    is_resend = bool(resend_email_id)
+    if not is_resend and (not agentmail_inbox_id or not agentmail_message_id):
+        raise AttachmentFetchError("Missing provider metadata for attachment")
 
     att_meta: dict = {}
     for att in attrs.get("attachments") or []:
@@ -121,18 +124,28 @@ async def fetch_email_attachment_bytes(
             att_meta = att
             break
 
-    from src.services.unifiedchat_service.providers import get_agentmail_email_service
+    from src.services.unifiedchat_service.providers import (
+        get_agentmail_email_service,
+        get_resend_email_service,
+    )
 
+    provider_label = "resend" if is_resend else "agentmail"
     try:
-        att_response = get_agentmail_email_service().get_unifiedchat_attachment(
-            inbox_id=agentmail_inbox_id,
-            message_id=agentmail_message_id,
-            attachment_id=attachment_id,
-        )
+        if is_resend:
+            att_response = get_resend_email_service().get_received_attachment(
+                email_id=resend_email_id,
+                attachment_id=attachment_id,
+            )
+        else:
+            att_response = get_agentmail_email_service().get_unifiedchat_attachment(
+                inbox_id=agentmail_inbox_id,
+                message_id=agentmail_message_id,
+                attachment_id=attachment_id,
+            )
         download_url = att_response.download_url
     except Exception as exc:
         raise AttachmentFetchError(
-            "Failed to retrieve attachment from AgentMail"
+            f"Failed to retrieve attachment from {provider_label}"
         ) from exc
 
     async with httpx.AsyncClient(timeout=30.0) as http:

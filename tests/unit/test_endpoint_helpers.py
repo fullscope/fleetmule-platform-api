@@ -10,7 +10,7 @@ Covers:
 - _identity_belongs_to (src.api.v1.endpoints.uc_twilio_voice)
 - _extract_user_id   (src.mcp.session_binding)
 - _verify_checkr_signature (src.api.v1.endpoints.webhooks)
-- _verify_svix_signature   (src.api.v1.endpoints.webhooks)
+- verify_svix_signature    (src.utils.svix_sig)
 """
 
 from __future__ import annotations
@@ -25,11 +25,9 @@ from src.api.v1.endpoints.candidates import _ssn_last_four
 from src.api.v1.endpoints.pev import _as_aware_utc
 from src.api.v1.endpoints.public import _token_is_expired
 from src.api.v1.endpoints.uc_twilio_voice import _identity_belongs_to, _identity_for
-from src.api.v1.endpoints.webhooks import (
-    _verify_checkr_signature,
-    _verify_svix_signature,
-)
+from src.api.v1.endpoints.webhooks import _verify_checkr_signature
 from src.mcp.session_binding import _extract_user_id
+from src.utils.svix_sig import verify_svix_signature as _verify_svix_signature
 
 # ---------------------------------------------------------------------------
 # TestTokenIsExpired

@@ -193,11 +193,12 @@ async def proxy_email_attachment(
     db: AsyncSession = Depends(get_uc_db),
     main_db: AsyncSession = Depends(get_db),
 ):
-    """Proxy an email attachment by its AgentMail attachment_id.
+    """Proxy an email attachment by its attachment_id.
 
-    Looks up the message that contains the attachment, then calls the
-    AgentMail API to obtain a temporary download URL and streams the
-    file content back to the client.
+    Looks up the message that contains the attachment, then calls the owning
+    provider (AgentMail or Resend) to obtain a temporary presigned download
+    URL and streams the file content back to the client. The resolved URL is
+    cached on the message until shortly before it expires.
     """
     current_user = await authenticate_request_with_optional_token(request, token)
 
@@ -246,13 +247,15 @@ async def proxy_email_attachment(
             )
 
     attrs = msg.content_attributes or {}
+    resend_email_id = attrs.get("resend_email_id")
     agentmail_inbox_id = attrs.get("agentmail_inbox_id")
     agentmail_message_id = attrs.get("agentmail_message_id")
+    is_resend = bool(resend_email_id)
 
-    if not agentmail_inbox_id or not agentmail_message_id:
+    if not is_resend and (not agentmail_inbox_id or not agentmail_message_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Missing AgentMail metadata for attachment",
+            detail="Missing provider metadata for attachment",
         )
 
     # Find attachment metadata for content-type / filename
@@ -287,40 +290,54 @@ async def proxy_email_attachment(
                 error=str(exc),
             )
 
-    if not download_url:
-        # Cache miss or expired — call AgentMail API
+    provider_label = "resend" if is_resend else "agentmail"
+
+    def _resolve_fresh_download():
+        """Resolve a fresh presigned URL from whichever provider owns this message."""
         from src.services.unifiedchat_service.providers import (
             get_agentmail_email_service,
+            get_resend_email_service,
         )
 
-        try:
-            att_response = get_agentmail_email_service().get_unifiedchat_attachment(
-                inbox_id=agentmail_inbox_id,
-                message_id=agentmail_message_id,
+        if is_resend:
+            return get_resend_email_service().get_received_attachment(
+                email_id=resend_email_id,
                 attachment_id=attachment_id,
             )
-            download_url = att_response.download_url
+        return get_agentmail_email_service().get_unifiedchat_attachment(
+            inbox_id=agentmail_inbox_id,
+            message_id=agentmail_message_id,
+            attachment_id=attachment_id,
+        )
 
-            # Persist the download_url and expiry in content_attributes
-            if att_index >= 0:
-                attachments_list = list(attrs.get("attachments") or [])
-                attachments_list[att_index] = {
-                    **attachments_list[att_index],
-                    "cached_download_url": download_url,
-                    "cached_expires_at": att_response.expires_at.isoformat(),
-                }
-                updated_attrs = {**attrs, "attachments": attachments_list}
-                msg.content_attributes = updated_attrs
-                await msg.save(db)
+    async def _persist_cached_url(att_response) -> None:
+        if att_index < 0:
+            return
+        attachments_list = list(attrs.get("attachments") or [])
+        attachments_list[att_index] = {
+            **attachments_list[att_index],
+            "cached_download_url": att_response.download_url,
+            "cached_expires_at": att_response.expires_at.isoformat(),
+        }
+        msg.content_attributes = {**attrs, "attachments": attachments_list}
+        await msg.save(db)
+
+    if not download_url:
+        # Cache miss or expired — resolve a fresh URL from the provider.
+        try:
+            att_response = _resolve_fresh_download()
+            download_url = att_response.download_url
+            await _persist_cached_url(att_response)
         except Exception as exc:
             logger.warning(
-                "agentmail_get_attachment_failed",
+                "attachment_url_resolve_failed",
+                provider=provider_label,
                 attachment_id=attachment_id,
                 exc_info=True,
             )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Failed to retrieve attachment from AgentMail",
+                detail="Failed to retrieve attachment",
             ) from exc
 
     # Download the file from the (possibly cached) presigned URL
@@ -340,28 +357,10 @@ async def proxy_email_attachment(
 
         # If the cached URL is stale, re-resolve and retry once
         if file_resp.status_code != 200 and cached_url:
-            from src.services.unifiedchat_service.providers import (
-                get_agentmail_email_service,
-            )
-
             try:
-                att_response = get_agentmail_email_service().get_unifiedchat_attachment(
-                    inbox_id=agentmail_inbox_id,
-                    message_id=agentmail_message_id,
-                    attachment_id=attachment_id,
-                )
+                att_response = _resolve_fresh_download()
                 download_url = att_response.download_url
-
-                if att_index >= 0:
-                    attachments_list = list(attrs.get("attachments") or [])
-                    attachments_list[att_index] = {
-                        **attachments_list[att_index],
-                        "cached_download_url": download_url,
-                        "cached_expires_at": att_response.expires_at.isoformat(),
-                    }
-                    updated_attrs = {**attrs, "attachments": attachments_list}
-                    msg.content_attributes = updated_attrs
-                    await msg.save(db)
+                await _persist_cached_url(att_response)
 
                 try:
                     file_resp = await http.get(download_url)

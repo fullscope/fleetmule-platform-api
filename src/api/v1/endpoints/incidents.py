@@ -65,6 +65,7 @@ from src.schemas.incident import (
     IncidentOtherParticipantCreate,
     IncidentOtherParticipantRead,
     IncidentRead,
+    IncidentScanResult,
     IncidentSummary,
     IncidentUpdate,
     IncidentVehicleCreate,
@@ -82,6 +83,7 @@ logger = structlog.get_logger()
 router = APIRouter()
 
 MAX_ATTACHMENT_FILE_SIZE = 100 * 1024 * 1024  # 100 MB
+MAX_SCAN_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -1109,6 +1111,71 @@ async def export_incidents(
         _iter_csv(),
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post(
+    "/incidents/scan",
+    response_model=IncidentScanResult,
+    dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+)
+async def scan_incident_document(
+    client: ClientDep,
+    current_user: CurrentUser,
+    file: UploadFile = File(
+        ..., description="Image or PDF of the incident document to extract"
+    ),
+) -> Any:
+    """Extract incident fields from an uploaded document for auto-fill.
+
+    No DB writes — returns the parsed fields for the drawer to pre-populate.
+    """
+    from fleetmule_core.services.docs.documents import (
+        detect_document_type,
+        preprocess_image,
+    )
+
+    from src.services.incident_scan import extract_incident_data
+
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(file_bytes) > MAX_SCAN_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+
+    processed = preprocess_image(file_bytes)
+
+    quality_issues: list[str] = []
+    try:
+        validation = await detect_document_type(processed)
+        quality_issues = list(validation.quality_issues)
+    except Exception:
+        logger.warning("incident_scan_doc_validation_failed", exc_info=True)
+
+    try:
+        data = await extract_incident_data(processed)
+    except Exception as exc:
+        logger.warning("incident_scan_extraction_failed", exc_info=True)
+        raise HTTPException(
+            status_code=502, detail="Document scan failed — please try again"
+        ) from exc
+
+    return IncidentScanResult(
+        incident_date=str(data.incident_date) if data.incident_date else None,
+        incident_time=data.incident_time,
+        timezone=data.timezone,
+        location=data.location,
+        city=data.city,
+        state=data.state,
+        zipcode=data.zipcode,
+        description=data.description,
+        cargo_type=data.cargo_type,
+        cargo_condition=data.cargo_condition,
+        tractor_condition=data.tractor_condition,
+        trailer_condition=data.trailer_condition,
+        driver_condition=data.driver_condition,
+        confidence_score=data.confidence_score,
+        quality_issues=quality_issues,
     )
 
 

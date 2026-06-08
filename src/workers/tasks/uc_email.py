@@ -1,4 +1,4 @@
-"""Celery task: process inbound emails from AgentMail webhooks."""
+"""Celery task: process inbound emails from AgentMail and Resend webhooks."""
 
 import structlog
 
@@ -46,6 +46,7 @@ def _normalize_payload(raw: dict) -> dict:
         cc_addresses = [_extract_email(addr) for addr in cc_raw]
 
     return {
+        "provider": "agentmail",
         "inbox_id": msg.get("inbox_id") or msg.get("mailbox_id") or "",
         "from_address": from_address,
         "to_addresses": to_addresses,
@@ -62,6 +63,92 @@ def _normalize_payload(raw: dict) -> dict:
     }
 
 
+def _normalize_resend_attachments(items: list | None) -> list[dict]:
+    """Map Resend inbound attachment metadata to the proxy's canonical shape.
+
+    Resend's ``EmailAttachment`` objects key the identifier as ``id``; the
+    shared attachment proxy looks attachments up by ``attachment_id``, so we
+    rename the field here (and only here) to keep the proxy provider-agnostic.
+    """
+    out: list[dict] = []
+    for a in items or []:
+        if not isinstance(a, dict):
+            continue
+        out.append(
+            {
+                "attachment_id": a.get("id") or a.get("attachment_id") or "",
+                "filename": a.get("filename") or "attachment",
+                "content_type": a.get("content_type") or "application/octet-stream",
+                "size": a.get("size"),
+                "content_disposition": a.get("content_disposition"),
+                "content_id": a.get("content_id"),
+            }
+        )
+    return out
+
+
+def _normalize_resend_payload(raw: dict) -> dict:
+    """Normalize a Resend ``email.received`` webhook payload.
+
+    The webhook delivers only metadata under ``data`` (``id``/``email_id``,
+    ``message_id`` and envelope fields) — the body, headers and attachments
+    are NOT included and must be fetched from the Receiving API afterwards
+    (see :func:`_enrich_resend_payload`). Any inline body/attachment fields
+    that happen to be present are still honored for forward-compatibility.
+    Mapped to the same canonical shape the downstream services expect, plus
+    ``resend_email_id`` so the message can be tied back to Resend's inbound
+    store and the attachment proxy can resolve download URLs later.
+    """
+    data = raw.get("data") or raw
+
+    from_raw = data.get("from") or ""
+    from_address = _extract_email(from_raw)
+
+    to_raw = data.get("to") or []
+    if isinstance(to_raw, str):
+        to_addresses = [_extract_email(to_raw)]
+    else:
+        to_addresses = [_extract_email(addr) for addr in to_raw]
+
+    cc_raw = data.get("cc") or []
+    if isinstance(cc_raw, str):
+        cc_addresses = [_extract_email(cc_raw)]
+    else:
+        cc_addresses = [_extract_email(addr) for addr in cc_raw]
+
+    headers = data.get("headers") or {}
+    in_reply_to = (
+        data.get("in_reply_to")
+        or headers.get("in-reply-to")
+        or headers.get("In-Reply-To")
+    )
+
+    return {
+        "provider": "resend",
+        "inbox_id": "",  # Resend has no per-inbox mailbox id concept
+        # Webhook docs reference ``event.data.email_id``; older/typed payloads
+        # use ``id``. Accept either so content can be fetched downstream.
+        "resend_email_id": data.get("email_id") or data.get("id") or "",
+        "from_address": from_address,
+        "to_addresses": to_addresses,
+        "cc_addresses": cc_addresses,
+        # Prefer the RFC Message-ID header for threading parity with AgentMail;
+        # fall back to Resend's own email id.
+        "message_id": data.get("message_id")
+        or data.get("email_id")
+        or data.get("id")
+        or "",
+        "thread_id": "",
+        "subject": data.get("subject") or "",
+        "body_text": data.get("text") or "",
+        "body_html": data.get("html") or "",
+        "body_url": "",
+        "preview": "",
+        "in_reply_to": in_reply_to,
+        "attachments": _normalize_resend_attachments(data.get("attachments")),
+    }
+
+
 @app.task(
     name="src.workers.tasks.uc_email.process_inbound_email",
     soft_time_limit=120,
@@ -73,9 +160,9 @@ def _normalize_payload(raw: dict) -> dict:
     max_retries=3,
     dont_autoretry_for=(SystemExit, KeyboardInterrupt),
 )
-def process_inbound_email(payload: dict):
-    """Celery task: process an inbound email from AgentMail."""
-    run_async(_process_inbound_email_async(payload))
+def process_inbound_email(payload: dict, provider: str = "agentmail"):
+    """Celery task: process an inbound email from AgentMail or Resend."""
+    run_async(_process_inbound_email_async(payload, provider))
 
 
 async def _fetch_body_from_url(body_url: str) -> tuple[str, str]:
@@ -98,8 +185,57 @@ async def _fetch_body_from_url(body_url: str) -> tuple[str, str]:
         return "", ""
 
 
-async def _process_inbound_email_async(raw_payload: dict):
-    payload = _normalize_payload(raw_payload)
+def _enrich_resend_payload(payload: dict) -> None:
+    """Fill a Resend inbound payload's body/attachments from the Receiving API.
+
+    Resend's ``email.received`` webhook contains only metadata, so the message
+    body, headers and attachment list are fetched here via the email id. Only
+    fields the webhook omitted are filled — any inline values are left intact.
+    No-ops (so inbound processing still succeeds) when there is no email id or
+    the provider is disabled (mock mode in tests).
+    """
+    email_id = payload.get("resend_email_id")
+    if not email_id:
+        return
+
+    from src.services.unifiedchat_service.providers import get_resend_email_service
+
+    email = get_resend_email_service().fetch_received_email(email_id)
+    if not email:
+        return
+
+    if not payload.get("body_text") and email.get("text"):
+        payload["body_text"] = email.get("text") or ""
+    if not payload.get("body_html") and email.get("html"):
+        payload["body_html"] = email.get("html") or ""
+    if not payload.get("subject") and email.get("subject"):
+        payload["subject"] = email.get("subject") or ""
+    if not payload.get("from_address") and email.get("from"):
+        payload["from_address"] = _extract_email(email.get("from") or "")
+    if not payload.get("to_addresses") and email.get("to"):
+        payload["to_addresses"] = [_extract_email(a) for a in email.get("to") or []]
+    if not payload.get("cc_addresses") and email.get("cc"):
+        payload["cc_addresses"] = [_extract_email(a) for a in email.get("cc") or []]
+
+    headers = email.get("headers") or {}
+    if not payload.get("in_reply_to"):
+        payload["in_reply_to"] = headers.get("in-reply-to") or headers.get(
+            "In-Reply-To"
+        )
+    # Prefer the RFC Message-ID for threading parity with AgentMail.
+    if email.get("message_id"):
+        payload["message_id"] = email.get("message_id")
+    if not payload.get("attachments") and email.get("attachments"):
+        payload["attachments"] = _normalize_resend_attachments(email.get("attachments"))
+
+
+async def _process_inbound_email_async(raw_payload: dict, provider: str = "agentmail"):
+    if provider == "resend":
+        payload = _normalize_resend_payload(raw_payload)
+        # The webhook carries only metadata; fetch body + attachments now.
+        _enrich_resend_payload(payload)
+    else:
+        payload = _normalize_payload(raw_payload)
     to_addresses = payload["to_addresses"]
     to_address = to_addresses[0] if to_addresses else ""
 
@@ -144,9 +280,13 @@ async def _process_inbound_email_async(raw_payload: dict):
             )
             return
 
+        # Only AgentMail carries a per-inbox mailbox id; persist it so the
+        # attachment proxy can call AgentMail later. Resend has no equivalent,
+        # so leave the stored id untouched on Resend deliveries.
         agentmail_id = payload.get("inbox_id")
-        inbox.agentmail_mailbox_id = agentmail_id
-        await inbox.save(db)
+        if provider != "resend" and agentmail_id:
+            inbox.agentmail_mailbox_id = agentmail_id
+            await inbox.save(db)
 
         redis = Redis.from_url(settings.REDIS_URL)
         dispatcher = UcEventDispatcher(

@@ -190,9 +190,7 @@ async def create_telegram_link(
 
 
 @router.delete("/me/telegram", response_model=UserPublic)
-async def disconnect_telegram_me(
-    current_user: CurrentUser, db: AsyncSessionDep
-) -> Any:
+async def disconnect_telegram_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
     """Unlink the current user's Telegram account."""
     await user_service.disconnect_telegram(db, current_user)
     return await _build_user_response(current_user, db)
