@@ -2095,7 +2095,7 @@ async def run_psp(
 
     psp_svc = get_psp_service()
     try:
-        order = await psp_svc.order_psp(candidate, dot_number=client.usdot_number)
+        order = await psp_svc.order_psp(candidate)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -2134,7 +2134,6 @@ async def run_psp(
                 try:
                     pdf_bytes = await psp_svc.download_report_pdf(
                         order.auth_code,
-                        dot_number=client.usdot_number,
                     )
                     if pdf_bytes:
                         logger.info(
@@ -2284,7 +2283,6 @@ async def regenerate_psp_pdf(
                 try:
                     pdf_bytes = await _get_psp().download_report_pdf(
                         auth_code,
-                        dot_number=client.usdot_number,
                     )
                     if pdf_bytes:
                         logger.info(

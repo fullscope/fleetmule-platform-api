@@ -12,6 +12,8 @@ from fleetmule_core.models.driver import (
 )
 from fleetmule_core.services.psp_service.fmcsa_provider import FmcsaPSPService
 
+_TEST_MOTOR_CARRIER_ID = "5170822"
+
 
 def _make_driver(middle_name: str | None = None) -> Driver:
     return Driver(
@@ -54,7 +56,7 @@ class TestFmcsaPspPayload:
 
     @pytest.mark.asyncio
     async def test_payload_contains_required_fields(self):
-        """Request payload must include driver name, DOB, license, and DOT number."""
+        """Request payload must include driver name, DOB, license, motorCarrierId, and blank dotNumber."""
         driver = _make_driver()
 
         captured_payload: list[dict] = []
@@ -69,6 +71,7 @@ class TestFmcsaPspPayload:
         with patch("fleetmule_core.settings.get_settings") as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
+            ms.return_value.fmcsa_psp.motor_carrier_id = _TEST_MOTOR_CARRIER_ID
             svc = FmcsaPSPService()
 
         mock_client = AsyncMock()
@@ -80,14 +83,15 @@ class TestFmcsaPspPayload:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            result = await svc.order_psp(driver, dot_number="1234567")
+            result = await svc.order_psp(driver)
 
         assert len(captured_payload) == 1
         payload = captured_payload[0]
         assert payload["driverFirstName"] == "John"
         assert payload["driverLastName"] == "Doe"
         assert payload["driverDOB"] == "06/15/1985"
-        assert payload["dotNumber"] == "1234567"
+        assert payload["motorCarrierId"] == _TEST_MOTOR_CARRIER_ID
+        assert payload["dotNumber"] == ""
         assert payload["driverConsent"] is True
         assert "licenseQueries" in payload
         assert result.status == "clear"
@@ -109,6 +113,7 @@ class TestFmcsaPspPayload:
         with patch("fleetmule_core.settings.get_settings") as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
+            ms.return_value.fmcsa_psp.motor_carrier_id = _TEST_MOTOR_CARRIER_ID
             svc = FmcsaPSPService()
 
         mock_client = AsyncMock()
@@ -120,7 +125,7 @@ class TestFmcsaPspPayload:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            await svc.order_psp(driver, dot_number="1234567")
+            await svc.order_psp(driver)
 
         assert len(captured_payload) == 1
         lq = captured_payload[0]["licenseQueries"]
@@ -144,6 +149,7 @@ class TestFmcsaPspPayload:
         with patch("fleetmule_core.settings.get_settings") as ms:
             ms.return_value.fmcsa_psp.api_key = "test-key"
             ms.return_value.fmcsa_psp.api_base_url = "https://example.com"
+            ms.return_value.fmcsa_psp.motor_carrier_id = _TEST_MOTOR_CARRIER_ID
             svc = FmcsaPSPService()
 
         mock_client = AsyncMock()
@@ -155,7 +161,7 @@ class TestFmcsaPspPayload:
             "fleetmule_core.services.psp_service.fmcsa_provider.httpx.AsyncClient",
             return_value=mock_client,
         ):
-            result = await svc.order_psp(driver, dot_number="1234567")
+            result = await svc.order_psp(driver)
 
         assert result.status == "clear"
         assert result.order_id == "TEST-KEY-123"
