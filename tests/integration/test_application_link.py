@@ -31,7 +31,9 @@ from src.core.security import create_access_token, get_password_hash
 # ---------------------------------------------------------------------------
 
 
-async def _make_carrier(db: AsyncSession, *, usdot: str, name: str = "Test Carrier") -> Client:
+async def _make_carrier(
+    db: AsyncSession, *, usdot: str, name: str = "Test Carrier"
+) -> Client:
     carrier = Client(
         name=name,
         usdot_number=usdot,
@@ -67,7 +69,12 @@ def _token_for(user: User) -> str:
 
 
 async def _give_carrier_role(
-    db: AsyncSession, user: User, carrier: Client, role_name: str, *, actor: User | None = None
+    db: AsyncSession,
+    user: User,
+    carrier: Client,
+    role_name: str,
+    *,
+    actor: User | None = None,
 ) -> None:
     """Give membership + a specific carrier role."""
     membership = UserClientMembership(
@@ -155,7 +162,9 @@ class TestGetApplicationLink:
     ):
         carrier = await _make_carrier(db, usdot="AL100003")
         recruiter = await _make_user(db, email="recruiter_al@test.com")
-        await _give_carrier_role(db, recruiter, carrier, "recruiter", actor=super_admin_user)
+        await _give_carrier_role(
+            db, recruiter, carrier, "recruiter", actor=super_admin_user
+        )
 
         token = _token_for(recruiter)
         resp = await client.get(

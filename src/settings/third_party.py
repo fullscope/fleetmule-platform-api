@@ -60,6 +60,17 @@ class UnifiedChatAgentMailConfig(BaseModel):
     inboxes: str = ""
 
 
+class UnifiedChatResendConfig(BaseModel):
+    api_key: SecretStr = SecretStr("")
+    # Svix webhook signing secret from the Resend dashboard (format:
+    # ``whsec_<base64>``). When empty, inbound signature verification is
+    # skipped (dev/local-only). Env: APP_UNIFIEDCHAT__RESEND__WEBHOOK_SECRET
+    webhook_secret: SecretStr = SecretStr("")
+    # Default sender / inbox address used for the primary inbox when Resend is
+    # the active UnifiedChat provider. Must be on a Resend-verified domain.
+    inboxes: str = ""
+
+
 class UnifiedChatTelegramConfig(BaseModel):
     bot_token: SecretStr = SecretStr("")
     webhook_secret: SecretStr = SecretStr("")
@@ -78,8 +89,12 @@ class UnifiedChatConfig(BaseModel):
     """UnifiedChat third-party channel credentials.
 
     Env vars (APP_ prefix + __ nested delimiter):
+        APP_UNIFIEDCHAT__EMAIL_PROVIDER       — "agentmail" (default) | "resend"
         APP_UNIFIEDCHAT__AGENTMAIL__API_KEY
         APP_UNIFIEDCHAT__AGENTMAIL__INBOXES
+        APP_UNIFIEDCHAT__RESEND__API_KEY
+        APP_UNIFIEDCHAT__RESEND__WEBHOOK_SECRET
+        APP_UNIFIEDCHAT__RESEND__INBOXES
         APP_UNIFIEDCHAT__TELEGRAM__BOT_TOKEN
         APP_UNIFIEDCHAT__TELEGRAM__WEBHOOK_SECRET
         APP_UNIFIEDCHAT__TWILIO__ACCOUNT_SID
@@ -87,11 +102,17 @@ class UnifiedChatConfig(BaseModel):
         APP_UNIFIEDCHAT__TWILIO__PHONE_NUMBER
         APP_UNIFIEDCHAT__TWILIO__API_KEY_SID
         APP_UNIFIEDCHAT__TWILIO__API_KEY_SECRET
+
+    ``email_provider`` selects which provider carries UnifiedChat email
+    (send + receive). Custom carrier inboxes with their own SMTP config
+    always send via SMTP regardless of this flag.
     """
 
+    email_provider: Literal["agentmail", "resend"] = "agentmail"
     agentmail: UnifiedChatAgentMailConfig = Field(
         default_factory=UnifiedChatAgentMailConfig
     )
+    resend: UnifiedChatResendConfig = Field(default_factory=UnifiedChatResendConfig)
     telegram: UnifiedChatTelegramConfig = Field(
         default_factory=UnifiedChatTelegramConfig
     )

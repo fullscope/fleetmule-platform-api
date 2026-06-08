@@ -18,10 +18,12 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.providers import (
     get_agentmail_email_service,
+    get_resend_email_service,
     get_smtp_email_service,
     has_smtp_config,
 )
 from src.services.unifiedchat_service.usage_tracking import track_email_outgoing
+from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 
@@ -357,6 +359,30 @@ class SendEmailService:
                 },
             )
 
+        if get_settings().unifiedchat.email_provider == "resend":
+            from_email = self._require_from_email()
+            result, sent = await get_resend_email_service().send_unifiedchat_email(
+                from_email=from_email,
+                to=to,
+                subject=subject,
+                body_html=body_html,
+                attachments=attachments,
+                in_reply_to=in_reply_to,
+            )
+            source_id = getattr(result, "message_id", None) or getattr(
+                result, "id", None
+            )
+            return (
+                result,
+                sent,
+                {
+                    "transport": "resend",
+                    "resend_message_id": str(source_id) if source_id else "",
+                    "agentmail_inbox_id": "",
+                    "agentmail_message_id": "",
+                },
+            )
+
         mailbox_id = self._require_mailbox_id()
         result, sent = await get_agentmail_email_service().send_unifiedchat_email(
             mailbox_id=mailbox_id,
@@ -386,6 +412,26 @@ class SendEmailService:
                 "Email inbox is not configured",
             )
         return mailbox_id
+
+    def _require_from_email(self) -> str:
+        """Return the Resend sender address for this inbox or raise 503.
+
+        Resend addresses outbound mail by ``from`` (vs AgentMail's mailbox
+        id). The inbox's own ``email`` is the sender; the configured default
+        ``settings.unifiedchat.resend.inboxes`` is the platform fallback.
+        Either way it must be on a Resend-verified domain.
+        """
+        from_email = (
+            self.transport_inbox.email
+            or get_settings().unifiedchat.resend.inboxes
+            or ""
+        )
+        if not from_email:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Email inbox is not configured",
+            )
+        return from_email
 
     async def _resolve_to_email(self) -> str:
         """Resolve the recipient email for this conversation."""

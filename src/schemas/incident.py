@@ -292,6 +292,26 @@ class IncidentUpdate(IncidentBase):
     other_participants: list[IncidentOtherParticipantCreate] | None = None
 
 
+class IncidentScanResult(SQLModel):
+    """Result of scanning an incident document for auto-fill. No DB writes."""
+
+    incident_date: str | None = None  # YYYY-MM-DD
+    incident_time: str | None = None  # 24h HH:MM
+    timezone: IncidentTimezone | None = None
+    location: str | None = None
+    city: str | None = None
+    state: str | None = None
+    zipcode: str | None = None
+    description: str | None = None
+    cargo_type: str | None = None
+    cargo_condition: VehicleCondition | None = None
+    tractor_condition: VehicleCondition | None = None
+    trailer_condition: VehicleCondition | None = None
+    driver_condition: DriverCondition | None = None
+    confidence_score: float = 0.0
+    quality_issues: list[str] = []
+
+
 class IncidentRead(SQLModel):
     id: int
     client_id: int

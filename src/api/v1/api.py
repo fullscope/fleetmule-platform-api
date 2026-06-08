@@ -50,6 +50,7 @@ from src.api.v1.endpoints import (
     uc_twilio_voice,
     uc_webhook_agentmail,
     uc_webhook_calls,
+    uc_webhook_resend,
     uc_webhook_ringcentral,
     uc_webhook_sms,
     uc_webhook_telegram,
@@ -432,6 +433,12 @@ api_router.include_router(
 api_router.include_router(
     uc_webhook_agentmail.router,
     prefix="/unifiedchat/webhooks/agentmail",
+    tags=["unifiedchat-webhooks", "mcp_exclude"],
+    dependencies=_uc_gate,
+)
+api_router.include_router(
+    uc_webhook_resend.router,
+    prefix="/unifiedchat/webhooks/resend",
     tags=["unifiedchat-webhooks", "mcp_exclude"],
     dependencies=_uc_gate,
 )

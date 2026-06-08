@@ -1,9 +1,7 @@
-import base64
 import hashlib
 import hmac
 import json
 import re
-import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -15,6 +13,7 @@ from sqlmodel import select
 from src.api.deps import AsyncSessionDep
 from src.api.v1.endpoints.auth import limiter
 from src.settings import get_settings
+from src.utils.svix_sig import verify_svix_signature
 
 logger = structlog.get_logger()
 
@@ -37,64 +36,6 @@ def _verify_checkr_signature(body: bytes, header: str, secret: str) -> bool:
     expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     received = header[len("sha256=") :]
     return hmac.compare_digest(expected, received)
-
-
-# Resend uses Svix for webhook signing.  The signature is sent in the
-# ``svix-signature`` header as comma-separated ``v1,<base64_hmac>``
-# entries.  See https://docs.svix.com/receiving/verifying-payloads/how
-_SVIX_TOLERANCE_SECONDS = 300  # 5-minute timestamp tolerance
-
-
-def _verify_svix_signature(
-    body: bytes,
-    *,
-    svix_id: str,
-    svix_timestamp: str,
-    svix_signature: str,
-    secret: str,
-) -> bool:
-    """Verify a Svix-style webhook signature (used by Resend).
-
-    *secret* is the raw signing key from the provider dashboard, typically
-    prefixed with ``whsec_``.  The prefix is stripped before decoding the
-    base64 key material.
-
-    Returns ``True`` when at least one ``v1`` signature entry matches the
-    expected HMAC-SHA256 over ``{svix_id}.{svix_timestamp}.{body}``.
-    Also rejects stale timestamps (> 5 min) to prevent replay attacks.
-    """
-    # Validate timestamp freshness
-    try:
-        ts = int(svix_timestamp)
-    except (ValueError, TypeError):
-        return False
-    if abs(time.time() - ts) > _SVIX_TOLERANCE_SECONDS:
-        return False
-
-    # Decode the signing key (strip optional whsec_ prefix)
-    raw_secret = secret.removeprefix("whsec_")
-    try:
-        key = base64.b64decode(raw_secret)
-    except Exception:
-        return False
-    if len(key) < 16:
-        # Reject misconfigured secrets with insufficient key material
-        # (e.g. operator pasted just "whsec_" without the base64 payload)
-        return False
-
-    # Compute expected signature
-    signed_content = f"{svix_id}.{svix_timestamp}.".encode() + body
-    expected = base64.b64encode(
-        hmac.new(key, signed_content, hashlib.sha256).digest()
-    ).decode()
-
-    # Check each v1 entry in the comma-separated signature header
-    for entry in svix_signature.split(" "):
-        parts = entry.split(",", 1)
-        if len(parts) == 2 and parts[0] == "v1":
-            if hmac.compare_digest(expected, parts[1]):
-                return True
-    return False
 
 
 @router.post("/checkr")
@@ -620,7 +561,7 @@ async def resend_webhook(
                 status_code=401, detail="Missing webhook signature headers"
             )
 
-        if not _verify_svix_signature(
+        if not verify_svix_signature(
             raw_body,
             svix_id=svix_id,
             svix_timestamp=svix_timestamp,

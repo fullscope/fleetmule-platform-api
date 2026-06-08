@@ -296,6 +296,222 @@ class TestRegisterAgentmailWebhook:
             await register_agentmail_webhook(settings, _BASE_URL)
 
 
+_RESEND_EXPECTED_URL = "https://api.example.com/api/v1/unifiedchat/webhooks/resend"
+
+
+# ---------------------------------------------------------------------------
+# TestDeregisterAgentmailWebhook
+# ---------------------------------------------------------------------------
+
+
+class TestDeregisterAgentmailWebhook:
+    """Tests for deregister_agentmail_webhook."""
+
+    def _make_settings(self, api_key: str = "am_key_123") -> MagicMock:
+        mock_settings = MagicMock()
+        mock_settings.unifiedchat.agentmail.api_key = SecretStr(api_key)
+        return mock_settings
+
+    def _make_agentmail_module(
+        self, existing_urls: list[str] | None = None
+    ) -> MagicMock:
+        existing_urls = existing_urls or []
+        hooks = []
+        for i, url in enumerate(existing_urls):
+            hook = MagicMock()
+            hook.url = url
+            hook.webhook_id = f"wh_{i}"
+            hooks.append(hook)
+
+        webhooks_list_result = MagicMock()
+        webhooks_list_result.webhooks = hooks
+
+        mock_webhooks = MagicMock()
+        mock_webhooks.list.return_value = webhooks_list_result
+
+        mock_client_instance = MagicMock()
+        mock_client_instance.webhooks = mock_webhooks
+
+        fake_module = MagicMock()
+        fake_module.AgentMail = MagicMock(return_value=mock_client_instance)
+        return fake_module
+
+    @pytest.mark.asyncio
+    async def test_skips_when_no_api_key(self):
+        from src.services.unifiedchat_service.email.initialize import (
+            deregister_agentmail_webhook,
+        )
+
+        settings = self._make_settings(api_key="")
+
+        with patch(
+            f"{_EMAIL_MOD}.asyncio.to_thread",
+            side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+        ) as mock_thread:
+            await deregister_agentmail_webhook(settings, _BASE_URL)
+
+        mock_thread.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_deletes_matching_webhook(self):
+        from src.services.unifiedchat_service.email.initialize import (
+            deregister_agentmail_webhook,
+        )
+
+        settings = self._make_settings()
+        fake_module = self._make_agentmail_module(
+            existing_urls=[_EMAIL_EXPECTED_URL, "https://other.com/hook"]
+        )
+
+        with (
+            patch.dict("sys.modules", {"agentmail": fake_module}),
+            patch(
+                f"{_EMAIL_MOD}.asyncio.to_thread",
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            await deregister_agentmail_webhook(settings, _BASE_URL)
+
+        delete = fake_module.AgentMail.return_value.webhooks.delete
+        delete.assert_called_once_with(webhook_id="wh_0")
+
+    @pytest.mark.asyncio
+    async def test_no_delete_when_no_match(self):
+        from src.services.unifiedchat_service.email.initialize import (
+            deregister_agentmail_webhook,
+        )
+
+        settings = self._make_settings()
+        fake_module = self._make_agentmail_module(existing_urls=["https://other.com/x"])
+
+        with (
+            patch.dict("sys.modules", {"agentmail": fake_module}),
+            patch(
+                f"{_EMAIL_MOD}.asyncio.to_thread",
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            await deregister_agentmail_webhook(settings, _BASE_URL)
+
+        fake_module.AgentMail.return_value.webhooks.delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_exception_caught_gracefully(self):
+        from src.services.unifiedchat_service.email.initialize import (
+            deregister_agentmail_webhook,
+        )
+
+        settings = self._make_settings()
+        fake_module = self._make_agentmail_module()
+
+        with (
+            patch.dict("sys.modules", {"agentmail": fake_module}),
+            patch(
+                f"{_EMAIL_MOD}.asyncio.to_thread",
+                side_effect=RuntimeError("AgentMail API down"),
+            ),
+        ):
+            await deregister_agentmail_webhook(settings, _BASE_URL)
+
+
+# ---------------------------------------------------------------------------
+# TestDeregisterResendWebhook
+# ---------------------------------------------------------------------------
+
+
+class TestDeregisterResendWebhook:
+    """Tests for deregister_resend_webhook."""
+
+    def _make_settings(self, api_key: str = "re_key_123") -> MagicMock:
+        mock_settings = MagicMock()
+        mock_settings.unifiedchat.resend.api_key = SecretStr(api_key)
+        return mock_settings
+
+    def _make_resend_module(self, endpoints: list[str] | None = None) -> MagicMock:
+        endpoints = endpoints or []
+        hooks = [{"id": f"wh_{i}", "endpoint": ep} for i, ep in enumerate(endpoints)]
+
+        fake_module = MagicMock()
+        fake_module.Webhooks.list.return_value = {"data": hooks}
+        return fake_module
+
+    @pytest.mark.asyncio
+    async def test_skips_when_no_api_key(self):
+        from src.services.unifiedchat_service.email.initialize import (
+            deregister_resend_webhook,
+        )
+
+        settings = self._make_settings(api_key="")
+
+        with patch(
+            f"{_EMAIL_MOD}.asyncio.to_thread",
+            side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+        ) as mock_thread:
+            await deregister_resend_webhook(settings, _BASE_URL)
+
+        mock_thread.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_deletes_matching_webhook(self):
+        from src.services.unifiedchat_service.email.initialize import (
+            deregister_resend_webhook,
+        )
+
+        settings = self._make_settings()
+        fake_module = self._make_resend_module(
+            endpoints=[_RESEND_EXPECTED_URL, "https://other.com/hook"]
+        )
+
+        with (
+            patch.dict("sys.modules", {"resend": fake_module}),
+            patch(
+                f"{_EMAIL_MOD}.asyncio.to_thread",
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            await deregister_resend_webhook(settings, _BASE_URL)
+
+        fake_module.Webhooks.remove.assert_called_once_with(webhook_id="wh_0")
+
+    @pytest.mark.asyncio
+    async def test_no_delete_when_no_match(self):
+        from src.services.unifiedchat_service.email.initialize import (
+            deregister_resend_webhook,
+        )
+
+        settings = self._make_settings()
+        fake_module = self._make_resend_module(endpoints=["https://other.com/x"])
+
+        with (
+            patch.dict("sys.modules", {"resend": fake_module}),
+            patch(
+                f"{_EMAIL_MOD}.asyncio.to_thread",
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            await deregister_resend_webhook(settings, _BASE_URL)
+
+        fake_module.Webhooks.remove.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_exception_caught_gracefully(self):
+        from src.services.unifiedchat_service.email.initialize import (
+            deregister_resend_webhook,
+        )
+
+        settings = self._make_settings()
+        fake_module = self._make_resend_module()
+
+        with (
+            patch.dict("sys.modules", {"resend": fake_module}),
+            patch(
+                f"{_EMAIL_MOD}.asyncio.to_thread",
+                side_effect=RuntimeError("Resend API down"),
+            ),
+        ):
+            await deregister_resend_webhook(settings, _BASE_URL)
+
+
 # ---------------------------------------------------------------------------
 # TestRegisterTelegramWebhook
 # ---------------------------------------------------------------------------

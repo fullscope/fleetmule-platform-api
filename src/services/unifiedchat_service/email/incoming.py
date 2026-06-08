@@ -20,7 +20,7 @@ logger = structlog.get_logger(__name__)
 
 
 class IncomingEmailService:
-    """Process an inbound email from AgentMail webhook."""
+    """Process an inbound email from an AgentMail or Resend webhook."""
 
     def __init__(
         self,
@@ -77,10 +77,16 @@ class IncomingEmailService:
             content_attributes["in_reply_to"] = in_reply_to
         if payload.get("attachments"):
             content_attributes["attachments"] = payload["attachments"]
-            # Store agentmail identifiers so the attachment proxy can
-            # call AgentMail's get_attachment API later.
-            content_attributes["agentmail_inbox_id"] = payload.get("inbox_id") or ""
-            content_attributes["agentmail_message_id"] = message_id
+            # Store provider identifiers so the attachment proxy can fetch the
+            # binary from the right provider later.
+            if payload.get("provider") == "resend":
+                content_attributes["resend_email_id"] = (
+                    payload.get("resend_email_id") or ""
+                )
+                content_attributes["resend_message_id"] = message_id
+            else:
+                content_attributes["agentmail_inbox_id"] = payload.get("inbox_id") or ""
+                content_attributes["agentmail_message_id"] = message_id
 
         message = await msg_builder.create(
             content=content,

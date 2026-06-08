@@ -32,7 +32,10 @@ from src.services.unifiedchat_service.calls.initialize import (
     register_voice_intelligence_service,
 )
 from src.services.unifiedchat_service.email.initialize import (
+    deregister_agentmail_webhook,
+    deregister_resend_webhook,
     register_agentmail_webhook,
+    register_resend_webhook,
 )
 from src.services.unifiedchat_service.inbox_resolver import (
     load_primary_inbox,
@@ -108,10 +111,21 @@ async def uc_initialize() -> None:
 
     twilio_tasks = [t for t in (sms_task, voice_task, vi_task) if t is not None]
 
+    # Register only the active UnifiedChat email provider's inbound webhook,
+    # and tear down the inactive provider's stale webhook (if its API key is
+    # still configured) so only one provider keeps delivering inbound email.
+    if settings.unifiedchat.email_provider == "resend":
+        email_task = register_resend_webhook(settings, base_url)
+        email_cleanup_task = deregister_agentmail_webhook(settings, base_url)
+    else:
+        email_task = register_agentmail_webhook(settings, base_url)
+        email_cleanup_task = deregister_resend_webhook(settings, base_url)
+
     results = await asyncio.gather(
-        register_agentmail_webhook(settings, base_url),
+        email_task,
         register_telegram_webhook(settings, base_url),
         *twilio_tasks,
+        email_cleanup_task,
         return_exceptions=True,
     )
     # Pull each Twilio result by name rather than positional index so adding
@@ -127,7 +141,9 @@ async def uc_initialize() -> None:
                 )
                 if t is not None
             ],
-            results[2:],  # results[0]/[1] are agentmail/telegram
+            # results[0]/[1] are email-provider/telegram; the trailing entry
+            # is the email-cleanup task. Slice out just the Twilio results.
+            results[2 : 2 + len(twilio_tasks)],
             strict=True,
         )
     )
@@ -140,11 +156,19 @@ async def uc_initialize() -> None:
     # lives in its own column; the Voice Intelligence service SID rides
     # in ``additional_attributes`` to avoid a schema migration in
     # fleetmule-core.
+    # Primary-inbox sender address comes from the active email provider's
+    # configured inbox (Resend needs a verified-domain address; AgentMail uses
+    # its provisioned mailbox address).
+    if settings.unifiedchat.email_provider == "resend":
+        primary_email = settings.unifiedchat.resend.inboxes or None
+    else:
+        primary_email = settings.unifiedchat.agentmail.inboxes or None
+
     async with async_session_factory() as db:
         await upsert_primary_inbox(
             db,
             phone_number=settings.unifiedchat.twilio.phone_number or None,
             twiml_app_sid=twiml_app_sid,
-            email=settings.unifiedchat.agentmail.inboxes or None,
+            email=primary_email,
             voice_intelligence_service_sid=voice_intelligence_service_sid,
         )

@@ -701,6 +701,75 @@ class TestAttachmentIngest:
 
         assert att is None  # failure swallowed, no raise
 
+    async def test_fetch_email_attachment_resend(self, db: AsyncSession):
+        """Resend-sourced messages resolve via the Resend provider, not AgentMail."""
+        from src.services.unifiedchat_service.conversation import (
+            attachment_ingest as ing,
+        )
+
+        msg = UcMessage(
+            id=7,
+            conversation_id=1,
+            inbox_id=1,
+            channel_type="email",
+            message_type="incoming",
+            content_attributes={
+                "resend_email_id": "re_123",
+                "resend_message_id": "<m@resend>",
+                "attachments": [
+                    {
+                        "attachment_id": "att_1",
+                        "filename": "cdl.pdf",
+                        "content_type": "application/pdf",
+                    }
+                ],
+            },
+        )
+
+        resend_svc = MagicMock()
+        resend_svc.get_received_attachment = MagicMock(
+            return_value=MagicMock(download_url="https://resend.example/dl")
+        )
+        providers = "src.services.unifiedchat_service.providers"
+        with (
+            patch(f"{providers}.get_resend_email_service", return_value=resend_svc),
+            patch(f"{providers}.get_agentmail_email_service") as agentmail,
+            patch.object(ing, "httpx") as httpx_mod,
+        ):
+            resp = MagicMock(status_code=200, content=b"pdfbytes", headers={})
+            httpx_mod.AsyncClient.return_value.__aenter__.return_value.get = AsyncMock(
+                return_value=resp
+            )
+            content, mime, name = await ing.fetch_email_attachment_bytes(
+                db, msg, "att_1"
+            )
+
+        assert content == b"pdfbytes"
+        assert mime == "application/pdf"
+        assert name == "cdl.pdf"
+        resend_svc.get_received_attachment.assert_called_once_with(
+            email_id="re_123", attachment_id="att_1"
+        )
+        agentmail.assert_not_called()
+
+    async def test_fetch_email_attachment_missing_metadata(self, db: AsyncSession):
+        """A message with neither provider's identifiers raises a clear error."""
+        from src.services.unifiedchat_service.conversation import (
+            attachment_ingest as ing,
+        )
+
+        msg = UcMessage(
+            id=8,
+            conversation_id=1,
+            inbox_id=1,
+            channel_type="email",
+            message_type="incoming",
+            content_attributes={"attachments": [{"attachment_id": "att_1"}]},
+        )
+
+        with pytest.raises(ing.AttachmentFetchError, match="Missing provider metadata"):
+            await ing.fetch_email_attachment_bytes(db, msg, "att_1")
+
 
 class TestAttachmentMarker:
     async def test_telegram_album_cites_every_file_id(self, db: AsyncSession):
