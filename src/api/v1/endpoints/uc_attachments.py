@@ -1,6 +1,6 @@
 import httpx
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response
 from fleetmule_core.db.session import get_db
 from fleetmule_core.models.uc_message import UcMessage
@@ -8,7 +8,7 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import authenticate_request_with_optional_token, get_uc_db
+from src.api.deps import authenticate_request, get_uc_db
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -91,7 +91,6 @@ async def _resolve_file_path(
 async def proxy_telegram_file(
     file_id: str,
     request: Request,
-    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
 ):
     """Proxy a Telegram file by its file_id.
@@ -100,7 +99,7 @@ async def proxy_telegram_file(
     content_attributes when available, otherwise calls ``getFile``
     to resolve it and persists the result for future requests.
     """
-    await authenticate_request_with_optional_token(request, token)
+    await authenticate_request(request)
 
     bot_token = get_settings().unifiedchat.telegram.bot_token.get_secret_value()
     if not bot_token:
@@ -189,7 +188,6 @@ async def proxy_telegram_file(
 async def proxy_email_attachment(
     attachment_id: str,
     request: Request,
-    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -200,7 +198,7 @@ async def proxy_email_attachment(
     URL and streams the file content back to the client. The resolved URL is
     cached on the message until shortly before it expires.
     """
-    current_user = await authenticate_request_with_optional_token(request, token)
+    current_user = await authenticate_request(request)
 
     # Find the message containing this attachment via JSONB text search
     import sqlalchemy as sa
@@ -247,6 +245,41 @@ async def proxy_email_attachment(
             )
 
     attrs = msg.content_attributes or {}
+
+    # Find attachment metadata for content-type / filename
+    att_meta = {}
+    att_index = -1
+    for idx, att in enumerate(attrs.get("attachments") or []):
+        if att.get("attachment_id") == attachment_id:
+            att_meta = att
+            att_index = idx
+            break
+
+    # IMAP attachments are persisted to S3 at ingest time — there is no
+    # provider to re-fetch from, so serve the stored object directly.
+    s3_key = att_meta.get("s3_key")
+    if s3_key:
+        from fleetmule_core.integrations.s3.s3_service import get_s3_service
+
+        from src.utils.filename import sanitize_filename
+
+        content = await get_s3_service().download_object(s3_key)
+        if content is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to download attachment",
+            )
+        content_type = att_meta.get("content_type") or "application/octet-stream"
+        filename = sanitize_filename(att_meta.get("filename", "attachment"))
+        return Response(
+            content=content,
+            media_type=content_type,
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "Content-Disposition": f'inline; filename="{filename}"',
+            },
+        )
+
     resend_email_id = attrs.get("resend_email_id")
     agentmail_inbox_id = attrs.get("agentmail_inbox_id")
     agentmail_message_id = attrs.get("agentmail_message_id")
@@ -257,15 +290,6 @@ async def proxy_email_attachment(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Missing provider metadata for attachment",
         )
-
-    # Find attachment metadata for content-type / filename
-    att_meta = {}
-    att_index = -1
-    for idx, att in enumerate(attrs.get("attachments") or []):
-        if att.get("attachment_id") == attachment_id:
-            att_meta = att
-            att_index = idx
-            break
 
     # Check for a cached download_url that hasn't expired yet
     from datetime import UTC, datetime, timedelta

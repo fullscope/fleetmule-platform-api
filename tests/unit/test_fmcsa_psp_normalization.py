@@ -366,9 +366,7 @@ class TestPdfDownloadPayload:
         async def mock_post(url, headers, json):
             mock_resp = MagicMock()
             mock_resp.status_code = 400
-            mock_resp.text = json_module.dumps(
-                {"status": "Error", "statusDetail": 18}
-            )
+            mock_resp.text = json_module.dumps({"status": "Error", "statusDetail": 18})
             return mock_resp
 
         import json as json_module

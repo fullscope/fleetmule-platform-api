@@ -367,24 +367,23 @@ CurrentUser = Annotated[User, Depends(get_current_active_user)]
 CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 
 
-async def authenticate_request_with_optional_token(
-    request: Request, token: str | None
-) -> User:
-    """Authenticate a request whose JWT may live in the ``Authorization``
-    header *or* a ``token`` query parameter.
+async def authenticate_request(request: Request) -> User:
+    """Authenticate a request from its ``Authorization: Bearer`` header.
 
-    The query-param fallback is required for browser tags that cannot send
-    custom headers — ``<img src>``, ``<audio src>``, ``<video src>``.
-    Endpoints accept ``token: str | None = Query(default=None)`` and call
-    this helper directly rather than wiring it as a ``Depends``, since the
-    dual-source resolution doesn't fit the standard FastAPI security flow.
+    Used by the UnifiedChat media-proxy endpoints (attachments, call
+    recordings).  Browser media tags (``<img>``/``<audio>``/``<video>``) can't
+    set an Authorization header, so the SPA fetches the bytes via ``fetch()``
+    (which can) and renders them from an object URL — this keeps the credential
+    in the header and out of the URL, where it would otherwise leak into access
+    logs, browser history and Referer.  Called directly rather than wired as a
+    ``Depends`` because it manages its own DB session.
     """
+    settings_obj = get_settings()
     auth_header = request.headers.get("Authorization", "")
-    resolved_token = auth_header.removeprefix("Bearer ").strip() or token or None
+    resolved_token = auth_header.removeprefix("Bearer ").strip() or None
     if not resolved_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
 
-    settings_obj = get_settings()
     db_gen = get_db()
     db = await db_gen.__anext__()
     try:

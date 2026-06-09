@@ -48,7 +48,7 @@ from twilio.twiml.voice_response import VoiceResponse
 from src.api.deps import (
     AsyncSessionDep,
     CurrentUser,
-    authenticate_request_with_optional_token,
+    authenticate_request,
     get_uc_db,
     get_uc_dispatcher,
     get_uc_redis,
@@ -481,18 +481,18 @@ async def voice_offline(
 async def get_call_recording(
     call_sid: str,
     request: Request,
-    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
     main_db: AsyncSession = Depends(get_db),
 ):
     """Stream a Twilio dual-channel call recording to the browser.
 
     Twilio's media URLs require HTTP Basic auth, which ``<audio src>`` can't
-    send, so this endpoint authenticates the caller (header *or* ``?token``
-    query param), verifies they can access the call's carrier, and proxies
-    the WAV bytes from Twilio using server-side API-key credentials.
+    send, so the SPA fetches this endpoint with a Bearer header and plays the
+    bytes from an object URL.  Authenticates the caller, verifies they can
+    access the call's carrier, and proxies the WAV bytes from Twilio using
+    server-side API-key credentials.
     """
-    user = await authenticate_request_with_optional_token(request, token)
+    user = await authenticate_request(request)
 
     result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
     message = result.first()

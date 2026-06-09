@@ -78,12 +78,17 @@ class IncomingEmailService:
         if payload.get("attachments"):
             content_attributes["attachments"] = payload["attachments"]
             # Store provider identifiers so the attachment proxy can fetch the
-            # binary from the right provider later.
-            if payload.get("provider") == "resend":
+            # binary from the right provider later. IMAP attachments are
+            # already persisted to S3 at fetch time (each carries an
+            # ``s3_key``), so no remote provider reference is needed.
+            provider = payload.get("provider")
+            if provider == "resend":
                 content_attributes["resend_email_id"] = (
                     payload.get("resend_email_id") or ""
                 )
                 content_attributes["resend_message_id"] = message_id
+            elif provider == "imap":
+                pass
             else:
                 content_attributes["agentmail_inbox_id"] = payload.get("inbox_id") or ""
                 content_attributes["agentmail_message_id"] = message_id

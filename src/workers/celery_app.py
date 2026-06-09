@@ -66,6 +66,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.safety_event_poll.poll_safety_event_sync",
         "schedule": 1800.0,  # every 30 minutes
     },
+    "poll-imap-inboxes": {
+        # Read incoming email for custom inboxes straight from their IMAP
+        # server. 2 min keeps inbound mail near-real-time without hammering
+        # provider login rate limits.
+        "task": "src.workers.tasks.uc_imap_poll.poll_imap_inboxes",
+        "schedule": 120.0,
+    },
     "renew-ringcentral-subscriptions": {
         "task": "src.workers.tasks.uc_ringcentral_subscriptions.renew_ringcentral_subscriptions",
         # Every 6 hours — RC subscriptions max at 7 days and we renew
@@ -103,6 +110,7 @@ app.conf.include = [
     "src.workers.tasks.uc_calls",
     "src.workers.tasks.uc_conversations",
     "src.workers.tasks.uc_email",
+    "src.workers.tasks.uc_imap_poll",
     "src.workers.tasks.uc_ringcentral_subscriptions",
     "src.workers.tasks.uc_sms",
     "src.workers.tasks.uc_telegram",
