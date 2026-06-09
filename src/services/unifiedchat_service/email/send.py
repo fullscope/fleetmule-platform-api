@@ -1,8 +1,11 @@
+import asyncio
 import base64
+import uuid
 from typing import Any
 
 import structlog
 from fastapi import HTTPException, UploadFile, status
+from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
@@ -24,6 +27,7 @@ from src.services.unifiedchat_service.providers import (
 )
 from src.services.unifiedchat_service.usage_tracking import track_email_outgoing
 from src.settings import get_settings
+from src.utils.filename import sanitize_filename
 
 logger = structlog.get_logger(__name__)
 
@@ -37,6 +41,55 @@ def _resolve_content_type(mime_type: str) -> str:
     if mime_type.startswith("video/"):
         return ContentType.video
     return ContentType.file
+
+
+def _persist_outbound_attachments(
+    attachments: list[dict] | None,
+    *,
+    carrier_id: int | None,
+    inbox_id: int | None,
+) -> list[dict]:
+    """Upload outbound attachments to S3 and return their stored metadata.
+
+    Provider send payloads carry the raw bytes (base64 ``content``) only to
+    transmit them — nothing is persisted, so a sent attachment can't be
+    re-fetched afterwards. This mirrors the inbound IMAP path
+    (``imap_provider._extract_attachments``): each attachment gets an
+    ``attachment_id`` and is uploaded to S3, and the returned metadata carries
+    ``attachment_id`` + ``s3_key`` so the ``/attachments/email/{id}`` proxy can
+    serve it back (the proxy checks ``s3_key`` first).
+
+    S3 failures are non-fatal — the email has already been sent, so the
+    affected attachment is recorded without an ``s3_key`` (staying
+    non-viewable) instead of failing the whole message.
+    """
+    out: list[dict] = []
+    for a in attachments or []:
+        raw = a.get("content")
+        content = base64.b64decode(raw) if isinstance(raw, str) else (raw or b"")
+        filename = a.get("filename") or "attachment"
+        content_type = a.get("content_type") or "application/octet-stream"
+        meta: dict = {
+            "filename": filename,
+            "content_type": content_type,
+            "size": len(content),
+        }
+        attachment_id = uuid.uuid4().hex
+        s3_key = (
+            f"clients/{carrier_id}/unifiedchat/inbox/{inbox_id}"
+            f"/sent/{attachment_id}/{sanitize_filename(filename)}"
+        )
+        if content and get_s3_service().upload_file(content, s3_key, content_type):
+            meta["attachment_id"] = attachment_id
+            meta["s3_key"] = s3_key
+        else:
+            logger.warning(
+                "outbound_attachment_not_persisted",
+                filename=filename,
+                inbox_id=inbox_id,
+            )
+        out.append(meta)
+    return out
 
 
 class SendEmailService:
@@ -108,7 +161,7 @@ class SendEmailService:
         )
 
         try:
-            result, sent_attachments, transport_attrs = await self._dispatch_send(
+            result, _sent, transport_attrs = await self._dispatch_send(
                 to=to_email,
                 subject=subject,
                 body_html=outbound_html,
@@ -131,17 +184,15 @@ class SendEmailService:
                 "Failed to send email",
             ) from None
 
+        # Persist sent attachments to S3 so they stay viewable via the proxy.
         attachments_meta: list[dict] | None = None
-        if sent_attachments:
-            attachments_meta = sent_attachments
-        elif attachments:
-            attachments_meta = [
-                {
-                    "filename": a.get("filename"),
-                    "content_type": a.get("content_type"),
-                }
-                for a in attachments
-            ]
+        if attachments:
+            attachments_meta = await asyncio.to_thread(
+                _persist_outbound_attachments,
+                attachments,
+                carrier_id=self.conversation.carrier_id,
+                inbox_id=self.inbox.id,
+            )
 
         merged_attributes = {
             **request_attrs,
@@ -235,7 +286,7 @@ class SendEmailService:
         )
 
         try:
-            result, sent_attachments, transport_attrs = await self._dispatch_send(
+            result, _sent, transport_attrs = await self._dispatch_send(
                 to=to_email,
                 subject=subject,
                 body_html=caption or "",
@@ -258,17 +309,14 @@ class SendEmailService:
                 "Failed to send email with attachment",
             ) from None
 
-        if sent_attachments:
-            attachments_meta = sent_attachments
-        else:
-            attachments_meta = [
-                {
-                    "filename": info["file_name"],
-                    "content_type": info["mime_type"],
-                    "size": info["size"],
-                }
-                for info in file_infos
-            ]
+        # Persist sent files to S3 so they stay viewable/downloadable via the
+        # attachment proxy (provider send payloads aren't retained anywhere).
+        attachments_meta = await asyncio.to_thread(
+            _persist_outbound_attachments,
+            attachment_payload,
+            carrier_id=self.conversation.carrier_id,
+            inbox_id=self.inbox.id,
+        )
 
         first_file = file_infos[0]
         content_attributes: dict = {

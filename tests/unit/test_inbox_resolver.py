@@ -13,6 +13,7 @@ from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 
 from src.services.unifiedchat_service.inbox_resolver import (
     load_primary_inbox,
+    resolve_transport_inbox,
     upsert_primary_inbox,
 )
 
@@ -230,3 +231,86 @@ class TestUpsertPrimaryInbox:
             )
 
         assert isinstance(result, UcInbox)
+
+
+# ---------------------------------------------------------------------------
+# TestResolveTransportInbox
+# ---------------------------------------------------------------------------
+
+
+def _make_custom_email_inbox(
+    *, use_system_default: bool | None = None, with_smtp: bool = False
+) -> UcInbox:
+    """Build a custom carrier inbox with optional email SMTP config + flag."""
+    email_cfg: dict = {}
+    if with_smtp:
+        # gmail preset supplies smtp host/port; username + encrypted password
+        # are the remaining fields has_smtp_config() requires.
+        email_cfg = {
+            "server_type": "gmail",
+            "username": "carrier@gmail.com",
+            "smtp_password_encrypted": "ciphertext",
+        }
+    attrs: dict = {"channels": {"email": email_cfg}}
+    if use_system_default is not None:
+        attrs["channel_defaults"] = {
+            "email": {"use_system_default": use_system_default}
+        }
+    return UcInbox(
+        id=7,
+        name="Carrier Inbox",
+        type=UcInboxType.custom,
+        carrier_id=42,
+        email="carrier@gmail.com",
+        additional_attributes=attrs,
+    )
+
+
+class TestResolveTransportInbox:
+    """resolve_transport_inbox() picks the inbox whose creds drive transport."""
+
+    async def test_primary_inbox_returns_itself(self):
+        """The platform primary inbox is always its own transport."""
+        primary = _make_primary_inbox()
+        db = _mock_db_clean()
+
+        result = await resolve_transport_inbox(db, primary, "email")
+
+        assert result is primary
+
+    async def test_own_smtp_wins_over_use_system_default(self):
+        """A configured-SMTP inbox sends through itself even when the flag is True."""
+        inbox = _make_custom_email_inbox(use_system_default=True, with_smtp=True)
+        db = _mock_db_clean()
+
+        with patch(
+            "src.services.unifiedchat_service.inbox_resolver.load_primary_inbox",
+            new=AsyncMock(return_value=_make_primary_inbox()),
+        ) as load_primary:
+            result = await resolve_transport_inbox(db, inbox, "email")
+
+        assert result is inbox
+        load_primary.assert_not_awaited()
+
+    async def test_falls_back_to_primary_without_own_smtp(self):
+        """No own SMTP + use_system_default=True routes through the primary inbox."""
+        inbox = _make_custom_email_inbox(use_system_default=True, with_smtp=False)
+        primary = _make_primary_inbox()
+        db = _mock_db_clean()
+
+        with patch(
+            "src.services.unifiedchat_service.inbox_resolver.load_primary_inbox",
+            new=AsyncMock(return_value=primary),
+        ):
+            result = await resolve_transport_inbox(db, inbox, "email")
+
+        assert result is primary
+
+    async def test_absent_flag_returns_own_inbox(self):
+        """An absent flag keeps transport on the carrier's own inbox."""
+        inbox = _make_custom_email_inbox(use_system_default=None, with_smtp=False)
+        db = _mock_db_clean()
+
+        result = await resolve_transport_inbox(db, inbox, "email")
+
+        assert result is inbox

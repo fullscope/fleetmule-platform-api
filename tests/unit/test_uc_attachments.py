@@ -18,7 +18,7 @@ from src.api.v1.endpoints import uc_attachments
 
 _MODULE = "src.api.v1.endpoints.uc_attachments"
 _SETTINGS_PATCH = f"{_MODULE}.get_settings"
-_REQUIRE_AUTH_PATCH = f"{_MODULE}.authenticate_request_with_optional_token"
+_REQUIRE_AUTH_PATCH = f"{_MODULE}.authenticate_request"
 _HTTPX_PATCH = f"{_MODULE}.httpx.AsyncClient"
 # get_agentmail_email_service is a lazy import inside the function body —
 # patch the canonical location in the providers package.
@@ -95,14 +95,14 @@ def _build_app(db: AsyncMock) -> FastAPI:
 
 
 def _auth_raises_401():
-    async def _side_effect(request, token):
+    async def _side_effect(request):
         raise HTTPException(status_code=401)
 
     return patch(_REQUIRE_AUTH_PATCH, side_effect=_side_effect)
 
 
 def _auth_ok():
-    async def _side_effect(request, token):
+    async def _side_effect(request):
         user = MagicMock()
         user.role = SystemRoleEnum.super_admin
         return user
@@ -406,12 +406,13 @@ class TestProxyTelegramFile:
         assert resp.status_code == 200
         assert resp.headers["content-disposition"] == "inline"
 
-    def test_token_query_param_passed_to_require_auth(self):
-        """The token query param is forwarded to _require_auth."""
+    def test_authenticates_via_bearer_header(self):
+        """The endpoint authenticates the request via the Authorization header
+        (no query-string token)."""
         captured = {}
 
-        async def _capture(request, token):
-            captured["token"] = token
+        async def _capture(request):
+            captured["auth"] = request.headers.get("Authorization")
             raise HTTPException(status_code=401)
 
         db = _mock_db_no_message()
@@ -419,9 +420,12 @@ class TestProxyTelegramFile:
         client = TestClient(app, raise_server_exceptions=False)
 
         with patch(_REQUIRE_AUTH_PATCH, side_effect=_capture):
-            client.get("/attachments/telegram/abc123?token=mytoken123")
+            client.get(
+                "/attachments/telegram/abc123",
+                headers={"Authorization": "Bearer mytoken123"},
+            )
 
-        assert captured["token"] == "mytoken123"
+        assert captured["auth"] == "Bearer mytoken123"
 
     def test_returns_502_when_download_request_fails_with_exception(self):
         """Returns 502 when file download raises httpx.RequestError."""
@@ -823,12 +827,13 @@ class TestProxyEmailAttachment:
         assert resp.status_code == 200
         assert "max-age=86400" in resp.headers["cache-control"]
 
-    def test_token_query_param_passed_to_require_auth(self):
-        """The token query param is forwarded to _require_auth."""
+    def test_authenticates_via_bearer_header(self):
+        """The endpoint authenticates the request via the Authorization header
+        (no query-string token)."""
         captured = {}
 
-        async def _capture(request, token):
-            captured["token"] = token
+        async def _capture(request):
+            captured["auth"] = request.headers.get("Authorization")
             raise HTTPException(status_code=401)
 
         db = _mock_db_no_message()
@@ -836,9 +841,12 @@ class TestProxyEmailAttachment:
         client = TestClient(app, raise_server_exceptions=False)
 
         with patch(_REQUIRE_AUTH_PATCH, side_effect=_capture):
-            client.get("/attachments/email/att-999?token=myemailtoken")
+            client.get(
+                "/attachments/email/att-999",
+                headers={"Authorization": "Bearer myemailtoken"},
+            )
 
-        assert captured["token"] == "myemailtoken"
+        assert captured["auth"] == "Bearer myemailtoken"
 
     def test_returns_502_when_download_request_raises_exception(self):
         """Returns 502 when httpx.RequestError is raised during download."""

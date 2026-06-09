@@ -7,6 +7,10 @@ from fleetmule_core.models.uc_inbox import UcInbox
 from src.services.unifiedchat_service.providers.agentmail_provider import (
     AgentMailEmailService,
 )
+from src.services.unifiedchat_service.providers.imap_provider import (
+    fetch_new_emails,
+    has_imap_config,
+)
 from src.services.unifiedchat_service.providers.resend_provider import (
     ResendEmailService,
 )
@@ -85,12 +89,14 @@ def get_ringcentral_service_for_inbox(inbox: UcInbox) -> RingCentralService:
 
 
 __all__ = [
+    "fetch_new_emails",
     "get_agentmail_email_service",
     "get_resend_email_service",
     "get_ringcentral_service_for_inbox",
     "get_smtp_email_service",
     "get_twilio_service",
     "get_twilio_service_for_inbox",
+    "has_imap_config",
     "has_phone_config",
     "has_ringcentral_phone_config",
     "has_smtp_config",

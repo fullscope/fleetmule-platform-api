@@ -24,7 +24,6 @@ from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_PHONE,
     CHANNEL_TELEGRAM,
     PHONE_PROVIDER_RINGCENTRAL,
-    ensure_email_carrier_uid,
     get_channels_view,
     get_phone_provider,
     set_channel_config,
@@ -168,11 +167,6 @@ async def create_inbox(
     _merge_channel_defaults(inbox, incoming_defaults)
     _merge_channel_role_permissions(inbox, incoming_role_perms)
     channels_touched = _apply_channel_updates(inbox, incoming_channels)
-
-    # Always derive the email forwarding address so the modal can render it
-    # in the post-create response even when the operator didn't customize
-    # the email channel.
-    ensure_email_carrier_uid(inbox)
 
     await inbox.save(db)
     logger.info(
@@ -358,14 +352,8 @@ async def get_inbox_channels(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """Return per-channel configuration with sensitive fields masked.
-
-    Lazily provisions a stable forwarding address for the email channel so
-    the modal can render it the first time the operator opens the dialog.
-    """
+    """Return per-channel configuration with sensitive fields masked."""
     inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
-    ensure_email_carrier_uid(inbox)
-    await inbox.save(db)
     view = get_channels_view(inbox)
     return InboxChannelsRead(
         email=view.get(CHANNEL_EMAIL),

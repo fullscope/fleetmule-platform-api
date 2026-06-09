@@ -7,21 +7,28 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 class ChannelDefaults(BaseModel):
     """Per-channel preferences stored alongside the channel config.
 
-    Currently only ``use_system_default`` — when ``True`` (the default for
-    a freshly-created inbox) the carrier inherits the platform-wide channel
-    settings; flipping to ``False`` is the operator's signal that the form
-    fields under ``additional_attributes.channels[<channel>]`` should be
-    treated as the source of truth.
+    Currently only ``use_system_default`` — when ``True`` the carrier routes
+    this channel through the platform-wide (primary inbox) transport;
+    ``False`` (the default) is the operator's signal that the form fields
+    under ``additional_attributes.channels[<channel>]`` are the source of
+    truth and the inbox sends through its own configured server.
+
+    The default is ``False`` to match ``resolve_transport_inbox``, which
+    treats an absent flag as "use this inbox's own transport" — every
+    runtime routing decision reads the raw stored value, so the Pydantic
+    default exists only to keep the API/serialised view honest about that
+    behaviour.
     """
 
     model_config = ConfigDict(extra="ignore")
 
-    use_system_default: bool = True
+    use_system_default: bool = False
 
 
 class ChannelDefaultsMap(BaseModel):
     """Aggregate of per-channel default preferences.  Each entry is optional;
-    a missing key implies ``ChannelDefaults()`` (system default = True)."""
+    a missing key implies ``ChannelDefaults()`` (system default = False, i.e.
+    the inbox sends through its own configured transport)."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -104,50 +111,51 @@ class InboxRead(BaseModel):
 # masked on read; see ``services/unifiedchat_service/inbox_channels.py``.
 
 
-class EmailSmtpConfig(BaseModel):
-    """Outgoing SMTP settings used when sending mail from this inbox."""
+class EmailServerConfig(BaseModel):
+    """Combined IMAP (incoming) + SMTP (outgoing) settings for an inbox.
+
+    Reading mail uses IMAP and sending uses SMTP, but both share one
+    username/password.  ``server_type`` selects a known provider
+    (``gmail``/``outlook``) whose hosts+ports are resolved server-side, or
+    ``custom`` in which case the operator supplies the IMAP and SMTP
+    host/port explicitly.  The SMTP endpoint stays under the legacy
+    ``host``/``port`` keys for backwards compatibility.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
-    # Carrier's source mailbox that forwards into the unique forwarding
-    # address.  Used as a fallback identifier when a forwarded message
-    # doesn't preserve our ``+<carrier_uid>`` tag in its To: header.
-    forwarded_from_address: str | None = None
+    # "gmail" | "outlook" | "custom" — drives preset endpoint resolution.
+    server_type: str | None = None
+    # Incoming (IMAP) — only used when ``server_type == "custom"``.
+    imap_host: str | None = None
+    imap_port: int | None = None
+    # Outgoing (SMTP) — only used when ``server_type == "custom"``.
     host: str | None = None
     port: int | None = None
+    # Shared IMAP + SMTP credential.
     username: str | None = None
     # Plaintext on the wire; encrypted before persisting. The mask placeholder
     # ``"********"`` may be sent unchanged to indicate "keep current secret".
     smtp_password: str | None = None
     use_tls: bool = True
-    from_address: str | None = None
-    from_name: str | None = None
 
 
 class EmailChannelRead(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    carrier_uid: str | None = None
-    forwarding_address: str | None = None
-    forwarded_from_address: str | None = None
+    server_type: str | None = None
+    imap_host: str | None = None
+    imap_port: int | None = None
     # SMTP block fields are flattened on the wire for editing convenience.
     host: str | None = None
     port: int | None = None
     username: str | None = None
     smtp_password: str | None = None  # always masked on read
     use_tls: bool = True
-    from_address: str | None = None
-    from_name: str | None = None
 
 
-class EmailChannelUpdate(EmailSmtpConfig):
-    """Inbound payload for ``PUT /inboxes/{id}/channels/email``.
-
-    Only the SMTP-related (outgoing) fields can be set by the operator —
-    ``carrier_uid`` and ``forwarding_address`` are derived server-side from
-    ``APP_UNIFIEDCHAT__AGENTMAIL__INBOXES`` so the inbound webhook keeps
-    routing to the correct UcInbox row.
-    """
+class EmailChannelUpdate(EmailServerConfig):
+    """Inbound payload for ``PUT /inboxes/{id}/channels/email``."""
 
 
 class TelegramChannelRead(BaseModel):

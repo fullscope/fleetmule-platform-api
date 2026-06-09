@@ -24,6 +24,8 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.providers.smtp_provider import has_smtp_config
+
 logger = structlog.get_logger(__name__)
 
 ChannelDefaultName = Literal["email", "telegram", "phone"]
@@ -141,13 +143,25 @@ async def resolve_transport_inbox(
     Conversations, contacts, and messages stay scoped to ``record_inbox``'s
     carrier — only the outbound transport differs.
 
-    Absent or False flags preserve current behaviour and return
-    ``record_inbox`` unchanged.
+    Absent or False flags return ``record_inbox`` unchanged. For the email
+    channel a ``record_inbox`` that has its own SMTP server configured also
+    returns ``record_inbox`` regardless of the flag — see the inline note.
 
     Raises HTTPException 503 when fallback is requested but the primary
     inbox has not been provisioned yet.
     """
     if record_inbox.type == UcInboxType.primary:
+        return record_inbox
+
+    # A carrier inbox that has configured its own SMTP server always sends
+    # email through it. Configuring an outgoing server is an unambiguous
+    # operator signal that overrides ``use_system_default`` — otherwise a
+    # stale or explicitly-set ``use_system_default=True`` would silently
+    # reroute the carrier's mail through the platform's Resend/AgentMail
+    # sender (a different, often unverified, From domain). Scoped to email:
+    # phone/voice deliberately share the platform Twilio account under
+    # ``use_system_default`` even for inboxes that hold their own creds.
+    if channel == "email" and has_smtp_config(record_inbox):
         return record_inbox
 
     attrs = record_inbox.additional_attributes or {}
