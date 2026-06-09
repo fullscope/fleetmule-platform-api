@@ -1510,14 +1510,34 @@ async def query_clearinghouse_check(
 
     query_type = body.query_type if body else ClearinghouseQueryType.limited
 
-    employer_usdot: str | None = None
-    if body and body.employer_id is not None:
-        from fleetmule_core.models.carrier import Carrier
+    # Resolve the querying employer. The FMCSA querying employer for a hire is
+    # the carrier hiring the driver (candidate.client_id); the request may pass
+    # an explicit employer_id but it should resolve to that same carrier.
+    from fleetmule_core.models.carrier import Carrier
 
-        employer = await Carrier.find(db, body.employer_id)
-        if not employer:
-            raise HTTPException(status_code=404, detail="Employer carrier not found")
-        employer_usdot = employer.usdot_number
+    employer_id = (
+        body.employer_id
+        if body and body.employer_id is not None
+        else candidate.client_id
+    )
+    employer = await Carrier.find(db, employer_id)
+    if not employer:
+        raise HTTPException(status_code=404, detail="Employer carrier not found")
+
+    employer_usdot = (employer.usdot_number or "").strip()
+    if not employer_usdot:
+        # Without a USDOT we cannot select the correct employer in the FMCSA
+        # dropdown, and the query would otherwise be filed under the WRONG
+        # employer (the first option in the list). Fail fast with a clear,
+        # actionable message instead.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Carrier '{employer.name}' has no USDOT number on file. "
+                "Add the carrier's USDOT number before running a Clearinghouse "
+                "query so it is filed under the correct FMCSA employer account."
+            ),
+        )
 
     # Core sets DB status AND enqueues the Celery task in one call.
     candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
