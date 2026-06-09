@@ -39,7 +39,6 @@ from fleetmule_core.models.carrier_integration import (
 )
 from fleetmule_core.models.driver import (
     ClearinghouseQueryType,
-    ClearinghouseStatus,
     ClearinghouseSubmissionStatus,
     Driver,
     LifecycleStage,
@@ -1484,8 +1483,6 @@ async def query_clearinghouse_check(
     Dispatches a Celery task to the dedicated clearinghouse worker queue.
     Returns 202 Accepted with a task ID that can be polled for status.
     """
-    from src.workers.tasks.clearinghouse_browser import run_clearinghouse_check
-
     missing_fields: list[str] = []
     if not candidate.license_number or not candidate.license_state:
         missing_fields.append("license number and state")
@@ -1522,31 +1519,26 @@ async def query_clearinghouse_check(
             raise HTTPException(status_code=404, detail="Employer carrier not found")
         employer_usdot = employer.usdot_number
 
-    task = run_clearinghouse_check.delay(
-        driver_id=candidate.id,
-        query_type=str(query_type),
-        user_id=str(current_user.id),
+    # Core sets DB status AND enqueues the Celery task in one call.
+    candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
+        db,
+        actor=current_user,
+        client_id=candidate.client_id,
+        candidate=candidate,
+        query_type=query_type,
         employer_usdot=employer_usdot,
     )
 
-    # Mark as in-progress immediately so the UI updates
-    if query_type == ClearinghouseQueryType.full:
-        candidate.clearinghouse_submission_status = (
-            ClearinghouseSubmissionStatus.dispatched
+    if task_id is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Clearinghouse queue is unavailable, please retry shortly",
         )
-        candidate.clearinghouse_status = ClearinghouseStatus.dispatched
-    else:
-        candidate.clearinghouse_limited_submission_status = (
-            ClearinghouseSubmissionStatus.dispatched
-        )
-        candidate.clearinghouse_limited_status = ClearinghouseStatus.dispatched
-    candidate.clearinghouse_queried_at = datetime.now(UTC)
-    await candidate.save(db)
 
     return JSONResponse(
         status_code=202,
         content={
-            "task_id": task.id,
+            "task_id": task_id,
             "status": ClearinghouseSubmissionStatus.dispatched.value,
             "message": f"Clearinghouse {query_type.value} check dispatched",
         },
@@ -1591,51 +1583,9 @@ async def retry_clearinghouse_check(
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Retry a failed or stale Clearinghouse check. Returns 202 Accepted."""
-    from src.workers.tasks.clearinghouse_browser import run_clearinghouse_check
+    # --- Pre-checks (mirror the primary dispatch endpoint's order) ---
 
-    now = datetime.now(UTC)
-    stale_threshold = now - timedelta(days=7)
-
-    full_status = candidate.clearinghouse_submission_status
-    limited_status = candidate.clearinghouse_limited_submission_status
-    queried_at = candidate.clearinghouse_queried_at
-
-    stale_cutoff = stale_threshold.replace(tzinfo=None)
-    queried_at_naive = (
-        queried_at.replace(tzinfo=None) if queried_at is not None else None
-    )
-
-    stale = (
-        (
-            full_status
-            in (
-                ClearinghouseSubmissionStatus.dispatched,
-                ClearinghouseSubmissionStatus.consent_requested,
-            )
-            or limited_status == ClearinghouseSubmissionStatus.dispatched
-        )
-        and queried_at_naive is not None
-        and queried_at_naive < stale_cutoff
-    )
-
-    retryable = (
-        full_status == ClearinghouseSubmissionStatus.error
-        or limited_status == ClearinghouseSubmissionStatus.error
-        or stale
-    )
-
-    if not retryable:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Clearinghouse check cannot be retried in its current state. "
-                f"Full query status: {full_status}, "
-                f"Limited query status: {limited_status}. "
-                "Retry is only available when status is 'error' or the check "
-                "has been stale for more than 7 days."
-            ),
-        )
-
+    # 1. Missing driver fields check (cheapest, no external deps)
     missing_fields: list[str] = []
     if not candidate.license_number or not candidate.license_state:
         missing_fields.append("license number and state")
@@ -1652,6 +1602,7 @@ async def retry_clearinghouse_check(
             ),
         )
 
+    # 2. FMCSA credential config check
     from src.settings.settings import get_settings as _get_settings
 
     ch_cfg = _get_settings().fmcsa_clearinghouse
@@ -1661,65 +1612,45 @@ async def retry_clearinghouse_check(
             detail="Clearinghouse check is not configured on this server",
         )
 
-    if body and body.query_type:
-        query_type = body.query_type
-    elif candidate.clearinghouse_query_type:
-        query_type = candidate.clearinghouse_query_type
-    else:
-        query_type = ClearinghouseQueryType.limited
+    query_type_override = body.query_type if body and body.query_type else None
 
-    if query_type == ClearinghouseQueryType.full:
-        candidate.clearinghouse_submission_status = (
-            ClearinghouseSubmissionStatus.dispatched
+    try:
+        (
+            candidate,
+            resolved_qt,
+            task_id,
+        ) = await hiring_service.retry_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type_override,
         )
-        candidate.clearinghouse_status = ClearinghouseStatus.dispatched
-        candidate.clearinghouse_result = None
-        candidate.clearinghouse_completed_at = None
-        candidate.clearinghouse_screenshot_s3_key = None
-    else:
-        candidate.clearinghouse_limited_submission_status = (
-            ClearinghouseSubmissionStatus.dispatched
+    except DomainValidationError as exc:
+        # Core raises ValidationError for non-retryable state (not missing
+        # fields -- those are now caught by the pre-check above with 400).
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if task_id is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Clearinghouse queue is unavailable, please retry shortly",
         )
-        candidate.clearinghouse_limited_status = ClearinghouseStatus.dispatched
-        candidate.clearinghouse_limited_result = None
-        candidate.clearinghouse_limited_completed_at = None
-        candidate.clearinghouse_limited_screenshot_s3_key = None
-
-    candidate.clearinghouse_queried_at = now
-    await candidate.save(db)
-
-    task = run_clearinghouse_check.delay(
-        driver_id=candidate.id,
-        query_type=str(query_type),
-        user_id=str(current_user.id),
-    )
-
-    activity = CandidateActivity(
-        driver_id=candidate.id,
-        type="clearinghouse_retried",
-        description=(
-            f"Clearinghouse {query_type.value} check retried by "
-            f"{current_user.first_name} {current_user.last_name}"
-        ),
-        metadata_={"query_type": str(query_type), "task_id": task.id},
-        actor_id=str(current_user.id),
-    )
-    await activity.save(db)
 
     logger.info(
         "clearinghouse_check_retried",
         driver_id=candidate.id,
-        query_type=str(query_type),
-        task_id=task.id,
+        query_type=str(resolved_qt),
+        task_id=task_id,
         user_id=current_user.id,
     )
 
     return JSONResponse(
         status_code=202,
         content={
-            "task_id": task.id,
+            "task_id": task_id,
             "status": ClearinghouseSubmissionStatus.dispatched.value,
-            "message": f"Clearinghouse {query_type.value} check retry dispatched",
+            "message": f"Clearinghouse {resolved_qt.value} check retry dispatched",
         },
     )
 
