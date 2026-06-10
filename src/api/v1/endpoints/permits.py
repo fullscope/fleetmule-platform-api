@@ -171,6 +171,31 @@ async def update_permit(
     return permit
 
 
+@router.delete(
+    "/{permit_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+)
+async def delete_permit(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    permit: PermitDep,
+) -> None:
+    """Delete a permit record.
+
+    The permit must belong to the requesting carrier — tenant isolation is
+    enforced by PermitDep (raises 404 if not found or belongs to another
+    carrier).
+    """
+    await permit.delete(db)
+    logger.info(
+        "permit_deleted",
+        permit_id=permit.id,
+        client_id=permit.client_id,
+        user_id=current_user.id,
+    )
+
+
 @router.get(
     "/failed",
     response_model=FleetPage[VehiclePermitRead],

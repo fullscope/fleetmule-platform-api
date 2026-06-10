@@ -796,6 +796,8 @@ async def get_permit_document(
 
 @router.post(
     "/portal/credentials/verify",
+    response_model=SyncResultRead,
+    responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
 )
 async def verify_portal_credentials(
@@ -810,6 +812,7 @@ async def verify_portal_credentials(
     For HTTP-only portals (e.g. Kentucky): runs synchronously, returns 200.
     For browser portals (e.g. Oregon, NM, NY): dispatches Celery task, returns 202.
     Returns HTTP 404 if the portal does not support AUTHENTICATE.
+    Returns HTTP 422 if no active permit config or credential is found.
     """
     if not has_capability(permit_type, PortalCapability.AUTHENTICATE):
         info = get_portal(permit_type)
@@ -860,6 +863,11 @@ async def verify_portal_credentials(
             if cache and hasattr(cache, "_redis"):
                 await cache._redis.aclose()
 
+    # Browser/hybrid portals: validate config + credential up-front so callers
+    # get a fast 422 rather than a 202 followed by an immediately-failing worker
+    # task when no active config or credential is configured.
+    await _load_config_and_credential(db, client.id, permit_type)
+
     # Browser/hybrid portals: dispatch to Celery (slow, needs Playwright)
     from src.workers.celery_app import app as celery_app
 
@@ -876,11 +884,13 @@ async def verify_portal_credentials(
         task_id=task_id,
         user_id=current_user.id,
     )
-    response.status_code = status.HTTP_202_ACCEPTED
-    return SyncResultRead(
-        task_id=task_id,
-        status="dispatched",
-        message="Credential verification started",
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "task_id": task_id,
+            "status": "dispatched",
+            "message": "Credential verification started",
+        },
     )
 
 

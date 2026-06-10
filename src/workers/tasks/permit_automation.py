@@ -906,11 +906,26 @@ async def _get_document_browser(
                     },
                 )
             elif permit_type == "new_mexico":
+                # Build NM vehicle info dict for both the get and purchase flows
+                nm_reg_state = (vehicle.license_plate_state or "").strip() or (
+                    getattr(carrier, "state", "") or ""
+                ).strip()
+                nm_vehicle_info = {
+                    "vin": vehicle.vin,
+                    "unit_number": vehicle.unit_number or "",
+                    "license_plate": vehicle.license_plate or "",
+                    "registration_state": nm_reg_state,
+                    "make": vehicle.make or "",
+                    "model": vehicle.model or "",
+                    "year": str(vehicle.year or ""),
+                    "gross_weight": "80000",
+                }
                 automation = automation_class(
                     portal_url="",
                     username=credential.username,
                     password=credential.password,
                     totp_secret=credential.totp_secret,
+                    vehicle_info=nm_vehicle_info,
                 )
             else:
                 automation = automation_class(
@@ -933,7 +948,105 @@ async def _get_document_browser(
                 )
                 pdf_bytes = None
 
-            # Auto-enroll for New York only (NM skipped — $10 cost guard)
+            # Auto-enroll for New York and New Mexico when vehicle not found.
+            # NM costs $10/yr per vehicle — we require a payment card on file.
+            if not pdf_bytes and permit_type == "new_mexico":
+                logger.info(
+                    "permit_document_browser_auto_enroll_starting",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vehicle.vin,
+                )
+                # Load payment card for NM ($10/yr)
+                from fleetmule_core.models.payment_card import ClientPaymentCard
+
+                card_stmt = (
+                    select(ClientPaymentCard)
+                    .where(
+                        ClientPaymentCard.client_id == carrier_id,
+                        ClientPaymentCard.is_active == True,  # noqa: E712
+                    )
+                    .order_by(ClientPaymentCard.is_default_backup.asc())
+                )
+                card_result = await db.execute(card_stmt)
+                nm_cards = list(card_result.scalars().all())
+                if not nm_cards:
+                    logger.warning(
+                        "permit_document_browser_no_payment_card",
+                        carrier_id=carrier_id,
+                        permit_type=permit_type,
+                    )
+                    return {
+                        "success": False,
+                        "error": "no_payment_card",
+                        "message": _user_message(permit_type, "no_payment_card"),
+                    }
+
+                nm_payment_card = {
+                    "card_number": nm_cards[0].card_number_decrypted,
+                    "expiry": nm_cards[0].card_expiry_decrypted,
+                    "cvv": nm_cards[0].card_cvv_decrypted,
+                    "billing_zip": nm_cards[0].billing_zip,
+                }
+
+                nm_purchase = automation_class(
+                    portal_url="",
+                    username=credential.username,
+                    password=credential.password,
+                    totp_secret=credential.totp_secret,
+                    vehicle_info=nm_vehicle_info,
+                    payment_card=nm_payment_card,
+                )
+                nm_result = await nm_purchase.run()
+                if nm_result.success:
+                    logger.info(
+                        "permit_document_browser_auto_enroll_succeeded",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                        permit_number=nm_result.permit_number,
+                        cost_cents=nm_result.cost_cents,
+                    )
+                    action = "enrolled_and_fetched"
+                    pdf_bytes = nm_result.document_bytes
+                    if nm_result.screenshot_bytes:
+                        proof_bytes = nm_result.screenshot_bytes
+                        proof_content_type = "image/png"
+                        proof_ext = "png"
+                    if not pdf_bytes:
+                        # Re-fetch from the View/Update page after enrollment
+                        pdf_bytes = await automation.get_permit_document(vehicle.vin)
+                else:
+                    _nm_code = (
+                        nm_result.error
+                        if nm_result.error in _CLEAN_MESSAGES
+                        else "enrollment_failed"
+                    )
+                    _nm_flash = (
+                        nm_result.message
+                        if _is_clean_message(nm_result.message)
+                        else None
+                    )
+                    logger.warning(
+                        "permit_document_browser_auto_enroll_failed",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                        error=nm_result.error,
+                    )
+                    return await _save_failure_proof(
+                        db,
+                        carrier_id=carrier_id,
+                        vehicle_id=vehicle_id,
+                        user_id=user_id,
+                        permit_type=permit_type,
+                        portal_name="New Mexico TAP",
+                        error=_nm_code,
+                        message=_user_message(
+                            permit_type, _nm_code, portal_flash=_nm_flash
+                        ),
+                        proof_bytes=nm_result.screenshot_bytes,
+                        content_type="image/png",
+                    )
+
             if not pdf_bytes and permit_type == "new_york":
                 logger.info(
                     "permit_document_browser_auto_enroll_starting",
@@ -1148,13 +1261,6 @@ async def _get_document_browser(
                     "success": False,
                     "error": "enrolled_but_no_pdf",
                     "message": "Vehicle was enrolled on the portal but the permit PDF is not available yet. Try again in a few minutes.",
-                }
-            # NM or generic case: vehicle simply not on portal
-            if permit_type == "new_mexico":
-                return {
-                    "success": False,
-                    "error": "not_found_on_portal",
-                    "message": "Vehicle not found on NM TAP portal. Manual enrollment required ($10/yr).",
                 }
             return {
                 "success": False,
