@@ -882,75 +882,60 @@ async def _get_document_browser(
                         ),
                     }
 
-        else:
-            # All other browser portals use BasePermitAutomation subclasses
-            automation_class = _get_automation_class(permit_type)
-            if automation_class is None:
-                return {
-                    "success": False,
-                    "error": "no_automation_class",
-                    "message": f"No browser automation class for permit type '{permit_type}'",
-                }
+        elif permit_type == "new_mexico":
+            from fleetmule_core.integrations.permits.new_mexico_http import (
+                NewMexicoTAPClient,
+            )
 
-            if permit_type == "new_york":
-                # NY OSCAR login: USDOT (credential.username), NYS Tax ID
-                # (credential.notes), and Password (credential.password).
-                automation = automation_class(
-                    portal_url="",
-                    username=credential.username,
-                    password=credential.password,
-                    carrier_info={
-                        "usdot": credential.username,
-                        "usdot_number": credential.username,
-                        "nys_tax_id": credential.notes or "",
-                    },
-                )
-            elif permit_type == "new_mexico":
-                # Build NM vehicle info dict for both the get and purchase flows
-                nm_reg_state = (vehicle.license_plate_state or "").strip() or (
-                    getattr(carrier, "state", "") or ""
-                ).strip()
-                nm_vehicle_info = {
-                    "vin": vehicle.vin,
-                    "unit_number": vehicle.unit_number or "",
-                    "license_plate": vehicle.license_plate or "",
-                    "registration_state": nm_reg_state,
-                    "make": vehicle.make or "",
-                    "model": vehicle.model or "",
-                    "year": str(vehicle.year or ""),
-                    "gross_weight": "80000",
-                }
-                automation = automation_class(
-                    portal_url="",
-                    username=credential.username,
-                    password=credential.password,
-                    totp_secret=credential.totp_secret,
-                    vehicle_info=nm_vehicle_info,
-                )
-            else:
-                automation = automation_class(
-                    portal_url="",
-                    username=credential.username,
-                    password=credential.password,
-                    totp_secret=credential.totp_secret,
-                )
-
-            # Run browser automation to fetch the permit document PDF
+            # Build NM vehicle info dict for both the get and purchase flows
+            nm_reg_state = (vehicle.license_plate_state or "").strip() or (
+                getattr(carrier, "state", "") or ""
+            ).strip()
+            nm_vehicle_data = {
+                "vin": vehicle.vin,
+                "unit_number": vehicle.unit_number or "",
+                "registration_state": nm_reg_state,
+                "license_plate": vehicle.license_plate or "",
+                "make": vehicle.make or "",
+                "model": vehicle.model or "",
+                "year": str(vehicle.year or ""),
+                "gross_weight": "80000",
+            }
+            portal_client = NewMexicoTAPClient(
+                username=credential.username,
+                password=credential.password,
+                config_data={
+                    "totp_secret": credential.totp_secret,
+                    "headless": True,
+                },
+            )
             try:
-                pdf_bytes = await automation.get_permit_document(vehicle.vin)
-            except Exception as exc:
+                cookies = await portal_client.login_via_browser()
+                portal_client._cookies = cookies
+            except Exception as login_exc:
                 logger.warning(
-                    "permit_document_browser_get_document_failed",
+                    "permit_document_browser_login_failed",
                     carrier_id=carrier_id,
                     permit_type=permit_type,
-                    vin=vehicle.vin,
-                    error=str(exc),
+                    error=str(login_exc),
                 )
-                pdf_bytes = None
+                nm_login_shot = getattr(portal_client, "_last_login_screenshot", None)
+                return await _save_failure_proof(
+                    db,
+                    carrier_id=carrier_id,
+                    vehicle_id=vehicle_id,
+                    user_id=user_id,
+                    permit_type=permit_type,
+                    portal_name="New Mexico TAP",
+                    error="login_failed",
+                    message=_user_message(permit_type, "login_failed"),
+                    proof_bytes=nm_login_shot,
+                    content_type="image/png",
+                )
+            pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
 
-            # Auto-enroll for New York and New Mexico when vehicle not found.
-            # NM costs $10/yr per vehicle — we require a payment card on file.
-            if not pdf_bytes and permit_type == "new_mexico":
+            # Auto-enroll if vehicle not found on portal
+            if not pdf_bytes:
                 logger.info(
                     "permit_document_browser_auto_enroll_starting",
                     carrier_id=carrier_id,
@@ -982,55 +967,64 @@ async def _get_document_browser(
                         "message": _user_message(permit_type, "no_payment_card"),
                     }
 
-                nm_payment_card = {
-                    "card_number": nm_cards[0].card_number_decrypted,
-                    "expiry": nm_cards[0].card_expiry_decrypted,
-                    "cvv": nm_cards[0].card_cvv_decrypted,
-                    "billing_zip": nm_cards[0].billing_zip,
-                }
-
-                nm_purchase = automation_class(
-                    portal_url="",
-                    username=credential.username,
-                    password=credential.password,
-                    totp_secret=credential.totp_secret,
-                    vehicle_info=nm_vehicle_info,
-                    payment_card=nm_payment_card,
-                )
-                nm_result = await nm_purchase.run()
-                if nm_result.success:
+                op_result = await portal_client.add_vehicle(nm_vehicle_data)
+                if op_result.success:
                     logger.info(
                         "permit_document_browser_auto_enroll_succeeded",
                         carrier_id=carrier_id,
                         vin=vehicle.vin,
-                        permit_number=nm_result.permit_number,
-                        cost_cents=nm_result.cost_cents,
+                        confirmation_number=(op_result.data or {}).get(
+                            "confirmation_number"
+                        ),
                     )
                     action = "enrolled_and_fetched"
-                    pdf_bytes = nm_result.document_bytes
-                    if nm_result.screenshot_bytes:
-                        proof_bytes = nm_result.screenshot_bytes
-                        proof_content_type = "image/png"
-                        proof_ext = "png"
+                    pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+                elif op_result.error == "duplicate_enrollment":
+                    # Vehicle IS on the portal — retry fetching the PDF instead
+                    # of failing.
+                    import asyncio
+
+                    logger.info(
+                        "permit_document_browser_nm_duplicate_retrying_pdf",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                    )
+                    for retry_i, wait_s in enumerate([10, 20, 30], start=1):
+                        await asyncio.sleep(wait_s)
+                        pdf_bytes = await portal_client.get_permit_document(
+                            vehicle.vin
+                        )
+                        if pdf_bytes:
+                            logger.info(
+                                "permit_document_browser_nm_duplicate_pdf_found",
+                                carrier_id=carrier_id,
+                                vin=vehicle.vin,
+                                retry=retry_i,
+                            )
+                            action = "enrolled_and_fetched"
+                            break
                     if not pdf_bytes:
-                        # Re-fetch from the View/Update page after enrollment
-                        pdf_bytes = await automation.get_permit_document(vehicle.vin)
+                        return {
+                            "success": False,
+                            "error": "enrolled_but_no_pdf",
+                            "message": "Vehicle is already registered on New Mexico TAP but the permit PDF could not be downloaded. Try again in a few minutes.",
+                        }
                 else:
-                    _nm_code = (
-                        nm_result.error
-                        if nm_result.error in _CLEAN_MESSAGES
-                        else "enrollment_failed"
-                    )
-                    _nm_flash = (
-                        nm_result.message
-                        if _is_clean_message(nm_result.message)
-                        else None
-                    )
                     logger.warning(
                         "permit_document_browser_auto_enroll_failed",
                         carrier_id=carrier_id,
                         vin=vehicle.vin,
-                        error=nm_result.error,
+                        error=op_result.error or op_result.message,
+                    )
+                    _nm_code = (
+                        op_result.error
+                        if op_result.error in _CLEAN_MESSAGES
+                        else "enrollment_failed"
+                    )
+                    _nm_flash = (
+                        op_result.message
+                        if _is_clean_message(op_result.message)
+                        else None
                     )
                     return await _save_failure_proof(
                         db,
@@ -1043,9 +1037,53 @@ async def _get_document_browser(
                         message=_user_message(
                             permit_type, _nm_code, portal_flash=_nm_flash
                         ),
-                        proof_bytes=nm_result.screenshot_bytes,
+                        proof_bytes=getattr(portal_client, "_last_login_screenshot", None),
                         content_type="image/png",
                     )
+
+        else:
+            # All other browser portals use BasePermitAutomation subclasses
+            automation_class = _get_automation_class(permit_type)
+            if automation_class is None:
+                return {
+                    "success": False,
+                    "error": "no_automation_class",
+                    "message": f"No browser automation class for permit type '{permit_type}'",
+                }
+
+            if permit_type == "new_york":
+                # NY OSCAR login: USDOT (credential.username), NYS Tax ID
+                # (credential.notes), and Password (credential.password).
+                automation = automation_class(
+                    portal_url="",
+                    username=credential.username,
+                    password=credential.password,
+                    carrier_info={
+                        "usdot": credential.username,
+                        "usdot_number": credential.username,
+                        "nys_tax_id": credential.notes or "",
+                    },
+                )
+            else:
+                automation = automation_class(
+                    portal_url="",
+                    username=credential.username,
+                    password=credential.password,
+                    totp_secret=credential.totp_secret,
+                )
+
+            # Run browser automation to fetch the permit document PDF
+            try:
+                pdf_bytes = await automation.get_permit_document(vehicle.vin)
+            except Exception as exc:
+                logger.warning(
+                    "permit_document_browser_get_document_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vehicle.vin,
+                    error=str(exc),
+                )
+                pdf_bytes = None
 
             if not pdf_bytes and permit_type == "new_york":
                 logger.info(
@@ -1499,9 +1537,6 @@ def _get_automation_class(permit_type: str):
         from fleetmule_core.integrations.permits.lease_agreement import (
             LeaseAgreementAutomation,
         )
-        from fleetmule_core.integrations.permits.new_mexico import (
-            NewMexicoPermitAutomation,
-        )
         from fleetmule_core.integrations.permits.new_york import (
             NewYorkPermitAutomation,
         )
@@ -1509,9 +1544,9 @@ def _get_automation_class(permit_type: str):
 
         # Kentucky uses HTTP-first client via permit_portal.py sync path.
         # Oregon WMT uses OregonWMTClient directly in _get_document_browser().
+        # New Mexico uses NewMexicoTAPClient directly in _get_document_browser().
         _REGISTRY = {
             "oregon": OregonPermitAutomation,
-            "new_mexico": NewMexicoPermitAutomation,
             "new_york": NewYorkPermitAutomation,
             "california_ctc": CaliforniaCTCPermitAutomation,
             "lease_agreement": LeaseAgreementAutomation,
