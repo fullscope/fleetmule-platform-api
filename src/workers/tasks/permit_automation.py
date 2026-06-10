@@ -435,7 +435,9 @@ async def _get_document_browser(
        - **KY / OR** (free): call ``add_vehicle()`` then retry get.
        - **NY** ($1.50): run the full purchase automation (``run()``), which
          handles payment, then use the resulting document bytes.
-       - **NM**: skip auto-enrollment (cost guard — $10/yr).
+       - **NM** ($10/yr): run the full Playwright enrollment automation
+         (``run()``), which handles payment via TOTP + card, then use the
+         resulting document bytes.
     3. Upload the PDF to S3 and create EntityDocument records.
     """
     from datetime import date
@@ -672,13 +674,20 @@ async def _get_document_browser(
                             if _is_clean_message(op_result.message)
                             else None
                         )
-                        return {
-                            "success": False,
-                            "error": "enrollment_failed",
-                            "message": _user_message(
+                        return await _save_failure_proof(
+                            db,
+                            carrier_id=carrier_id,
+                            vehicle_id=vehicle_id,
+                            user_id=user_id,
+                            permit_type=permit_type,
+                            portal_name="Kentucky KYU",
+                            error="enrollment_failed",
+                            message=_user_message(
                                 permit_type, "enrollment_failed", portal_flash=_flash
                             ),
-                        }
+                            proof_bytes=getattr(op_result, "screenshot_bytes", None),
+                            content_type="image/png",
+                        )
 
         elif permit_type == "oregon":
             from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
@@ -704,11 +713,18 @@ async def _get_document_browser(
                     permit_type=permit_type,
                     error=str(login_exc),
                 )
-                return {
-                    "success": False,
-                    "error": "login_failed",
-                    "message": _user_message(permit_type, "login_failed"),
-                }
+                return await _save_failure_proof(
+                    db,
+                    carrier_id=carrier_id,
+                    vehicle_id=vehicle_id,
+                    user_id=user_id,
+                    permit_type=permit_type,
+                    portal_name="Oregon WMT",
+                    error="login_failed",
+                    message=_user_message(permit_type, "login_failed"),
+                    proof_bytes=getattr(portal_client, "_last_login_screenshot", None),
+                    content_type="image/png",
+                )
 
             # Auto-enroll if vehicle not found on portal
             if not pdf_bytes:
@@ -855,13 +871,20 @@ async def _get_document_browser(
                         if _is_clean_message(op_result.message)
                         else None
                     )
-                    return {
-                        "success": False,
-                        "error": op_result.error,
-                        "message": _user_message(
+                    return await _save_failure_proof(
+                        db,
+                        carrier_id=carrier_id,
+                        vehicle_id=vehicle_id,
+                        user_id=user_id,
+                        permit_type=permit_type,
+                        portal_name="Oregon WMT",
+                        error=op_result.error,
+                        message=_user_message(
                             permit_type, _code, portal_flash=_flash
                         ),
-                    }
+                        proof_bytes=getattr(op_result, "screenshot_bytes", None),
+                        content_type="image/png",
+                    )
                 else:
                     logger.warning(
                         "permit_document_browser_auto_enroll_failed",
@@ -874,170 +897,18 @@ async def _get_document_browser(
                         if _is_clean_message(op_result.message)
                         else None
                     )
-                    return {
-                        "success": False,
-                        "error": "enrollment_failed",
-                        "message": _user_message(
-                            permit_type, "enrollment_failed", portal_flash=_flash
-                        ),
-                    }
-
-        elif permit_type == "new_mexico":
-            from fleetmule_core.integrations.permits.new_mexico_http import (
-                NewMexicoTAPClient,
-            )
-
-            # Build NM vehicle info dict for both the get and purchase flows
-            nm_reg_state = (vehicle.license_plate_state or "").strip() or (
-                getattr(carrier, "state", "") or ""
-            ).strip()
-            nm_vehicle_data = {
-                "vin": vehicle.vin,
-                "unit_number": vehicle.unit_number or "",
-                "registration_state": nm_reg_state,
-                "license_plate": vehicle.license_plate or "",
-                "make": vehicle.make or "",
-                "model": vehicle.model or "",
-                "year": str(vehicle.year or ""),
-                "gross_weight": "80000",
-            }
-            portal_client = NewMexicoTAPClient(
-                username=credential.username,
-                password=credential.password,
-                config_data={
-                    "totp_secret": credential.totp_secret,
-                    "headless": True,
-                },
-            )
-            try:
-                cookies = await portal_client.login_via_browser()
-                portal_client._cookies = cookies
-            except Exception as login_exc:
-                logger.warning(
-                    "permit_document_browser_login_failed",
-                    carrier_id=carrier_id,
-                    permit_type=permit_type,
-                    error=str(login_exc),
-                )
-                nm_login_shot = getattr(portal_client, "_last_login_screenshot", None)
-                return await _save_failure_proof(
-                    db,
-                    carrier_id=carrier_id,
-                    vehicle_id=vehicle_id,
-                    user_id=user_id,
-                    permit_type=permit_type,
-                    portal_name="New Mexico TAP",
-                    error="login_failed",
-                    message=_user_message(permit_type, "login_failed"),
-                    proof_bytes=nm_login_shot,
-                    content_type="image/png",
-                )
-            pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
-
-            # Auto-enroll if vehicle not found on portal
-            if not pdf_bytes:
-                logger.info(
-                    "permit_document_browser_auto_enroll_starting",
-                    carrier_id=carrier_id,
-                    permit_type=permit_type,
-                    vin=vehicle.vin,
-                )
-                # Load payment card for NM ($10/yr)
-                from fleetmule_core.models.payment_card import ClientPaymentCard
-
-                card_stmt = (
-                    select(ClientPaymentCard)
-                    .where(
-                        ClientPaymentCard.client_id == carrier_id,
-                        ClientPaymentCard.is_active == True,  # noqa: E712
-                    )
-                    .order_by(ClientPaymentCard.is_default_backup.asc())
-                )
-                card_result = await db.execute(card_stmt)
-                nm_cards = list(card_result.scalars().all())
-                if not nm_cards:
-                    logger.warning(
-                        "permit_document_browser_no_payment_card",
-                        carrier_id=carrier_id,
-                        permit_type=permit_type,
-                    )
-                    return {
-                        "success": False,
-                        "error": "no_payment_card",
-                        "message": _user_message(permit_type, "no_payment_card"),
-                    }
-
-                op_result = await portal_client.add_vehicle(nm_vehicle_data)
-                if op_result.success:
-                    logger.info(
-                        "permit_document_browser_auto_enroll_succeeded",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        confirmation_number=(op_result.data or {}).get(
-                            "confirmation_number"
-                        ),
-                    )
-                    action = "enrolled_and_fetched"
-                    pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
-                elif op_result.error == "duplicate_enrollment":
-                    # Vehicle IS on the portal — retry fetching the PDF instead
-                    # of failing.
-                    import asyncio
-
-                    logger.info(
-                        "permit_document_browser_nm_duplicate_retrying_pdf",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                    )
-                    for retry_i, wait_s in enumerate([10, 20, 30], start=1):
-                        await asyncio.sleep(wait_s)
-                        pdf_bytes = await portal_client.get_permit_document(
-                            vehicle.vin
-                        )
-                        if pdf_bytes:
-                            logger.info(
-                                "permit_document_browser_nm_duplicate_pdf_found",
-                                carrier_id=carrier_id,
-                                vin=vehicle.vin,
-                                retry=retry_i,
-                            )
-                            action = "enrolled_and_fetched"
-                            break
-                    if not pdf_bytes:
-                        return {
-                            "success": False,
-                            "error": "enrolled_but_no_pdf",
-                            "message": "Vehicle is already registered on New Mexico TAP but the permit PDF could not be downloaded. Try again in a few minutes.",
-                        }
-                else:
-                    logger.warning(
-                        "permit_document_browser_auto_enroll_failed",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        error=op_result.error or op_result.message,
-                    )
-                    _nm_code = (
-                        op_result.error
-                        if op_result.error in _CLEAN_MESSAGES
-                        else "enrollment_failed"
-                    )
-                    _nm_flash = (
-                        op_result.message
-                        if _is_clean_message(op_result.message)
-                        else None
-                    )
                     return await _save_failure_proof(
                         db,
                         carrier_id=carrier_id,
                         vehicle_id=vehicle_id,
                         user_id=user_id,
                         permit_type=permit_type,
-                        portal_name="New Mexico TAP",
-                        error=_nm_code,
+                        portal_name="Oregon WMT",
+                        error="enrollment_failed",
                         message=_user_message(
-                            permit_type, _nm_code, portal_flash=_nm_flash
+                            permit_type, "enrollment_failed", portal_flash=_flash
                         ),
-                        proof_bytes=getattr(portal_client, "_last_login_screenshot", None),
+                        proof_bytes=getattr(op_result, "screenshot_bytes", None),
                         content_type="image/png",
                     )
 
@@ -1261,6 +1132,152 @@ async def _get_document_browser(
                                 permit_type, _ny_code, portal_flash=_ny_flash
                             ),
                             proof_bytes=purchase_result.screenshot_bytes,
+                            content_type="image/png",
+                        )
+
+            elif not pdf_bytes and permit_type == "new_mexico":
+                # NM auto-enrollment: $10/yr per vehicle — use Playwright automation
+                logger.info(
+                    "permit_document_browser_auto_enroll_starting",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vehicle.vin,
+                )
+                # Load payment card for NM ($10/yr)
+                from fleetmule_core.models.payment_card import ClientPaymentCard
+
+                nm_card_stmt = (
+                    select(ClientPaymentCard)
+                    .where(
+                        ClientPaymentCard.client_id == carrier_id,
+                        ClientPaymentCard.is_active == True,  # noqa: E712
+                    )
+                    .order_by(ClientPaymentCard.is_default_backup.asc())
+                )
+                nm_card_result = await db.execute(nm_card_stmt)
+                nm_cards = list(nm_card_result.scalars().all())
+                if not nm_cards:
+                    logger.warning(
+                        "permit_document_browser_no_payment_card",
+                        carrier_id=carrier_id,
+                        permit_type=permit_type,
+                    )
+                    return {
+                        "success": False,
+                        "error": "no_payment_card",
+                        "message": _user_message(permit_type, "no_payment_card"),
+                    }
+
+                nm_payment_card = {
+                    "card_number": nm_cards[0].card_number_decrypted,
+                    "expiry": nm_cards[0].card_expiry_decrypted,
+                    "cvv": nm_cards[0].card_cvv_decrypted,
+                    "billing_zip": nm_cards[0].billing_zip,
+                }
+
+                nm_reg_state = (vehicle.license_plate_state or "").strip() or (
+                    getattr(carrier, "state", "") or ""
+                ).strip()
+                nm_vehicle_info = {
+                    "vin": vehicle.vin,
+                    "unit_number": vehicle.unit_number or "",
+                    "registration_state": nm_reg_state,
+                    "license_plate": vehicle.license_plate or "",
+                    "make": vehicle.make or "",
+                    "model": vehicle.model or "",
+                    "year": str(vehicle.year or ""),
+                    "gross_weight": "80000",
+                }
+
+                enroll_automation = automation_class(
+                    portal_url="",
+                    username=credential.username,
+                    password=credential.password,
+                    totp_secret=credential.totp_secret,
+                    vehicle_info=nm_vehicle_info,
+                    payment_card=nm_payment_card,
+                )
+                enroll_result = await enroll_automation.run()
+                if enroll_result.success:
+                    logger.info(
+                        "permit_document_browser_auto_enroll_succeeded",
+                        carrier_id=carrier_id,
+                        vin=vehicle.vin,
+                        permit_number=enroll_result.permit_number,
+                        cost_cents=enroll_result.cost_cents,
+                    )
+                    action = "enrolled_and_fetched"
+                    # Use the document bytes from the enrollment flow directly
+                    pdf_bytes = enroll_result.document_bytes
+                    # Keep the confirmation screenshot (PNG) as a proof
+                    # fallback in case the certificate PDF cannot be downloaded.
+                    if enroll_result.screenshot_bytes:
+                        proof_bytes = enroll_result.screenshot_bytes
+                        proof_content_type = "image/png"
+                        proof_ext = "png"
+                    if not pdf_bytes:
+                        # Fallback: re-fetch from View/Update Permits page
+                        pdf_bytes = await automation.get_permit_document(vehicle.vin)
+                else:
+                    # If NM TAP says the vehicle is already registered
+                    # (duplicate_enrollment), retry fetching the PDF.
+                    if enroll_result.error == "duplicate_enrollment":
+                        import asyncio
+
+                        logger.info(
+                            "permit_document_browser_nm_duplicate_retrying_pdf",
+                            carrier_id=carrier_id,
+                            vin=vehicle.vin,
+                        )
+                        for retry_i, wait_s in enumerate([10, 20, 30], start=1):
+                            await asyncio.sleep(wait_s)
+                            pdf_bytes = await automation.get_permit_document(
+                                vehicle.vin
+                            )
+                            if pdf_bytes:
+                                logger.info(
+                                    "permit_document_browser_nm_duplicate_pdf_found",
+                                    carrier_id=carrier_id,
+                                    vin=vehicle.vin,
+                                    retry=retry_i,
+                                )
+                                action = "enrolled_and_fetched"
+                                break
+                        if not pdf_bytes:
+                            return {
+                                "success": False,
+                                "error": "enrolled_but_no_pdf",
+                                "message": "Vehicle is already registered on New Mexico TAP but the permit PDF could not be downloaded. Try again in a few minutes.",
+                            }
+                    else:
+                        logger.warning(
+                            "permit_document_browser_auto_enroll_failed",
+                            carrier_id=carrier_id,
+                            vin=vehicle.vin,
+                            error=enroll_result.error,
+                        )
+                        _nm_code = (
+                            enroll_result.error
+                            if enroll_result.error in _CLEAN_MESSAGES
+                            else "enrollment_failed"
+                        )
+                        _nm_flash = (
+                            enroll_result.message
+                            if _is_clean_message(enroll_result.message)
+                            else None
+                        )
+                        return await _save_failure_proof(
+                            db,
+                            carrier_id=carrier_id,
+                            vehicle_id=vehicle_id,
+                            user_id=user_id,
+                            permit_type=permit_type,
+                            portal_name="New Mexico TAP",
+                            error=_nm_code,
+                            message=_user_message(
+                                permit_type, _nm_code, portal_flash=_nm_flash
+                            ),
+                            proof_bytes=enroll_result.screenshot_bytes,
                             content_type="image/png",
                         )
 
@@ -1537,6 +1554,9 @@ def _get_automation_class(permit_type: str):
         from fleetmule_core.integrations.permits.lease_agreement import (
             LeaseAgreementAutomation,
         )
+        from fleetmule_core.integrations.permits.new_mexico import (
+            NewMexicoPermitAutomation,
+        )
         from fleetmule_core.integrations.permits.new_york import (
             NewYorkPermitAutomation,
         )
@@ -1544,10 +1564,10 @@ def _get_automation_class(permit_type: str):
 
         # Kentucky uses HTTP-first client via permit_portal.py sync path.
         # Oregon WMT uses OregonWMTClient directly in _get_document_browser().
-        # New Mexico uses NewMexicoTAPClient directly in _get_document_browser().
         _REGISTRY = {
             "oregon": OregonPermitAutomation,
             "new_york": NewYorkPermitAutomation,
+            "new_mexico": NewMexicoPermitAutomation,
             "california_ctc": CaliforniaCTCPermitAutomation,
             "lease_agreement": LeaseAgreementAutomation,
         }
