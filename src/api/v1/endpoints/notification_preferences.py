@@ -2,6 +2,10 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter
+from fleetmule_core.services.inbox_channel_preferences_service import (
+    get_inbox_channel_preferences,
+    set_inbox_channel_preferences,
+)
 from fleetmule_core.services.notification_preferences_service import (
     bulk_set_preferences,
     get_event_catalog,
@@ -10,6 +14,8 @@ from fleetmule_core.services.notification_preferences_service import (
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.schemas.notification import (
+    InboxChannelNotifications,
+    InboxChannelNotificationsUpdate,
     NotificationEventCatalogItem,
     NotificationPreferencesUpdate,
 )
@@ -18,6 +24,7 @@ logger = structlog.get_logger(__name__)
 
 catalog_router = APIRouter()
 preferences_router = APIRouter()
+inbox_channels_router = APIRouter()
 
 
 @catalog_router.get("", response_model=list[NotificationEventCatalogItem])
@@ -51,3 +58,31 @@ async def update_notification_preferences(
     await bulk_set_preferences(db, current_user.id, body.preferences)
     await db.commit()
     return await get_user_preferences(db, current_user.id)
+
+
+@inbox_channels_router.get("", response_model=InboxChannelNotifications)
+async def get_inbox_channel_notifications(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Return the current user's UnifiedInbox per-channel mute settings."""
+    logger.debug("inbox_channel_notifications.get", user_id=current_user.id)
+    return await get_inbox_channel_preferences(db, current_user.id)
+
+
+@inbox_channels_router.put("", response_model=InboxChannelNotifications)
+async def update_inbox_channel_notifications(
+    *,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    body: InboxChannelNotificationsUpdate,
+) -> Any:
+    """Update the current user's UnifiedInbox per-channel mute settings."""
+    logger.debug("inbox_channel_notifications.update", user_id=current_user.id)
+    prefs = await set_inbox_channel_preferences(
+        db,
+        current_user.id,
+        body.model_dump(exclude_unset=True),
+    )
+    await db.commit()
+    return prefs

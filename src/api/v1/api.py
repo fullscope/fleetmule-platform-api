@@ -360,6 +360,11 @@ api_router.include_router(
     prefix="/users/me/notification-preferences",
     tags=["notifications", "mcp_exclude"],
 )
+api_router.include_router(
+    notification_preferences.inbox_channels_router,
+    prefix="/users/me/inbox-channel-notifications",
+    tags=["notifications", "mcp_exclude"],
+)
 
 # Molly memories (user-scoped, personal AI preferences)
 api_router.include_router(

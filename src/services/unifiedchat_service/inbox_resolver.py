@@ -252,6 +252,68 @@ async def resolve_record_inbox(
     return carrier_inbox or inbox
 
 
+async def find_carrier_system_default_inbox(
+    db: AsyncSession,
+    carrier_id: int,
+    channel: ChannelDefaultName,
+) -> UcInbox | None:
+    """Return the carrier's custom inbox that routes ``channel`` through the
+    platform primary (system default), or ``None`` if it has none.
+
+    A carrier can own several inboxes; the one flagged
+    ``channel_defaults.<channel>.use_system_default=True`` is the inbox that
+    mirrors the platform's shared number/mailbox for that channel. Inboxes are
+    scanned in id order so the choice is deterministic when (mis)configured to
+    have more than one.
+    """
+    result = await db.exec(
+        select(UcInbox)
+        .where(
+            UcInbox.type == UcInboxType.custom,
+            UcInbox.carrier_id == carrier_id,
+        )
+        .order_by(UcInbox.id)
+    )
+    for inbox in result.all():
+        attrs = inbox.additional_attributes or {}
+        defaults = (attrs.get("channel_defaults") or {}).get(channel) or {}
+        if defaults.get("use_system_default"):
+            return inbox
+    return None
+
+
+async def find_carrier_ids_with_system_default_inbox(
+    db: AsyncSession,
+    channel: ChannelDefaultName,
+    carrier_ids: list[int] | None = None,
+) -> list[int]:
+    """Return carrier ids that have ≥1 inbox routing ``channel`` through the
+    platform primary (system default).
+
+    When ``carrier_ids`` is provided, only those carriers are considered — let
+    callers pre-narrow to a permission scope so the scan stays bounded. An
+    empty ``carrier_ids`` list short-circuits to ``[]``.
+    """
+    if carrier_ids is not None and not carrier_ids:
+        return []
+    stmt = select(UcInbox).where(
+        UcInbox.type == UcInboxType.custom,
+        UcInbox.carrier_id.is_not(None),
+    )
+    if carrier_ids is not None:
+        stmt = stmt.where(UcInbox.carrier_id.in_(carrier_ids))
+    result = await db.exec(stmt)
+    matched: set[int] = set()
+    for inbox in result.all():
+        if inbox.carrier_id is None:
+            continue
+        attrs = inbox.additional_attributes or {}
+        defaults = (attrs.get("channel_defaults") or {}).get(channel) or {}
+        if defaults.get("use_system_default"):
+            matched.add(inbox.carrier_id)
+    return sorted(matched)
+
+
 async def find_carrier_ids_with_contact_phone(
     db: AsyncSession,
     phone_number: str,

@@ -262,6 +262,64 @@ async def create_contact(
     return contact
 
 
+class AssignableCarrier(BaseModel):
+    id: int
+    name: str
+
+
+@router.get("/assignable-carriers", response_model=list[AssignableCarrier])
+async def list_assignable_carriers(
+    current_user: CurrentUser,
+    carrier_scope: UcCarrierScope,
+    channel: str = Query(
+        "phone",
+        description="Channel whose system-default inbox is required: "
+        "'phone', 'email', or 'telegram'.",
+    ),
+    search: str | None = Query(None, max_length=200),
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """List carriers the caller can claim a system-default-channel guest into.
+
+    Returns the carriers in the caller's UnifiedChat scope that have at least
+    one inbox routing ``channel`` through the platform primary (system default)
+    number/mailbox. The Add Contact modal uses this when claiming a guest that
+    reached us on the system-default number, so the operator can only pick a
+    carrier whose inbox mirrors that number — and the contact then lands on
+    that inbox (see ``PATCH /contacts/{id}``).
+    """
+    if channel not in ("phone", "email", "telegram"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="channel must be one of: phone, email, telegram",
+        )
+
+    from src.services.unifiedchat_service.inbox_resolver import (
+        find_carrier_ids_with_system_default_inbox,
+    )
+
+    eligible_ids = await find_carrier_ids_with_system_default_inbox(
+        db, channel, carrier_scope.carrier_ids
+    )
+    if not eligible_ids:
+        return []
+
+    stmt = select(Client.id, Client.name).where(Client.id.in_(eligible_ids))
+    if search:
+        pattern = f"%{escape_ilike(search)}%"
+        stmt = stmt.where(Client.name.ilike(pattern))
+    stmt = stmt.order_by(Client.name)
+    result = await db.exec(stmt)
+    carriers = [AssignableCarrier(id=row.id, name=row.name) for row in result.all()]
+    logger.info(
+        "assignable_carriers_listed",
+        user_id=current_user.id,
+        channel=channel,
+        count=len(carriers),
+    )
+    return carriers
+
+
 @router.get("/{contact_id}", response_model=ContactRead)
 async def get_contact(
     contact_id: int,
@@ -344,16 +402,46 @@ async def update_contact(
     # and contact↔inbox links so a future call/message lookup finds the
     # existing thread instead of starting a new one.
     if carrier_changed:
+        from src.services.unifiedchat_service.inbox_resolver import (
+            find_carrier_system_default_inbox,
+            load_primary_inbox,
+        )
+
+        primary_inbox = await load_primary_inbox(db)
+
+        # Load the contact's conversations up front so we can both detect where
+        # the thread originated and re-point them below in a single pass.
+        convs_result = await db.exec(
+            select(UcConversation).where(UcConversation.contact_id == contact.id)
+        )
+        conversations = list(convs_result.all())
+        # A guest who reached us on the platform's system-default number lives
+        # on the primary inbox. When claimed into a carrier, route the thread to
+        # the carrier inbox that mirrors that number (the one flagged
+        # ``channel_defaults.phone.use_system_default``) rather than an arbitrary
+        # inbox — otherwise a carrier with its own (e.g. RingCentral) inbox would
+        # swallow calls that actually came in on the shared platform number.
+        originated_on_primary = primary_inbox is not None and any(
+            conv.inbox_id == primary_inbox.id for conv in conversations
+        )
+
         if new_carrier_id is not None:
-            target_result = await db.exec(
-                select(UcInbox)
-                .where(
-                    UcInbox.type == UcInboxType.custom,
-                    UcInbox.carrier_id == new_carrier_id,
+            target_inbox = None
+            if originated_on_primary:
+                target_inbox = await find_carrier_system_default_inbox(
+                    db, new_carrier_id, "phone"
                 )
-                .limit(1)
-            )
-            target_inbox = target_result.first()
+            if target_inbox is None:
+                target_result = await db.exec(
+                    select(UcInbox)
+                    .where(
+                        UcInbox.type == UcInboxType.custom,
+                        UcInbox.carrier_id == new_carrier_id,
+                    )
+                    .order_by(UcInbox.id)
+                    .limit(1)
+                )
+                target_inbox = target_result.first()
             if target_inbox is None:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -363,21 +451,14 @@ async def update_contact(
                     ),
                 )
         else:
-            from src.services.unifiedchat_service.inbox_resolver import (
-                load_primary_inbox,
-            )
-
-            target_inbox = await load_primary_inbox(db)
+            target_inbox = primary_inbox
             if target_inbox is None:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Platform primary inbox not provisioned",
                 )
 
-        convs_result = await db.exec(
-            select(UcConversation).where(UcConversation.contact_id == contact.id)
-        )
-        for conv in convs_result.all():
+        for conv in conversations:
             conv.carrier_id = new_carrier_id
             conv.inbox_id = target_inbox.id
             db.add(conv)

@@ -695,3 +695,119 @@ class TestUpdateInbox:
             )
         assert response.status_code == 403
         assert "carrier" in response.json()["detail"].lower()
+
+
+# ---------------------------------------------------------------------------
+# TestMultipleInboxesPerCarrier
+# ---------------------------------------------------------------------------
+
+
+class TestMultipleInboxesPerCarrier:
+    async def test_create_second_inbox_for_carrier_succeeds(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
+        """A carrier may have more than one custom inbox (the old
+        one-per-carrier 409 guard was removed)."""
+        ac, token = uc_client
+        carrier = await _make_carrier(db, usdot="9990030")
+        await _assign_carrier_role(db, admin_user, carrier, "carrier_owner")
+        await _make_inbox(db, name="First Inbox", carrier_id=carrier.id)
+
+        with patch(
+            "src.api.v1.endpoints.uc_inboxes._provision_if_applicable",
+            new_callable=AsyncMock,
+        ):
+            response = await ac.post(
+                BASE + "/",
+                json={"name": "Second Inbox", "carrier_id": carrier.id},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 201
+        assert response.json()["name"] == "Second Inbox"
+
+        result = await db.exec(select(UcInbox).where(UcInbox.carrier_id == carrier.id))
+        assert len(list(result.all())) == 2
+
+
+# ---------------------------------------------------------------------------
+# TestDeleteInbox
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteInbox:
+    async def test_delete_inbox_as_owner_succeeds(self, db: AsyncSession):
+        """carrier_owner (holds inboxes.manage) can delete a custom inbox."""
+        carrier = await _make_carrier(db, usdot="9990031")
+        owner = await _make_user(db, email="del-owner@example.com")
+        await _assign_carrier_role(db, owner, carrier, "carrier_owner")
+        token = _token_for(owner)
+        inbox = await _make_inbox(db, name="Disposable", carrier_id=carrier.id)
+
+        async def override_get_db():
+            yield db
+
+        async def override_get_uc_db(request=None):
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[get_uc_db] = override_get_uc_db
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            response = await ac.delete(
+                BASE + f"/{inbox.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        app.dependency_overrides.clear()
+
+        assert response.status_code == 204
+        assert await UcInbox.find(db, inbox.id) is None
+
+    async def test_delete_inbox_without_permission_returns_403(self, db: AsyncSession):
+        """A viewer (no inboxes.manage) cannot delete an inbox."""
+        carrier = await _make_carrier(db, usdot="9990032")
+        viewer = await _make_user(db, email="del-viewer@example.com")
+        await _assign_carrier_role(db, viewer, carrier, "viewer")
+        token = _token_for(viewer)
+        inbox = await _make_inbox(db, name="Protected", carrier_id=carrier.id)
+
+        async def override_get_db():
+            yield db
+
+        async def override_get_uc_db(request=None):
+            yield db
+
+        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[get_uc_db] = override_get_uc_db
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            response = await ac.delete(
+                BASE + f"/{inbox.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        app.dependency_overrides.clear()
+
+        assert response.status_code == 403
+        assert await UcInbox.find(db, inbox.id) is not None
+
+    async def test_delete_primary_inbox_is_rejected(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """The platform primary inbox (carrier_id IS NULL) cannot be deleted."""
+        ac, token = uc_client
+        primary = await _make_inbox(
+            db,
+            name="Primary",
+            carrier_id=None,
+            inbox_type=UcInboxType.primary,
+        )
+
+        response = await ac.delete(
+            BASE + f"/{primary.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 400
+        assert await UcInbox.find(db, primary.id) is not None

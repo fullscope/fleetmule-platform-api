@@ -1155,6 +1155,194 @@ class TestUpdateContact:
         )
         assert response.status_code == 503
 
+    async def test_update_contact_primary_guest_routes_to_system_default_inbox(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A guest that reached us on the platform primary (system-default)
+        number is routed to the carrier inbox flagged
+        ``phone.use_system_default`` — not an arbitrary sibling inbox (e.g. one
+        on its own RingCentral number)."""
+        from fleetmule_core.models.uc_inbox import UcInboxType
+
+        ac, _, token = uc_client
+
+        primary_inbox = UcInbox(
+            name="Fleetmule Platform",
+            type=UcInboxType.primary,
+            carrier_id=None,
+            phone_number="+15550000002",
+        )
+        await primary_inbox.save(db)
+
+        carrier = await _make_carrier(db, usdot="8880040")
+        # Sibling inbox on the carrier's own number — created first so the old
+        # ``.limit(1)`` (id order) would have wrongly picked it.
+        ringcentral_inbox = UcInbox(
+            carrier_id=carrier.id,
+            name="RingCentral Inbox",
+            phone_number="+15557770000",
+        )
+        await ringcentral_inbox.save(db)
+        system_default_inbox = UcInbox(
+            carrier_id=carrier.id,
+            name="System Default Inbox",
+            additional_attributes={
+                "channel_defaults": {"phone": {"use_system_default": True}}
+            },
+        )
+        await system_default_inbox.save(db)
+
+        contact = await _make_contact(
+            db,
+            name="Caller",
+            carrier_id=None,
+            email=None,
+            phone_number="+15555550200",
+        )
+        conv = await _make_conversation(
+            db, inbox_id=primary_inbox.id, contact_id=contact.id, carrier_id=None
+        )
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"carrier_id": carrier.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+
+        await db.refresh(conv)
+        assert conv.inbox_id == system_default_inbox.id
+        assert conv.inbox_id != ringcentral_inbox.id
+
+    async def test_update_contact_non_primary_guest_uses_first_inbox(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A contact whose thread did not originate on the primary inbox keeps
+        the default behavior — the carrier's first inbox — even if a
+        system-default-phone inbox exists."""
+        ac, _, token = uc_client
+
+        origin_carrier = await _make_carrier(db, usdot="8880041")
+        origin_inbox = await _make_inbox(
+            db, carrier_id=origin_carrier.id, name="Origin Inbox"
+        )
+
+        target_carrier = await _make_carrier(db, usdot="8880042")
+        first_inbox = await _make_inbox(
+            db, carrier_id=target_carrier.id, name="First Inbox"
+        )
+        system_default_inbox = UcInbox(
+            carrier_id=target_carrier.id,
+            name="System Default Inbox",
+            additional_attributes={
+                "channel_defaults": {"phone": {"use_system_default": True}}
+            },
+        )
+        await system_default_inbox.save(db)
+
+        contact = await _make_contact(
+            db, name="Existing", carrier_id=origin_carrier.id, email=None
+        )
+        conv = await _make_conversation(
+            db,
+            inbox_id=origin_inbox.id,
+            contact_id=contact.id,
+            carrier_id=origin_carrier.id,
+        )
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"carrier_id": target_carrier.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+
+        await db.refresh(conv)
+        assert conv.inbox_id == first_inbox.id
+
+
+# ---------------------------------------------------------------------------
+# TestAssignableCarriers
+# ---------------------------------------------------------------------------
+
+
+class TestAssignableCarriers:
+    async def test_lists_only_carriers_with_system_default_phone_inbox(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /assignable-carriers returns only carriers that have an inbox
+        flagged ``phone.use_system_default``."""
+        ac, _, token = uc_client
+
+        with_default = await _make_carrier(db, usdot="8880050")
+        sd_inbox = UcInbox(
+            carrier_id=with_default.id,
+            name="System Default Inbox",
+            additional_attributes={
+                "channel_defaults": {"phone": {"use_system_default": True}}
+            },
+        )
+        await sd_inbox.save(db)
+
+        without_default = await _make_carrier(db, usdot="8880051")
+        await _make_inbox(db, carrier_id=without_default.id, name="Own Number Inbox")
+
+        response = await ac.get(
+            BASE + "/assignable-carriers",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        ids = {row["id"] for row in response.json()}
+        assert with_default.id in ids
+        assert without_default.id not in ids
+
+    async def test_honors_search_filter(self, uc_client: tuple, db: AsyncSession):
+        """The optional ``search`` query narrows results by carrier name."""
+        ac, _, token = uc_client
+
+        acme = Client(
+            name="Acme Trucking",
+            usdot_number="8880052",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await acme.save(db)
+        beta = Client(
+            name="Beta Freight",
+            usdot_number="8880053",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await beta.save(db)
+        for carrier in (acme, beta):
+            inbox = UcInbox(
+                carrier_id=carrier.id,
+                name=f"{carrier.name} SD Inbox",
+                additional_attributes={
+                    "channel_defaults": {"phone": {"use_system_default": True}}
+                },
+            )
+            await inbox.save(db)
+
+        response = await ac.get(
+            BASE + "/assignable-carriers",
+            params={"search": "Acme"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        names = {row["name"] for row in response.json()}
+        assert names == {"Acme Trucking"}
+
+    async def test_rejects_invalid_channel(self, uc_client: tuple, db: AsyncSession):
+        """An unsupported ``channel`` value is rejected with 400."""
+        ac, _, token = uc_client
+        response = await ac.get(
+            BASE + "/assignable-carriers",
+            params={"channel": "carrier-pigeon"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 400
+
 
 # ---------------------------------------------------------------------------
 # TestDeleteContact
