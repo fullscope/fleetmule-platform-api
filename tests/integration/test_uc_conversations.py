@@ -310,6 +310,79 @@ class TestListConversations:
         assert data[0]["last_message"] is not None
         assert data[0]["last_message"]["content"] == "Last"
 
+    async def test_list_conversations_filter_by_channel_type(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """?channel_type= keeps only conversations whose latest message is on
+        the requested channel."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+
+        email_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, email_conv.id, inbox.id, channel_type="email")
+        tg_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, tg_conv.id, inbox.id, channel_type="telegram")
+
+        response = await ac.get(
+            BASE + "/?channel_type=email",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["id"] == email_conv.id
+
+    async def test_list_conversations_filter_by_phone_spans_sms_and_call(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """?channel_type=phone matches both SMS and voice-call messages."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+
+        sms_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, sms_conv.id, inbox.id, channel_type="sms")
+        call_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, call_conv.id, inbox.id, channel_type="phone_call")
+        email_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, email_conv.id, inbox.id, channel_type="email")
+
+        response = await ac.get(
+            BASE + "/?channel_type=phone",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert {row["id"] for row in data} == {sms_conv.id, call_conv.id}
+
+    async def test_list_conversations_channel_type_matches_latest_message(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Channel narrowing uses the latest message, mirroring the embedded
+        last_message preview — an older email message doesn't keep a now-phone
+        conversation in the email view."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, conv.id, inbox.id, channel_type="email")
+        await _make_message(db, conv.id, inbox.id, channel_type="sms")
+
+        email_resp = await ac.get(
+            BASE + "/?channel_type=email",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert email_resp.status_code == 200
+        assert email_resp.json() == []
+
+        phone_resp = await ac.get(
+            BASE + "/?channel_type=phone",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert phone_resp.status_code == 200
+        assert len(phone_resp.json()) == 1
+
 
 # ---------------------------------------------------------------------------
 # TestGetConversation
@@ -916,12 +989,14 @@ class TestListConversationTasks:
         )
         assert response.status_code == 200
         body = response.json()
-        assert len(body) == 1
-        assert body[0]["title"] == "Upload CDL"
-        assert body[0]["created_source"] == "ai_agent"
-        assert body[0]["source_conversation_id"] == conv.id
-        assert body[0]["subtask_count"] == 2
-        assert body[0]["subtask_completed_count"] == 1
+        assert body["total"] == 1
+        items = body["items"]
+        assert len(items) == 1
+        assert items[0]["title"] == "Upload CDL"
+        assert items[0]["created_source"] == "ai_agent"
+        assert items[0]["source_conversation_id"] == conv.id
+        assert items[0]["subtask_count"] == 2
+        assert items[0]["subtask_completed_count"] == 1
 
     async def test_empty_when_no_tasks(self, uc_client: tuple, db: AsyncSession):
         ac, _, token = uc_client
@@ -934,7 +1009,68 @@ class TestListConversationTasks:
             headers={"Authorization": f"Bearer {token}"},
         )
         assert response.status_code == 200
-        assert response.json() == []
+        body = response.json()
+        assert body["items"] == []
+        assert body["total"] == 0
+
+    async def test_status_filter_narrows_to_single_status(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        from fleetmule_core.models.task import Task, TaskStatus
+
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        await Task(
+            client_id=_DEFAULT_CARRIER_ID,
+            title="Open task",
+            source_conversation_id=conv.id,
+            status=TaskStatus.todo,
+        ).save(db)
+        await Task(
+            client_id=_DEFAULT_CARRIER_ID,
+            title="Finished task",
+            source_conversation_id=conv.id,
+            status=TaskStatus.done,
+        ).save(db)
+
+        response = await ac.get(
+            BASE + f"/{conv.id}/tasks",
+            params={"status_filter": "done"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 1
+        assert [t["title"] for t in body["items"]] == ["Finished task"]
+
+    async def test_pagination_caps_page_size(self, uc_client: tuple, db: AsyncSession):
+        from fleetmule_core.models.task import Task
+
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        for i in range(3):
+            await Task(
+                client_id=_DEFAULT_CARRIER_ID,
+                title=f"Task {i}",
+                source_conversation_id=conv.id,
+            ).save(db)
+
+        response = await ac.get(
+            BASE + f"/{conv.id}/tasks",
+            params={"size": 2, "page": 1},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 3
+        assert body["pages"] == 2
+        assert len(body["items"]) == 2
 
     async def test_404_for_missing_conversation(self, uc_client: tuple):
         ac, _, token = uc_client

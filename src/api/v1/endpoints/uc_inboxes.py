@@ -148,15 +148,10 @@ async def create_inbox(
             detail="No inbox management permission for this carrier",
         )
 
-    # One-inbox-per-carrier: reject if the carrier already has a custom inbox.
-    existing = await db.exec(
-        select(UcInbox).where(UcInbox.carrier_id == body.carrier_id)
-    )
-    if existing.first() is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Carrier already has an inbox",
-        )
+    # Carriers may have multiple custom inboxes — each is its own named
+    # bundle of channels. Inbound routing keys off the channel identifier
+    # (email address / Telegram chat / phone number), not the carrier, so
+    # distinct inboxes coexist as long as their channel identifiers differ.
 
     payload = body.model_dump(exclude_unset=True)
     incoming_defaults = payload.pop("channel_defaults", None)
@@ -301,6 +296,37 @@ async def update_inbox(
     if needs_provisioning:
         await _provision_if_applicable(db, inbox)
     return _to_inbox_with_channels(inbox)
+
+
+@router.delete("/{inbox_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_inbox(
+    inbox_id: int,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> None:
+    """Delete a custom carrier inbox.
+
+    Gated like the channel/update endpoints: the caller must hold
+    ``inboxes.manage`` on the owning carrier. The platform primary inbox
+    (``carrier_id IS NULL`` / ``type == primary``) is a singleton and cannot
+    be deleted here. Child rows (conversations, messages, channel configs)
+    cascade via their ``ondelete=CASCADE`` foreign keys.
+    """
+    inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
+
+    if inbox.carrier_id is None or inbox.type == UcInboxType.primary:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The platform primary inbox cannot be deleted",
+        )
+
+    await inbox.delete(db)
+    logger.info(
+        "inbox_deleted",
+        inbox_id=inbox_id,
+        carrier_id=inbox.carrier_id,
+        user_id=current_user.id,
+    )
 
 
 _VALID_CHANNELS = {CHANNEL_EMAIL, CHANNEL_TELEGRAM, CHANNEL_PHONE}

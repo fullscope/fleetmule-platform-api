@@ -7,7 +7,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.subtask import Subtask
-from fleetmule_core.models.task import Task
+from fleetmule_core.models.task import Task, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
@@ -27,6 +27,7 @@ from src.api.deps import (
     get_uc_dispatcher,
     uc_scope_filter,
 )
+from src.api.v1.pagination import FleetPage, paginate
 from src.events.types import UcEventType
 from src.schemas.uc_contact import ContactRead
 from src.schemas.uc_conversation import (
@@ -70,6 +71,15 @@ _CANDIDATE_LIFECYCLE_STAGES = (
     LifecycleStage.offer,
     LifecycleStage.onboarding,
 )
+
+# Maps the inbox-level channel categories the sidebar filters by onto the
+# granular per-message ``ChannelType`` values. "phone" spans both SMS and
+# voice calls.
+_CHANNEL_FILTER_MAP: dict[str, tuple[str, ...]] = {
+    "email": (ChannelType.email,),
+    "telegram": (ChannelType.telegram,),
+    "phone": (ChannelType.sms, ChannelType.phone_call),
+}
 
 
 async def _load_candidate_driver_ids(
@@ -337,6 +347,7 @@ async def list_conversations(
     status_filter: str | None = Query(None, max_length=20),
     assignee_id: int | None = None,
     contact_type: str | None = Query(None, max_length=20),
+    channel_type: str | None = Query(None, max_length=20),
     blocked_only: bool = False,
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
@@ -355,6 +366,13 @@ async def list_conversations(
                      driver.lifecycle_stage IN (lead, screening,
                      background_check, offer, onboarding)
       - "guest": is_guest=True
+
+    channel_type filters by the conversation's latest message channel, mapped
+    to the inbox-level channel categories used by the sidebar:
+      - "email":    latest message channel_type == email
+      - "telegram": latest message channel_type == telegram
+      - "phone":    latest message channel_type IN (sms, phone_call)
+    Unknown values are ignored (no channel narrowing applied).
 
     blocked_only: when True, returns only conversations with blocked contacts.
     By default, blocked contacts' conversations are excluded.
@@ -409,6 +427,34 @@ async def list_conversations(
                 stmt = stmt.where(
                     UcContact.is_guest.is_(True), UcContact.is_blocked.is_(False)
                 )
+
+    # Channel narrowing: keep only conversations whose latest message (by id,
+    # matching the embedded last_message preview below) is on the requested
+    # channel. Independent of every other filter above.
+    channel_values = (
+        _CHANNEL_FILTER_MAP.get(channel_type) if channel_type is not None else None
+    )
+    if channel_values:
+        latest_msg_id_sub = (
+            select(
+                UcMessage.conversation_id,
+                sa.func.max(UcMessage.id).label("max_id"),
+            )
+            .group_by(UcMessage.conversation_id)
+            .subquery()
+        )
+        last_channel_sub = (
+            select(
+                latest_msg_id_sub.c.conversation_id.label("conversation_id"),
+                UcMessage.channel_type.label("channel_type"),
+            )
+            .join(UcMessage, UcMessage.id == latest_msg_id_sub.c.max_id)
+            .subquery()
+        )
+        stmt = stmt.join(
+            last_channel_sub,
+            UcConversation.id == last_channel_sub.c.conversation_id,
+        ).where(last_channel_sub.c.channel_type.in_(channel_values))
 
     # Order by latest message activity, falling back to the conversation's
     # created_at when no messages exist yet.
@@ -507,6 +553,7 @@ async def list_conversations(
         carrier_id=carrier_id,
         status_filter=status_filter,
         contact_type=contact_type,
+        channel_type=channel_type,
     )
     return items
 
@@ -714,15 +761,19 @@ async def get_conversation(
     return data
 
 
-@router.get("/{conversation_id}/tasks", response_model=list[TaskRead])
+@router.get("/{conversation_id}/tasks", response_model=FleetPage[TaskRead])
 async def list_conversation_tasks(
     conversation_id: int,
     carrier_scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
+    status_filter: TaskStatus | None = None,
 ) -> Any:
     """List tasks created from this conversation (AI-created and any human
-    tasks back-linked to it), newest first. Powers the conversation header's
-    task-history button.
+    tasks back-linked to it), newest first, paginated. Powers the conversation
+    header's task-history drawer.
+
+    Optional ``status_filter`` narrows to a single status (e.g. ``todo``,
+    ``in_progress``, ``done``) for the drawer's status tabs.
     """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
@@ -732,18 +783,16 @@ async def list_conversation_tasks(
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
-    result = await db.exec(
-        select(Task)
-        .where(Task.source_conversation_id == conversation_id)
-        .order_by(desc(Task.created_at), desc(Task.id))
-    )
-    tasks = list(result.all())
+    stmt = select(Task).where(Task.source_conversation_id == conversation_id)
+    if status_filter is not None:
+        stmt = stmt.where(Task.status == status_filter)
+    stmt = stmt.order_by(desc(Task.created_at), desc(Task.id))
 
-    items = [TaskRead.model_validate(t, from_attributes=True) for t in tasks]
+    result = await paginate(db, stmt)
 
-    # Inject subtask counts (mirrors tasks.py:list_tasks).
-    if tasks:
-        task_ids = [t.id for t in tasks]
+    # Inject subtask counts for each task in the page (mirrors tasks.py).
+    if result.items:
+        task_ids = [t.id for t in result.items]
         count_stmt = (
             select(
                 Subtask.task_id,
@@ -759,12 +808,12 @@ async def list_conversation_tasks(
         counts_map = {
             row.task_id: (row.total, row.completed or 0) for row in count_result.all()
         }
-        for item in items:
+        for item in result.items:
             total, completed = counts_map.get(item.id, (0, 0))
-            item.subtask_count = total
-            item.subtask_completed_count = completed
+            object.__setattr__(item, "subtask_count", total)
+            object.__setattr__(item, "subtask_completed_count", completed)
 
-    return items
+    return result
 
 
 @router.patch("/{conversation_id}", response_model=ConversationRead)

@@ -879,9 +879,7 @@ async def _get_document_browser(
                         permit_type=permit_type,
                         portal_name="Oregon WMT",
                         error=op_result.error,
-                        message=_user_message(
-                            permit_type, _code, portal_flash=_flash
-                        ),
+                        message=_user_message(permit_type, _code, portal_flash=_flash),
                         proof_bytes=getattr(op_result, "screenshot_bytes", None),
                         content_type="image/png",
                     )

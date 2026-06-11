@@ -48,3 +48,27 @@ class NotificationPreferencesUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
     preferences: dict[str, dict[str, bool]]
+
+
+class InboxChannelNotifications(SQLModel):
+    """Per-channel mute toggles for the UnifiedInbox.
+
+    ``phone`` covers both SMS message toasts and incoming voice calls.
+    """
+
+    email: bool = True
+    telegram: bool = True
+    phone: bool = True
+
+
+class InboxChannelNotificationsUpdate(SQLModel):
+    """Partial update of the UnifiedInbox per-channel mute toggles.
+
+    Omitted channels keep their current value.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    email: bool | None = None
+    telegram: bool | None = None
+    phone: bool | None = None
