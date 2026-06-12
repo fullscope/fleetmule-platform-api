@@ -385,10 +385,18 @@ async def _mark_permit_failed(permit_id: int, error: str) -> None:
 @app.task(
     name="src.workers.tasks.permit_automation.get_permit_document_browser",
     bind=True,
-    retry_backoff=True,
-    retry_backoff_max=300,
-    retry_jitter=True,
-    max_retries=2,
+    # max_retries=0: do NOT auto-retry this task.
+    #
+    # The Oregon (and KY) flow enrolls the vehicle on an external portal
+    # BEFORE polling for the PDF.  If Celery retried the task after a
+    # transient failure (e.g. the RDS connection was closed during the long
+    # poll loop), the whole function — including add_vehicle() — would run
+    # again, producing a duplicate enrollment on the portal.  We confirmed
+    # this happened in production (or_wmt_add_vehicle_cart_processed fired
+    # 3×).  Users can safely re-click "Get Permit" to trigger a fresh task;
+    # the portal's own duplicate-enrollment detection then routes to the
+    # PDF-fetch branch instead of re-enrolling.
+    max_retries=0,
     soft_time_limit=540,
     time_limit=600,
     queue="permits",
@@ -415,10 +423,7 @@ def get_permit_document_browser(
             error=str(exc),
             exc_info=True,
         )
-        try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+        raise
 
 
 async def _get_document_browser(
@@ -439,7 +444,23 @@ async def _get_document_browser(
          (``run()``), which handles payment via TOTP + card, then use the
          resulting document bytes.
     3. Upload the PDF to S3 and create EntityDocument records.
+
+    DB session lifetime
+    -------------------
+    The RDS idle-connection timeout is ~300 s.  The Oregon (and KY) PDF-poll
+    loop can sleep for up to ~420 s (6 × 20/40/60/80/100/120 s).  Holding a
+    single session open across that wait causes
+    ``asyncpg.exceptions.InterfaceError: cannot call Transaction.rollback():
+    the underlying connection is closed`` when we try to write results.
+
+    Fix: split the session into two short-lived contexts:
+      1. **Read phase** — open a session, load vehicle/credential/config/card
+         data as plain Python dicts and primitive values, then CLOSE the
+         session before any browser or sleep work begins.
+      2. **Write phase** — after all browser work completes, open a FRESH
+         session to persist the EntityDocument/EntityDocumentFile records.
     """
+    import asyncio
     from datetime import date
 
     from fleetmule_core.integrations.s3 import get_s3_service
@@ -453,6 +474,10 @@ async def _get_document_browser(
     from fleetmule_core.models.driver import Vehicle
     from sqlmodel import select
 
+    # ------------------------------------------------------------------
+    # Phase 1: Read all DB data we need, then close the session.
+    # Nothing in this block sleeps or does browser I/O.
+    # ------------------------------------------------------------------
     async with get_async_db() as db:
         # Load and validate the vehicle
         vehicle = await db.get(Vehicle, vehicle_id)
@@ -545,72 +570,131 @@ async def _get_document_browser(
             "OdometerMiles": str(vehicle.odometer_miles or ""),
         }
 
-        # Track whether we had to enroll
-        action = "fetched"
-        pdf_bytes: bytes | None = None
-        # Proof-of-enrollment artifact captured from the portal when a
-        # structured certificate/permit cannot be retrieved.  Per product
-        # requirement, the Get Permit flow must never come back empty-handed
-        # after a successful enrollment — we attach this proof as a fallback.
-        # NY yields a PNG confirmation screenshot; OR yields a rendered PDF of
-        # the vehicle-inventory page.
-        proof_bytes: bytes | None = None
-        proof_content_type: str = "image/png"
-        proof_ext: str = "png"
+        # Capture plain values from ORM objects so we don't need the session
+        # alive during browser work.
+        vehicle_vin = vehicle.vin
+        vehicle_license_plate = vehicle.license_plate or ""
+        vehicle_license_plate_state = vehicle.license_plate_state or ""
+        vehicle_unit_number = vehicle.unit_number or ""
+        vehicle_year = vehicle.year
+        vehicle_make = vehicle.make or ""
+        vehicle_model = vehicle.model or ""
+        vehicle_number_of_axles = vehicle.number_of_axles
+        vehicle_is_owned = vehicle.is_owned
+        vehicle_fuel_type = vehicle.fuel_type or "Diesel"
+        vehicle_unloaded_weight_lbs = vehicle.unloaded_weight_lbs
 
-        # Kentucky and Oregon use BaseHTTPPermitClient subclasses with a
-        # different constructor than the BasePermitAutomation classes.
-        if permit_type == "kentucky":
-            from fleetmule_core.integrations.permits.kentucky import KentuckyKYUClient
+        cred_username = credential.username
+        cred_password = credential.password
+        cred_totp_secret = credential.totp_secret
+        cred_notes = credential.notes or ""
+        config_data = config.config_data or {}
 
-            from src.settings import get_settings
+        carrier_state = getattr(carrier, "state", "") or ""
+        carrier_address = getattr(carrier, "address", "") or ""
+        carrier_city = getattr(carrier, "city", "") or ""
+        carrier_zip_code = getattr(carrier, "zip_code", "") or ""
 
-            settings = get_settings()
-            capsolver_key = settings.CAPSOLVER_API_KEY.get_secret_value()
-            ky_config_data = {**(config.config_data or {})}
-            if capsolver_key:
-                ky_config_data["capsolver_api_key"] = capsolver_key
-            portal_client = KentuckyKYUClient(
-                username=credential.username,
-                password=credential.password,
-                config_data=ky_config_data,
+        # Pre-load payment cards for portals that need them (NY, NM).
+        # Capture decrypted values immediately — the model properties may
+        # require the session; capture before it closes.
+        _payment_cards_raw: list[dict] = []
+        if permit_type in ("new_york", "new_mexico"):
+            from fleetmule_core.models.payment_card import ClientPaymentCard
+
+            card_stmt = (
+                select(ClientPaymentCard)
+                .where(
+                    ClientPaymentCard.client_id == carrier_id,
+                    ClientPaymentCard.is_active == True,  # noqa: E712
+                )
+                .order_by(ClientPaymentCard.is_default_backup.asc())
             )
-            cache = await _get_cookie_cache()
-            try:
-                await portal_client.ensure_session(
-                    cookie_cache=cache,
-                    carrier_id=carrier_id,
-                    portal_name=permit_type,
+            card_result = await db.execute(card_stmt)
+            cards = list(card_result.scalars().all())
+            for c in cards:
+                _payment_cards_raw.append(
+                    {
+                        "card_number": c.card_number_decrypted,
+                        "card_expiry": c.card_expiry_decrypted,
+                        "card_cvv": c.card_cvv_decrypted,
+                        "card_holder_name": c.card_holder_name,
+                        "billing_zip": c.billing_zip,
+                        "is_default_backup": c.is_default_backup,
+                    }
                 )
-            except Exception as login_exc:
-                logger.warning(
-                    "permit_document_browser_login_failed",
-                    carrier_id=carrier_id,
-                    permit_type=permit_type,
-                    error=str(login_exc),
-                )
-                ky_login_shot = getattr(portal_client, "_last_login_screenshot", None)
-                _ky_err = (
-                    "kyid_setup_required"
-                    if "KENTUCKY_KYID_SETUP_REQUIRED" in str(login_exc)
-                    else "login_failed"
-                )
-                return await _save_failure_proof(
-                    db,
-                    carrier_id=carrier_id,
-                    vehicle_id=vehicle_id,
-                    user_id=user_id,
-                    permit_type=permit_type,
-                    portal_name="Kentucky KYU",
-                    error=_ky_err,
-                    message=_user_message(permit_type, _ky_err),
-                    proof_bytes=ky_login_shot,
-                    content_type="image/png",
-                )
-            finally:
-                if cache and hasattr(cache, "_redis"):
-                    await cache._redis.aclose()
-            pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+    # --- session is now CLOSED; no DB connection held from here on ---
+
+    # ------------------------------------------------------------------
+    # Phase 2: All browser + portal work — no DB session open.
+    # ------------------------------------------------------------------
+
+    # Track whether we had to enroll
+    action = "fetched"
+    pdf_bytes: bytes | None = None
+    # Proof-of-enrollment artifact captured from the portal when a
+    # structured certificate/permit cannot be retrieved.  Per product
+    # requirement, the Get Permit flow must never come back empty-handed
+    # after a successful enrollment — we attach this proof as a fallback.
+    # NY yields a PNG confirmation screenshot; OR yields a rendered PDF of
+    # the vehicle-inventory page.
+    proof_bytes: bytes | None = None
+    proof_content_type: str = "image/png"
+    proof_ext: str = "png"
+
+    # Failure info captured during portal work; written to DB in phase 3.
+    # Tuple: (error_code, message, screenshot_bytes, content_type) or None.
+    _failure_info: tuple[str, str, bytes | None, str] | None = None
+
+    # Kentucky and Oregon use BaseHTTPPermitClient subclasses with a
+    # different constructor than the BasePermitAutomation classes.
+    if permit_type == "kentucky":
+        from fleetmule_core.integrations.permits.kentucky import KentuckyKYUClient
+
+        from src.settings import get_settings
+
+        settings = get_settings()
+        capsolver_key = settings.CAPSOLVER_API_KEY.get_secret_value()
+        ky_config_data = {**config_data}
+        if capsolver_key:
+            ky_config_data["capsolver_api_key"] = capsolver_key
+        portal_client = KentuckyKYUClient(
+            username=cred_username,
+            password=cred_password,
+            config_data=ky_config_data,
+        )
+        cache = await _get_cookie_cache()
+        try:
+            await portal_client.ensure_session(
+                cookie_cache=cache,
+                carrier_id=carrier_id,
+                portal_name=permit_type,
+            )
+        except Exception as login_exc:
+            logger.warning(
+                "permit_document_browser_login_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(login_exc),
+            )
+            ky_login_shot = getattr(portal_client, "_last_login_screenshot", None)
+            _ky_err = (
+                "kyid_setup_required"
+                if "KENTUCKY_KYID_SETUP_REQUIRED" in str(login_exc)
+                else "login_failed"
+            )
+            _failure_info = (
+                _ky_err,
+                _user_message(permit_type, _ky_err),
+                ky_login_shot,
+                "image/png",
+            )
+        finally:
+            if cache and hasattr(cache, "_redis"):
+                await cache._redis.aclose()
+
+        if _failure_info is None:
+            pdf_bytes = await portal_client.get_permit_document(vehicle_vin)
 
             # Auto-enroll if vehicle not found on portal
             if not pdf_bytes:
@@ -618,40 +702,38 @@ async def _get_document_browser(
                     "permit_document_browser_auto_enroll_starting",
                     carrier_id=carrier_id,
                     permit_type=permit_type,
-                    vin=vehicle.vin,
+                    vin=vehicle_vin,
                 )
                 op_result = await portal_client.add_vehicle(vehicle_data)
                 if op_result.success:
                     logger.info(
                         "permit_document_browser_auto_enroll_succeeded",
                         carrier_id=carrier_id,
-                        vin=vehicle.vin,
+                        vin=vehicle_vin,
                     )
                     action = "enrolled_and_fetched"
-                    pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
+                    pdf_bytes = await portal_client.get_permit_document(vehicle_vin)
                 else:
                     # If the portal says "already registered", the vehicle IS on
                     # the portal — retry fetching the PDF instead of failing.
                     # KY's add_vehicle reports an existing VIN as "duplicate_vin";
                     # accept both that and the generic "duplicate_enrollment".
                     if op_result.error in ("duplicate_enrollment", "duplicate_vin"):
-                        import asyncio
-
                         logger.info(
                             "permit_document_browser_ky_duplicate_retrying_pdf",
                             carrier_id=carrier_id,
-                            vin=vehicle.vin,
+                            vin=vehicle_vin,
                         )
                         for retry_i, wait_s in enumerate([10, 20, 30], start=1):
                             await asyncio.sleep(wait_s)
                             pdf_bytes = await portal_client.get_permit_document(
-                                vehicle.vin
+                                vehicle_vin
                             )
                             if pdf_bytes:
                                 logger.info(
                                     "permit_document_browser_ky_duplicate_pdf_found",
                                     carrier_id=carrier_id,
-                                    vin=vehicle.vin,
+                                    vin=vehicle_vin,
                                     retry=retry_i,
                                 )
                                 action = "enrolled_and_fetched"
@@ -666,7 +748,7 @@ async def _get_document_browser(
                         logger.warning(
                             "permit_document_browser_auto_enroll_failed",
                             carrier_id=carrier_id,
-                            vin=vehicle.vin,
+                            vin=vehicle_vin,
                             error=op_result.error or op_result.message,
                         )
                         _flash = (
@@ -674,784 +756,736 @@ async def _get_document_browser(
                             if _is_clean_message(op_result.message)
                             else None
                         )
-                        return await _save_failure_proof(
-                            db,
-                            carrier_id=carrier_id,
-                            vehicle_id=vehicle_id,
-                            user_id=user_id,
-                            permit_type=permit_type,
-                            portal_name="Kentucky KYU",
-                            error="enrollment_failed",
-                            message=_user_message(
+                        _failure_info = (
+                            "enrollment_failed",
+                            _user_message(
                                 permit_type, "enrollment_failed", portal_flash=_flash
                             ),
-                            proof_bytes=getattr(op_result, "screenshot_bytes", None),
-                            content_type="image/png",
+                            getattr(op_result, "screenshot_bytes", None),
+                            "image/png",
                         )
 
-        elif permit_type == "oregon":
-            from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
+    elif permit_type == "oregon":
+        from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
 
-            portal_client = OregonWMTClient(
-                username=credential.username,
-                password=credential.password,
-                config_data=config.config_data or {},
+        portal_client = OregonWMTClient(
+            username=cred_username,
+            password=cred_password,
+            config_data=config_data,
+        )
+        # Use the known unit number for ALL PDF lookups — the VIN search
+        # on the vehicle list page is unreliable (DataTables filter can
+        # miss recently-enrolled vehicles), so passing unit_number
+        # bypasses that lookup and goes straight to Reprint Documents.
+        known_unit = vehicle_data.get("UnitNumber", "")
+        try:
+            pdf_bytes = await portal_client.get_permit_document(
+                vehicle_vin, unit_number=known_unit or None
             )
-            # Use the known unit number for ALL PDF lookups — the VIN search
-            # on the vehicle list page is unreliable (DataTables filter can
-            # miss recently-enrolled vehicles), so passing unit_number
-            # bypasses that lookup and goes straight to Reprint Documents.
-            known_unit = vehicle_data.get("UnitNumber", "")
-            try:
-                pdf_bytes = await portal_client.get_permit_document(
-                    vehicle.vin, unit_number=known_unit or None
-                )
-            except RuntimeError as login_exc:
-                logger.warning(
-                    "permit_document_browser_login_failed",
-                    carrier_id=carrier_id,
-                    permit_type=permit_type,
-                    error=str(login_exc),
-                )
-                return await _save_failure_proof(
-                    db,
-                    carrier_id=carrier_id,
-                    vehicle_id=vehicle_id,
-                    user_id=user_id,
-                    permit_type=permit_type,
-                    portal_name="Oregon WMT",
-                    error="login_failed",
-                    message=_user_message(permit_type, "login_failed"),
-                    proof_bytes=getattr(portal_client, "_last_login_screenshot", None),
-                    content_type="image/png",
-                )
+        except RuntimeError as login_exc:
+            logger.warning(
+                "permit_document_browser_login_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(login_exc),
+            )
+            _failure_info = (
+                "login_failed",
+                _user_message(permit_type, "login_failed"),
+                getattr(portal_client, "_last_login_screenshot", None),
+                "image/png",
+            )
 
-            # Auto-enroll if vehicle not found on portal
-            if not pdf_bytes:
-                # Oregon enrollment type O requires the IRP cab card base
-                # plate + 2-letter base jurisdiction — NOT the regular state
-                # license plate.  We don't store IRP data separately, so
-                # always use type T (temporary/no plate) for auto-enrollment
-                # by clearing PlateNumber.
-                or_vehicle_data = {
-                    **vehicle_data,
-                    "PlateNumber": "",
-                    "RegisteredState": "",
-                }
-                known_unit = or_vehicle_data.get("UnitNumber", "")
+        # Auto-enroll if vehicle not found on portal
+        if _failure_info is None and not pdf_bytes:
+            # Oregon enrollment type O requires the IRP cab card base
+            # plate + 2-letter base jurisdiction — NOT the regular state
+            # license plate.  We don't store IRP data separately, so
+            # always use type T (temporary/no plate) for auto-enrollment
+            # by clearing PlateNumber.
+            or_vehicle_data = {
+                **vehicle_data,
+                "PlateNumber": "",
+                "RegisteredState": "",
+            }
+            known_unit = or_vehicle_data.get("UnitNumber", "")
+            logger.info(
+                "permit_document_browser_auto_enroll_starting",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vin=vehicle_vin,
+            )
+            op_result = await portal_client.add_vehicle(or_vehicle_data)
+            if op_result.success:
                 logger.info(
-                    "permit_document_browser_auto_enroll_starting",
+                    "permit_document_browser_auto_enroll_succeeded",
+                    carrier_id=carrier_id,
+                    vin=vehicle_vin,
+                    enroll_message=op_result.message,
+                )
+                action = "enrolled_and_fetched"
+                # Wait for the portal to propagate the enrollment before
+                # fetching the PDF.  Oregon TOL has a lag between cart
+                # checkout and document availability.
+                #
+                # Total sleep budget: 20+40+60+80+100+120 = 420 s.
+                # The DB session was closed before entering this block so
+                # RDS idle-connection timeout cannot kill us mid-wait.
+                for attempt in range(6):
+                    wait_secs = 20 * (attempt + 1)
+                    logger.info(
+                        "permit_document_browser_pdf_retry_wait",
+                        carrier_id=carrier_id,
+                        vin=vehicle_vin,
+                        attempt=attempt + 1,
+                        wait_secs=wait_secs,
+                    )
+                    await asyncio.sleep(wait_secs)
+                    pdf_bytes = await portal_client.get_permit_document(
+                        vehicle_vin,
+                        unit_number=known_unit or None,
+                    )
+                    if pdf_bytes:
+                        logger.info(
+                            "permit_document_browser_pdf_found_after_retry",
+                            carrier_id=carrier_id,
+                            vin=vehicle_vin,
+                            attempt=attempt + 1,
+                        )
+                        break
+                # Temporary Enrollment doc not propagated yet — capture a
+                # proof-of-enrollment PDF of the vehicle inventory so the
+                # Get Permit flow always attaches an artifact.
+                if not pdf_bytes:
+                    proof_pdf = await portal_client.get_inventory_proof_pdf(
+                        vehicle_vin, unit_number=known_unit or None
+                    )
+                    if proof_pdf:
+                        proof_bytes = proof_pdf
+                        proof_content_type = "application/pdf"
+                        proof_ext = "pdf"
+            elif op_result.error == "duplicate_enrollment":
+                # Vehicle IS on the portal — the initial VIN search
+                # failed but the enrollment form detected a duplicate.
+                # Retry PDF fetch with the known unit number to bypass
+                # the broken VIN search.
+                logger.info(
+                    "permit_document_browser_duplicate_retry",
+                    carrier_id=carrier_id,
+                    vin=vehicle_vin,
+                    unit_number=known_unit,
+                    message=op_result.message,
+                )
+                action = "already_enrolled_fetched"
+                for attempt in range(6):
+                    wait_secs = 20 * (attempt + 1)
+                    logger.info(
+                        "permit_document_browser_pdf_retry_wait",
+                        carrier_id=carrier_id,
+                        vin=vehicle_vin,
+                        attempt=attempt + 1,
+                        wait_secs=wait_secs,
+                    )
+                    await asyncio.sleep(wait_secs)
+                    pdf_bytes = await portal_client.get_permit_document(
+                        vehicle_vin,
+                        unit_number=known_unit or None,
+                    )
+                    if pdf_bytes:
+                        logger.info(
+                            "permit_document_browser_pdf_found_after_retry",
+                            carrier_id=carrier_id,
+                            vin=vehicle_vin,
+                            attempt=attempt + 1,
+                        )
+                        break
+                # Capture an inventory proof PDF if the formal document is
+                # still unavailable on an already-enrolled vehicle.
+                if not pdf_bytes:
+                    proof_pdf = await portal_client.get_inventory_proof_pdf(
+                        vehicle_vin, unit_number=known_unit or None
+                    )
+                    if proof_pdf:
+                        proof_bytes = proof_pdf
+                        proof_content_type = "application/pdf"
+                        proof_ext = "pdf"
+            elif op_result.error in (
+                "cart_empty_after_enroll",
+                "cart_checkout_unavailable",
+                "cart_checkout_failed",
+                "step2_validation_failed",
+            ):
+                # Enrollment wizard didn't complete — return a
+                # specific error so the frontend can show a useful
+                # message.
+                logger.warning(
+                    "permit_document_browser_auto_enroll_incomplete",
+                    carrier_id=carrier_id,
+                    vin=vehicle_vin,
+                    error=op_result.error,
+                    message=op_result.message,
+                )
+                _code = (
+                    op_result.error
+                    if op_result.error in _CLEAN_MESSAGES
+                    else "enrollment_failed"
+                )
+                _flash = (
+                    op_result.message if _is_clean_message(op_result.message) else None
+                )
+                _failure_info = (
+                    op_result.error,
+                    _user_message(permit_type, _code, portal_flash=_flash),
+                    getattr(op_result, "screenshot_bytes", None),
+                    "image/png",
+                )
+            else:
+                logger.warning(
+                    "permit_document_browser_auto_enroll_failed",
+                    carrier_id=carrier_id,
+                    vin=vehicle_vin,
+                    error=op_result.error or op_result.message,
+                )
+                _flash = (
+                    op_result.message if _is_clean_message(op_result.message) else None
+                )
+                _failure_info = (
+                    "enrollment_failed",
+                    _user_message(
+                        permit_type, "enrollment_failed", portal_flash=_flash
+                    ),
+                    getattr(op_result, "screenshot_bytes", None),
+                    "image/png",
+                )
+
+    else:
+        # All other browser portals use BasePermitAutomation subclasses
+        automation_class = _get_automation_class(permit_type)
+        if automation_class is None:
+            return {
+                "success": False,
+                "error": "no_automation_class",
+                "message": f"No browser automation class for permit type '{permit_type}'",
+            }
+
+        if permit_type == "new_york":
+            # NY OSCAR login: USDOT (cred_username), NYS Tax ID
+            # (cred_notes), and Password (cred_password).
+            automation = automation_class(
+                portal_url="",
+                username=cred_username,
+                password=cred_password,
+                carrier_info={
+                    "usdot": cred_username,
+                    "usdot_number": cred_username,
+                    "nys_tax_id": cred_notes,
+                },
+            )
+        else:
+            automation = automation_class(
+                portal_url="",
+                username=cred_username,
+                password=cred_password,
+                totp_secret=cred_totp_secret,
+            )
+
+        # Run browser automation to fetch the permit document PDF
+        try:
+            pdf_bytes = await automation.get_permit_document(vehicle_vin)
+        except Exception as exc:
+            logger.warning(
+                "permit_document_browser_get_document_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vin=vehicle_vin,
+                error=str(exc),
+            )
+            pdf_bytes = None
+
+        if not pdf_bytes and permit_type == "new_york":
+            logger.info(
+                "permit_document_browser_auto_enroll_starting",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vin=vehicle_vin,
+            )
+            if not _payment_cards_raw:
+                logger.warning(
+                    "permit_document_browser_no_payment_card",
                     carrier_id=carrier_id,
                     permit_type=permit_type,
-                    vin=vehicle.vin,
                 )
-                op_result = await portal_client.add_vehicle(or_vehicle_data)
-                if op_result.success:
-                    logger.info(
-                        "permit_document_browser_auto_enroll_succeeded",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        enroll_message=op_result.message,
-                    )
-                    action = "enrolled_and_fetched"
-                    # Wait for the portal to propagate the enrollment before
-                    # fetching the PDF.  Oregon TOL has a lag between cart
-                    # checkout and document availability.
-                    import asyncio
+                return {
+                    "success": False,
+                    "error": "no_payment_card",
+                    "message": "Vehicle not found on NY OSCAR. A payment card is required to purchase a HUT credential ($1.50/truck). Add one in Permits settings.",
+                }
 
-                    for attempt in range(6):
-                        # 20s, 40s, 60s, 80s, 100s, 120s (~7 min total).
-                        # Oregon TOL needs time to propagate enrollment docs.
-                        # Fits within the 540s soft_time_limit with ~2 min
-                        # headroom for login + enrollment overhead.
-                        wait_secs = 20 * (attempt + 1)
-                        logger.info(
-                            "permit_document_browser_pdf_retry_wait",
-                            carrier_id=carrier_id,
-                            vin=vehicle.vin,
-                            attempt=attempt + 1,
-                            wait_secs=wait_secs,
-                        )
-                        await asyncio.sleep(wait_secs)
-                        pdf_bytes = await portal_client.get_permit_document(
-                            vehicle.vin,
-                            unit_number=known_unit or None,
-                        )
+            # Resolve registration/title state.  OSCAR's Title State and
+            # Plate Jurisdiction selects are required; fall back to the
+            # carrier base state when the vehicle has no plate state.
+            ny_reg_state = vehicle_license_plate_state.strip() or carrier_state.strip()
+
+            payment_card = {
+                "card_number": _payment_cards_raw[0]["card_number"],
+                "card_expiry": _payment_cards_raw[0]["card_expiry"],
+                "card_cvv": _payment_cards_raw[0]["card_cvv"],
+                "card_holder_name": _payment_cards_raw[0]["card_holder_name"],
+                "billing_address": carrier_address,
+                "billing_city": carrier_city,
+                "billing_state": carrier_state,
+                "billing_zip": _payment_cards_raw[0]["billing_zip"] or carrier_zip_code,
+            }
+
+            # Build vehicle_info for the NY purchase wizard.
+            # Vehicle type "TT" = Tractor (OSCAR code).  "TK" (Truck) would
+            # require a mandatory sub-type dropdown on the portal.
+            ny_vehicle_info = {
+                "vin": vehicle_vin,
+                "license_plate": vehicle_license_plate,
+                "registration_state": ny_reg_state,
+                "year": str(vehicle_year) if vehicle_year else "",
+                "vehicle_type": "TT",
+                "num_axles": str(vehicle_number_of_axles or 5),
+                "gross_weight": "80000",
+                "interstate": True,
+                "for_hire": False,
+                "owned": vehicle_is_owned if vehicle_is_owned is not None else True,
+                # Vehicle Details page fields (discovered 2026-05-17)
+                "make": vehicle_make,
+                "fuel_type": vehicle_fuel_type,
+                # OSCAR's Vehicle Details page REQUIRES Unloaded Weight; an
+                # empty value stalls enrollment ("Enter Unloaded Weight").
+                # Fall back to a typical Class-8 tractor unloaded weight
+                # when the vehicle record doesn't have one.
+                "unloaded_weight": (
+                    str(vehicle_unloaded_weight_lbs)
+                    if vehicle_unloaded_weight_lbs
+                    else "18000"
+                ),
+            }
+
+            purchase_automation = automation_class(
+                portal_url="",
+                username=cred_username,
+                password=cred_password,
+                vehicle_info=ny_vehicle_info,
+                carrier_info={
+                    "usdot": cred_username,
+                    "usdot_number": cred_username,
+                    "nys_tax_id": cred_notes,
+                },
+                payment_card=payment_card,
+            )
+            purchase_result = await purchase_automation.run()
+            if purchase_result.success:
+                logger.info(
+                    "permit_document_browser_auto_enroll_succeeded",
+                    carrier_id=carrier_id,
+                    vin=vehicle_vin,
+                    permit_number=purchase_result.permit_number,
+                    cost_cents=purchase_result.cost_cents,
+                )
+                action = "enrolled_and_fetched"
+                # Use the document bytes from the purchase flow directly
+                pdf_bytes = purchase_result.document_bytes
+                # Keep the confirmation screenshot (PNG) as a proof
+                # fallback in case the certificate PDF cannot be downloaded.
+                if purchase_result.screenshot_bytes:
+                    proof_bytes = purchase_result.screenshot_bytes
+                    proof_content_type = "image/png"
+                    proof_ext = "png"
+                if not pdf_bytes:
+                    # Fallback: re-fetch from View/Print page
+                    pdf_bytes = await automation.get_permit_document(vehicle_vin)
+            else:
+                # If OSCAR says "already exists" (duplicate_enrollment), the
+                # vehicle IS enrolled — retry fetching the PDF from the
+                # View/Print page instead of declaring failure.
+                if purchase_result.error == "duplicate_enrollment":
+                    logger.info(
+                        "permit_document_browser_ny_duplicate_retrying_pdf",
+                        carrier_id=carrier_id,
+                        vin=vehicle_vin,
+                    )
+                    for retry_i, wait_s in enumerate([10, 20, 30], start=1):
+                        await asyncio.sleep(wait_s)
+                        pdf_bytes = await automation.get_permit_document(vehicle_vin)
                         if pdf_bytes:
                             logger.info(
-                                "permit_document_browser_pdf_found_after_retry",
+                                "permit_document_browser_ny_duplicate_pdf_found",
                                 carrier_id=carrier_id,
-                                vin=vehicle.vin,
-                                attempt=attempt + 1,
+                                vin=vehicle_vin,
+                                retry=retry_i,
                             )
+                            action = "enrolled_and_fetched"
                             break
-                    # Temporary Enrollment doc not propagated yet — capture a
-                    # proof-of-enrollment PDF of the vehicle inventory so the
-                    # Get Permit flow always attaches an artifact.
                     if not pdf_bytes:
-                        proof_pdf = await portal_client.get_inventory_proof_pdf(
-                            vehicle.vin, unit_number=known_unit or None
-                        )
-                        if proof_pdf:
-                            proof_bytes = proof_pdf
-                            proof_content_type = "application/pdf"
-                            proof_ext = "pdf"
-                elif op_result.error == "duplicate_enrollment":
-                    # Vehicle IS on the portal — the initial VIN search
-                    # failed but the enrollment form detected a duplicate.
-                    # Retry PDF fetch with the known unit number to bypass
-                    # the broken VIN search.
-                    logger.info(
-                        "permit_document_browser_duplicate_retry",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        unit_number=known_unit,
-                        message=op_result.message,
-                    )
-                    action = "already_enrolled_fetched"
-                    import asyncio
-
-                    for attempt in range(6):
-                        # 20s, 40s, 60s, 80s, 100s, 120s (~7 min total).
-                        # Fits within the 540s soft_time_limit.
-                        wait_secs = 20 * (attempt + 1)
-                        logger.info(
-                            "permit_document_browser_pdf_retry_wait",
-                            carrier_id=carrier_id,
-                            vin=vehicle.vin,
-                            attempt=attempt + 1,
-                            wait_secs=wait_secs,
-                        )
-                        await asyncio.sleep(wait_secs)
-                        pdf_bytes = await portal_client.get_permit_document(
-                            vehicle.vin,
-                            unit_number=known_unit or None,
-                        )
-                        if pdf_bytes:
-                            logger.info(
-                                "permit_document_browser_pdf_found_after_retry",
-                                carrier_id=carrier_id,
-                                vin=vehicle.vin,
-                                attempt=attempt + 1,
-                            )
-                            break
-                    # Capture an inventory proof PDF if the formal document is
-                    # still unavailable on an already-enrolled vehicle.
-                    if not pdf_bytes:
-                        proof_pdf = await portal_client.get_inventory_proof_pdf(
-                            vehicle.vin, unit_number=known_unit or None
-                        )
-                        if proof_pdf:
-                            proof_bytes = proof_pdf
-                            proof_content_type = "application/pdf"
-                            proof_ext = "pdf"
-                elif op_result.error in (
-                    "cart_empty_after_enroll",
-                    "cart_checkout_unavailable",
-                    "cart_checkout_failed",
-                    "step2_validation_failed",
-                ):
-                    # Enrollment wizard didn't complete — return a
-                    # specific error so the frontend can show a useful
-                    # message.
-                    logger.warning(
-                        "permit_document_browser_auto_enroll_incomplete",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        error=op_result.error,
-                        message=op_result.message,
-                    )
-                    _code = (
-                        op_result.error
-                        if op_result.error in _CLEAN_MESSAGES
-                        else "enrollment_failed"
-                    )
-                    _flash = (
-                        op_result.message
-                        if _is_clean_message(op_result.message)
-                        else None
-                    )
-                    return await _save_failure_proof(
-                        db,
-                        carrier_id=carrier_id,
-                        vehicle_id=vehicle_id,
-                        user_id=user_id,
-                        permit_type=permit_type,
-                        portal_name="Oregon WMT",
-                        error=op_result.error,
-                        message=_user_message(permit_type, _code, portal_flash=_flash),
-                        proof_bytes=getattr(op_result, "screenshot_bytes", None),
-                        content_type="image/png",
-                    )
+                        return {
+                            "success": False,
+                            "error": "enrolled_but_no_pdf",
+                            "message": "Vehicle is enrolled on NY OSCAR but the credential PDF could not be downloaded. Try again in a few minutes.",
+                        }
                 else:
                     logger.warning(
                         "permit_document_browser_auto_enroll_failed",
                         carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        error=op_result.error or op_result.message,
+                        vin=vehicle_vin,
+                        error=purchase_result.error,
                     )
-                    _flash = (
-                        op_result.message
-                        if _is_clean_message(op_result.message)
+                    _ny_code = (
+                        purchase_result.error
+                        if purchase_result.error in _CLEAN_MESSAGES
+                        else "enrollment_failed"
+                    )
+                    _ny_flash = (
+                        purchase_result.message
+                        if _is_clean_message(purchase_result.message)
                         else None
                     )
-                    return await _save_failure_proof(
-                        db,
-                        carrier_id=carrier_id,
-                        vehicle_id=vehicle_id,
-                        user_id=user_id,
-                        permit_type=permit_type,
-                        portal_name="Oregon WMT",
-                        error="enrollment_failed",
-                        message=_user_message(
-                            permit_type, "enrollment_failed", portal_flash=_flash
-                        ),
-                        proof_bytes=getattr(op_result, "screenshot_bytes", None),
-                        content_type="image/png",
+                    _failure_info = (
+                        _ny_code,
+                        _user_message(permit_type, _ny_code, portal_flash=_ny_flash),
+                        purchase_result.screenshot_bytes,
+                        "image/png",
                     )
 
-        else:
-            # All other browser portals use BasePermitAutomation subclasses
-            automation_class = _get_automation_class(permit_type)
-            if automation_class is None:
-                return {
-                    "success": False,
-                    "error": "no_automation_class",
-                    "message": f"No browser automation class for permit type '{permit_type}'",
-                }
-
-            if permit_type == "new_york":
-                # NY OSCAR login: USDOT (credential.username), NYS Tax ID
-                # (credential.notes), and Password (credential.password).
-                automation = automation_class(
-                    portal_url="",
-                    username=credential.username,
-                    password=credential.password,
-                    carrier_info={
-                        "usdot": credential.username,
-                        "usdot_number": credential.username,
-                        "nys_tax_id": credential.notes or "",
-                    },
-                )
-            else:
-                automation = automation_class(
-                    portal_url="",
-                    username=credential.username,
-                    password=credential.password,
-                    totp_secret=credential.totp_secret,
-                )
-
-            # Run browser automation to fetch the permit document PDF
-            try:
-                pdf_bytes = await automation.get_permit_document(vehicle.vin)
-            except Exception as exc:
+        elif not pdf_bytes and permit_type == "new_mexico":
+            # NM auto-enrollment: $10/yr per vehicle — use Playwright automation
+            logger.info(
+                "permit_document_browser_auto_enroll_starting",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vin=vehicle_vin,
+            )
+            if not _payment_cards_raw:
                 logger.warning(
-                    "permit_document_browser_get_document_failed",
+                    "permit_document_browser_no_payment_card",
                     carrier_id=carrier_id,
                     permit_type=permit_type,
-                    vin=vehicle.vin,
-                    error=str(exc),
                 )
-                pdf_bytes = None
-
-            if not pdf_bytes and permit_type == "new_york":
-                logger.info(
-                    "permit_document_browser_auto_enroll_starting",
-                    carrier_id=carrier_id,
-                    permit_type=permit_type,
-                    vin=vehicle.vin,
-                )
-                # Load payment card for NY ($1.50/truck)
-                from fleetmule_core.models.payment_card import ClientPaymentCard
-
-                card_stmt = (
-                    select(ClientPaymentCard)
-                    .where(
-                        ClientPaymentCard.client_id == carrier_id,
-                        ClientPaymentCard.is_active == True,  # noqa: E712
-                    )
-                    .order_by(ClientPaymentCard.is_default_backup.asc())
-                )
-                card_result = await db.execute(card_stmt)
-                cards = list(card_result.scalars().all())
-                if not cards:
-                    logger.warning(
-                        "permit_document_browser_no_payment_card",
-                        carrier_id=carrier_id,
-                        permit_type=permit_type,
-                    )
-                    return {
-                        "success": False,
-                        "error": "no_payment_card",
-                        "message": "Vehicle not found on NY OSCAR. A payment card is required to purchase a HUT credential ($1.50/truck). Add one in Permits settings.",
-                    }
-
-                from fleetmule_core.models.carrier import Carrier as Client
-
-                carrier = await db.get(Client, carrier_id)
-                payment_card = {
-                    "card_number": cards[0].card_number_decrypted,
-                    "card_expiry": cards[0].card_expiry_decrypted,
-                    "card_cvv": cards[0].card_cvv_decrypted,
-                    "card_holder_name": cards[0].card_holder_name,
-                    "billing_address": carrier.address if carrier else "",
-                    "billing_city": carrier.city if carrier else "",
-                    "billing_state": carrier.state if carrier else "",
-                    "billing_zip": cards[0].billing_zip
-                    or (carrier.zip_code if carrier else ""),
-                }
-
-                # Resolve registration/title state.  OSCAR's Title State and
-                # Plate Jurisdiction selects are required; fall back to the
-                # carrier base state when the vehicle has no plate state.
-                ny_reg_state = (vehicle.license_plate_state or "").strip() or (
-                    getattr(carrier, "state", "") or ""
-                ).strip()
-
-                # Build vehicle_info for the NY purchase wizard.
-                # Vehicle type "TT" = Tractor (OSCAR code).  "TK" (Truck) would
-                # require a mandatory sub-type dropdown on the portal.
-                ny_vehicle_info = {
-                    "vin": vehicle.vin,
-                    "license_plate": vehicle.license_plate or "",
-                    "registration_state": ny_reg_state,
-                    "year": str(vehicle.year) if vehicle.year else "",
-                    "vehicle_type": "TT",
-                    "num_axles": str(vehicle.number_of_axles or 5),
-                    "gross_weight": "80000",
-                    "interstate": True,
-                    "for_hire": False,
-                    "owned": vehicle.is_owned if vehicle.is_owned is not None else True,
-                    # Vehicle Details page fields (discovered 2026-05-17)
-                    "make": vehicle.make or "",
-                    "fuel_type": vehicle.fuel_type or "Diesel",
-                    # OSCAR's Vehicle Details page REQUIRES Unloaded Weight; an
-                    # empty value stalls enrollment ("Enter Unloaded Weight").
-                    # Fall back to a typical Class-8 tractor unloaded weight
-                    # when the vehicle record doesn't have one.
-                    "unloaded_weight": (
-                        str(vehicle.unloaded_weight_lbs)
-                        if vehicle.unloaded_weight_lbs
-                        else "18000"
-                    ),
-                }
-
-                purchase_automation = automation_class(
-                    portal_url="",
-                    username=credential.username,
-                    password=credential.password,
-                    vehicle_info=ny_vehicle_info,
-                    carrier_info={
-                        "usdot": credential.username,
-                        "usdot_number": credential.username,
-                        "nys_tax_id": credential.notes or "",
-                    },
-                    payment_card=payment_card,
-                )
-                purchase_result = await purchase_automation.run()
-                if purchase_result.success:
-                    logger.info(
-                        "permit_document_browser_auto_enroll_succeeded",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        permit_number=purchase_result.permit_number,
-                        cost_cents=purchase_result.cost_cents,
-                    )
-                    action = "enrolled_and_fetched"
-                    # Use the document bytes from the purchase flow directly
-                    pdf_bytes = purchase_result.document_bytes
-                    # Keep the confirmation screenshot (PNG) as a proof
-                    # fallback in case the certificate PDF cannot be downloaded.
-                    if purchase_result.screenshot_bytes:
-                        proof_bytes = purchase_result.screenshot_bytes
-                        proof_content_type = "image/png"
-                        proof_ext = "png"
-                    if not pdf_bytes:
-                        # Fallback: re-fetch from View/Print page
-                        pdf_bytes = await automation.get_permit_document(vehicle.vin)
-                else:
-                    # If OSCAR says "already exists" (duplicate_enrollment), the
-                    # vehicle IS enrolled — retry fetching the PDF from the
-                    # View/Print page instead of declaring failure.
-                    if purchase_result.error == "duplicate_enrollment":
-                        import asyncio
-
-                        logger.info(
-                            "permit_document_browser_ny_duplicate_retrying_pdf",
-                            carrier_id=carrier_id,
-                            vin=vehicle.vin,
-                        )
-                        for retry_i, wait_s in enumerate([10, 20, 30], start=1):
-                            await asyncio.sleep(wait_s)
-                            pdf_bytes = await automation.get_permit_document(
-                                vehicle.vin
-                            )
-                            if pdf_bytes:
-                                logger.info(
-                                    "permit_document_browser_ny_duplicate_pdf_found",
-                                    carrier_id=carrier_id,
-                                    vin=vehicle.vin,
-                                    retry=retry_i,
-                                )
-                                action = "enrolled_and_fetched"
-                                break
-                        if not pdf_bytes:
-                            return {
-                                "success": False,
-                                "error": "enrolled_but_no_pdf",
-                                "message": "Vehicle is enrolled on NY OSCAR but the credential PDF could not be downloaded. Try again in a few minutes.",
-                            }
-                    else:
-                        logger.warning(
-                            "permit_document_browser_auto_enroll_failed",
-                            carrier_id=carrier_id,
-                            vin=vehicle.vin,
-                            error=purchase_result.error,
-                        )
-                        _ny_code = (
-                            purchase_result.error
-                            if purchase_result.error in _CLEAN_MESSAGES
-                            else "enrollment_failed"
-                        )
-                        _ny_flash = (
-                            purchase_result.message
-                            if _is_clean_message(purchase_result.message)
-                            else None
-                        )
-                        return await _save_failure_proof(
-                            db,
-                            carrier_id=carrier_id,
-                            vehicle_id=vehicle_id,
-                            user_id=user_id,
-                            permit_type=permit_type,
-                            portal_name="New York OSCAR",
-                            error=_ny_code,
-                            message=_user_message(
-                                permit_type, _ny_code, portal_flash=_ny_flash
-                            ),
-                            proof_bytes=purchase_result.screenshot_bytes,
-                            content_type="image/png",
-                        )
-
-            elif not pdf_bytes and permit_type == "new_mexico":
-                # NM auto-enrollment: $10/yr per vehicle — use Playwright automation
-                logger.info(
-                    "permit_document_browser_auto_enroll_starting",
-                    carrier_id=carrier_id,
-                    permit_type=permit_type,
-                    vin=vehicle.vin,
-                )
-                # Load payment card for NM ($10/yr)
-                from fleetmule_core.models.payment_card import ClientPaymentCard
-
-                nm_card_stmt = (
-                    select(ClientPaymentCard)
-                    .where(
-                        ClientPaymentCard.client_id == carrier_id,
-                        ClientPaymentCard.is_active == True,  # noqa: E712
-                    )
-                    .order_by(ClientPaymentCard.is_default_backup.asc())
-                )
-                nm_card_result = await db.execute(nm_card_stmt)
-                nm_cards = list(nm_card_result.scalars().all())
-                if not nm_cards:
-                    logger.warning(
-                        "permit_document_browser_no_payment_card",
-                        carrier_id=carrier_id,
-                        permit_type=permit_type,
-                    )
-                    return {
-                        "success": False,
-                        "error": "no_payment_card",
-                        "message": _user_message(permit_type, "no_payment_card"),
-                    }
-
-                nm_payment_card = {
-                    "card_number": nm_cards[0].card_number_decrypted,
-                    "expiry": nm_cards[0].card_expiry_decrypted,
-                    "cvv": nm_cards[0].card_cvv_decrypted,
-                    "billing_zip": nm_cards[0].billing_zip,
-                }
-
-                nm_reg_state = (vehicle.license_plate_state or "").strip() or (
-                    getattr(carrier, "state", "") or ""
-                ).strip()
-                nm_vehicle_info = {
-                    "vin": vehicle.vin,
-                    "unit_number": vehicle.unit_number or "",
-                    "registration_state": nm_reg_state,
-                    "license_plate": vehicle.license_plate or "",
-                    "make": vehicle.make or "",
-                    "model": vehicle.model or "",
-                    "year": str(vehicle.year or ""),
-                    "gross_weight": "80000",
-                }
-
-                enroll_automation = automation_class(
-                    portal_url="",
-                    username=credential.username,
-                    password=credential.password,
-                    totp_secret=credential.totp_secret,
-                    vehicle_info=nm_vehicle_info,
-                    payment_card=nm_payment_card,
-                )
-                enroll_result = await enroll_automation.run()
-                if enroll_result.success:
-                    logger.info(
-                        "permit_document_browser_auto_enroll_succeeded",
-                        carrier_id=carrier_id,
-                        vin=vehicle.vin,
-                        permit_number=enroll_result.permit_number,
-                        cost_cents=enroll_result.cost_cents,
-                    )
-                    action = "enrolled_and_fetched"
-                    # Use the document bytes from the enrollment flow directly
-                    pdf_bytes = enroll_result.document_bytes
-                    # Keep the confirmation screenshot (PNG) as a proof
-                    # fallback in case the certificate PDF cannot be downloaded.
-                    if enroll_result.screenshot_bytes:
-                        proof_bytes = enroll_result.screenshot_bytes
-                        proof_content_type = "image/png"
-                        proof_ext = "png"
-                    if not pdf_bytes:
-                        # Fallback: re-fetch from View/Update Permits page
-                        pdf_bytes = await automation.get_permit_document(vehicle.vin)
-                else:
-                    # If NM TAP says the vehicle is already registered
-                    # (duplicate_enrollment), retry fetching the PDF.
-                    if enroll_result.error == "duplicate_enrollment":
-                        import asyncio
-
-                        logger.info(
-                            "permit_document_browser_nm_duplicate_retrying_pdf",
-                            carrier_id=carrier_id,
-                            vin=vehicle.vin,
-                        )
-                        for retry_i, wait_s in enumerate([10, 20, 30], start=1):
-                            await asyncio.sleep(wait_s)
-                            pdf_bytes = await automation.get_permit_document(
-                                vehicle.vin
-                            )
-                            if pdf_bytes:
-                                logger.info(
-                                    "permit_document_browser_nm_duplicate_pdf_found",
-                                    carrier_id=carrier_id,
-                                    vin=vehicle.vin,
-                                    retry=retry_i,
-                                )
-                                action = "enrolled_and_fetched"
-                                break
-                        if not pdf_bytes:
-                            return {
-                                "success": False,
-                                "error": "enrolled_but_no_pdf",
-                                "message": "Vehicle is already registered on New Mexico TAP but the permit PDF could not be downloaded. Try again in a few minutes.",
-                            }
-                    else:
-                        logger.warning(
-                            "permit_document_browser_auto_enroll_failed",
-                            carrier_id=carrier_id,
-                            vin=vehicle.vin,
-                            error=enroll_result.error,
-                        )
-                        _nm_code = (
-                            enroll_result.error
-                            if enroll_result.error in _CLEAN_MESSAGES
-                            else "enrollment_failed"
-                        )
-                        _nm_flash = (
-                            enroll_result.message
-                            if _is_clean_message(enroll_result.message)
-                            else None
-                        )
-                        return await _save_failure_proof(
-                            db,
-                            carrier_id=carrier_id,
-                            vehicle_id=vehicle_id,
-                            user_id=user_id,
-                            permit_type=permit_type,
-                            portal_name="New Mexico TAP",
-                            error=_nm_code,
-                            message=_user_message(
-                                permit_type, _nm_code, portal_flash=_nm_flash
-                            ),
-                            proof_bytes=enroll_result.screenshot_bytes,
-                            content_type="image/png",
-                        )
-
-        # Decide what to attach.  Prefer the structured PDF/certificate; if
-        # the portal did not yield one but we DID enroll, fall back to a
-        # proof-of-enrollment screenshot so the Get Permit flow always
-        # produces something the user can see on the vehicle's documents.
-        if pdf_bytes:
-            doc_bytes = pdf_bytes
-            file_ext = "pdf"
-            content_type = "application/pdf"
-            is_proof_only = False
-        elif proof_bytes and action != "fetched":
-            logger.info(
-                "permit_document_browser_using_proof_artifact",
-                carrier_id=carrier_id,
-                permit_type=permit_type,
-                vehicle_id=vehicle_id,
-                vin=vehicle.vin,
-                proof_content_type=proof_content_type,
-            )
-            doc_bytes = proof_bytes
-            file_ext = proof_ext
-            content_type = proof_content_type
-            is_proof_only = True
-        else:
-            logger.warning(
-                "permit_document_browser_no_pdf",
-                carrier_id=carrier_id,
-                permit_type=permit_type,
-                vehicle_id=vehicle_id,
-                vin=vehicle.vin,
-            )
-            if action == "enrolled_and_fetched":
                 return {
                     "success": False,
-                    "error": "enrolled_but_no_pdf",
-                    "message": "Vehicle was enrolled on the portal but the permit PDF is not available yet. Try again in a few minutes.",
+                    "error": "no_payment_card",
+                    "message": _user_message(permit_type, "no_payment_card"),
                 }
-            return {
-                "success": False,
-                "error": "not_found_on_portal",
-                "message": "Vehicle not found on portal and could not be enrolled automatically.",
+
+            nm_payment_card = {
+                "card_number": _payment_cards_raw[0]["card_number"],
+                "expiry": _payment_cards_raw[0]["card_expiry"],
+                "cvv": _payment_cards_raw[0]["card_cvv"],
+                "billing_zip": _payment_cards_raw[0]["billing_zip"],
             }
 
-        # Upload to S3
-        filename = f"{permit_type}_permit_{date.today().isoformat()}.{file_ext}"
-        s3_key = f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{filename}"
+            nm_reg_state = vehicle_license_plate_state.strip() or carrier_state.strip()
+            nm_vehicle_info = {
+                "vin": vehicle_vin,
+                "unit_number": vehicle_unit_number,
+                "registration_state": nm_reg_state,
+                "license_plate": vehicle_license_plate,
+                "make": vehicle_make,
+                "model": vehicle_model,
+                "year": str(vehicle_year or ""),
+                "gross_weight": "80000",
+            }
 
-        s3_service = get_s3_service()
-        upload_ok = s3_service.upload_file(
-            file_content=doc_bytes,
-            object_name=s3_key,
-            content_type=content_type,
-        )
-        if not upload_ok:
-            logger.error(
-                "permit_document_browser_s3_upload_failed",
-                carrier_id=carrier_id,
-                s3_key=s3_key,
+            enroll_automation = automation_class(
+                portal_url="",
+                username=cred_username,
+                password=cred_password,
+                totp_secret=cred_totp_secret,
+                vehicle_info=nm_vehicle_info,
+                payment_card=nm_payment_card,
             )
+            enroll_result = await enroll_automation.run()
+            if enroll_result.success:
+                logger.info(
+                    "permit_document_browser_auto_enroll_succeeded",
+                    carrier_id=carrier_id,
+                    vin=vehicle_vin,
+                    permit_number=enroll_result.permit_number,
+                    cost_cents=enroll_result.cost_cents,
+                )
+                action = "enrolled_and_fetched"
+                # Use the document bytes from the enrollment flow directly
+                pdf_bytes = enroll_result.document_bytes
+                # Keep the confirmation screenshot (PNG) as a proof
+                # fallback in case the certificate PDF cannot be downloaded.
+                if enroll_result.screenshot_bytes:
+                    proof_bytes = enroll_result.screenshot_bytes
+                    proof_content_type = "image/png"
+                    proof_ext = "png"
+                if not pdf_bytes:
+                    # Fallback: re-fetch from View/Update Permits page
+                    pdf_bytes = await automation.get_permit_document(vehicle_vin)
+            else:
+                # If NM TAP says the vehicle is already registered
+                # (duplicate_enrollment), retry fetching the PDF.
+                if enroll_result.error == "duplicate_enrollment":
+                    logger.info(
+                        "permit_document_browser_nm_duplicate_retrying_pdf",
+                        carrier_id=carrier_id,
+                        vin=vehicle_vin,
+                    )
+                    for retry_i, wait_s in enumerate([10, 20, 30], start=1):
+                        await asyncio.sleep(wait_s)
+                        pdf_bytes = await automation.get_permit_document(vehicle_vin)
+                        if pdf_bytes:
+                            logger.info(
+                                "permit_document_browser_nm_duplicate_pdf_found",
+                                carrier_id=carrier_id,
+                                vin=vehicle_vin,
+                                retry=retry_i,
+                            )
+                            action = "enrolled_and_fetched"
+                            break
+                    if not pdf_bytes:
+                        return {
+                            "success": False,
+                            "error": "enrolled_but_no_pdf",
+                            "message": "Vehicle is already registered on New Mexico TAP but the permit PDF could not be downloaded. Try again in a few minutes.",
+                        }
+                else:
+                    logger.warning(
+                        "permit_document_browser_auto_enroll_failed",
+                        carrier_id=carrier_id,
+                        vin=vehicle_vin,
+                        error=enroll_result.error,
+                    )
+                    _nm_code = (
+                        enroll_result.error
+                        if enroll_result.error in _CLEAN_MESSAGES
+                        else "enrollment_failed"
+                    )
+                    _nm_flash = (
+                        enroll_result.message
+                        if _is_clean_message(enroll_result.message)
+                        else None
+                    )
+                    _failure_info = (
+                        _nm_code,
+                        _user_message(permit_type, _nm_code, portal_flash=_nm_flash),
+                        enroll_result.screenshot_bytes,
+                        "image/png",
+                    )
+
+    # ------------------------------------------------------------------
+    # Phase 3: Persist results — open a fresh DB session.
+    # The long browser/sleep work is done; the connection will be idle
+    # for only the few milliseconds needed to write records.
+    # ------------------------------------------------------------------
+
+    # If portal work produced a failure, delegate to _save_failure_proof
+    # which opens its own fresh session internally.
+    if _failure_info is not None:
+        f_error, f_message, f_screenshot, f_content_type = _failure_info
+        portal_display = _PORTAL_DISPLAY_NAMES.get(
+            permit_type, permit_type.replace("_", " ").title()
+        )
+        return await _save_failure_proof(
+            carrier_id=carrier_id,
+            vehicle_id=vehicle_id,
+            user_id=user_id,
+            permit_type=permit_type,
+            portal_name=portal_display,
+            error=f_error,
+            message=f_message,
+            proof_bytes=f_screenshot,
+            content_type=f_content_type,
+        )
+
+    # Decide what to attach.  Prefer the structured PDF/certificate; if
+    # the portal did not yield one but we DID enroll, fall back to a
+    # proof-of-enrollment screenshot so the Get Permit flow always
+    # produces something the user can see on the vehicle's documents.
+    if pdf_bytes:
+        doc_bytes = pdf_bytes
+        file_ext = "pdf"
+        content_type = "application/pdf"
+        is_proof_only = False
+    elif proof_bytes and action != "fetched":
+        logger.info(
+            "permit_document_browser_using_proof_artifact",
+            carrier_id=carrier_id,
+            permit_type=permit_type,
+            vehicle_id=vehicle_id,
+            vin=vehicle_vin,
+            proof_content_type=proof_content_type,
+        )
+        doc_bytes = proof_bytes
+        file_ext = proof_ext
+        content_type = proof_content_type
+        is_proof_only = True
+    else:
+        logger.warning(
+            "permit_document_browser_no_pdf",
+            carrier_id=carrier_id,
+            permit_type=permit_type,
+            vehicle_id=vehicle_id,
+            vin=vehicle_vin,
+        )
+        if action == "enrolled_and_fetched":
             return {
                 "success": False,
-                "error": "s3_upload_failed",
-                "message": "Failed to upload permit document to storage",
+                "error": "enrolled_but_no_pdf",
+                "message": "Vehicle was enrolled on the portal but the permit PDF is not available yet. Try again in a few minutes.",
             }
-
-        # Determine portal display name for doc metadata
-        try:
-            from fleetmule_core.integrations.permits.registry import get_portal
-            from fleetmule_core.models.permit import PermitType as PT
-
-            portal_info = get_portal(PT(permit_type))
-            portal_name = portal_info.name
-        except Exception:
-            portal_name = permit_type.replace("_", " ").title()
-
-        # Map permit_type to the exact requirement name from
-        # fleetmule_core.constants.required_documents so that the
-        # saved document is matched to the vehicle's compliance
-        # checklist in the "Main" documents tab.
-        _PERMIT_DOC_TYPE_MAP = {
-            "oregon": "Oregon weight-mile tax permit",
-            "kentucky": "Kentucky weight-distance tax permit",
-            "new_mexico": "New Mexico weight-distance tax permit",
-            "new_york": "New York highway use tax permit",
-            "connecticut": "Connecticut carrier tax permit",
+        return {
+            "success": False,
+            "error": "not_found_on_portal",
+            "message": "Vehicle not found on portal and could not be enrolled automatically.",
         }
-        doc_type = _PERMIT_DOC_TYPE_MAP.get(permit_type, f"{portal_name} Permit")
 
-        # Dedup: if an EntityDocument for this vehicle + doc_type already
-        # exists from today, skip creating a duplicate and return the
-        # existing record.  Oregon (and other) retries can otherwise produce
-        # multiple identical rows when the Celery task is retried.
-        today_start = datetime(*date.today().timetuple()[:3], tzinfo=UTC)
-        existing_stmt = select(EntityDocument).where(
-            EntityDocument.client_id == carrier_id,
-            EntityDocument.entity_type == EntityType.vehicle,
-            EntityDocument.entity_id == vehicle_id,
-            EntityDocument.document_type == doc_type,
-            EntityDocument.created_at >= today_start,
+    # Upload to S3
+    filename = f"{permit_type}_permit_{date.today().isoformat()}.{file_ext}"
+    s3_key = f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{filename}"
+
+    s3_service = get_s3_service()
+    upload_ok = s3_service.upload_file(
+        file_content=doc_bytes,
+        object_name=s3_key,
+        content_type=content_type,
+    )
+    if not upload_ok:
+        logger.error(
+            "permit_document_browser_s3_upload_failed",
+            carrier_id=carrier_id,
+            s3_key=s3_key,
         )
-        existing_result = await db.execute(existing_stmt)
-        existing_doc = existing_result.scalars().first()
-        if existing_doc:
-            logger.info(
-                "permit_document_browser_dedup_skipped",
-                carrier_id=carrier_id,
-                vehicle_id=vehicle_id,
+        return {
+            "success": False,
+            "error": "s3_upload_failed",
+            "message": "Failed to upload permit document to storage",
+        }
+
+    # Determine portal display name for doc metadata
+    try:
+        from fleetmule_core.integrations.permits.registry import get_portal
+        from fleetmule_core.models.permit import PermitType as PT
+
+        portal_info = get_portal(PT(permit_type))
+        portal_name = portal_info.name
+    except Exception:
+        portal_name = permit_type.replace("_", " ").title()
+
+    # Map permit_type to the exact requirement name from
+    # fleetmule_core.constants.required_documents so that the
+    # saved document is matched to the vehicle's compliance
+    # checklist in the "Main" documents tab.
+    _PERMIT_DOC_TYPE_MAP = {
+        "oregon": "Oregon weight-mile tax permit",
+        "kentucky": "Kentucky weight-distance tax permit",
+        "new_mexico": "New Mexico weight-distance tax permit",
+        "new_york": "New York highway use tax permit",
+        "connecticut": "Connecticut carrier tax permit",
+    }
+    doc_type = _PERMIT_DOC_TYPE_MAP.get(permit_type, f"{portal_name} Permit")
+
+    # Build doc notes before opening the DB session
+    if is_proof_only:
+        doc_notes = (
+            f"Vehicle auto-enrolled on {portal_name} portal. Certificate PDF "
+            "was not available, so a screenshot of the portal confirmation "
+            "was saved as proof of enrollment."
+        )
+    elif action == "fetched":
+        doc_notes = f"Fetched from {portal_name} portal via browser automation"
+    else:
+        doc_notes = (
+            f"Vehicle auto-enrolled on {portal_name} portal and permit document fetched"
+        )
+
+    # Open a fresh session for the write path — short-lived, no sleeps.
+    try:
+        async with get_async_db() as db:
+            # Dedup: if an EntityDocument for this vehicle + doc_type already
+            # exists from today, skip creating a duplicate and return the
+            # existing record.  Oregon (and other) retries can otherwise produce
+            # multiple identical rows when the Celery task is retried.
+            today_start = datetime(*date.today().timetuple()[:3], tzinfo=UTC)
+            existing_stmt = select(EntityDocument).where(
+                EntityDocument.client_id == carrier_id,
+                EntityDocument.entity_type == EntityType.vehicle,
+                EntityDocument.entity_id == vehicle_id,
+                EntityDocument.document_type == doc_type,
+                EntityDocument.created_at >= today_start,
+            )
+            existing_result = await db.execute(existing_stmt)
+            existing_doc = existing_result.scalars().first()
+            if existing_doc:
+                logger.info(
+                    "permit_document_browser_dedup_skipped",
+                    carrier_id=carrier_id,
+                    vehicle_id=vehicle_id,
+                    document_type=doc_type,
+                    existing_document_id=existing_doc.id,
+                )
+                return {
+                    "success": True,
+                    "action": action,
+                    "document_id": existing_doc.id,
+                    "s3_key": s3_key,
+                    "filename": filename,
+                    "dedup": True,
+                }
+
+            # Create EntityDocument record
+            document = EntityDocument(
+                client_id=carrier_id,
+                entity_type=EntityType.vehicle,
+                entity_id=vehicle_id,
                 document_type=doc_type,
-                existing_document_id=existing_doc.id,
+                notes=doc_notes,
+            )
+            await document.save(db)
+
+            # Create EntityDocumentFile record
+            file_record = EntityDocumentFile(
+                document_id=document.id,
+                s3_key=s3_key,
+                filename=filename,
+                mime_type=content_type,
+                size_bytes=len(doc_bytes),
+                uploaded_by_id=str(user_id),
+            )
+            await file_record.save(db)
+
+            logger.info(
+                "permit_document_browser_succeeded",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                vin=vehicle_vin,
+                document_id=document.id,
+                action=action,
             )
             return {
                 "success": True,
                 "action": action,
-                "document_id": existing_doc.id,
+                "document_id": document.id,
                 "s3_key": s3_key,
                 "filename": filename,
-                "dedup": True,
+                "proof_only": is_proof_only,
             }
-
-        # Create EntityDocument record
-        if is_proof_only:
-            doc_notes = (
-                f"Vehicle auto-enrolled on {portal_name} portal. Certificate PDF "
-                "was not available, so a screenshot of the portal confirmation "
-                "was saved as proof of enrollment."
-            )
-        elif action == "fetched":
-            doc_notes = f"Fetched from {portal_name} portal via browser automation"
-        else:
-            doc_notes = (
-                f"Vehicle auto-enrolled on {portal_name} portal and permit "
-                "document fetched"
-            )
-        document = EntityDocument(
-            client_id=carrier_id,
-            entity_type=EntityType.vehicle,
-            entity_id=vehicle_id,
-            document_type=doc_type,
-            notes=doc_notes,
-        )
-        await document.save(db)
-
-        # Create EntityDocumentFile record
-        file_record = EntityDocumentFile(
-            document_id=document.id,
-            s3_key=s3_key,
-            filename=filename,
-            mime_type=content_type,
-            size_bytes=len(doc_bytes),
-            uploaded_by_id=str(user_id),
-        )
-        await file_record.save(db)
-
-        logger.info(
-            "permit_document_browser_succeeded",
+    except Exception as db_exc:
+        # Defensive: the S3 upload already succeeded and the permit was
+        # retrieved.  Log the DB failure but return enough info so callers
+        # know the document was obtained; they can retry the DB write.
+        logger.error(
+            "permit_document_browser_db_write_failed",
             carrier_id=carrier_id,
             permit_type=permit_type,
             vehicle_id=vehicle_id,
-            vin=vehicle.vin,
-            document_id=document.id,
-            action=action,
+            s3_key=s3_key,
+            error=str(db_exc),
+            exc_info=True,
         )
-        return {
-            "success": True,
-            "action": action,
-            "document_id": document.id,
-            "s3_key": s3_key,
-            "filename": filename,
-            "proof_only": is_proof_only,
-        }
+        # Re-raise so the task surface shows the real error rather than
+        # silently swallowing it.  The S3 artifact is already safe.
+        raise
 
 
 async def _save_failure_proof(
-    db,
     *,
     carrier_id: int,
     vehicle_id: int,
@@ -1471,6 +1505,10 @@ async def _save_failure_proof(
     artifact is filed under a distinct ``"<Portal> permit attempt"`` document
     type so it is visible on the vehicle but does NOT masquerade as a valid
     permit in the compliance checklist.
+
+    This function opens its own fresh DB session so it can be called after
+    the long browser poll loop without relying on a session that may have
+    timed out on the RDS side.
     """
     base = {"success": False, "error": error, "message": message}
     if not proof_bytes:
@@ -1502,26 +1540,27 @@ async def _save_failure_proof(
             logger.warning("permit_failure_proof_upload_failed", s3_key=s3_key)
             return base
 
-        document = EntityDocument(
-            client_id=carrier_id,
-            entity_type=EntityType.vehicle,
-            entity_id=vehicle_id,
-            document_type=f"{portal_name} permit attempt",
-            notes=(
-                f"Permit attempt did not complete (error: {error}). A screenshot "
-                f"of the last portal page is attached for reference. {message}"
-            ),
-        )
-        await document.save(db)
-        file_record = EntityDocumentFile(
-            document_id=document.id,
-            s3_key=s3_key,
-            filename=filename,
-            mime_type=content_type,
-            size_bytes=len(proof_bytes),
-            uploaded_by_id=str(user_id),
-        )
-        await file_record.save(db)
+        async with get_async_db() as db:
+            document = EntityDocument(
+                client_id=carrier_id,
+                entity_type=EntityType.vehicle,
+                entity_id=vehicle_id,
+                document_type=f"{portal_name} permit attempt",
+                notes=(
+                    f"Permit attempt did not complete (error: {error}). A screenshot "
+                    f"of the last portal page is attached for reference. {message}"
+                ),
+            )
+            await document.save(db)
+            file_record = EntityDocumentFile(
+                document_id=document.id,
+                s3_key=s3_key,
+                filename=filename,
+                mime_type=content_type,
+                size_bytes=len(proof_bytes),
+                uploaded_by_id=str(user_id),
+            )
+            await file_record.save(db)
         logger.info(
             "permit_failure_proof_attached",
             carrier_id=carrier_id,
