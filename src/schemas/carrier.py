@@ -68,6 +68,7 @@ class CarrierMemberRead(SQLModel):
     first_name: str
     last_name: str | None = None
     roles: list[str]
+    has_telegram: bool = False
 
 
 class CarrierMemberAssignRole(BaseModel):
