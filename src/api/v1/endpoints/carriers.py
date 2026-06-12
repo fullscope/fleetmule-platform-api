@@ -623,6 +623,7 @@ async def list_members(
             first_name=u.first_name,
             last_name=u.last_name,
             roles=[r.name for r in roles],
+            has_telegram=u.telegram_chat_id is not None,
         )
         for u, roles in members
     ]
@@ -749,6 +750,7 @@ async def invite_member(
                 first_name=member_user.first_name,
                 last_name=member_user.last_name,
                 roles=[r.name for r in member_roles],
+                has_telegram=member_user.telegram_chat_id is not None,
             )
 
     # Fallback (role not yet in list_carrier_members due to flush timing)
@@ -758,6 +760,7 @@ async def invite_member(
         first_name=target_user.first_name,
         last_name=target_user.last_name,
         roles=[data.carrier_role_name],
+        has_telegram=target_user.telegram_chat_id is not None,
     )
 
 
@@ -811,6 +814,7 @@ async def assign_member_role(
                 first_name=member_user.first_name,
                 last_name=member_user.last_name,
                 roles=[r.name for r in member_roles],
+                has_telegram=member_user.telegram_chat_id is not None,
             )
 
     return CarrierMemberRead(
@@ -819,6 +823,7 @@ async def assign_member_role(
         first_name=target_user.first_name,
         last_name=target_user.last_name,
         roles=[data.carrier_role_name],
+        has_telegram=target_user.telegram_chat_id is not None,
     )
 
 

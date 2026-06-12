@@ -4,6 +4,7 @@ Integration tests for BotAllowedDM CRUD endpoints.
 Endpoints under test:
   GET    /api/v1/carriers/{client_id}/bot-dms/
   POST   /api/v1/carriers/{client_id}/bot-dms/
+  POST   /api/v1/carriers/{client_id}/bot-dms/from-member
   PATCH  /api/v1/carriers/{client_id}/bot-dms/{dm_id}
   DELETE /api/v1/carriers/{client_id}/bot-dms/{dm_id}
 """
@@ -12,10 +13,15 @@ import pytest
 from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
 # Helper: create a Client + UserClientMembership for the given user
@@ -510,3 +516,460 @@ class TestBotDmsDelete:
         )
 
         assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Helpers for new tests
+# ---------------------------------------------------------------------------
+
+
+async def _make_user_with_telegram(
+    db: AsyncSession,
+    *,
+    email: str,
+    telegram_chat_id: str,
+    role: SystemRoleEnum = SystemRoleEnum.user,
+) -> User:
+    """Create a user with a linked Telegram chat ID."""
+    user = User(
+        email=email,
+        first_name=email.split("@")[0],
+        last_name="Test",
+        hashed_password=get_password_hash("password"),
+        role=role,
+        is_active=True,
+        telegram_chat_id=telegram_chat_id,
+    )
+    await user.save(db)
+    return user
+
+
+async def _make_user_without_telegram(
+    db: AsyncSession,
+    *,
+    email: str,
+    role: SystemRoleEnum = SystemRoleEnum.user,
+) -> User:
+    """Create a user without a linked Telegram chat ID."""
+    user = User(
+        email=email,
+        first_name=email.split("@")[0],
+        last_name="Test",
+        hashed_password=get_password_hash("password"),
+        role=role,
+        is_active=True,
+    )
+    await user.save(db)
+    return user
+
+
+def _token_for(user: User) -> str:
+    from datetime import timedelta
+
+    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+
+
+# ===========================================================================
+# GET / — linked user info enrichment
+# ===========================================================================
+
+
+class TestBotDmsListEnrichedUserInfo:
+    """Test that list_bot_dms returns linked user information."""
+
+    @pytest.mark.asyncio
+    async def test_list_dms_returns_linked_user_info(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DM entry whose telegram_user_id matches a carrier-member user's
+        telegram_chat_id should expose linked_user_name and linked_user_email."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6100001"
+        )
+        tg_id = "tg_linked_111"
+        linked_user = await _make_user_with_telegram(
+            db, email="linked_111@example.com", telegram_chat_id=tg_id
+        )
+        # Give linked_user carrier membership so they appear in the enrichment query.
+        membership = UserClientMembership(
+            user_id=linked_user.id,
+            client_id=fleet_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=linked_user, carrier=fleet_client)
+
+        await _make_bot_dm(
+            db,
+            client_id=fleet_client.id,
+            user_id=admin_user.id,
+            telegram_user_id=tg_id,
+            display_name="Linked User",
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        item = data[0]
+        assert item["linked_user_id"] == linked_user.id
+        assert item["linked_user_email"] == linked_user.email
+        assert linked_user.first_name in item["linked_user_name"]
+
+    @pytest.mark.asyncio
+    async def test_list_dms_no_linked_user_returns_nulls(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DM entry with no matching user should have null linked_* fields."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6100002"
+        )
+        await _make_bot_dm(
+            db,
+            client_id=fleet_client.id,
+            user_id=admin_user.id,
+            telegram_user_id="tg_unlinked_999",
+            display_name="Unknown User",
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        item = data[0]
+        assert item["linked_user_id"] is None
+        assert item["linked_user_name"] is None
+        assert item["linked_user_email"] is None
+
+
+# ===========================================================================
+# POST /from-member
+# ===========================================================================
+
+
+class TestBotDmsFromMember:
+    """Test POST /api/v1/carriers/{client_id}/bot-dms/from-member"""
+
+    @pytest.mark.asyncio
+    async def test_from_member_happy_path(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User with carrier membership and linked telegram is added; returns 201."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6200001"
+        )
+        tg_id = "tg_happy_222"
+        target_user = await _make_user_with_telegram(
+            db, email="happy_222@example.com", telegram_chat_id=tg_id
+        )
+        # Give target_user carrier membership
+        membership = UserClientMembership(
+            user_id=target_user.id,
+            client_id=fleet_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=target_user, carrier=fleet_client)
+
+        response = await client.post(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/from-member",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"user_id": target_user.id},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["telegram_user_id"] == tg_id
+        assert data["client_id"] == fleet_client.id
+        assert data["linked_user_id"] == target_user.id
+        assert data["linked_user_email"] == target_user.email
+        assert data["is_active"] is True
+
+    @pytest.mark.asyncio
+    async def test_from_member_no_telegram_link_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User without telegram_chat_id should receive 400."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6200002"
+        )
+        target_user = await _make_user_without_telegram(
+            db, email="notelegram_222@example.com"
+        )
+        membership = UserClientMembership(
+            user_id=target_user.id,
+            client_id=fleet_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=target_user, carrier=fleet_client)
+
+        response = await client.post(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/from-member",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"user_id": target_user.id},
+        )
+
+        assert response.status_code == 400
+        assert "Telegram" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_from_member_not_a_member_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User who is not a carrier member should receive 400."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6200003"
+        )
+        non_member = await _make_user_with_telegram(
+            db, email="nonmember_222@example.com", telegram_chat_id="tg_nonmember_222"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/from-member",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"user_id": non_member.id},
+        )
+
+        assert response.status_code == 400
+        assert "member" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_from_member_duplicate_returns_409(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Adding the same user twice should return 409."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6200004"
+        )
+        tg_id = "tg_dup_222"
+        target_user = await _make_user_with_telegram(
+            db, email="dup_222@example.com", telegram_chat_id=tg_id
+        )
+        membership = UserClientMembership(
+            user_id=target_user.id,
+            client_id=fleet_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=target_user, carrier=fleet_client)
+
+        # First add — should succeed
+        first_response = await client.post(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/from-member",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"user_id": target_user.id},
+        )
+        assert first_response.status_code == 201
+
+        # Second add — should conflict
+        second_response = await client.post(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/from-member",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"user_id": target_user.id},
+        )
+        assert second_response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_from_member_user_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-existent user_id should return 404."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6200005"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/from-member",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"user_id": 99999999},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_from_member_viewer_role_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        super_admin_user: User,
+    ):
+        """User with carrier membership but viewer role (no clients.edit) gets 403."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6200006"
+        )
+        # Create a viewer-role user with carrier membership
+        viewer_user = User(
+            email="viewer_from_member@example.com",
+            first_name="Viewer",
+            last_name="User",
+            hashed_password="hashed",
+            role=SystemRoleEnum.user,
+            is_active=True,
+        )
+        await viewer_user.save(db)
+        membership = UserClientMembership(
+            user_id=viewer_user.id,
+            client_id=fleet_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        # Assign viewer role — viewer does not have clients.edit permission
+        await assign_carrier_role(
+            db, viewer_user, fleet_client.id, "viewer", super_admin_user
+        )
+        viewer_token = _token_for(viewer_user)
+
+        response = await client.post(
+            f"/api/v1/carriers/{fleet_client.id}/bot-dms/from-member",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+            json={"user_id": viewer_user.id},
+        )
+
+        assert response.status_code == 403
+
+
+# ===========================================================================
+# GET /carriers/{id}/members — has_telegram field
+# ===========================================================================
+
+
+class TestCarrierMembersHasTelegram:
+    """Test that GET /carriers/{id}/members returns has_telegram field correctly."""
+
+    @pytest.mark.asyncio
+    async def test_members_has_telegram_field_true(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Member with telegram_chat_id should have has_telegram=true."""
+        # Give admin_user a telegram_chat_id
+        admin_user.telegram_chat_id = "tg_admin_has_it"
+        await admin_user.save(db)
+
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6300001"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{fleet_client.id}/members",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        members = response.json()
+        admin_member = next(
+            (m for m in members if m["user_id"] == admin_user.id), None
+        )
+        assert admin_member is not None
+        assert admin_member["has_telegram"] is True
+
+    @pytest.mark.asyncio
+    async def test_members_has_telegram_field_false(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Member without telegram_chat_id should have has_telegram=false."""
+        # Ensure admin_user has no telegram
+        admin_user.telegram_chat_id = None
+        await admin_user.save(db)
+
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6300002"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{fleet_client.id}/members",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        members = response.json()
+        admin_member = next(
+            (m for m in members if m["user_id"] == admin_user.id), None
+        )
+        assert admin_member is not None
+        assert admin_member["has_telegram"] is False
+
+    @pytest.mark.asyncio
+    async def test_members_mixed_telegram_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier with mixed members: one has telegram, one does not."""
+        admin_user.telegram_chat_id = None
+        await admin_user.save(db)
+
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="6300003"
+        )
+        tg_member = await _make_user_with_telegram(
+            db,
+            email="tg_member_630@example.com",
+            telegram_chat_id="tg_mixed_630",
+        )
+        membership = UserClientMembership(
+            user_id=tg_member.id,
+            client_id=fleet_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=tg_member, carrier=fleet_client)
+
+        response = await client.get(
+            f"/api/v1/carriers/{fleet_client.id}/members",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        members = response.json()
+        by_id = {m["user_id"]: m for m in members}
+
+        assert by_id[admin_user.id]["has_telegram"] is False
+        assert by_id[tg_member.id]["has_telegram"] is True
