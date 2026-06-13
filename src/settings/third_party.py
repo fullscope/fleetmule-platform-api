@@ -74,6 +74,10 @@ class UnifiedChatResendConfig(BaseModel):
 class UnifiedChatTelegramConfig(BaseModel):
     bot_token: SecretStr = SecretStr("")
     webhook_secret: SecretStr = SecretStr("")
+    # Public @handle of the platform Telegram bot. Operators must add this bot
+    # to their group/channel before configuring a Telegram inbox, so it's
+    # surfaced (non-sensitive) to the inbox settings UI.
+    bot_username: str = ""
 
 
 class UnifiedChatTwilioConfig(BaseModel):
@@ -97,6 +101,7 @@ class UnifiedChatConfig(BaseModel):
         APP_UNIFIEDCHAT__RESEND__INBOXES
         APP_UNIFIEDCHAT__TELEGRAM__BOT_TOKEN
         APP_UNIFIEDCHAT__TELEGRAM__WEBHOOK_SECRET
+        APP_UNIFIEDCHAT__TELEGRAM__BOT_USERNAME
         APP_UNIFIEDCHAT__TWILIO__ACCOUNT_SID
         APP_UNIFIEDCHAT__TWILIO__AUTH_TOKEN
         APP_UNIFIEDCHAT__TWILIO__PHONE_NUMBER
