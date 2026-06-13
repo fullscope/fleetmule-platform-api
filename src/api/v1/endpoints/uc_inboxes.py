@@ -175,6 +175,30 @@ async def create_inbox(
     return _to_inbox_with_channels(inbox)
 
 
+class TelegramConfigRead(SQLModel):
+    """Public, non-sensitive Telegram bot info for the inbox settings UI."""
+
+    bot_username: str
+
+
+@router.get("/telegram-config", response_model=TelegramConfigRead)
+async def get_telegram_config(current_user: CurrentUser) -> Any:
+    """Return the platform Telegram bot's public @handle.
+
+    Surfaced so the inbox settings modal can tell operators which bot to add
+    to their group/channel before configuring a Telegram inbox. The value is
+    public (a bot username), so no carrier scoping is needed — any
+    authenticated user may read it.
+
+    Registered *before* ``/{inbox_id}`` so the static path wins over the int
+    path param.
+    """
+    settings = get_settings()
+    return TelegramConfigRead(
+        bot_username=settings.unifiedchat.telegram.bot_username,
+    )
+
+
 @router.get("/{inbox_id}", response_model=InboxRead)
 async def get_inbox(
     inbox_id: int,

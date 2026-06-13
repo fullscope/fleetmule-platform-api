@@ -898,9 +898,7 @@ class TestCarrierMembersHasTelegram:
 
         assert response.status_code == 200
         members = response.json()
-        admin_member = next(
-            (m for m in members if m["user_id"] == admin_user.id), None
-        )
+        admin_member = next((m for m in members if m["user_id"] == admin_user.id), None)
         assert admin_member is not None
         assert admin_member["has_telegram"] is True
 
@@ -928,9 +926,7 @@ class TestCarrierMembersHasTelegram:
 
         assert response.status_code == 200
         members = response.json()
-        admin_member = next(
-            (m for m in members if m["user_id"] == admin_user.id), None
-        )
+        admin_member = next((m for m in members if m["user_id"] == admin_user.id), None)
         assert admin_member is not None
         assert admin_member["has_telegram"] is False
 
