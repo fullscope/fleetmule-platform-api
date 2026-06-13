@@ -1136,6 +1136,9 @@ async def _create_nm_vehicle_and_config(
         client_id=carrier.id,
         vin="TEST1234567890123",
         unit_number="01",
+        year=2020,
+        make="Freightliner",
+        model="Cascadia",
     )
     await vehicle.save(db)
 
@@ -1248,6 +1251,54 @@ class TestGetPermitDocumentBrowserEndpoint:
             json={"vehicle_id": vehicle.id},
         )
         assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_get_document_browser_portal_missing_fields_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Vehicle missing portal-required fields (NM needs model) -> 422."""
+        carrier = await _create_carrier(db, admin_user, "9940006")
+
+        # Vehicle has VIN, year, make — but no model (required for NM).
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            vin="MISSING_MODEL_VIN01",
+            unit_number="03",
+            year=2020,
+            make="Freightliner",
+        )
+        await vehicle.save(db)
+
+        # Need an active NM config so the endpoint reaches the field check
+        # (otherwise it returns 404 for missing config).
+        credential = ClientCredential(
+            client_id=carrier.id,
+            portal_name="new_mexico_permit_portal",
+            username="testuser",
+            password="testpass",
+        )
+        await credential.save(db)
+        config = CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type="new_mexico",
+            credential_id=credential.id,
+            is_active=True,
+            config_data={},
+        )
+        await config.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/get-document"
+            "?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 422
+        assert "model" in response.json()["detail"]
 
     @pytest.mark.asyncio
     async def test_get_document_requires_manage_permission(
