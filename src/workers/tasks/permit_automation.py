@@ -101,6 +101,10 @@ _CLEAN_MESSAGES = {
         "Permits settings and try again."
     ),
     "no_vin": ("This vehicle doesn't have a VIN, which is required to fetch a permit."),
+    "missing_vehicle_fields": (
+        "This vehicle is missing required fields for the {p} portal. "
+        "Please edit the vehicle to add the missing information and try again."
+    ),
     "s3_upload_failed": (
         "We retrieved the permit but couldn't save it. Please try again."
     ),
@@ -108,6 +112,17 @@ _CLEAN_MESSAGES = {
         "We couldn't complete the permit request on the {p} portal. Please try "
         "again in a few minutes."
     ),
+}
+
+# Required vehicle fields per portal type (beyond VIN which is checked separately).
+# Mirror of PORTAL_REQUIRED_FIELDS in fleetmule-web/src/lib/permit-validation.ts
+# and _PORTAL_REQUIRED_FIELDS in src/api/v1/endpoints/permit_portal.py.
+# When adding a new portal, update ALL THREE locations.
+_PORTAL_REQUIRED_FIELDS: dict[str, list[str]] = {
+    "oregon": ["year", "make"],
+    "kentucky": ["year", "make", "license_plate", "license_plate_state"],
+    "new_york": ["year", "make", "license_plate"],
+    "new_mexico": ["year", "make", "model"],
 }
 
 _TECH_MARKERS = (
@@ -502,6 +517,24 @@ async def _get_document_browser(
                 "success": False,
                 "error": "no_vin",
                 "message": "Vehicle does not have a VIN",
+            }
+
+        # Validate portal-specific required fields before browser work.
+        required = _PORTAL_REQUIRED_FIELDS.get(permit_type, [])
+        missing = [f for f in required if not getattr(vehicle, f, None)]
+        if missing:
+            logger.warning(
+                "permit_document_browser_missing_fields",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                missing_fields=missing,
+            )
+            return {
+                "success": False,
+                "error": "missing_vehicle_fields",
+                "message": _user_message(permit_type, "missing_vehicle_fields"),
+                "missing_fields": missing,
             }
 
         # Load active CarrierPermitConfig

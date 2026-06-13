@@ -49,6 +49,16 @@ from src.schemas.permit import (
 router = APIRouter()
 logger = structlog.get_logger(__name__)
 
+# Required vehicle fields per portal type (beyond VIN which is checked separately).
+# Mirror of PORTAL_REQUIRED_FIELDS in fleetmule-web/src/lib/permit-validation.ts.
+# When adding a new portal, update BOTH.
+_PORTAL_REQUIRED_FIELDS: dict[str, list[str]] = {
+    "oregon": ["year", "make"],
+    "kentucky": ["year", "make", "license_plate", "license_plate_state"],
+    "new_york": ["year", "make", "license_plate"],
+    "new_mexico": ["year", "make", "model"],
+}
+
 
 # ── Portal metadata (no Celery, no DB) ────────────────────────────────────────
 
@@ -661,6 +671,18 @@ async def get_permit_document(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Vehicle does not have a VIN — cannot fetch permit document",
+            )
+
+        # Validate portal-specific required fields before dispatching.
+        required = _PORTAL_REQUIRED_FIELDS.get(permit_type.value, [])
+        missing = [f for f in required if not getattr(vehicle, f, None)]
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"Vehicle is missing required fields for "
+                    f"{portal_info.name}: {', '.join(missing)}"
+                ),
             )
 
         # Dispatch async Celery task for browser/hybrid portals (KY, OR, NM, NY)

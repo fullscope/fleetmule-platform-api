@@ -260,6 +260,8 @@ class TestGetDocumentBrowserSessionLifetime:
             vin="1HGCM82633A004352",
             vehicle_type="tractor",
             status="active",
+            year=2021,
+            make="Kenworth",
         )
         await vehicle.save(db)
 
