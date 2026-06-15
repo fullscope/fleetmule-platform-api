@@ -131,11 +131,12 @@ class TazWorksConfig(BaseModel):
     """TazWorks MVR API credentials.
 
     Env vars (APP_ prefix + __ nested delimiter):
-        APP_TAZWORKS__API_TOKEN           — JWT bearer token
-        APP_TAZWORKS__API_BASE_URL        — base URL (sandbox default)
-        APP_TAZWORKS__CLIENT_GUID         — CRA client GUID (required in URL paths)
-        APP_TAZWORKS__CLIENT_PRODUCT_GUID — MVR product GUID from portal
-        APP_TAZWORKS__WEBHOOK_SECRET      — shared secret for postback URL verification
+        APP_TAZWORKS__API_TOKEN               — JWT bearer token
+        APP_TAZWORKS__API_BASE_URL            — base URL (sandbox default)
+        APP_TAZWORKS__CLIENT_GUID             — CRA client GUID (required in URL paths)
+        APP_TAZWORKS__CLIENT_PRODUCT_GUID     — MVR product GUID from portal
+        APP_TAZWORKS__DRUG_TEST_PRODUCT_GUID  — Drug test product GUID from portal
+        APP_TAZWORKS__WEBHOOK_SECRET          — shared secret for postback URL verification
 
     All three GUIDs are obtained from https://developer.tazworks.com/
     Register your server's egress IP in the portal (IP allowlist required).
@@ -145,6 +146,7 @@ class TazWorksConfig(BaseModel):
     api_base_url: str = "https://api-sandbox.instascreen.net"
     client_guid: str = ""  # CRA client identifier — required in URL paths
     client_product_guid: str = ""  # MVR product GUID — sent in order body
+    drug_test_product_guid: str = ""  # Drug test product GUID from portal
     webhook_secret: SecretStr = SecretStr("")  # Shared secret for postback verification
     optional_searches: list[str] = Field(
         default_factory=lambda: ["INSTANT_DRIVING"],
@@ -271,6 +273,8 @@ class ThirdPartySettings(BaseSettings):
 
     # MVR screening — provider selection + per-provider config
     mvr_default_provider: Literal["tazworks"] = "tazworks"
+    # Drug test screening — provider selection
+    drug_test_default_provider: Literal["tazworks"] = "tazworks"
     tazworks: TazWorksConfig = Field(default_factory=TazWorksConfig)
 
     # PSP screening — FMCSA Pre-Employment Screening Program
