@@ -57,7 +57,7 @@ class PersonalInfoUpdate(BaseModel):
         description="Does the driver have legal right to work in the US?",
     )
     emergency_contact_info: str | None = Field(
-        default=None, description="Emergency contact info"
+        default=None, description="Emergency contact phone number or email"
     )
     emergency_contact_relationship: str | None = Field(
         default=None, description="Relationship to emergency contact", max_length=50
