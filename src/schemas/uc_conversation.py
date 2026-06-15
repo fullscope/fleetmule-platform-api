@@ -26,6 +26,22 @@ class ConversationUpdate(BaseModel):
     snoozed_until: str | None = None
 
 
+class ConversationMemberRead(BaseModel):
+    """A staff user assigned to a conversation, with display info for avatars."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    user_id: int
+    first_name: str | None = None
+    last_name: str | None = None
+    email: str | None = None
+    avatar_url: str | None = None
+
+
+class ConversationMemberCreate(BaseModel):
+    user_id: int
+
+
 class ConversationRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -47,3 +63,4 @@ class ConversationRead(BaseModel):
     inbox: InboxRead | None = None
     telegram_chat_type: str | None = None
     telegram_chat_title: str | None = None
+    members: list[ConversationMemberRead] = []

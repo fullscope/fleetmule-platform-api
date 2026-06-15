@@ -8,6 +8,8 @@ from fleetmule_core.models.uc_message import (
 )
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.conversation_member_service import add_member
+
 logger = structlog.get_logger(__name__)
 
 
@@ -63,6 +65,13 @@ class MessageBuilder:
         # Auto-transition conversation status based on message direction:
         # incoming → pending (unattended), outgoing → open (attended)
         await self._update_conversation_status(message_type)
+
+        # Assign the sender as a member of the conversation. Any staff user who
+        # sends an outgoing message (email / SMS / telegram / call) is added to
+        # the conversation's members; idempotent, so repeated sends never
+        # create a duplicate member.
+        if message_type == MessageType.outgoing and sender_id is not None:
+            await add_member(self.db, self.conversation_id, sender_id)
 
         logger.info(
             "message_created",

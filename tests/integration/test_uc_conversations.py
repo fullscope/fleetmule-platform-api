@@ -32,6 +32,7 @@ from src.db import get_db
 from src.db.models import (
     UcContact,
     UcConversation,
+    UcConversationMember,
     UcConversationParticipant,
     UcInbox,
     UcMessage,
@@ -184,9 +185,15 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     # access check resolves ``inboxes.manage`` from those rows, so treat the
     # permissive admin as an unrestricted inbox manager here. Real per-role
     # enforcement is covered in ``test_uc_channel_permissions.py``.
-    with patch(
-        "src.services.unifiedchat_service.channel_permissions.has_carrier_permission",
-        new=AsyncMock(return_value=True),
+    with (
+        patch(
+            "src.services.unifiedchat_service.channel_permissions.has_carrier_permission",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=True),
+        ),
     ):
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
@@ -1100,3 +1107,290 @@ class TestListConversationTasks:
             assert response.status_code == 403
         finally:
             app.dependency_overrides.pop(get_uc_carrier_scope, None)
+
+
+# ---------------------------------------------------------------------------
+# TestConversationMembers
+# ---------------------------------------------------------------------------
+
+
+async def _make_user(
+    db: AsyncSession,
+    email: str,
+    first_name: str = "Mem",
+    last_name: str | None = "Ber",
+) -> User:
+    user = User(
+        email=email,
+        first_name=first_name,
+        last_name=last_name,
+        is_active=True,
+    )
+    await user.save(db)
+    return user
+
+
+class TestConversationMembers:
+    async def test_add_and_list_members(self, uc_client: tuple, db: AsyncSession):
+        """POST adds a member; GET lists it with display info."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "m1@test.com", "Alice", "Smith")
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 201
+        body = resp.json()
+        assert [m["user_id"] for m in body] == [member.id]
+        assert body[0]["first_name"] == "Alice"
+        assert body[0]["email"] == "m1@test.com"
+
+        listed = await ac.get(
+            BASE + f"/{conv.id}/members",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert listed.status_code == 200
+        assert [m["user_id"] for m in listed.json()] == [member.id]
+
+    async def test_add_member_is_idempotent(self, uc_client: tuple, db: AsyncSession):
+        """Adding the same member twice never produces a duplicate."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "dup@test.com")
+
+        for _ in range(2):
+            resp = await ac.post(
+                BASE + f"/{conv.id}/members",
+                json={"user_id": member.id},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert resp.status_code == 201
+        assert [m["user_id"] for m in resp.json()] == [member.id]
+
+    async def test_remove_member(self, uc_client: tuple, db: AsyncSession):
+        """DELETE removes a member and returns the updated list."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "rm@test.com")
+
+        await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        resp = await ac.delete(
+            BASE + f"/{conv.id}/members/{member.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == []
+
+    async def test_conversation_detail_embeds_members(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /{id} embeds the member avatar stack."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "embed@test.com")
+        await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        resp = await ac.get(
+            BASE + f"/{conv.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert [m["user_id"] for m in resp.json()["members"]] == [member.id]
+
+    async def test_mine_filter_returns_only_member_conversations(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
+        """member_user_id narrows the list to the user's conversations."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        mine = await _make_conversation(db, inbox.id, contact.id)
+        await _make_conversation(db, inbox.id, contact.id)  # not mine
+
+        await ac.post(
+            BASE + f"/{mine.id}/members",
+            json={"user_id": admin_user.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        resp = await ac.get(
+            BASE + f"/?member_user_id={admin_user.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert [c["id"] for c in resp.json()] == [mine.id]
+
+    async def test_unassigned_filter_returns_only_memberless(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
+        """unassigned=true returns only conversations with no members."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        assigned = await _make_conversation(db, inbox.id, contact.id)
+        unassigned = await _make_conversation(db, inbox.id, contact.id)
+
+        await ac.post(
+            BASE + f"/{assigned.id}/members",
+            json={"user_id": admin_user.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        resp = await ac.get(
+            BASE + "/?unassigned=true",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        ids = [c["id"] for c in resp.json()]
+        assert unassigned.id in ids
+        assert assigned.id not in ids
+
+    async def test_add_member_forbidden_for_non_owner(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Non owner/admin (no inboxes.manage) cannot add members → 403."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "forbidden@test.com")
+
+        # Override the fixture's permissive manage-permission patch for this
+        # carrier-scoped conversation so the gate actually denies.
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            resp = await ac.post(
+                BASE + f"/{conv.id}/members",
+                json={"user_id": member.id},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert resp.status_code == 403
+
+    async def test_remove_member_forbidden_for_non_owner(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Non owner/admin cannot remove members → 403."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "rmforbidden@test.com")
+        await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            resp = await ac.delete(
+                BASE + f"/{conv.id}/members/{member.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert resp.status_code == 403
+
+    async def test_list_members_allowed_for_non_owner(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Any user in scope can view members, even without manage rights."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "viewer-target@test.com")
+        await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            resp = await ac.get(
+                BASE + f"/{conv.id}/members",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert resp.status_code == 200
+        assert [m["user_id"] for m in resp.json()] == [member.id]
+
+    async def test_counts_reflect_membership_buckets(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
+        """/counts returns per-tab counts: mine, unassigned, all."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        mine = await _make_conversation(db, inbox.id, contact.id)
+        others = await _make_conversation(db, inbox.id, contact.id)
+        await _make_conversation(db, inbox.id, contact.id)  # unassigned
+        other_user = await _make_user(db, "countother@test.com")
+
+        await ac.post(
+            BASE + f"/{mine.id}/members",
+            json={"user_id": admin_user.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        await ac.post(
+            BASE + f"/{others.id}/members",
+            json={"user_id": other_user.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        resp = await ac.get(
+            BASE + "/counts", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["all"] == 3
+        assert data["mine"] == 1
+        assert data["unassigned"] == 1
+
+    async def test_no_duplicate_member_row_at_db_level(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Repeated adds leave exactly one membership row (unique constraint)."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "once@test.com")
+
+        for _ in range(3):
+            await ac.post(
+                BASE + f"/{conv.id}/members",
+                json={"user_id": member.id},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        result = await db.exec(
+            select(UcConversationMember).where(
+                UcConversationMember.conversation_id == conv.id,
+                UcConversationMember.user_id == member.id,
+            )
+        )
+        assert len(result.all()) == 1

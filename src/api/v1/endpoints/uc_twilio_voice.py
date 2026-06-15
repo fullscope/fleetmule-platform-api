@@ -66,6 +66,7 @@ from src.services.unifiedchat_service.calls.operator_identity import (
 from src.services.unifiedchat_service.calls.recording_auth import (
     resolve_recording_auth,
 )
+from src.services.unifiedchat_service.conversation_member_service import add_member
 from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
 from src.services.unifiedchat_service.inbox_resolver import (
     list_voice_inboxes_for_user,
@@ -594,6 +595,54 @@ async def _proxy_ringcentral_recording(
         content=audio,
         media_type=media_type,
         headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@router.post("/calls/{call_sid}/answered", status_code=status.HTTP_204_NO_CONTENT)
+async def mark_call_answered(
+    call_sid: str,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+) -> None:
+    """Assign the answering operator as a member of an inbound call's conversation.
+
+    The browser POSTs this when it accepts an inbound call (``call.accept()``).
+    Best-effort by design: an unknown ``call_sid`` (the inbound leg isn't
+    indexed yet, or this is an outbound leg already credited to its sender) is a
+    silent no-op so the accept UX is never blocked. Tenant isolation mirrors the
+    transcribe/switch routes — a user who can't see the call gets a no-op too.
+    """
+    result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+    message = result.first()
+    if not message:
+        return
+
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            return
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
+            )
+        )
+        if membership.first() is None:
+            return
+
+    # Only inbound calls credit their answerer; outbound legs are already
+    # credited to the user who placed them via the message builder.
+    data = (message.content_attributes or {}).get("data") or {}
+    if (data.get("call_direction") or "").lower() != "inbound":
+        return
+
+    await add_member(db, message.conversation_id, current_user.id)
+    logger.info(
+        "call_answered_member_added",
+        call_sid=call_sid,
+        conversation_id=message.conversation_id,
+        user_id=current_user.id,
     )
 
 

@@ -10,9 +10,12 @@ from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversation
+from fleetmule_core.models.uc_conversation_member import UcConversationMember
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.task import TaskRead
 from pydantic import BaseModel, model_validator
 from sqlalchemy import case, func
@@ -31,6 +34,8 @@ from src.api.v1.pagination import FleetPage, paginate
 from src.events.types import UcEventType
 from src.schemas.uc_contact import ContactRead
 from src.schemas.uc_conversation import (
+    ConversationMemberCreate,
+    ConversationMemberRead,
     ConversationRead,
     ConversationUpdate,
 )
@@ -52,6 +57,11 @@ from src.services.unifiedchat_service.contact_resolver import (
     normalize_email,
     normalize_phone,
 )
+from src.services.unifiedchat_service.conversation_member_service import (
+    add_member,
+    list_members_for_conversations,
+    remove_member,
+)
 from src.services.unifiedchat_service.email.send import SendEmailService
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 from src.services.unifiedchat_service.sms.send import SendSmsService
@@ -60,7 +70,13 @@ logger = structlog.get_logger(__name__)
 
 # Fields to exclude when validating ORM → schema to avoid triggering
 # lazy-loaded relationship access outside a greenlet context.
-_CONVERSATION_RELATIONSHIP_FIELDS = {"contact", "inbox", "messages", "participants"}
+_CONVERSATION_RELATIONSHIP_FIELDS = {
+    "contact",
+    "inbox",
+    "messages",
+    "participants",
+    "members",
+}
 
 # Driver lifecycle stages that represent a candidate (in the hiring pipeline)
 # vs. an onboarded driver. Mirrors the set used in documents/esign endpoints.
@@ -125,6 +141,46 @@ def _validate_conversation(conversation: UcConversation) -> ConversationRead:
         if not k.startswith("_") and k not in _CONVERSATION_RELATIONSHIP_FIELDS
     }
     return ConversationRead.model_validate(data)
+
+
+def _member_read(user: User) -> ConversationMemberRead:
+    """Build a member entry (display info for the conversation avatar stack)."""
+    return ConversationMemberRead(
+        user_id=user.id,
+        first_name=user.first_name,
+        last_name=user.last_name,
+        email=user.email,
+        avatar_url=getattr(user, "google_picture", None),
+    )
+
+
+async def _load_members_map(
+    db: AsyncSession, conversation_ids: list[int]
+) -> dict[int, list[ConversationMemberRead]]:
+    """Return ``{conversation_id: [member, ...]}`` for the given conversations.
+
+    Members keep their assignment order. Conversations with no members map to an
+    empty list so callers can assign unconditionally.
+    """
+    member_ids_map = await list_members_for_conversations(db, conversation_ids)
+    user_ids = {uid for uids in member_ids_map.values() for uid in uids}
+    user_map: dict[int, User] = {}
+    if user_ids:
+        result = await db.exec(select(User).where(User.id.in_(user_ids)))
+        user_map = {u.id: u for u in result.all()}
+
+    out: dict[int, list[ConversationMemberRead]] = {cid: [] for cid in conversation_ids}
+    for cid, uids in member_ids_map.items():
+        out[cid] = [_member_read(user_map[uid]) for uid in uids if uid in user_map]
+    return out
+
+
+async def _members_for_conversation(
+    db: AsyncSession, conversation_id: int
+) -> list[ConversationMemberRead]:
+    """Return the ordered member list for a single conversation."""
+    members_map = await _load_members_map(db, [conversation_id])
+    return members_map.get(conversation_id, [])
 
 
 router = APIRouter()
@@ -338,49 +394,39 @@ async def _find_or_create_contact(
     return contact
 
 
-@router.get("/", response_model=list[ConversationRead])
-async def list_conversations(
-    current_user: CurrentUser,
-    carrier_scope: UcCarrierScope,
-    carrier_id: int | None = None,
-    inbox_id: int | None = None,
-    status_filter: str | None = Query(None, max_length=20),
-    assignee_id: int | None = None,
-    contact_type: str | None = Query(None, max_length=20),
-    channel_type: str | None = Query(None, max_length=20),
-    blocked_only: bool = False,
-    limit: int = Query(default=200, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
-    db: AsyncSession = Depends(get_uc_db),
-) -> Any:
-    """List conversations scoped by the user's role.
+def _member_exists_clause(user_id: int):
+    """SQL clause: the conversation has *user_id* as a member ("Mine")."""
+    return sa.exists().where(
+        UcConversationMember.conversation_id == UcConversation.id,
+        UcConversationMember.user_id == user_id,
+    )
 
-    carrier_id: when provided, narrows the result to a single carrier the user
-    has access to. Must fall within the user's carrier_scope for non-admins.
 
-    contact_type filters by the associated contact:
-      - "client": is_guest=False, carrier_id IS NOT NULL, driver_id IS NULL
-      - "driver": is_guest=False, driver_id IS NOT NULL,
-                  driver.lifecycle_stage NOT IN (hiring stages)
-      - "candidate": is_guest=False, driver_id IS NOT NULL,
-                     driver.lifecycle_stage IN (lead, screening,
-                     background_check, offer, onboarding)
-      - "guest": is_guest=True
+def _no_members_clause():
+    """SQL clause: the conversation has no members at all ("Unassigned")."""
+    return ~sa.exists().where(UcConversationMember.conversation_id == UcConversation.id)
 
-    channel_type filters by the conversation's latest message channel, mapped
-    to the inbox-level channel categories used by the sidebar:
-      - "email":    latest message channel_type == email
-      - "telegram": latest message channel_type == telegram
-      - "phone":    latest message channel_type IN (sms, phone_call)
-    Unknown values are ignored (no channel narrowing applied).
 
-    blocked_only: when True, returns only conversations with blocked contacts.
-    By default, blocked contacts' conversations are excluded.
+def _filtered_conversation_stmt(
+    *,
+    carrier_scope: Any,
+    carrier_id: int | None,
+    inbox_id: int | None,
+    status_filter: str | None,
+    contact_type: str | None,
+    channel_type: str | None,
+    blocked_only: bool,
+):
+    """Build the base conversation query shared by listing and counting.
+
+    Applies scope, carrier, inbox, status, blocked/contact-type, and channel
+    narrowing — every filter except the membership ("Mine"/"Unassigned") and
+    ordering/pagination that callers layer on top. Returns ``None`` when the
+    user's scope excludes everything.
     """
-
     scope_where = uc_scope_filter(UcConversation.carrier_id, carrier_scope)
     if scope_where is None:
-        return []
+        return None
 
     stmt = select(UcConversation).where(scope_where)
 
@@ -391,8 +437,6 @@ async def list_conversations(
         stmt = stmt.where(UcConversation.inbox_id == inbox_id)
     if status_filter is not None:
         stmt = stmt.where(UcConversation.status == status_filter)
-    if assignee_id is not None:
-        stmt = stmt.where(UcConversation.assignee_id == assignee_id)
 
     if blocked_only:
         stmt = stmt.join(UcContact, UcConversation.contact_id == UcContact.id).where(
@@ -429,8 +473,7 @@ async def list_conversations(
                 )
 
     # Channel narrowing: keep only conversations whose latest message (by id,
-    # matching the embedded last_message preview below) is on the requested
-    # channel. Independent of every other filter above.
+    # matching the embedded last_message preview) is on the requested channel.
     channel_values = (
         _CHANNEL_FILTER_MAP.get(channel_type) if channel_type is not None else None
     )
@@ -455,6 +498,73 @@ async def list_conversations(
             last_channel_sub,
             UcConversation.id == last_channel_sub.c.conversation_id,
         ).where(last_channel_sub.c.channel_type.in_(channel_values))
+
+    return stmt
+
+
+@router.get("/", response_model=list[ConversationRead])
+async def list_conversations(
+    current_user: CurrentUser,
+    carrier_scope: UcCarrierScope,
+    carrier_id: int | None = None,
+    inbox_id: int | None = None,
+    status_filter: str | None = Query(None, max_length=20),
+    assignee_id: int | None = None,
+    member_user_id: int | None = None,
+    unassigned: bool = False,
+    contact_type: str | None = Query(None, max_length=20),
+    channel_type: str | None = Query(None, max_length=20),
+    blocked_only: bool = False,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """List conversations scoped by the user's role.
+
+    carrier_id: when provided, narrows the result to a single carrier the user
+    has access to. Must fall within the user's carrier_scope for non-admins.
+
+    contact_type filters by the associated contact:
+      - "client": is_guest=False, carrier_id IS NOT NULL, driver_id IS NULL
+      - "driver": is_guest=False, driver_id IS NOT NULL,
+                  driver.lifecycle_stage NOT IN (hiring stages)
+      - "candidate": is_guest=False, driver_id IS NOT NULL,
+                     driver.lifecycle_stage IN (lead, screening,
+                     background_check, offer, onboarding)
+      - "guest": is_guest=True
+
+    channel_type filters by the conversation's latest message channel, mapped
+    to the inbox-level channel categories used by the sidebar:
+      - "email":    latest message channel_type == email
+      - "telegram": latest message channel_type == telegram
+      - "phone":    latest message channel_type IN (sms, phone_call)
+    Unknown values are ignored (no channel narrowing applied).
+
+    blocked_only: when True, returns only conversations with blocked contacts.
+    By default, blocked contacts' conversations are excluded.
+    """
+
+    stmt = _filtered_conversation_stmt(
+        carrier_scope=carrier_scope,
+        carrier_id=carrier_id,
+        inbox_id=inbox_id,
+        status_filter=status_filter,
+        contact_type=contact_type,
+        channel_type=channel_type,
+        blocked_only=blocked_only,
+    )
+    if stmt is None:
+        return []
+
+    if assignee_id is not None:
+        stmt = stmt.where(UcConversation.assignee_id == assignee_id)
+
+    # Membership filters power the "Mine" / "Unassigned" tabs server-side.
+    # "Mine" → conversations the user is a member of; "Unassigned" → no members.
+    if member_user_id is not None:
+        stmt = stmt.where(_member_exists_clause(member_user_id))
+    if unassigned:
+        stmt = stmt.where(_no_members_clause())
 
     # Order by latest message activity, falling back to the conversation's
     # created_at when no messages exist yet.
@@ -546,6 +656,11 @@ async def list_conversations(
             data.inbox = InboxRead.model_validate(inbox)
         items.append(data)
 
+    # Embed the member avatar stack for the conversations actually returned.
+    members_map = await _load_members_map(db, [item.id for item in items])
+    for item in items:
+        item.members = members_map.get(item.id, [])
+
     logger.info(
         "conversations_listed",
         user_id=current_user.id,
@@ -556,6 +671,57 @@ async def list_conversations(
         channel_type=channel_type,
     )
     return items
+
+
+class ConversationCounts(BaseModel):
+    mine: int
+    unassigned: int
+    all: int
+
+
+async def _count(db: AsyncSession, stmt) -> int:
+    """Count the rows a conversation query would return."""
+    result = await db.exec(select(func.count()).select_from(stmt.subquery()))
+    return result.one() or 0
+
+
+@router.get("/counts", response_model=ConversationCounts)
+async def conversation_counts(
+    current_user: CurrentUser,
+    carrier_scope: UcCarrierScope,
+    carrier_id: int | None = None,
+    inbox_id: int | None = None,
+    status_filter: str | None = Query(None, max_length=20),
+    contact_type: str | None = Query(None, max_length=20),
+    channel_type: str | None = Query(None, max_length=20),
+    blocked_only: bool = False,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """Conversation counts per "Mine" / "Unassigned" / "All" tab.
+
+    Honors the same sidebar filters as the list endpoint (carrier, inbox,
+    status, contact_type, channel_type, blocked_only) so the tab badges match
+    what each tab would actually show. "Mine" counts conversations the current
+    user is a member of; "Unassigned" counts those with no members.
+    """
+    base = _filtered_conversation_stmt(
+        carrier_scope=carrier_scope,
+        carrier_id=carrier_id,
+        inbox_id=inbox_id,
+        status_filter=status_filter,
+        contact_type=contact_type,
+        channel_type=channel_type,
+        blocked_only=blocked_only,
+    )
+    if base is None:
+        return ConversationCounts(mine=0, unassigned=0, all=0)
+
+    all_count = await _count(db, base)
+    mine_count = await _count(db, base.where(_member_exists_clause(current_user.id)))
+    unassigned_count = await _count(db, base.where(_no_members_clause()))
+    return ConversationCounts(
+        mine=mine_count, unassigned=unassigned_count, all=all_count
+    )
 
 
 @router.post(
@@ -714,6 +880,7 @@ async def start_conversation(
         data.last_message = MessageRead.model_validate(msg)
     data.contact = await _build_contact_read_single(db, contact)
     data.inbox = InboxRead.model_validate(inbox)
+    data.members = await _members_for_conversation(db, conversation.id)
 
     return ConversationStartResponse(conversation=data, created=created)
 
@@ -758,7 +925,141 @@ async def get_conversation(
     msg = last_msg_map.get(conversation.id)
     if msg and (inbox is None or message_channel_allowed(allowed, msg.channel_type)):
         data.last_message = MessageRead.model_validate(msg)
+    data.members = await _members_for_conversation(db, conversation.id)
     return data
+
+
+# Carrier owner/admin hold this permission; it gates managing a conversation's
+# members (only they can add/remove; everyone in scope can view).
+_MANAGE_MEMBERS_PERMISSION = "inboxes.manage"
+
+
+async def _assert_can_manage_members(
+    db: AsyncSession, user: User, conversation: UcConversation
+) -> None:
+    """Only carrier owner/admin (``inboxes.manage``) may add/remove members.
+
+    Platform-inbox conversations (``carrier_id IS NULL``) are reachable only by
+    system admins via the UnifiedChat scope, so management is permitted there.
+    """
+    if conversation.carrier_id is None:
+        return
+    if not await has_carrier_permission(
+        db, user, conversation.carrier_id, _MANAGE_MEMBERS_PERMISSION
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the carrier owner or admin can manage members.",
+        )
+
+
+async def _dispatch_members_changed(dispatcher, conversation: UcConversation) -> None:
+    """Notify clients to refresh after a conversation's member list changes."""
+    await dispatcher.dispatch(
+        UcEventType.INBOX_UPDATED,
+        {
+            "carrier_id": conversation.carrier_id,
+            "inbox_id": conversation.inbox_id,
+            "event": UcEventType.INBOX_UPDATED.value,
+        },
+    )
+
+
+@router.get("/{conversation_id}/members", response_model=list[ConversationMemberRead])
+async def list_conversation_members(
+    conversation_id: int,
+    current_user: CurrentUser,
+    carrier_scope: UcCarrierScope,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """List the staff members assigned to a conversation."""
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    return await _members_for_conversation(db, conversation_id)
+
+
+@router.post(
+    "/{conversation_id}/members",
+    response_model=list[ConversationMemberRead],
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_conversation_member(
+    conversation_id: int,
+    body: ConversationMemberCreate,
+    current_user: CurrentUser,
+    carrier_scope: UcCarrierScope,
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> Any:
+    """Assign a staff user as a member of a conversation.
+
+    Idempotent: assigning a user who is already a member returns the unchanged
+    member list, so a conversation never ends up with a duplicate member.
+    """
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    await _assert_can_manage_members(db, current_user, conversation)
+
+    user = await User.find(db, body.user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+
+    await add_member(db, conversation_id, body.user_id)
+    await _dispatch_members_changed(dispatcher, conversation)
+    logger.info(
+        "conversation_member_added_api",
+        conversation_id=conversation_id,
+        user_id=body.user_id,
+        actor_id=current_user.id,
+    )
+    return await _members_for_conversation(db, conversation_id)
+
+
+@router.delete(
+    "/{conversation_id}/members/{user_id}",
+    response_model=list[ConversationMemberRead],
+)
+async def remove_conversation_member(
+    conversation_id: int,
+    user_id: int,
+    current_user: CurrentUser,
+    carrier_scope: UcCarrierScope,
+    db: AsyncSession = Depends(get_uc_db),
+    dispatcher=Depends(get_uc_dispatcher),
+) -> Any:
+    """Remove a staff user from a conversation's members."""
+    conversation = await UcConversation.find(db, conversation_id)
+    if not conversation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    assert_in_uc_scope(carrier_scope, conversation.carrier_id)
+    await _assert_can_manage_members(db, current_user, conversation)
+
+    removed = await remove_member(db, conversation_id, user_id)
+    if removed:
+        await _dispatch_members_changed(dispatcher, conversation)
+        logger.info(
+            "conversation_member_removed_api",
+            conversation_id=conversation_id,
+            user_id=user_id,
+            actor_id=current_user.id,
+        )
+    return await _members_for_conversation(db, conversation_id)
 
 
 @router.get("/{conversation_id}/tasks", response_model=FleetPage[TaskRead])
@@ -885,6 +1186,7 @@ async def update_conversation(
     inbox = await UcInbox.find(db, conversation.inbox_id)
     if inbox:
         result.inbox = InboxRead.model_validate(inbox)
+    result.members = await _members_for_conversation(db, conversation.id)
     return result
 
 
@@ -996,6 +1298,7 @@ async def restore_conversation(
     inbox = await UcInbox.find(db, conversation.inbox_id)
     if inbox:
         result.inbox = InboxRead.model_validate(inbox)
+    result.members = await _members_for_conversation(db, conversation.id)
     return result
 
 
