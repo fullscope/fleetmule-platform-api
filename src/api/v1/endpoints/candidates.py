@@ -2430,14 +2430,21 @@ async def complete_step_manually(
     body: MarkStepCompleteRequest,
 ) -> Any:
     """Manually mark any hiring pipeline step as complete."""
-    return await hiring_service.complete_step_manually(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        step=body.step,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.complete_step_manually(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            step=body.step,
+            notes=body.notes,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.post(
@@ -2453,14 +2460,21 @@ async def undo_step_completion(
     body: MarkStepCompleteRequest,
 ) -> Any:
     """Clear a hiring pipeline step's completion marker."""
-    return await hiring_service.undo_step_completion(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        step=body.step,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.undo_step_completion(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            step=body.step,
+            notes=body.notes,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.post(
