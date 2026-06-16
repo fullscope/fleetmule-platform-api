@@ -15,7 +15,10 @@ Two safeguards are stacked here:
    contact is linked to a driver (a driver always belongs to a carrier, so the
    worker can derive one). Without either, there is nothing to attach a task
    to and no driver to summarise, so the worker would just no-op — filter
-   early and skip the round-trip.
+   early and skip the round-trip. The gate also honours the conversation's
+   ``ai_task_creation_enabled`` toggle: when task creation is off and the
+   conversation is not driver-linked (so a summary would not be produced
+   either), there is nothing left to do and we skip scheduling entirely.
 
 2. **Redis debounce.** Operators frequently send bursts ("hi", "are you
    there?", "ok") within a few seconds. We coalesce those into a single run by
@@ -107,12 +110,32 @@ async def on_message_event_for_analysis(payload: dict, ctx: UcEventContext) -> N
 
 
 async def _is_eligible(ctx: UcEventContext, conversation_id: int) -> bool:
-    """Return True when the conversation has a carrier or a linked driver."""
+    """Return True when scheduling the analysis pass can produce useful output.
+
+    Baseline: the conversation must have an effective carrier — either
+    ``carrier_id`` is set, or its contact is linked to a driver (the worker
+    derives the carrier from the driver). Without either there is nothing to
+    attach a task to and no driver to summarise.
+
+    Task-creation toggle: when ``ai_task_creation_enabled`` is False, the pass
+    no longer creates tasks, so its only remaining output is a driver summary.
+    A non-driver conversation would then produce nothing — skip it to avoid
+    spending LLM tokens. Driver-linked conversations still run for the summary
+    (the suppressed task is enforced authoritatively in the analysis service).
+    """
     async with ctx.db_session_factory() as db:
         conversation = await UcConversation.find(db, conversation_id)
         if not conversation:
             return False
-        if conversation.carrier_id is not None:
-            return True
         contact = await UcContact.find(db, conversation.contact_id)
-        return bool(contact and contact.driver_id is not None)
+        is_driver_linked = bool(contact and contact.driver_id is not None)
+        has_effective_carrier = conversation.carrier_id is not None or is_driver_linked
+        if not has_effective_carrier:
+            return False
+        if not conversation.ai_task_creation_enabled and not is_driver_linked:
+            logger.debug(
+                "conversation_analysis_skip_task_creation_disabled",
+                conversation_id=conversation_id,
+            )
+            return False
+        return True

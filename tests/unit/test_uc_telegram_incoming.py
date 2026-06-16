@@ -46,7 +46,13 @@ def make_message() -> MagicMock:
 
 def mock_db() -> AsyncMock:
     db = AsyncMock()
-    db.exec = AsyncMock()
+    # ``db.exec(...)`` is awaited and returns a Result whose ``.first()`` is
+    # sync. Default to "no row found" so unconfigured lookups — e.g. the staff
+    # member resolution for group senders — don't surface mock coroutines.
+    # Tests that care about a specific row override ``db.exec.return_value``.
+    result = MagicMock()
+    result.first.return_value = None
+    db.exec = AsyncMock(return_value=result)
     return db
 
 
@@ -438,6 +444,100 @@ class TestTelegramProcessMessageAttributes:
         assert kwargs["channel_type"] == ChannelType.telegram
         assert kwargs["content_attributes"]["sender_username"] == "cjones"
         assert kwargs["content_attributes"]["sender_telegram_id"] == "77"
+
+    async def test_group_chat_assigns_matched_staff_sender_as_member(self):
+        """A group sender linked to a staff user is added as a member."""
+        db = mock_db()
+        staff = MagicMock(id=42)
+        db.exec.return_value.first.return_value = staff
+        svc = _service(
+            chat_id="g1",
+            chat_type="supergroup",
+            chat_title="Group",
+            db=db,
+        )
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(
+                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
+            ),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+            patch(
+                "src.services.unifiedchat_service.telegram.incoming.add_member",
+                new_callable=AsyncMock,
+            ) as mock_add,
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 42, "first_name": "Carl"},
+                    "text": "yo",
+                    "message_id": 80,
+                }
+            )
+
+        mock_add.assert_awaited_once_with(db, conv.id, staff.id)
+
+    async def test_group_chat_skips_member_when_sender_not_staff(self):
+        """An external group sender (no linked staff user) adds no member."""
+        db = mock_db()  # default db.exec().first() → None
+        svc = _service(
+            chat_id="g1",
+            chat_type="supergroup",
+            chat_title="Group",
+            db=db,
+        )
+
+        contact = MagicMock(id=100)
+        conv = make_conversation(carrier_id=5)
+        msg = make_message()
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(contact, MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(conv, False),
+            ),
+            patch.object(
+                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
+            ),
+            patch.object(svc, "_ensure_channel_telegram", new_callable=AsyncMock),
+            patch(
+                "src.services.unifiedchat_service.telegram.incoming.add_member",
+                new_callable=AsyncMock,
+            ) as mock_add,
+        ):
+            await svc.process(
+                {
+                    "from": {"id": 77, "first_name": "Ext"},
+                    "text": "hi",
+                    "message_id": 81,
+                }
+            )
+
+        mock_add.assert_not_awaited()
 
 
 class TestTelegramProcessEventDispatch:
