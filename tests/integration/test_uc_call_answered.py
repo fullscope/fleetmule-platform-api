@@ -90,7 +90,9 @@ async def _make_inbox(
     return inbox
 
 
-async def _make_contact(db: AsyncSession, *, carrier_id: int | None = None) -> UcContact:
+async def _make_contact(
+    db: AsyncSession, *, carrier_id: int | None = None
+) -> UcContact:
     contact = UcContact(
         name="Answered Caller",
         phone_number="+15551234567",
