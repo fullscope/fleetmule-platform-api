@@ -629,3 +629,127 @@ class TestAdminUsageMembersEndpoint:
         assert "month" in data
         assert "members" in data
         assert isinstance(data["members"], list)
+
+
+# ---------------------------------------------------------------------------
+# Admin list carrier members endpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAdminListCarrierMembersEndpoint:
+    """GET /api/v1/admin/carriers/{carrier_id}/members"""
+
+    @pytest.mark.asyncio
+    async def test_members_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Requesting members without a Bearer token returns 401."""
+        carrier = await _make_carrier(db, usdot="ADMCM0001")
+        response = await client.get(f"/api/v1/admin/carriers/{carrier.id}/members")
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_members_as_regular_user_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Regular user (manager role) cannot list carrier members."""
+        carrier = await _make_carrier(db, usdot="ADMCM0002")
+        response = await client.get(
+            f"/api/v1/admin/carriers/{carrier.id}/members",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_members_as_admin_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin (non-super_admin) cannot list carrier members."""
+        carrier = await _make_carrier(db, usdot="ADMCM0003")
+        response = await client.get(
+            f"/api/v1/admin/carriers/{carrier.id}/members",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_members_as_super_admin_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+        admin_user: User,
+    ):
+        """Super admin can list members of any carrier without holding membership."""
+        carrier = await _make_carrier(
+            db, usdot="ADMCM0004", name="Members Test Carrier"
+        )
+        await _give_carrier_access(db, admin_user, carrier)
+
+        response = await client.get(
+            f"/api/v1/admin/carriers/{carrier.id}/members",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) >= 1
+        member = data[0]
+        assert "user_id" in member
+        assert "email" in member
+        assert "first_name" in member
+        assert "roles" in member
+        assert "has_telegram" in member
+
+    @pytest.mark.asyncio
+    async def test_members_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Non-existent carrier ID returns 404."""
+        response = await client.get(
+            "/api/v1/admin/carriers/99999/members",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_members_returns_correct_roles(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+        test_user: User,
+    ):
+        """Member entries include the carrier role name assigned to each user."""
+        carrier = await _make_carrier(db, usdot="ADMCM0005", name="Role Check Carrier")
+        await _give_carrier_access(db, test_user, carrier)
+
+        response = await client.get(
+            f"/api/v1/admin/carriers/{carrier.id}/members",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+
+        member = next((m for m in data if m["user_id"] == test_user.id), None)
+        assert member is not None, "test_user should appear in the member list"
+        assert isinstance(member["roles"], list)
+        assert len(member["roles"]) >= 1
+        # _give_carrier_access assigns carrier_owner via auto_assign_carrier_owner
+        assert "carrier_owner" in member["roles"]
