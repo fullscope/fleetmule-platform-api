@@ -916,6 +916,75 @@ async def verify_portal_credentials(
     )
 
 
+@router.post(
+    "/portal/pay-past-due-fee",
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    responses={202: {"model": SyncResultRead}},
+)
+async def pay_past_due_fee(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    request_body: GetPermitDocumentRequest,
+    permit_type: PermitType = PermitType.california_ctc,
+) -> Any:
+    """Pay a vehicle's past-due California CTC compliance fee.
+
+    Triggered by the "Proceed payment" action shown when a CTC get-document
+    returns ``non_compliant`` with ``can_proceed_payment=True``.  Dispatches a
+    Celery task to the browser-worker (which logs in, pays the fee on the
+    SnapPay hosted checkout, then re-fetches the certificate) and returns 202.
+    Poll the task status via GET /portal/task/{task_id}.
+
+    Returns HTTP 404 if the portal is not California CTC.
+    Returns HTTP 422 if the vehicle is not found, not this carrier's, or has no
+    VIN.
+    """
+    if permit_type != PermitType.california_ctc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Past-due fee payment is only supported for California CTC",
+        )
+
+    from fleetmule_core.models.driver import Vehicle
+
+    vehicle = await db.get(Vehicle, request_body.vehicle_id)
+    if not vehicle or vehicle.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vehicle not found",
+        )
+    if not vehicle.vin:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Vehicle does not have a VIN — cannot pay a CTC fee",
+        )
+
+    from src.workers.celery_app import app as celery_app
+
+    task = celery_app.send_task(
+        "src.workers.tasks.permit_automation.pay_ctc_past_due_fee",
+        args=[client.id, request_body.vehicle_id, current_user.id],
+        queue="permits",
+    )
+    task_id = task.id if task is not None else "mock"
+    logger.info(
+        "permit_pay_ctc_fee_dispatched",
+        client_id=client.id,
+        vehicle_id=request_body.vehicle_id,
+        task_id=task_id,
+        user_id=current_user.id,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "task_id": task_id,
+            "status": "dispatched",
+            "message": "California CTC past-due fee payment started",
+        },
+    )
+
+
 @router.get(
     "/portal/task/{task_id}",
     response_model=PermitTaskStatusResponse,

@@ -580,6 +580,9 @@ async def _verify_credentials(
     from fleetmule_core.models.credential import ClientCredential
     from sqlmodel import select
 
+    logger.warning(
+        "_verify_credentials", carrier_id=carrier_id, permit_type=permit_type
+    )
     async with get_async_db() as db:
         stmt = select(CarrierPermitConfig).where(
             CarrierPermitConfig.client_id == carrier_id,
@@ -594,6 +597,26 @@ async def _verify_credentials(
         credential = await db.get(ClientCredential, config.credential_id)
         if not credential:
             return {"success": False, "error": "Credential not found"}
+
+        # Browser-acquisition portals (e.g. California CTC) have no HTTP client
+        # or ensure_session() — verify via a login-only browser flow instead.
+        browser_automation = _get_browser_automation(permit_type, credential, config)
+        if browser_automation is not None:
+            result = await browser_automation.verify_credentials()
+            if result.success:
+                logger.info(
+                    "permit_credential_verify_success",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                )
+                return {"success": True, "message": result.message}
+            logger.warning(
+                "permit_credential_verify_login_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=result.error,
+            )
+            return {"success": False, "error": result.error or result.message}
 
         portal_client = _get_portal_client(permit_type, credential, config)
         if not portal_client:
@@ -700,6 +723,45 @@ def _get_portal_client(permit_type: str, credential, config):
             username=credential.username,
             password=credential.password,
             config_data=config.config_data or {},
+        )
+
+    if permit_type == "california_ctc":
+        from fleetmule_core.integrations.permits.california_ctc_http import (
+            CaliforniaCTCClient,
+        )
+
+        return CaliforniaCTCClient(
+            username=credential.username,
+            password=credential.password,
+            config_data={**(config.config_data or {}), "headless": True},
+            totp_secret=credential.totp_secret,
+        )
+    return None
+
+
+def _get_browser_automation(permit_type: str, credential, config):
+    """Instantiate a browser ``BasePermitAutomation`` for credential verification.
+
+    Browser-acquisition portals (e.g. California CTC) are verified with a
+    login-only flow via ``verify_credentials()`` rather than the HTTP
+    ``ensure_session()`` path used by ``_get_portal_client``.
+
+    Returns None for permit types without a browser-automation verify path so
+    the caller falls through to the HTTP client path.
+    """
+    if permit_type == "california_ctc":
+        from fleetmule_core.integrations.permits.california_ctc import (
+            CaliforniaCTCPermitAutomation,
+        )
+
+        # portal_url is configured per carrier in config_data; the automation
+        # falls back to its built-in default when none is provided.
+        return CaliforniaCTCPermitAutomation(
+            portal_url=(config.config_data or {}).get("portal_url") or None,
+            username=credential.username,
+            password=credential.password,
+            totp_secret=credential.totp_secret,
+            headless=True,
         )
     return None
 
