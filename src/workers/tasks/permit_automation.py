@@ -797,7 +797,11 @@ async def _get_document_browser(
                                 permit_type, "enrollment_failed", portal_flash=_flash
                             ),
                             getattr(op_result, "screenshot_bytes", None),
-                            "image/png",
+                            getattr(
+                                op_result,
+                                "screenshot_content_type",
+                                "image/png",
+                            ),
                         )
 
     elif permit_type == "oregon":
@@ -1952,7 +1956,11 @@ async def _save_failure_proof(
     """
     base = {"success": False, "error": error, "message": message}
     if not proof_bytes:
-        return base
+        # Create a plain-text fallback so the vehicle always gets a failure record
+        proof_bytes = (
+            f"Permit attempt failed.\n\nError: {error}\n\nMessage: {message}"
+        ).encode()
+        content_type = "text/plain"
     try:
         from datetime import date
 
@@ -1966,7 +1974,15 @@ async def _save_failure_proof(
         ext = (
             "png"
             if "png" in content_type
-            else ("pdf" if "pdf" in content_type else "bin")
+            else (
+                "pdf"
+                if "pdf" in content_type
+                else (
+                    "html"
+                    if "html" in content_type
+                    else ("txt" if "plain" in content_type else "bin")
+                )
+            )
         )
         filename = f"{permit_type}_permit_attempt_{date.today().isoformat()}.{ext}"
         s3_key = f"clients/{carrier_id}/vehicle/{vehicle_id}/Permit/{filename}"
