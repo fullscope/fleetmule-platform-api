@@ -7,6 +7,7 @@ from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
 from fleetmule_core.models.uc_conversation import ConversationStatus
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, ContentType
+from fleetmule_core.models.user import User
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -19,6 +20,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.conversation_member_service import add_member
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
 from src.settings import settings as uc_settings
 
@@ -204,6 +206,18 @@ class TelegramIncomingMessageService:
             content_attributes=content_attributes,
             sender_name=sender_name,
         )
+
+        # Group/supergroup: if the Telegram sender is a linked staff user
+        # (their telegram_chat_id matches the sender's Telegram user id),
+        # assign them as a member of the conversation. Unmatched senders are
+        # external contacts and add no member.
+        if self.is_group:
+            staff_result = await self.db.exec(
+                select(User).where(User.telegram_chat_id == sender_id_str)
+            )
+            staff_user = staff_result.first()
+            if staff_user is not None:
+                await add_member(self.db, conversation.id, staff_user.id)
 
         # Step 5: dispatch events
         attachments = content_attributes.get("attachments")
