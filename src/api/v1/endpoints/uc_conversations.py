@@ -15,6 +15,7 @@ from fleetmule_core.models.uc_conversation_participant import UcConversationPart
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
 from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.task import TaskRead
 from pydantic import BaseModel, model_validator
@@ -1035,6 +1036,23 @@ async def add_conversation_member(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
+
+    # The target user must belong to the conversation's carrier, otherwise an
+    # owner/admin could assign someone from an unrelated carrier as a member.
+    # Platform-inbox conversations (carrier_id IS NULL) are system-admin only
+    # and have no carrier to check membership against, so skip the check there.
+    if conversation.carrier_id is not None:
+        membership = await db.exec(
+            select(UserCarrierRole.id).where(
+                UserCarrierRole.user_id == body.user_id,
+                UserCarrierRole.carrier_id == conversation.carrier_id,
+            )
+        )
+        if membership.first() is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="User is not a member of this carrier",
+            )
 
     await add_member(db, conversation_id, body.user_id)
     await _dispatch_members_changed(dispatcher, conversation)
