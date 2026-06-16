@@ -75,10 +75,16 @@ class TestSaveFailureProofSignature:
 
 
 class TestSaveFailureProofNoProof:
-    """When proof_bytes is None, _save_failure_proof returns base dict immediately."""
+    """When proof_bytes is None, _save_failure_proof synthesises a plain-text
+    fallback document and still tries to upload it to S3 + create a DB record.
 
-    async def test_returns_base_dict_when_no_proof_bytes(self):
-        """No proof_bytes → return {success: False, error, message} immediately."""
+    If S3/DB are unavailable (as in unit tests), the except clause returns the
+    base dict.  When infrastructure is available, a text document is attached
+    to the vehicle so every permit failure leaves a record.
+    """
+
+    async def test_returns_base_dict_when_no_proof_bytes_and_infra_unavailable(self):
+        """No proof_bytes + no S3/DB → falls through except, returns base dict."""
         from src.workers.tasks.permit_automation import _save_failure_proof
 
         result = await _save_failure_proof(
@@ -91,11 +97,79 @@ class TestSaveFailureProofNoProof:
             message="Login failed",
             proof_bytes=None,
         )
-        assert result == {
-            "success": False,
-            "error": "login_failed",
-            "message": "Login failed",
-        }
+        # Without S3/DB, the except clause returns the base dict
+        assert result["success"] is False
+        assert result["error"] == "login_failed"
+        assert result["message"] == "Login failed"
+
+    async def test_creates_text_fallback_when_proof_bytes_none(self):
+        """When proof_bytes is None, a plain-text fallback is synthesised and
+        uploaded to S3, then an EntityDocument is created."""
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from src.workers.tasks.permit_automation import _save_failure_proof
+
+        uploaded_content = {}
+        mock_s3 = MagicMock()
+
+        def capture_upload(file_content, object_name, content_type):
+            uploaded_content["bytes"] = file_content
+            uploaded_content["key"] = object_name
+            uploaded_content["content_type"] = content_type
+            return True
+
+        mock_s3.upload_file.side_effect = capture_upload
+
+        mock_doc = MagicMock()
+        mock_doc.id = 77
+        mock_doc.save = AsyncMock()
+
+        mock_file = MagicMock()
+        mock_file.save = AsyncMock()
+
+        mock_db = AsyncMock()
+
+        @asynccontextmanager
+        async def mock_get_async_db():
+            yield mock_db
+
+        with (
+            patch(
+                "src.workers.tasks.permit_automation.get_async_db",
+                mock_get_async_db,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.models.document.EntityDocument",
+                return_value=mock_doc,
+            ),
+            patch(
+                "fleetmule_core.models.document.EntityDocumentFile",
+                return_value=mock_file,
+            ),
+        ):
+            result = await _save_failure_proof(
+                carrier_id=1,
+                vehicle_id=2,
+                user_id=3,
+                permit_type="oregon",
+                portal_name="Oregon WMT",
+                error="login_failed",
+                message="Login failed",
+                proof_bytes=None,
+            )
+
+        # The synthesised text was uploaded
+        assert uploaded_content["content_type"] == "text/plain"
+        assert b"login_failed" in uploaded_content["bytes"]
+        assert uploaded_content["key"].endswith(".txt")
+        # Result includes the proof document id
+        assert result["success"] is False
+        assert result["proof_document_id"] == 77
 
     async def test_opens_fresh_session_when_proof_bytes_present(self, db):
         """When proof_bytes are provided, _save_failure_proof opens get_async_db()."""
