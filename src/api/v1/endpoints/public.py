@@ -785,6 +785,78 @@ async def patch_consents(
 
     background_tasks.add_task(_send_consent_email)
 
+    # Auto-upload MVR and PSP consent PDFs to driver's Documents tab (fire-and-forget)
+    async def _upload_consent_documents() -> None:
+        try:
+            from fleetmule_core.models.document import EntityType as DocEntityType
+            from fleetmule_core.services.docs.documents import upload_system_document
+            from fleetmule_core.services.docs.pdf import pdf_service
+
+            try:
+                await db.refresh(driver, ["client"])
+                client_name = driver.client.name if driver.client else "your carrier"
+            except Exception:
+                logger.debug("client_name_lookup_failed", exc_info=True)
+                client_name = "your carrier"
+            driver_name = f"{driver.first_name} {driver.last_name}"
+            signed_date = datetime.now(UTC).strftime("%Y-%m-%d")
+            signature_name = app.signature_name or driver_name
+            signature_data = app.signature_data
+            safe_name = driver_name.replace(" ", "_")
+        except Exception:
+            logger.exception("consent_doc_upload_init_failed", driver_id=driver.id)
+            return
+
+        if app.mvr_release_consent is True:
+            try:
+                mvr_pdf = pdf_service.generate_mvr_release_consent_pdf(
+                    driver_name=driver_name,
+                    signature_name=signature_name,
+                    signature_data=signature_data,
+                    signed_date=signed_date,
+                    company_name=client_name,
+                    license_number=driver.license_number,
+                    license_state=driver.license_state,
+                )
+                await upload_system_document(
+                    db,
+                    client_id=driver.client_id,
+                    entity_type=DocEntityType.candidate,
+                    entity_id=driver.id,
+                    document_type="MVR consent form",
+                    pdf_bytes=mvr_pdf,
+                    filename=f"{safe_name}_mvr_consent.pdf",
+                    skip_if_exists=True,
+                    notes="Auto-generated on consent submission",
+                )
+            except Exception:
+                logger.exception("mvr_consent_doc_upload_failed", driver_id=driver.id)
+
+        if app.psp_consent is True:
+            try:
+                psp_pdf = pdf_service.generate_psp_consent_pdf(
+                    driver_name=driver_name,
+                    signature_name=signature_name,
+                    signature_data=signature_data,
+                    signed_date=signed_date,
+                    company_name=client_name,
+                )
+                await upload_system_document(
+                    db,
+                    client_id=driver.client_id,
+                    entity_type=DocEntityType.candidate,
+                    entity_id=driver.id,
+                    document_type="PSP consent form",
+                    pdf_bytes=psp_pdf,
+                    filename=f"{safe_name}_psp_consent.pdf",
+                    skip_if_exists=True,
+                    notes="Auto-generated on consent submission",
+                )
+            except Exception:
+                logger.exception("psp_consent_doc_upload_failed", driver_id=driver.id)
+
+    background_tasks.add_task(_upload_consent_documents)
+
     return {
         "fcra_consent": app.fcra_consent,
         "psp_consent": app.psp_consent,
