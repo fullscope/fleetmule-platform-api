@@ -594,7 +594,9 @@ async def _get_document_browser(
             "UnitNumber": vehicle.unit_number or "",
             "PlateNumber": vehicle.license_plate or "",
             "RegisteredState": registered_state,
-            "CombinedGrossWeight": "80000",
+            # Use the vehicle's recorded weight when available, falling back to
+            # a typical Class-8 combined gross weight.
+            "CombinedGrossWeight": str(vehicle.unloaded_weight_lbs or 80000),
             "Country": "USA",
             "ModelYear": str(vehicle.year or ""),
             "Make": vehicle.make or "",
@@ -628,11 +630,11 @@ async def _get_document_browser(
         carrier_city = getattr(carrier, "city", "") or ""
         carrier_zip_code = getattr(carrier, "zip_code", "") or ""
 
-        # Pre-load payment cards for portals that need them (NY, NM).
+        # Pre-load payment cards for portals that need them (NY, NM, CA CTC).
         # Capture decrypted values immediately — the model properties may
         # require the session; capture before it closes.
         _payment_cards_raw: list[dict] = []
-        if permit_type in ("new_york", "new_mexico"):
+        if permit_type in ("new_york", "new_mexico", "california_ctc"):
             from fleetmule_core.models.payment_card import ClientPaymentCard
 
             card_stmt = (
@@ -990,6 +992,186 @@ async def _get_document_browser(
                     getattr(op_result, "screenshot_bytes", None),
                     "image/png",
                 )
+
+    elif permit_type == "california_ctc":
+        # CA CTC get-document mirrors the list-vehicle flow: log in, open the
+        # fleet grid, find the row by VIN, and act on its "Compliance Status".
+        #   - Compliant      → download the Compliance Certificate PDF.
+        #   - Non-Compliant  → read the reasons from the details modal and
+        #                      return them to the user (no document); a
+        #                      "Past Due Fee" reason is payable online.
+        #   - Not on portal  → register the vehicle (acquisition automation).
+        from fleetmule_core.integrations.permits.california_ctc_http import (
+            CaliforniaCTCClient,
+        )
+
+        ctc_client = CaliforniaCTCClient(
+            username=cred_username,
+            password=cred_password,
+            config_data={**config_data, "headless": True},
+            totp_secret=cred_totp_secret,
+        )
+
+        doc_result = None
+        try:
+            doc_result = await ctc_client.get_compliance_document(vehicle_vin)
+        except RuntimeError as login_exc:
+            # confirm_logged_in raises RuntimeError when the Okta flow did not
+            # reach the authenticated dashboard (bad credentials / failed 2FA).
+            logger.warning(
+                "permit_document_browser_login_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(login_exc),
+            )
+            _failure_info = (
+                "login_failed",
+                _user_message(permit_type, "login_failed"),
+                None,
+                "image/png",
+            )
+
+        if _failure_info is None and doc_result is not None:
+            if doc_result.status == "compliant":
+                pdf_bytes = doc_result.document_bytes
+                action = "fetched"
+                if not pdf_bytes:
+                    # Compliant on the portal, but the certificate download
+                    # itself failed — surface a retryable error.
+                    _failure_info = (
+                        "enrolled_but_no_pdf",
+                        (
+                            "This vehicle is compliant on California CTC but "
+                            "the certificate could not be downloaded. Please "
+                            "try again in a few minutes."
+                        ),
+                        None,
+                        "image/png",
+                    )
+            elif doc_result.status == "non_compliant":
+                # Surface the portal's reasons so the frontend can show the
+                # "Compliance Status Details" to the user.  When a past-due fee
+                # is among them, ``can_proceed_payment`` lets the UI offer a
+                # "Proceed payment" button.
+                #
+                # The "Proceed payment" action dispatches the
+                # ``pay_ctc_past_due_fee`` task (see below) — it is NOT auto-run
+                # here, because get-document is a read operation and paying
+                # charges the carrier's card.  The user must confirm first.
+                reasons = doc_result.reasons
+                logger.info(
+                    "permit_document_browser_ctc_non_compliant",
+                    carrier_id=carrier_id,
+                    vehicle_id=vehicle_id,
+                    vin=vehicle_vin,
+                    reasons=reasons,
+                    can_proceed_payment=doc_result.can_proceed_payment,
+                )
+                reasons_text = "; ".join(reasons) if reasons else "Non-compliant"
+                return {
+                    "success": False,
+                    "error": "non_compliant",
+                    "message": (
+                        "This vehicle is non-compliant on California CTC: "
+                        f"{reasons_text}."
+                    ),
+                    "reasons": reasons,
+                    "can_proceed_payment": doc_result.can_proceed_payment,
+                }
+            elif doc_result.status == "not_found":
+                # Vehicle is not on the CTC portal — register it.  Acquisition
+                # fees are variable (read from the portal payment page), so a
+                # payment card is required.
+                logger.info(
+                    "permit_document_browser_auto_enroll_starting",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vehicle_vin,
+                )
+                if not _payment_cards_raw:
+                    logger.warning(
+                        "permit_document_browser_no_payment_card",
+                        carrier_id=carrier_id,
+                        permit_type=permit_type,
+                    )
+                    return {
+                        "success": False,
+                        "error": "no_payment_card",
+                        "message": _user_message(permit_type, "no_payment_card"),
+                    }
+
+                # Register the vehicle on the CTC fleet via the proven wizard
+                # flow (CaliforniaCTCClient.add_vehicle) — the same client we
+                # already used for get_compliance_document.  The legacy
+                # CaliforniaCTCPermitAutomation selectors are placeholders that
+                # don't match the real portal (it hangs after login), so we
+                # drive the actual fleet-information / Kendo-grid wizard instead.
+                add_vehicle_data = {
+                    "VIN": vehicle_vin,
+                    "UnitNumber": vehicle_unit_number,
+                    "PlateNumber": vehicle_license_plate,
+                    "RegisteredState": vehicle_license_plate_state,
+                    # Use the vehicle's recorded weight when available, falling
+                    # back to a typical Class-8 combined gross weight.
+                    "CombinedGrossWeight": str(vehicle_unloaded_weight_lbs or 80000),
+                    "Country": "US",
+                    "ModelYear": str(vehicle_year or ""),
+                    "Make": vehicle_make,
+                }
+                add_result = await ctc_client.add_vehicle(add_vehicle_data)
+                if not add_result.success:
+                    logger.warning(
+                        "permit_document_browser_auto_enroll_failed",
+                        carrier_id=carrier_id,
+                        vin=vehicle_vin,
+                        error=add_result.error,
+                    )
+                    _ctc_code = (
+                        add_result.error
+                        if add_result.error in _CLEAN_MESSAGES
+                        else "enrollment_failed"
+                    )
+                    _ctc_flash = (
+                        add_result.message
+                        if _is_clean_message(add_result.message)
+                        else None
+                    )
+                    _failure_info = (
+                        _ctc_code,
+                        _user_message(permit_type, _ctc_code, portal_flash=_ctc_flash),
+                        add_result.screenshot_bytes,
+                        "image/png",
+                    )
+                else:
+                    # Vehicle registered.  A newly-added vehicle is non-compliant
+                    # until its compliance fee is paid, so chain the pay task —
+                    # it pays the fee with the configured card and then
+                    # re-fetches the now-available certificate (behavior #1:
+                    # register → pay → get document).
+                    logger.info(
+                        "permit_document_browser_auto_enroll_succeeded",
+                        carrier_id=carrier_id,
+                        vin=vehicle_vin,
+                    )
+                    # Delay the fee payment so the CTC portal has time to
+                    # finish registering the just-added vehicle — the past-due
+                    # fee isn't payable until the vehicle is fully propagated.
+                    app.send_task(
+                        "src.workers.tasks.permit_automation.pay_ctc_past_due_fee",
+                        args=[carrier_id, vehicle_id, user_id],
+                        queue="permits",
+                        countdown=30,
+                    )
+                    return {
+                        "success": True,
+                        "message": (
+                            "Vehicle registered on California CTC. Paying the "
+                            "compliance fee with the configured card and fetching "
+                            "the certificate now — it will appear on the vehicle "
+                            "shortly."
+                        ),
+                        "error": None,
+                    }
 
     else:
         # All other browser portals use BasePermitAutomation subclasses
@@ -1411,6 +1593,7 @@ async def _get_document_browser(
         "new_mexico": "New Mexico weight-distance tax permit",
         "new_york": "New York highway use tax permit",
         "connecticut": "Connecticut carrier tax permit",
+        "california_ctc": "California carrier transport certificate",
     }
     doc_type = _PERMIT_DOC_TYPE_MAP.get(permit_type, f"{portal_name} Permit")
 
@@ -1516,6 +1699,230 @@ async def _get_document_browser(
         # Re-raise so the task surface shows the real error rather than
         # silently swallowing it.  The S3 artifact is already safe.
         raise
+
+
+@app.task(
+    name="src.workers.tasks.permit_automation.pay_ctc_past_due_fee",
+    bind=True,
+    # max_retries=0: NEVER auto-retry.  This task charges the carrier's payment
+    # card on the SnapPay hosted checkout; a Celery retry after a transient
+    # failure (e.g. the RDS idle-connection drop during the captcha wait) could
+    # double-charge.  The user can safely re-trigger from the UI — the portal's
+    # cart is emptied at the start of each run so a re-run never stacks fees.
+    max_retries=0,
+    soft_time_limit=540,
+    time_limit=600,
+    queue="permits",
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def pay_ctc_past_due_fee(
+    self,
+    carrier_id: int,
+    vehicle_id: int,
+    user_id: int,
+) -> dict:
+    """Pay a vehicle's past-due California CTC compliance fee, then re-fetch.
+
+    Dispatched by the "Proceed payment" action when a CTC get-document returns
+    ``non_compliant`` with ``can_proceed_payment=True``.
+    """
+    try:
+        return run_async(_pay_ctc_past_due_fee(carrier_id, vehicle_id, user_id))
+    except Exception as exc:
+        logger.error(
+            "permit_pay_ctc_fee_task_failed",
+            carrier_id=carrier_id,
+            vehicle_id=vehicle_id,
+            error=str(exc),
+            exc_info=True,
+        )
+        raise
+
+
+async def _pay_ctc_past_due_fee(
+    carrier_id: int,
+    vehicle_id: int,
+    user_id: int,
+) -> dict:
+    """Read DB data, pay the CTC past-due fee via browser, then re-fetch the cert.
+
+    Mirrors the two-phase session discipline of ``_get_document_browser``: load
+    everything needed as plain values and CLOSE the DB session before any
+    browser/captcha work (which can exceed the RDS idle-connection timeout).
+    On a successful payment, dispatches ``get_permit_document_browser`` so the
+    now-available Compliance Certificate is fetched and filed automatically.
+    """
+    permit_type = "california_ctc"
+
+    from fleetmule_core.integrations.permits.california_ctc_http import (
+        CaliforniaCTCClient,
+    )
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+    from fleetmule_core.models.credential import ClientCredential
+    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.payment_card import ClientPaymentCard
+    from sqlmodel import select
+
+    # ------------------------------------------------------------------
+    # Phase 1: read all DB data, then close the session.
+    # ------------------------------------------------------------------
+    async with get_async_db() as db:
+        vehicle = await db.get(Vehicle, vehicle_id)
+        if not vehicle or vehicle.client_id != carrier_id:
+            return {
+                "success": False,
+                "error": "vehicle_not_found",
+                "message": "Vehicle not found",
+            }
+        if not vehicle.vin:
+            return {
+                "success": False,
+                "error": "no_vin",
+                "message": "Vehicle does not have a VIN",
+            }
+        vehicle_vin = vehicle.vin
+
+        stmt = select(CarrierPermitConfig).where(
+            CarrierPermitConfig.client_id == carrier_id,
+            CarrierPermitConfig.permit_type == permit_type,
+            CarrierPermitConfig.is_active == True,  # noqa: E712
+        )
+        config = (await db.execute(stmt)).scalars().first()
+        if not config or not config.credential_id:
+            return {
+                "success": False,
+                "error": "no_config",
+                "message": "No active California CTC permit config or credentials",
+            }
+
+        credential = await db.get(ClientCredential, config.credential_id)
+        if not credential or credential.client_id != carrier_id:
+            return {
+                "success": False,
+                "error": "no_credential",
+                "message": "Linked credential not found",
+            }
+        cred_username = credential.username
+        cred_password = credential.password
+        cred_totp_secret = credential.totp_secret
+        config_data = config.config_data or {}
+
+        carrier = await db.get(Client, carrier_id)
+        carrier_address = getattr(carrier, "address", "") or ""
+        carrier_city = getattr(carrier, "city", "") or ""
+        carrier_state = getattr(carrier, "state", "") or ""
+        carrier_zip_code = getattr(carrier, "zip_code", "") or ""
+
+        # Default card first (is_default_backup ascending → primary before
+        # backup), matching the get-document auto-enroll card selection.
+        card_stmt = (
+            select(ClientPaymentCard)
+            .where(
+                ClientPaymentCard.client_id == carrier_id,
+                ClientPaymentCard.is_active == True,  # noqa: E712
+            )
+            .order_by(ClientPaymentCard.is_default_backup.asc())
+        )
+        cards = list((await db.execute(card_stmt)).scalars().all())
+        if not cards:
+            return {
+                "success": False,
+                "error": "no_payment_card",
+                "message": _user_message(permit_type, "no_payment_card"),
+            }
+        card = cards[0]
+        payment_card = {
+            "card_number": card.card_number_decrypted,
+            "expiry": card.card_expiry_decrypted,
+            "cvv": card.card_cvv_decrypted,
+            "card_holder_name": card.card_holder_name or "",
+            "billing_address": carrier_address,
+            "billing_city": carrier_city,
+            "billing_state": carrier_state,
+            "billing_zip": card.billing_zip or carrier_zip_code,
+            "billing_country": "US",
+            "billing_email": cred_username,
+        }
+    # --- session is now CLOSED; no DB connection held during browser work ---
+
+    # ------------------------------------------------------------------
+    # Phase 2: browser payment (no DB session open).
+    # ------------------------------------------------------------------
+    # CaptchaSonic key for the SnapPay hCaptcha on the payment form.  Sourced from
+    # APP_CAPTCHASONIC_API_KEY (settings.CAPTCHASONIC_API_KEY) and passed via
+    # config_data — the CTC client reads it as config_data["captchasonic_api_key"].
+    # Without it, the captcha falls back to a plain checkbox click that cannot
+    # clear an interactive image challenge.
+    from src.settings import get_settings
+
+    captchasonic_key = get_settings().CAPTCHASONIC_API_KEY.get_secret_value()
+    pay_config_data = {**config_data}
+    if captchasonic_key:
+        pay_config_data["captchasonic_api_key"] = captchasonic_key
+    # TEMP flag to switch the CaptchaSonic solving mode while validating the live
+    # Enterprise widget: "image" drives the tile grid in the browser, "token"
+    # injects a solved response token.  Using image mode for now.
+    pay_config_data.setdefault("captchasonic_mode", "image")
+
+    ctc_client = CaliforniaCTCClient(
+        username=cred_username,
+        password=cred_password,
+        config_data={**pay_config_data, "headless": True},
+        totp_secret=cred_totp_secret,
+    )
+    pay_result = await ctc_client.pay_past_due_fee(
+        vehicle_vin,
+        payment_card,
+        billing_email=cred_username,
+    )
+
+    logger.info(
+        "permit_pay_ctc_fee_result",
+        carrier_id=carrier_id,
+        vehicle_id=vehicle_id,
+        vin=vehicle_vin,
+        success=pay_result.success,
+        error=pay_result.error,
+    )
+
+    if not pay_result.success:
+        _code = pay_result.error or "payment_failed"
+        _flash = pay_result.message if _is_clean_message(pay_result.message) else None
+        return await _save_failure_proof(
+            carrier_id=carrier_id,
+            vehicle_id=vehicle_id,
+            user_id=user_id,
+            permit_type=permit_type,
+            portal_name="California CTC",
+            error=_code,
+            message=_user_message(permit_type, _code, portal_flash=_flash),
+            proof_bytes=pay_result.screenshot_bytes,
+            content_type=pay_result.screenshot_content_type,
+        )
+
+    # Payment accepted — fetch the now-available Compliance Certificate.  Run it
+    # as its own task (not inline) so its long PDF-poll has a fresh session and
+    # this payment task returns promptly.
+    app.send_task(
+        "src.workers.tasks.permit_automation.get_permit_document_browser",
+        args=[carrier_id, permit_type, vehicle_id, user_id],
+        queue="permits",
+    )
+    logger.info(
+        "permit_pay_ctc_fee_succeeded_refetch_dispatched",
+        carrier_id=carrier_id,
+        vehicle_id=vehicle_id,
+        vin=vehicle_vin,
+    )
+    return {
+        "success": True,
+        "message": (
+            "California CTC past-due fee paid. Fetching the updated compliance "
+            "certificate now — it will appear on the vehicle shortly."
+        ),
+        "error": None,
+    }
 
 
 async def _save_failure_proof(

@@ -296,6 +296,10 @@ class ThirdPartySettings(BaseSettings):
     # CAPTCHA solver — CapSolver API (used for Kentucky KYU reCAPTCHA bypass)
     CAPSOLVER_API_KEY: SecretStr = SecretStr("")
 
+    # CAPTCHA solver — CaptchaSonic API (used for the California CTC SnapPay
+    # hCaptcha on the past-due-fee payment flow)
+    CAPTCHASONIC_API_KEY: SecretStr = SecretStr("")
+
     # Telegram
     TELEGRAM_BOT_TOKEN: SecretStr = Field(
         SecretStr(""), validation_alias="TELEGRAM_BOT_TOKEN"

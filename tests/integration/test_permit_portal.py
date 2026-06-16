@@ -722,10 +722,10 @@ class TestAddVehicleToPortalEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Uninvestigated portal (California CTC) has no ADD_VEHICLE capability → 404."""
+        """Uninvestigated portal (IRP) has no ADD_VEHICLE capability → 404."""
         carrier = await _create_carrier(db, admin_user, "9700002")
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=california_ctc",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=irp",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"vehicle_id": 1},
         )
@@ -856,6 +856,23 @@ class TestVerifyPortalCredentialsEndpoint:
     ):
         """Returns 202 and dispatches a verify task for Kentucky."""
         carrier = await _create_carrier(db, admin_user, "9900001")
+        # The verify endpoint validates config + credential up-front (fast-fail
+        # 422) before dispatching, so an active config must exist.
+        credential = ClientCredential(
+            client_id=carrier.id,
+            portal_name="kentucky_permit_portal",
+            username="testuser",
+            password="testpass",
+        )
+        await credential.save(db)
+        config = CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type="kentucky",
+            credential_id=credential.id,
+            is_active=True,
+            config_data={},
+        )
+        await config.save(db)
 
         dispatched: list = []
 
@@ -888,10 +905,10 @@ class TestVerifyPortalCredentialsEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Uninvestigated portal (California CTC) has no AUTHENTICATE capability → 404."""
+        """Uninvestigated portal (IRP) has no AUTHENTICATE capability → 404."""
         carrier = await _create_carrier(db, admin_user, "9900002")
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/credentials/verify?permit_type=california_ctc",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/credentials/verify?permit_type=irp",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
@@ -951,10 +968,10 @@ class TestPortalInventoryEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Uninvestigated portal (California CTC) has no LIST_VEHICLES capability → 404."""
+        """Uninvestigated portal (IRP) has no LIST_VEHICLES capability → 404."""
         carrier = await _create_carrier(db, admin_user, "9910001")
         response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory?permit_type=california_ctc",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory?permit_type=irp",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
