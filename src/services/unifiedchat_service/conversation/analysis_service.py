@@ -23,11 +23,16 @@ Flow:
    owning carrier and the conversation's default linked driver/candidate — into
    the prompt, and expose the carrier's wider driver/candidate rosters as
    on-demand tools (``AnalysisDeps``) so the model can link a task to whichever
-   person the message names without inlining the whole roster every run.
+   person the message names without inlining the whole roster every run. Also
+   load the conversation's staff members (the people working it) — these are the
+   candidate assignees for any task the run creates, listed in the prompt so the
+   model can pick the best one.
 4. Run the combined agent (capped at one tool-call round, then output).
 5. Persist the summary activity — only when the conversation is driver-linked
    and the model marked it significant. Persist each non-duplicate proposed
-   task (+ subtasks + downloaded files).
+   task (+ assignee + subtasks + downloaded files). The assignee the model
+   chooses is validated against the actual member set here (authoritative, like
+   dedup): a hallucinated id is dropped and a fallback member chosen.
 6. Track the single call's LLM token usage (under the conversation-analysis
    category) and emit a ``CONVERSATION_UPDATED`` event carrying both
    ``summary_added`` and ``tasks_created`` so the frontend can refresh the
@@ -53,6 +58,7 @@ from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.user import User
 from fleetmule_core.services import driver_service, hiring_service
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -67,6 +73,9 @@ from src.services.unifiedchat_service.conversation.analysis import (
 )
 from src.services.unifiedchat_service.conversation.attachment_ingest import (
     attach_message_files_to_task,
+)
+from src.services.unifiedchat_service.conversation_member_service import (
+    list_member_user_ids,
 )
 from src.services.unifiedchat_service.usage_tracking import (
     track_conversation_analysis_tokens,
@@ -149,6 +158,19 @@ class ConversationAnalysisService:
             )
             return
 
+        # When task creation is disabled the pass only produces a driver
+        # summary, so a non-driver conversation has nothing to do — skip before
+        # spending any LLM tokens. (The listener already filters this; re-check
+        # here in case the toggle flipped during the debounce window, and so a
+        # Celery retry stays correct.)
+        tasks_enabled = conversation.ai_task_creation_enabled
+        if not tasks_enabled and driver is None:
+            logger.info(
+                "conversation_analysis_skip_disabled_no_driver",
+                conversation_id=conversation_id,
+            )
+            return
+
         # The prior summary is both context and the high-water mark: only
         # messages newer than it are "new" content to analyse.
         prior_activity = (
@@ -173,14 +195,27 @@ class ConversationAnalysisService:
             )
             return
 
-        existing_keys, existing_summary = await self._load_existing_ai_tasks(
-            conversation_id
-        )
-        entity_context = await self._build_entity_context(carrier_id, driver)
-        deps = AnalysisDeps(
-            list_drivers=partial(self._format_driver_roster, carrier_id),
-            list_candidates=partial(self._format_candidate_roster, carrier_id),
-        )
+        # Task-only context (existing tasks, entity roster, member assignees) is
+        # built only when task creation is enabled — the summary-only run does
+        # not use it, so loading it would be wasted DB work and prompt tokens.
+        existing_keys: set[str] = set()
+        existing_summary = ""
+        entity_context = ""
+        members_summary = ""
+        member_ids: set[int] = set()
+        deps: AnalysisDeps | None = None
+        if tasks_enabled:
+            existing_keys, existing_summary = await self._load_existing_ai_tasks(
+                conversation_id
+            )
+            entity_context = await self._build_entity_context(carrier_id, driver)
+            members = await self._load_conversation_members(conversation_id)
+            members_summary = self._format_members_context(members)
+            member_ids = {m.id for m in members}
+            deps = AnalysisDeps(
+                list_drivers=partial(self._format_driver_roster, carrier_id),
+                list_candidates=partial(self._format_candidate_roster, carrier_id),
+            )
 
         try:
             output, usage = await analyse_conversation(
@@ -188,8 +223,10 @@ class ConversationAnalysisService:
                 prior_summary=prior_summary,
                 existing_tasks_summary=existing_summary,
                 entity_context=entity_context,
+                members_summary=members_summary,
                 deps=deps,
                 today=datetime.now(UTC).date(),
+                tasks_enabled=tasks_enabled,
             )
         except Exception:
             logger.exception(
@@ -220,8 +257,13 @@ class ConversationAnalysisService:
 
         # --- Task half: persist at most ONE task per run. Multiple actionable
         # items in the content are folded into that task's subtasks by the model.
+        # When task creation is disabled the summary-only run returns task=None,
+        # so there is nothing to persist here — the suppression is enforced at
+        # the model layer (lean prompt, no task output) rather than discarded
+        # after the fact.
         message_by_id = {m.id: m for m in messages}
         created_count = 0
+        assigned_to: int | None = None
         proposed = output.task
         if proposed is not None:
             key = self._normalize_key(proposed.dedup_key)
@@ -232,11 +274,15 @@ class ConversationAnalysisService:
                     dedup_key=key,
                 )
             else:
+                assigned_to = self._resolve_assignee(
+                    proposed.assignee_id, member_ids, conversation
+                )
                 task = await self._persist_task(
                     conversation=conversation,
                     carrier_id=carrier_id,
                     proposed=proposed,
                     dedup_key=key,
+                    assignee_id=assigned_to,
                     message_by_id=message_by_id,
                 )
                 if task is not None:
@@ -268,6 +314,8 @@ class ConversationAnalysisService:
             summary_added=activity is not None,
             proposed_tasks=1 if output.task is not None else 0,
             tasks_created=created_count,
+            task_assignee_id=assigned_to,
+            member_count=len(member_ids),
             # The model's own explanation of what it found / why nothing was
             # created — the key signal when proposed_tasks=0 (model declined vs.
             # already covered by an existing task).
@@ -371,6 +419,70 @@ class ConversationAnalysisService:
             )
 
         return "\n\n".join(sections)
+
+    async def _load_conversation_members(
+        self, conversation_id: int
+    ) -> list[User]:
+        """Load the conversation's staff members (the task's assignee pool).
+
+        Members are the carrier users actively working the conversation (anyone
+        who sent an outgoing message, answered a call, or was added manually).
+        Returned in assignment order (oldest first), matching the order
+        ``list_member_user_ids`` yields. Empty when the conversation has none.
+        """
+        user_ids = await list_member_user_ids(self.db, conversation_id)
+        if not user_ids:
+            return []
+        result = await self.db.exec(select(User).where(User.id.in_(user_ids)))
+        by_id = {u.id: u for u in result.all()}
+        return [by_id[uid] for uid in user_ids if uid in by_id]
+
+    @staticmethod
+    def _format_members_context(members: Sequence[User]) -> str:
+        """Format the member roster for the prompt — one line per staff user.
+
+        Each line exposes the platform ``user_id`` the model copies into a task's
+        ``assignee_id`` plus the name/email/role it matches against the message
+        senders. Empty string when there are no members.
+        """
+        lines: list[str] = []
+        for u in members:
+            name = f"{u.first_name} {u.last_name or ''}".strip()
+            bits = [f"user_id={u.id}", f"name={name}"]
+            if u.email:
+                bits.append(f"email={u.email}")
+            if u.role:
+                bits.append(f"role={u.role}")
+            lines.append("- " + ", ".join(bits))
+        return "\n".join(lines)
+
+    def _resolve_assignee(
+        self,
+        proposed_id: int | None,
+        member_ids: set[int],
+        conversation: UcConversation,
+    ) -> int | None:
+        """Pick the task's assignee, authoritatively constrained to members.
+
+        The model proposes an assignee from the conversation's members; we honour
+        it only when it really is one (guarding against a hallucinated id). When
+        the model gives nothing usable, fall back to the conversation's own
+        assignee if they are a member, then to the sole member when there is no
+        ambiguity. Returns None when no member can be chosen.
+        """
+        if proposed_id is not None and proposed_id in member_ids:
+            return proposed_id
+        if proposed_id is not None:
+            logger.info(
+                "conversation_analysis_assignee_not_member",
+                conversation_id=conversation.id,
+                proposed_assignee_id=proposed_id,
+            )
+        if conversation.assignee_id in member_ids:
+            return conversation.assignee_id
+        if len(member_ids) == 1:
+            return next(iter(member_ids))
+        return None
 
     async def _format_driver_roster(self, carrier_id: int) -> str:
         """Tool body for ``list_carrier_drivers``: the carrier's active drivers.
@@ -519,7 +631,13 @@ class ConversationAnalysisService:
         if m.message_type == "incoming":
             return m.sender_name or default_name
         if m.message_type == "outgoing":
-            return m.sender_name or "operator"
+            base = m.sender_name or "operator"
+            # Tag the staff sender with their platform user_id so the model can
+            # map an outgoing message to a conversation member when choosing the
+            # task's assignee.
+            if m.sender_id is not None:
+                return f"{base} (staff user_id={m.sender_id})"
+            return base
         return m.sender_name or m.message_type or "system"
 
     @staticmethod
@@ -557,6 +675,7 @@ class ConversationAnalysisService:
         carrier_id: int,
         proposed: ProposedTask,
         dedup_key: str,
+        assignee_id: int | None,
         message_by_id: dict[int, UcMessage],
     ) -> Task | None:
         task = Task(
@@ -570,6 +689,7 @@ class ConversationAnalysisService:
             module="unifiedchat",
             linked_entity_type=proposed.linked_entity_type,
             linked_entity_id=proposed.linked_entity_id,
+            assignee_id=assignee_id,
             created_by=None,
             created_source=TaskCreatedSource.ai_agent,
             source_conversation_id=conversation.id,

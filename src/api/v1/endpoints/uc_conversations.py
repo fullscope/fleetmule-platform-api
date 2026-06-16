@@ -953,6 +953,25 @@ async def _assert_can_manage_members(
         )
 
 
+async def _assert_can_manage_task_creation(
+    db: AsyncSession, user: User, conversation: UcConversation
+) -> None:
+    """Only a carrier owner/admin (``inboxes.manage``) may toggle AI task creation.
+
+    Unlike member management, there is no platform-inbox (``carrier_id IS NULL``)
+    allowance: such conversations never auto-create tasks anyway, and the toggle
+    is exclusively a carrier owner/admin control — a system admin without a
+    carrier role must not flip it.
+    """
+    if conversation.carrier_id is None or not await has_carrier_permission(
+        db, user, conversation.carrier_id, _MANAGE_MEMBERS_PERMISSION
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the carrier owner or admin can change AI task creation.",
+        )
+
+
 async def _dispatch_members_changed(dispatcher, conversation: UcConversation) -> None:
     """Notify clients to refresh after a conversation's member list changes."""
     await dispatcher.dispatch(
@@ -1137,6 +1156,10 @@ async def update_conversation(
 
     old_status = conversation.status
     data = body.model_dump(exclude_unset=True)
+    # Toggling AI task creation is a carrier owner/admin-only control; gate it
+    # without blocking the other (scope-only) fields in the same request.
+    if "ai_task_creation_enabled" in data:
+        await _assert_can_manage_task_creation(db, current_user, conversation)
     for key, value in data.items():
         setattr(conversation, key, value)
     await conversation.save(db)

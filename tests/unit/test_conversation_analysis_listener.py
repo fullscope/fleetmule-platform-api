@@ -70,10 +70,11 @@ def patched_db_lookup():
         yield {"UcConversation": MConv, "UcContact": MContact}
 
 
-def _conv(*, carrier_id=None, contact_id=20) -> MagicMock:
+def _conv(*, carrier_id=None, contact_id=20, ai_task_creation_enabled=True) -> MagicMock:
     conv = MagicMock()
     conv.carrier_id = carrier_id
     conv.contact_id = contact_id
+    conv.ai_task_creation_enabled = ai_task_creation_enabled
     return conv
 
 
@@ -148,14 +149,44 @@ class TestListenerEligibilityGate:
         """A carrier conversation with no contact-driver still schedules."""
         ctx, celery = _make_ctx()
         patched_db_lookup["UcConversation"].find.return_value = _conv(carrier_id=7)
-        # Contact lookup should not even be needed once carrier is present.
+        patched_db_lookup["UcContact"].find.return_value = _contact(driver_id=None)
 
         await on_message_event_for_analysis(
             {"conversation_id": 5, "message_id": 7}, ctx
         )
 
         celery.send_task.assert_called_once()
-        patched_db_lookup["UcContact"].find.assert_not_awaited()
+
+    async def test_skips_when_disabled_and_no_driver(self, patched_db_lookup):
+        """Toggle off + non-driver conversation: nothing left to do (no task, no
+        summary), so scheduling is skipped to save tokens."""
+        ctx, celery = _make_ctx()
+        patched_db_lookup["UcConversation"].find.return_value = _conv(
+            carrier_id=7, ai_task_creation_enabled=False
+        )
+        patched_db_lookup["UcContact"].find.return_value = _contact(driver_id=None)
+
+        await on_message_event_for_analysis(
+            {"conversation_id": 5, "message_id": 1}, ctx
+        )
+
+        assert celery.send_task.call_count == 0
+        ctx.redis.set.assert_not_awaited()
+
+    async def test_schedules_when_disabled_but_driver_linked(self, patched_db_lookup):
+        """Toggle off but driver-linked: still runs so the summary is refreshed
+        (the suppressed task is enforced in the analysis service)."""
+        ctx, celery = _make_ctx()
+        patched_db_lookup["UcConversation"].find.return_value = _conv(
+            carrier_id=7, ai_task_creation_enabled=False
+        )
+        patched_db_lookup["UcContact"].find.return_value = _contact(driver_id=42)
+
+        await on_message_event_for_analysis(
+            {"conversation_id": 5, "message_id": 7}, ctx
+        )
+
+        celery.send_task.assert_called_once()
 
     async def test_schedules_when_driver_linked_without_carrier(
         self, patched_db_lookup

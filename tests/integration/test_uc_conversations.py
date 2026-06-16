@@ -740,6 +740,72 @@ class TestUpdateConversation:
         )
         assert response.status_code == 404
 
+    async def test_update_ai_task_creation_enabled_as_owner_admin(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """An owner/admin (holds inboxes.manage) can toggle AI task creation."""
+        ac, _, token = uc_client  # fixture patches has_carrier_permission -> True
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        assert conv.ai_task_creation_enabled is True  # default
+
+        response = await ac.patch(
+            BASE + f"/{conv.id}",
+            json={"ai_task_creation_enabled": False},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["ai_task_creation_enabled"] is False
+
+        await db.refresh(conv)
+        assert conv.ai_task_creation_enabled is False
+
+    async def test_update_ai_task_creation_forbidden_for_non_owner(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A user lacking inboxes.manage gets 403 when toggling AI task creation."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        # Override the fixture's permissive patch for this conversation endpoint.
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            response = await ac.patch(
+                BASE + f"/{conv.id}",
+                json={"ai_task_creation_enabled": False},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 403
+        await db.refresh(conv)
+        assert conv.ai_task_creation_enabled is True  # unchanged
+
+    async def test_non_owner_can_still_update_other_fields(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """The owner/admin guard is scoped to the toggle only — a non-owner can
+        still change status etc. in the same endpoint."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id, status="open")
+
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            response = await ac.patch(
+                BASE + f"/{conv.id}",
+                json={"status": "resolved"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 200
+        assert response.json()["status"] == "resolved"
+
     async def test_update_conversation_forbidden_cross_tenant(
         self, uc_client: tuple, db: AsyncSession
     ):
