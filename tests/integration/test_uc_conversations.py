@@ -16,7 +16,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -179,6 +181,11 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     app.dependency_overrides[get_uc_db] = override_get_uc_db
     app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
     app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
+
+    # The admin is the actor for these tests and is also assigned as a member in
+    # a couple of them; give it a real ``user_carrier_roles`` row for the default
+    # carrier so ``add_conversation_member``'s membership check passes.
+    await _grant_membership(db, admin_user, _DEFAULT_CARRIER_ID)
 
     # These CRUD tests use a permissive scope override instead of real
     # ``user_carrier_roles`` rows (see docstring above). The per-role channel
@@ -1180,11 +1187,33 @@ class TestListConversationTasks:
 # ---------------------------------------------------------------------------
 
 
+async def _grant_membership(
+    db: AsyncSession,
+    user: User,
+    carrier_id: int = _DEFAULT_CARRIER_ID,
+    role_name: str = "recruiter",
+) -> None:
+    """Give *user* an explicit ``user_carrier_roles`` row for *carrier_id*.
+
+    ``add_conversation_member`` rejects a target user who isn't a member of the
+    conversation's carrier, so members assigned in these tests must hold a real
+    role row (the seeded built-in roles come from ``seed_rbac_v2`` in conftest).
+    """
+    result = await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
+    role = result.first()
+    await UserCarrierRole(
+        user_id=user.id,
+        carrier_id=carrier_id,
+        carrier_role_id=role.id,
+    ).save(db)
+
+
 async def _make_user(
     db: AsyncSession,
     email: str,
     first_name: str = "Mem",
     last_name: str | None = "Ber",
+    carrier_id: int | None = _DEFAULT_CARRIER_ID,
 ) -> User:
     user = User(
         email=email,
@@ -1193,6 +1222,10 @@ async def _make_user(
         is_active=True,
     )
     await user.save(db)
+    # Default to granting carrier membership so the user can be assigned as a
+    # conversation member; pass ``carrier_id=None`` to exercise the rejection.
+    if carrier_id is not None:
+        await _grant_membership(db, user, carrier_id)
     return user
 
 
@@ -1460,3 +1493,90 @@ class TestConversationMembers:
             )
         )
         assert len(result.all()) == 1
+
+    async def test_add_member_not_in_carrier_rejected(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A user with no role in the conversation's carrier can't be assigned —
+        400, and no membership row is created."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        # Outsider: exists, but holds no user_carrier_roles row for the carrier.
+        outsider = await _make_user(db, "outsider@test.com", carrier_id=None)
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": outsider.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 400
+        assert "not a member" in resp.json()["detail"].lower()
+
+        result = await db.exec(
+            select(UcConversationMember).where(
+                UcConversationMember.conversation_id == conv.id,
+                UcConversationMember.user_id == outsider.id,
+            )
+        )
+        assert result.first() is None
+
+    async def test_add_member_other_carrier_membership_rejected(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Holding a role in a *different* carrier doesn't grant access — the
+        membership must be for the conversation's own carrier."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        # Member of carrier 999, not the conversation's carrier (_DEFAULT_CARRIER_ID).
+        wrong = await _make_user(db, "wrongcarrier@test.com", carrier_id=999)
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": wrong.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 400
+        assert "not a member" in resp.json()["detail"].lower()
+
+    async def test_add_member_unknown_user_returns_404(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A nonexistent target user is a 404 (checked before the carrier
+        membership gate)."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": 999999},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 404
+
+    async def test_add_member_platform_inbox_skips_membership_check(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Platform-inbox conversations (carrier_id IS NULL) are system-admin
+        only and have no carrier to check against — a user with no carrier role
+        can still be assigned there."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=None)
+        contact = await _make_contact(db, carrier_id=None)
+        conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=None)
+        # No carrier membership granted — would be rejected on a carrier-scoped
+        # conversation, but the platform inbox skips the check.
+        member = await _make_user(db, "platform-member@test.com", carrier_id=None)
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 201
+        assert [m["user_id"] for m in resp.json()] == [member.id]
