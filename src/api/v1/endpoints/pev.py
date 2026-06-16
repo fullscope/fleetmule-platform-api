@@ -235,6 +235,12 @@ async def _sync_pev_with_employment(
     Lazily creates missing PevRequests so the list endpoint always reflects
     the current state of the driver's employment history.  Errors are caught
     and logged so they never break the list endpoint.
+
+    IMPORTANT: newly-created rows are committed immediately so that subsequent
+    requests (e.g. POST /{pev_id}/send) can look them up in a fresh session.
+    Without the commit the rows are only flushed — visible inside the current
+    session but rolled back when the session closes at the end of the GET
+    request, causing every mutation endpoint to return 404.
     """
     try:
         result = await db.exec(
@@ -263,6 +269,7 @@ async def _sync_pev_with_employment(
             if r.employment_history_id is not None
         }
 
+        created_any = False
         for entry in application.employment_history:
             existing = pev_by_entry_id.get(entry.id)
             if existing is None:
@@ -280,6 +287,7 @@ async def _sync_pev_with_employment(
                         db.add(pev_request)
                         await db.flush()
                     await db.refresh(pev_request)
+                    created_any = True
                 except IntegrityError:
                     logger.debug(
                         "pev_sync_race_duplicate",
@@ -294,6 +302,13 @@ async def _sync_pev_with_employment(
                     driver_id=driver_id,
                     client_id=client_id,
                 )
+
+        # Commit so the new rows survive beyond this request's session.
+        # flush() alone makes rows visible within the current session but
+        # they are rolled back when the session closes without a commit.
+        if created_any:
+            await db.commit()
+
     except Exception:
         await db.rollback()
         logger.exception(
