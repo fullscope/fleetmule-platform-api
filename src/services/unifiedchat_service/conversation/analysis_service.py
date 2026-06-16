@@ -420,9 +420,7 @@ class ConversationAnalysisService:
 
         return "\n\n".join(sections)
 
-    async def _load_conversation_members(
-        self, conversation_id: int
-    ) -> list[User]:
+    async def _load_conversation_members(self, conversation_id: int) -> list[User]:
         """Load the conversation's staff members (the task's assignee pool).
 
         Members are the carrier users actively working the conversation (anyone

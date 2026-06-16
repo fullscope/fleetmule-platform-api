@@ -70,7 +70,9 @@ def patched_db_lookup():
         yield {"UcConversation": MConv, "UcContact": MContact}
 
 
-def _conv(*, carrier_id=None, contact_id=20, ai_task_creation_enabled=True) -> MagicMock:
+def _conv(
+    *, carrier_id=None, contact_id=20, ai_task_creation_enabled=True
+) -> MagicMock:
     conv = MagicMock()
     conv.carrier_id = carrier_id
     conv.contact_id = contact_id

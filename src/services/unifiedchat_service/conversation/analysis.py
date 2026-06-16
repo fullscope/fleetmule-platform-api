@@ -535,9 +535,7 @@ def _format_prompt(
             "these user_ids):\n" + members_summary
         )
     else:
-        parts.append(
-            "Conversation members: (none recorded — leave assignee_id null)"
-        )
+        parts.append("Conversation members: (none recorded — leave assignee_id null)")
     parts.append(
         "New messages since the previous summary (oldest first; each line is "
         "one message tagged with channel, direction, timestamp, and sender — "
@@ -587,9 +585,7 @@ def _format_summary_only_prompt(
         "— analyse what these add:\n\n"
         f"{transcript}"
     )
-    parts.append(
-        "Produce the current-status summary with its significance decision."
-    )
+    parts.append("Produce the current-status summary with its significance decision.")
     return "\n\n".join(parts)
 
 

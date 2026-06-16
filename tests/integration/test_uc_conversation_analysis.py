@@ -708,9 +708,7 @@ class TestAssigneeSelection:
         ).one()
         assert task.assignee_id == bob.id
 
-    async def test_hallucinated_assignee_dropped_and_falls_back(
-        self, db: AsyncSession
-    ):
+    async def test_hallucinated_assignee_dropped_and_falls_back(self, db: AsyncSession):
         """A proposed id that is not a member is rejected; with a single member
         the run falls back to that unambiguous member."""
         from src.services.unifiedchat_service.conversation_member_service import (
@@ -781,9 +779,7 @@ class TestAssigneeSelection:
         ).one()
         assert task.assignee_id is None
 
-    async def test_ambiguous_members_without_signal_leave_null(
-        self, db: AsyncSession
-    ):
+    async def test_ambiguous_members_without_signal_leave_null(self, db: AsyncSession):
         """Several members, no model pick and no conversation assignee → null
         rather than an arbitrary guess."""
         from src.services.unifiedchat_service.conversation_member_service import (
@@ -838,9 +834,7 @@ class TestAnalyseConversationSummaryOnly:
         fake_agent.run = AsyncMock(return_value=_FakeResult(summary_out))
 
         with (
-            patch.object(
-                analysis_mod, "_get_summary_agent", return_value=fake_agent
-            ),
+            patch.object(analysis_mod, "_get_summary_agent", return_value=fake_agent),
             patch.object(analysis_mod, "_get_agent") as combined_agent,
         ):
             output, usage = await analyse_conversation(
@@ -874,9 +868,7 @@ class TestAnalyseConversationSummaryOnly:
         fake_agent = MagicMock()
         fake_agent.run = AsyncMock(return_value=_FakeResult(summary_out))
 
-        with patch.object(
-            analysis_mod, "_get_summary_agent", return_value=fake_agent
-        ):
+        with patch.object(analysis_mod, "_get_summary_agent", return_value=fake_agent):
             output, _ = await analyse_conversation(
                 transcript="hi",
                 prior_summary=None,
