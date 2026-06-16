@@ -9,7 +9,8 @@ attachment ingest. The single, tool-free LLM call is mocked — we feed a canned
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -24,11 +25,14 @@ from fleetmule_core.models.usage_record import UsageRecord
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.conversation import analysis as analysis_mod
 from src.services.unifiedchat_service.conversation import analysis_service as svc_mod
 from src.services.unifiedchat_service.conversation.analysis import (
     ConversationAnalysisOutput,
+    ConversationSummaryOutput,
     ProposedSubtask,
     ProposedTask,
+    analyse_conversation,
 )
 from src.services.unifiedchat_service.conversation.analysis_service import (
     CONVERSATION_SUMMARY_ACTIVITY_TYPE,
@@ -223,6 +227,68 @@ class TestTaskCreation:
         dispatcher.dispatch.assert_awaited_once()
         _evt, payload = dispatcher.dispatch.await_args.args
         assert payload["tasks_created"] == 1
+
+    async def test_no_task_created_when_ai_task_creation_disabled(
+        self, db: AsyncSession
+    ):
+        """A conversation with the toggle off never persists a proposed task."""
+        conv, msg = await _make_conversation_with_message(db)
+        conv.ai_task_creation_enabled = False
+        await conv.save(db)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Collect CDL from Andrew", dedup_key="collect-cdl-andrew"
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        tasks = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).all()
+        assert tasks == []  # suppressed despite a proposed task
+
+    async def test_disabled_toggle_runs_summary_only_and_writes_summary(
+        self, db: AsyncSession
+    ):
+        """A disabled, driver-linked conversation calls the analyser in
+        summary-only mode (tasks_enabled=False) and still writes the summary."""
+        driver = await _make_driver(db)
+        conv, msg = await _make_conversation_with_message(db, driver_id=driver.id)
+        conv.ai_task_creation_enabled = False
+        await conv.save(db)
+        service, _ = _make_service(db)
+
+        # Summary-only mode: analyse_conversation returns no task.
+        output = _output(
+            None, is_significant=True, summary="Driver is scheduling a road test."
+        )
+        agent_mock = AsyncMock(return_value=(output, _usage()))
+        with patch.object(svc_mod, "analyse_conversation", new=agent_mock):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        # The service requested summary-only mode and skipped task-only context.
+        assert agent_mock.await_args.kwargs["tasks_enabled"] is False
+        assert agent_mock.await_args.kwargs["deps"] is None
+        assert agent_mock.await_args.kwargs["members_summary"] == ""
+
+        tasks = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).all()
+        assert tasks == []  # no task
+        activities = (
+            await db.exec(
+                select(CandidateActivity).where(
+                    CandidateActivity.driver_id == driver.id,
+                    CandidateActivity.type == CONVERSATION_SUMMARY_ACTIVITY_TYPE,
+                )
+            )
+        ).all()
+        assert len(activities) == 1  # summary still written
 
     async def test_skips_when_no_carrier_and_no_driver(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(
@@ -569,6 +635,253 @@ class TestNewMessageSelection:
         ids = {m.id for m in msgs}
         assert newer.id in ids
         assert old_msg.id not in ids
+
+
+# ---------------------------------------------------------------------------
+# Assignee selection (conversation members)
+# ---------------------------------------------------------------------------
+
+
+async def _make_user(
+    db: AsyncSession,
+    *,
+    email: str,
+    first_name: str = "Staff",
+    last_name: str = "Member",
+):
+    from fleetmule_core.models.user import SystemRoleEnum, User
+
+    return await User(
+        email=email,
+        first_name=first_name,
+        last_name=last_name,
+        role=SystemRoleEnum.user,
+        is_active=True,
+    ).save(db)
+
+
+class TestAssigneeSelection:
+    """The task's assignee is chosen from the conversation's staff members and
+    validated authoritatively against that member set."""
+
+    async def test_members_listed_in_context(self, db: AsyncSession):
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, _ = await _make_conversation_with_message(db)
+        alice = await _make_user(db, email="alice@co.com", first_name="Alice")
+        await add_member(db, conv.id, alice.id)
+        service, _ = _make_service(db)
+
+        members = await service._load_conversation_members(conv.id)
+        ctx = service._format_members_context(members)
+
+        assert f"user_id={alice.id}" in ctx
+        assert "name=Alice Member" in ctx
+        assert "email=alice@co.com" in ctx
+
+    async def test_model_chosen_member_is_assigned(self, db: AsyncSession):
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        alice = await _make_user(db, email="alice@co.com", first_name="Alice")
+        bob = await _make_user(db, email="bob@co.com", first_name="Bob")
+        await add_member(db, conv.id, alice.id)
+        await add_member(db, conv.id, bob.id)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Verify Bob's MVR",
+            dedup_key="verify-mvr",
+            assignee_id=bob.id,
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_id == bob.id
+
+    async def test_hallucinated_assignee_dropped_and_falls_back(self, db: AsyncSession):
+        """A proposed id that is not a member is rejected; with a single member
+        the run falls back to that unambiguous member."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        alice = await _make_user(db, email="alice@co.com", first_name="Alice")
+        await add_member(db, conv.id, alice.id)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Follow up",
+            dedup_key="follow-up",
+            assignee_id=999999,  # not a member — must be ignored
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_id == alice.id  # sole-member fallback
+
+    async def test_falls_back_to_conversation_assignee(self, db: AsyncSession):
+        """When the model picks nobody, prefer the conversation's own assignee
+        if they are a member."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        alice = await _make_user(db, email="alice@co.com", first_name="Alice")
+        bob = await _make_user(db, email="bob@co.com", first_name="Bob")
+        await add_member(db, conv.id, alice.id)
+        await add_member(db, conv.id, bob.id)
+        conv.assignee_id = bob.id
+        await conv.save(db)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Follow up", dedup_key="follow-up", assignee_id=None
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_id == bob.id
+
+    async def test_no_members_leaves_assignee_null(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(title="Follow up", dedup_key="follow-up")
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_id is None
+
+    async def test_ambiguous_members_without_signal_leave_null(self, db: AsyncSession):
+        """Several members, no model pick and no conversation assignee → null
+        rather than an arbitrary guess."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        alice = await _make_user(db, email="alice@co.com", first_name="Alice")
+        bob = await _make_user(db, email="bob@co.com", first_name="Bob")
+        await add_member(db, conv.id, alice.id)
+        await add_member(db, conv.id, bob.id)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Follow up", dedup_key="follow-up", assignee_id=None
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_id is None
+
+
+# ---------------------------------------------------------------------------
+# Summary-only path (task creation disabled) — the LLM helper itself
+# ---------------------------------------------------------------------------
+
+
+class _FakeResult:
+    """Minimal stand-in for a pydantic-ai AgentRunResult."""
+
+    def __init__(self, output):
+        self.output = output
+
+    def usage(self):
+        return SimpleNamespace(input_tokens=10, output_tokens=5)
+
+
+class TestAnalyseConversationSummaryOnly:
+    """``analyse_conversation(tasks_enabled=False)`` uses the lean summary-only
+    agent and never emits a task — this is where the token saving happens."""
+
+    async def test_summary_only_uses_summary_agent_and_emits_no_task(self):
+        summary_out = ConversationSummaryOutput(
+            is_significant=True, summary="Driver confirmed availability.", topics=[]
+        )
+        fake_agent = MagicMock()
+        fake_agent.run = AsyncMock(return_value=_FakeResult(summary_out))
+
+        with (
+            patch.object(analysis_mod, "_get_summary_agent", return_value=fake_agent),
+            patch.object(analysis_mod, "_get_agent") as combined_agent,
+        ):
+            output, usage = await analyse_conversation(
+                transcript="[telegram] [incoming] [t] (msg=1) Andrew: I'm free Fri",
+                prior_summary=None,
+                existing_tasks_summary="IGNORED",
+                entity_context="IGNORED",
+                members_summary="IGNORED",
+                deps=None,
+                today=date(2026, 6, 15),
+                tasks_enabled=False,
+            )
+
+        # The combined (task-producing) agent is never built or called.
+        combined_agent.assert_not_called()
+        # Exactly one model request, capped at 1 (no tool round).
+        fake_agent.run.assert_awaited_once()
+        assert fake_agent.run.await_args.kwargs["usage_limits"].request_limit == 1
+        # No task, summary preserved, usage surfaced.
+        assert output.task is None
+        assert output.is_significant is True
+        assert output.summary == "Driver confirmed availability."
+        assert usage["input_tokens"] == 10
+        assert usage["output_tokens"] == 5
+
+    async def test_summary_only_empty_summary_demoted_to_not_significant(self):
+        """The shared empty-summary guard also applies on the summary-only path."""
+        summary_out = ConversationSummaryOutput(
+            is_significant=True, summary="   ", topics=[]
+        )
+        fake_agent = MagicMock()
+        fake_agent.run = AsyncMock(return_value=_FakeResult(summary_out))
+
+        with patch.object(analysis_mod, "_get_summary_agent", return_value=fake_agent):
+            output, _ = await analyse_conversation(
+                transcript="hi",
+                prior_summary=None,
+                existing_tasks_summary="",
+                entity_context="",
+                members_summary="",
+                deps=None,
+                today=date(2026, 6, 15),
+                tasks_enabled=False,
+            )
+
+        assert output.is_significant is False
+        assert output.task is None
 
 
 # ---------------------------------------------------------------------------

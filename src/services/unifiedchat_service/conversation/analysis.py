@@ -180,6 +180,18 @@ class ProposedTask(BaseModel):
             "underlying work so it is never created twice."
         )
     )
+    assignee_id: int | None = Field(
+        default=None,
+        description=(
+            "The platform user_id of the conversation MEMBER who should own "
+            "this task, chosen from the members list given in the prompt. Match "
+            "on the message sender (its name and 'staff user_id=' tag) and the "
+            "content to pick the staff person most responsible for the work. "
+            "Null when there are no members or you genuinely cannot tell who "
+            "should own it — NEVER guess an id, and only ever use a user_id that "
+            "appears in the members list."
+        ),
+    )
     subtasks: list[ProposedSubtask] = Field(default_factory=list)
     attachments: list[ProposedTaskAttachment] = Field(default_factory=list)
     source_message_id: int | None = Field(
@@ -188,8 +200,10 @@ class ProposedTask(BaseModel):
     )
 
 
-class ConversationAnalysisOutput(BaseModel):
-    # --- Summary half (persisted only for driver-linked conversations) ---
+class ConversationSummaryOutput(BaseModel):
+    """The summary half of the analysis — also the full output of the lean
+    summary-only run used when task creation is disabled for a conversation."""
+
     is_significant: bool = Field(
         description=(
             "True only when the most recent content materially advances the "
@@ -222,6 +236,8 @@ class ConversationAnalysisOutput(BaseModel):
         ),
     )
 
+
+class ConversationAnalysisOutput(ConversationSummaryOutput):
     # --- Task half (persisted whenever there is an owning carrier) ---
     task: ProposedTask | None = Field(
         default=None,
@@ -239,13 +255,10 @@ class ConversationAnalysisOutput(BaseModel):
     )
 
 
-_SYSTEM_PROMPT = (
-    "You are an operations assistant for a trucking carrier (DOT-regulated "
-    "commercial driving). You read a conversation between the carrier's staff "
-    "and outside parties (drivers, candidates, contacts) and produce TWO "
-    "things in one structured output: a current-status SUMMARY and a list of "
-    "follow-up TASKS.\n\n"
-    "=== SUMMARY ===\n"
+# The SUMMARY half of the instructions, shared verbatim by the combined
+# analysis prompt and the lean summary-only prompt (used when task creation is
+# disabled) so the two never drift.
+_SUMMARY_BODY = (
     "Produce a 3-4 sentence CURRENT-STATUS summary describing what is "
     "happening with this driver right now — open questions, agreed next "
     "steps, blockers, schedule changes, decisions, document requests, or "
@@ -268,7 +281,16 @@ _SYSTEM_PROMPT = (
     "quote PII (SSN, license numbers); refer to the driver by name when "
     "available, else 'the driver'/'the candidate'. When is_significant=false, "
     "leave summary=null and populate reason_skipped with a short reason.\n\n"
-    "=== TASKS ===\n"
+)
+
+
+_SYSTEM_PROMPT = (
+    "You are an operations assistant for a trucking carrier (DOT-regulated "
+    "commercial driving). You read a conversation between the carrier's staff "
+    "and outside parties (drivers, candidates, contacts) and produce TWO "
+    "things in one structured output: a current-status SUMMARY and a list of "
+    "follow-up TASKS.\n\n"
+    "=== SUMMARY ===\n" + _SUMMARY_BODY + "=== TASKS ===\n"
     "Create a task whenever the content carries concrete actionable work — "
     "document requests ('send your CDL', 'upload medical card'), scheduling "
     "(road test, orientation, drug test), follow-ups and commitments ('when "
@@ -319,6 +341,18 @@ _SYSTEM_PROMPT = (
     "named person is NOT in the roster, or several entries match and you "
     "cannot tell which, leave linked_entity_id null (still create the task and "
     "name the person in the description) — NEVER guess an id.\n\n"
+    "ASSIGNEE: you are given the conversation's MEMBERS — the carrier staff "
+    "users working this conversation, each with a platform user_id, name, "
+    "email, and role. When you create a task, pick the BEST assignee from "
+    "these members and set 'assignee_id' to that member's user_id. Choose the "
+    "staff member most responsible for the work: prefer the operator who made "
+    "the relevant commitment or is handling the matter — outgoing messages in "
+    "the transcript are tagged with the sender's 'staff user_id=', so match on "
+    "that id and the sender name together with the message content. If only one "
+    "member is listed, assign them. Set assignee_id=null ONLY when there are no "
+    "members, or when you genuinely cannot tell who should own it — NEVER "
+    "invent a user_id, and only ever use an id that appears in the members "
+    "list.\n\n"
     "ATTACHMENTS: when a message asks to upload/send/attach a file (e.g. "
     "'upload this CDL front and back to Andrew'), look at the "
     "[ATTACHMENTS msg=<id> files=...] marker on that message in the "
@@ -327,6 +361,18 @@ _SYSTEM_PROMPT = (
     "Fill due_date from explicit or relative dates using today's date. Break "
     "multi-step asks into subtasks. Never invent facts and never put PII "
     "(SSN, full license numbers) in titles."
+)
+
+
+# Lean prompt for the summary-only run: no TASKS/ASSIGNEE/ATTACHMENTS sections
+# and no roster tools, so a conversation with task creation disabled spends
+# tokens only on the driver summary.
+_SUMMARY_ONLY_SYSTEM_PROMPT = (
+    "You are an operations assistant for a trucking carrier (DOT-regulated "
+    "commercial driving). You read a conversation between the carrier's staff "
+    "and outside parties (drivers, candidates, contacts) and produce a "
+    "current-status SUMMARY of what is happening with the driver. Do NOT "
+    "produce tasks or any other output.\n\n" + _SUMMARY_BODY
 )
 
 
@@ -379,17 +425,45 @@ def _get_agent() -> Agent[AnalysisDeps, ConversationAnalysisOutput]:
     return _agent_singleton
 
 
+_summary_agent_singleton: Agent[None, ConversationSummaryOutput] | None = None
+
+
+def _get_summary_agent() -> Agent[None, ConversationSummaryOutput]:
+    """Lazily build the summary-only agent (no tools, summary-only output).
+
+    Used when a conversation has task creation disabled: it carries neither the
+    task instructions nor the roster tools, so the request is markedly smaller
+    than the combined agent's and the model never emits a task.
+    """
+    global _summary_agent_singleton
+    if _summary_agent_singleton is not None:
+        return _summary_agent_singleton
+    s = get_settings()
+    if not s.GOOGLE_API_KEY:
+        raise RuntimeError("APP_GOOGLE_API_KEY must be set to use Google AI agents")
+    provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
+    _summary_agent_singleton = Agent(
+        GoogleModel(ANALYSIS_MODEL_SPEC, provider=provider),
+        output_type=ConversationSummaryOutput,
+        system_prompt=_SUMMARY_ONLY_SYSTEM_PROMPT,
+    )
+    return _summary_agent_singleton
+
+
 async def _run_agent_with_retry(
-    agent: Agent[AnalysisDeps, ConversationAnalysisOutput],
+    agent: Agent,
     prompt: str,
-    deps: AnalysisDeps,
+    *,
+    deps=None,
+    request_limit: int = _MAX_AGENT_REQUESTS,
 ):
     """Run the agent with exponential backoff on Gemini 429 rate-limit errors.
 
     Mirrors ``src/workers/tasks/agent_runner.py``: retries on
     RESOURCE_EXHAUSTED (429) with increasing delay, otherwise propagates. The
-    run is capped at ``_MAX_AGENT_REQUESTS`` model requests so the agent can
-    perform at most one tool-call round before it must emit its output.
+    run is capped at ``request_limit`` model requests — ``_MAX_AGENT_REQUESTS``
+    for the combined agent (one optional tool-call round before output), or 1
+    for the tool-free summary-only agent.
     """
     last_exc: Exception | None = None
     for attempt in range(_GEMINI_MAX_RETRIES):
@@ -397,7 +471,7 @@ async def _run_agent_with_retry(
             return await agent.run(
                 prompt,
                 deps=deps,
-                usage_limits=UsageLimits(request_limit=_MAX_AGENT_REQUESTS),
+                usage_limits=UsageLimits(request_limit=request_limit),
             )
         except Exception as exc:
             last_exc = exc
@@ -426,6 +500,7 @@ def _format_prompt(
     prior_summary: str | None,
     existing_tasks_summary: str,
     entity_context: str,
+    members_summary: str,
     today: date,
 ) -> str:
     parts = [f"Today's date is {today.isoformat()}."]
@@ -453,6 +528,14 @@ def _format_prompt(
             "others). For anyone beyond the contact below, call "
             "list_carrier_drivers / list_carrier_candidates:\n" + entity_context
         )
+    if members_summary:
+        parts.append(
+            "Conversation members (carrier staff working this conversation — "
+            "the candidate assignees; set the task's assignee_id to the best of "
+            "these user_ids):\n" + members_summary
+        )
+    else:
+        parts.append("Conversation members: (none recorded — leave assignee_id null)")
     parts.append(
         "New messages since the previous summary (oldest first; each line is "
         "one message tagged with channel, direction, timestamp, and sender — "
@@ -473,38 +556,41 @@ def _format_prompt(
     return "\n\n".join(parts)
 
 
-async def analyse_conversation(
-    *,
-    transcript: str,
-    prior_summary: str | None,
-    existing_tasks_summary: str,
-    entity_context: str,
-    deps: AnalysisDeps,
-    today: date,
-) -> tuple[ConversationAnalysisOutput, dict]:
-    """Run the combined analysis agent and return ``(output, usage)``.
+def _format_summary_only_prompt(
+    transcript: str, prior_summary: str | None, today: date
+) -> str:
+    """Build the lean prompt for the summary-only run.
 
-    The caller supplies the prior summary, the open-task list, the small
-    ``entity_context`` (owning carrier + default linked person), the
-    roster-fetching ``deps``, and the conversation's new incoming
-    ``transcript``. The agent makes at most ``_MAX_AGENT_REQUESTS`` model
-    requests: one optional tool-call round (the roster tools in ``deps``) and a
-    final structured-output request.
-
-    ``usage`` is the LLM token usage dict::
-
-        {"input_tokens": int, "output_tokens": int, "model_spec": str}
-
-    Raises whatever the underlying agent call raises so the caller can decide
-    whether to retry or fail the task.
+    Carries only what a summary needs — date, prior summary, new transcript —
+    omitting the existing-task list, entity context, and member roster that the
+    combined prompt includes for task creation.
     """
-    agent = _get_agent()
-    prompt = _format_prompt(
-        transcript, prior_summary, existing_tasks_summary, entity_context, today
+    parts = [f"Today's date is {today.isoformat()}."]
+    if prior_summary:
+        parts.append(
+            "Previous summary (the current understanding of this driver's "
+            "status, covering everything up to the messages below):\n"
+            f"{prior_summary}"
+        )
+    else:
+        parts.append(
+            "Previous summary: (none — this is the first time we are "
+            "summarising this conversation)"
+        )
+    parts.append(
+        "New messages since the previous summary (oldest first; each line is "
+        "one message tagged with channel, direction, timestamp, and sender — "
+        "incoming is from the contact, outgoing is the carrier's operator). The "
+        "prior summary above already reflects everything before these messages "
+        "— analyse what these add:\n\n"
+        f"{transcript}"
     )
-    result = await _run_agent_with_retry(agent, prompt, deps)
-    output = result.output
+    parts.append("Produce the current-status summary with its significance decision.")
+    return "\n\n".join(parts)
 
+
+def _extract_usage(result) -> dict:
+    """Pull the LLM token-usage dict from an agent result (never raises)."""
     input_tokens = 0
     output_tokens = 0
     try:
@@ -513,20 +599,108 @@ async def analyse_conversation(
         output_tokens = getattr(usage, "output_tokens", 0) or 0
     except Exception:
         logger.warning("conversation_analysis_usage_extract_failed", exc_info=True)
+    return {
+        "input_tokens": int(input_tokens),
+        "output_tokens": int(output_tokens),
+        "model_spec": ANALYSIS_MODEL_SPEC,
+    }
 
+
+def _guard_empty_summary(
+    output: ConversationAnalysisOutput,
+) -> ConversationAnalysisOutput:
+    """Demote a 'significant' verdict that came with no actual summary text.
+
+    Defensive: the model occasionally claims significance but returns an empty
+    summary; treat it as not-significant rather than writing an empty activity.
+    """
     if output.is_significant and not (output.summary and output.summary.strip()):
-        # Defensive: the model claimed significance but produced no summary.
-        # Treat it as not-significant rather than writing an empty activity row.
         logger.info("conversation_analysis_significant_but_empty")
-        output = output.model_copy(
+        return output.model_copy(
             update={
                 "is_significant": False,
                 "reason_skipped": "model returned empty summary",
             }
         )
+    return output
 
-    return output, {
-        "input_tokens": int(input_tokens),
-        "output_tokens": int(output_tokens),
-        "model_spec": ANALYSIS_MODEL_SPEC,
-    }
+
+async def analyse_conversation(
+    *,
+    transcript: str,
+    prior_summary: str | None,
+    existing_tasks_summary: str,
+    entity_context: str,
+    members_summary: str,
+    deps: AnalysisDeps | None,
+    today: date,
+    tasks_enabled: bool = True,
+) -> tuple[ConversationAnalysisOutput, dict]:
+    """Run the analysis agent and return ``(output, usage)``.
+
+    With ``tasks_enabled=True`` (the default) this runs the combined agent: the
+    caller supplies the prior summary, the open-task list, the small
+    ``entity_context`` (owning carrier + default linked person), the
+    ``members_summary`` (the task's candidate assignees), and the
+    roster-fetching ``deps``. The agent makes at most ``_MAX_AGENT_REQUESTS``
+    model requests: one optional tool-call round and a final structured-output
+    request.
+
+    With ``tasks_enabled=False`` (a conversation whose owner/admin turned off
+    auto task creation) it runs the lean summary-only agent instead — no task
+    instructions and no roster tools, so the request is smaller and the model
+    never spends output tokens on a task. The task-only inputs
+    (``existing_tasks_summary``, ``entity_context``, ``members_summary``,
+    ``deps``) are ignored and the returned output always has ``task=None``. Only
+    driver-linked conversations take this path; the caller skips the call
+    entirely otherwise.
+
+    ``usage`` is the LLM token usage dict::
+
+        {"input_tokens": int, "output_tokens": int, "model_spec": str}
+
+    Raises whatever the underlying agent call raises so the caller can decide
+    whether to retry or fail the task.
+    """
+    if not tasks_enabled:
+        return await _analyse_summary_only(
+            transcript=transcript, prior_summary=prior_summary, today=today
+        )
+
+    agent = _get_agent()
+    prompt = _format_prompt(
+        transcript,
+        prior_summary,
+        existing_tasks_summary,
+        entity_context,
+        members_summary,
+        today,
+    )
+    result = await _run_agent_with_retry(agent, prompt, deps=deps)
+    output = _guard_empty_summary(result.output)
+    return output, _extract_usage(result)
+
+
+async def _analyse_summary_only(
+    *, transcript: str, prior_summary: str | None, today: date
+) -> tuple[ConversationAnalysisOutput, dict]:
+    """Run the tool-free summary-only agent and adapt it to the combined shape.
+
+    Returns a ``ConversationAnalysisOutput`` with ``task=None`` so callers need
+    no special-casing of the result.
+    """
+    agent = _get_summary_agent()
+    prompt = _format_summary_only_prompt(transcript, prior_summary, today)
+    result = await _run_agent_with_retry(agent, prompt, deps=None, request_limit=1)
+    summary = result.output
+    output = _guard_empty_summary(
+        ConversationAnalysisOutput(
+            is_significant=summary.is_significant,
+            summary=summary.summary,
+            topics=summary.topics,
+            reason_skipped=summary.reason_skipped,
+            task=None,
+            reasoning="task creation disabled for this conversation",
+        )
+    )
+    return output, _extract_usage(result)
