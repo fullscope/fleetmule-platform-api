@@ -2,6 +2,7 @@
 
 Mounted at:
 - ``/api/v1/admin/carriers`` — list all carriers with search, sort, pagination
+- ``/api/v1/admin/carriers/{carrier_id}/members`` — list carrier members (bypasses membership checks)
 - ``/api/v1/admin/statistics``  — aggregate platform statistics
 
 These endpoints bypass carrier membership checks and require ``super_admin``
@@ -11,19 +12,20 @@ system role.  They must NOT be exposed to MCP sub-agents.
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from fleetmule_core.rbac.carrier_role_service import list_carrier_members
 from sqlalchemy import distinct, func
 from sqlmodel import col, select
 
 from src.api.deps import AsyncSessionDep, SuperAdminUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.schemas.admin import PlatformStatistics
-from src.schemas.carrier import AdminCarrierRead
+from src.schemas.carrier import AdminCarrierRead, CarrierMemberRead
 
 log = structlog.get_logger()
 
@@ -95,6 +97,17 @@ async def _build_admin_carrier_read_bulk(
     ]
 
 
+async def _get_carrier_or_404(db: AsyncSessionDep, carrier_id: int) -> Client:
+    """Fetch a carrier by ID, raising 404 if not found."""
+    carrier = await Client.find(db, carrier_id)
+    if carrier is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Carrier not found",
+        )
+    return carrier
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -139,6 +152,42 @@ async def list_all_carriers(
 
     log.info("admin_list_carriers", user_id=current_user.id, search=search)
     return await paginate(db, stmt, transformer=transform)
+
+
+@router.get(
+    "/carriers/{carrier_id}/members",
+    response_model=list[CarrierMemberRead],
+)
+async def admin_list_carrier_members(
+    db: AsyncSessionDep,
+    current_user: SuperAdminUser,
+    carrier_id: int = Path(...),
+) -> Any:
+    """List all members of any carrier with their roles (super_admin only).
+
+    Bypasses carrier membership checks — super admins can view any carrier's
+    members without holding an explicit carrier role.
+    """
+    carrier = await _get_carrier_or_404(db, carrier_id)
+    members = await list_carrier_members(db, carrier.id)
+
+    log.info(
+        "admin_list_carrier_members",
+        carrier_id=carrier.id,
+        user_id=current_user.id,
+    )
+
+    return [
+        CarrierMemberRead(
+            user_id=u.id,
+            email=u.email,
+            first_name=u.first_name,
+            last_name=u.last_name,
+            roles=[r.name for r in roles],
+            has_telegram=u.telegram_chat_id is not None,
+        )
+        for u, roles in members
+    ]
 
 
 @router.get("/statistics", response_model=PlatformStatistics)
