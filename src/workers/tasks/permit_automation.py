@@ -248,7 +248,7 @@ async def _run_automation(permit_id: int) -> dict:
         vehicle_info = {
             "vin": vehicle.vin,
             "unit_number": vehicle.unit_number,
-            "vehicle_type": vehicle.vehicle_type,
+            "vehicle_type": vehicle.type,
         }
 
         # Load credentials for the permit portal
@@ -879,13 +879,14 @@ async def _get_document_browser(
                 action = "enrolled_and_fetched"
                 # Wait for the portal to propagate the enrollment before
                 # fetching the PDF.  Oregon TOL has a lag between cart
-                # checkout and document availability.
+                # checkout and document availability — in production this
+                # can take 10+ minutes.
                 #
-                # Total sleep budget: 20+40+60+80+100+120 = 420 s.
+                # Total sleep budget: 60+90+120+120+120+120+120+120 = 870 s (~14.5 min).
                 # The DB session was closed before entering this block so
                 # RDS idle-connection timeout cannot kill us mid-wait.
-                for attempt in range(6):
-                    wait_secs = 20 * (attempt + 1)
+                for attempt in range(8):
+                    wait_secs = min(60 + 30 * attempt, 120)
                     logger.info(
                         "permit_document_browser_pdf_retry_wait",
                         carrier_id=carrier_id,
@@ -930,8 +931,8 @@ async def _get_document_browser(
                     message=op_result.message,
                 )
                 action = "already_enrolled_fetched"
-                for attempt in range(6):
-                    wait_secs = 20 * (attempt + 1)
+                for attempt in range(8):
+                    wait_secs = min(60 + 30 * attempt, 120)
                     logger.info(
                         "permit_document_browser_pdf_retry_wait",
                         carrier_id=carrier_id,
