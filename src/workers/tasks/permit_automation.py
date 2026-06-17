@@ -611,9 +611,7 @@ async def _get_document_browser(
             # available, falling back to unloaded weight, then to a typical
             # Class-8 combined gross weight.
             "CombinedGrossWeight": str(
-                _parse_gvwr(vehicle.gvwr)
-                or vehicle.unloaded_weight_lbs
-                or 80000
+                _parse_gvwr(vehicle.gvwr) or vehicle.unloaded_weight_lbs or 80000
             ),
             "Country": "USA",
             "ModelYear": str(vehicle.year or ""),
