@@ -285,8 +285,19 @@ async def _run_automation(permit_id: int) -> dict:
                 "card_number": cards[0].card_number_decrypted,
                 "expiry": cards[0].card_expiry_decrypted,
                 "cvv": cards[0].card_cvv_decrypted,
+                "card_holder_name": cards[0].card_holder_name or "",
                 "billing_zip": cards[0].billing_zip,
             }
+            # Add CAPSolver key for Cloudflare Turnstile solving on GovHub
+            # (used by the NM TAP payment flow).
+            if permit.permit_type == "new_mexico":
+                from src.settings import get_settings as _get_settings
+
+                _capsolver_key = (
+                    _get_settings().CAPSOLVER_API_KEY.get_secret_value()
+                )
+                if _capsolver_key:
+                    payment_card["capsolver_api_key"] = _capsolver_key
 
         # Get the automation class for this permit type
         automation_class = _get_automation_class(permit.permit_type)
@@ -1413,8 +1424,25 @@ async def _get_document_browser(
                 "card_number": _payment_cards_raw[0]["card_number"],
                 "expiry": _payment_cards_raw[0]["card_expiry"],
                 "cvv": _payment_cards_raw[0]["card_cvv"],
-                "billing_zip": _payment_cards_raw[0]["billing_zip"],
+                "card_holder_name": _payment_cards_raw[0].get(
+                    "card_holder_name", ""
+                ),
+                "billing_address": carrier_address,
+                "billing_city": carrier_city,
+                "billing_state": carrier_state,
+                "billing_zip": (
+                    _payment_cards_raw[0]["billing_zip"] or carrier_zip_code
+                ),
+                "billing_email": "",
+                "billing_phone": "",
             }
+
+            # Add CAPSolver key for Cloudflare Turnstile solving on GovHub payment
+            from src.settings import get_settings as _get_settings
+
+            _nm_capsolver_key = _get_settings().CAPSOLVER_API_KEY.get_secret_value()
+            if _nm_capsolver_key:
+                nm_payment_card["capsolver_api_key"] = _nm_capsolver_key
 
             nm_reg_state = vehicle_license_plate_state.strip() or carrier_state.strip()
             nm_vehicle_info = {
