@@ -296,6 +296,9 @@ async def _run_automation(permit_id: int) -> dict:
             vehicle_info=vehicle_info,
             carrier_info=carrier_info,
             payment_card=payment_card,
+            # CA CTC must run headed everywhere (hCaptcha rejects headless
+            # sessions); other portals keep the default headless run.
+            headless=permit.permit_type != "california_ctc",
         )
 
         automation_result = await automation.run()
@@ -1012,7 +1015,9 @@ async def _get_document_browser(
         ctc_client = CaliforniaCTCClient(
             username=cred_username,
             password=cred_password,
-            config_data={**config_data, "headless": True},
+            # CA CTC runs headed in all flows: the portal is gated by hCaptcha,
+            # whose Enterprise risk-scoring rejects headless sessions.
+            config_data={**config_data, "headless": False},
             totp_secret=cred_totp_secret,
         )
 
@@ -1864,15 +1869,19 @@ async def _pay_ctc_past_due_fee(
     pay_config_data = {**config_data}
     if captchasonic_key:
         pay_config_data["captchasonic_api_key"] = captchasonic_key
-    # TEMP flag to switch the CaptchaSonic solving mode while validating the live
-    # Enterprise widget: "image" drives the tile grid in the browser, "token"
-    # injects a solved response token.  Using image mode for now.
-    pay_config_data.setdefault("captchasonic_mode", "image")
+    # CaptchaSonic solving mode for the SnapPay hCaptcha Enterprise widget:
+    # "token" offloads the solve to CaptchaSonic (binding the captured Enterprise
+    # rqdata) and applies the returned token, which sidesteps our session's
+    # behavioural risk score; "image" drives the live challenge in the browser.
+    # Default to token mode; override per carrier via config_data.
+    pay_config_data.setdefault("captchasonic_mode", "token")
 
     ctc_client = CaliforniaCTCClient(
         username=cred_username,
         password=cred_password,
-        config_data={**pay_config_data, "headless": True},
+        # Headed (headless=False) for the payment flow: the SnapPay hCaptcha
+        # Enterprise widget is more reliable to solve in a real, visible browser.
+        config_data={**pay_config_data, "headless": False},
         totp_secret=cred_totp_secret,
     )
     pay_result = await ctc_client.pay_past_due_fee(
