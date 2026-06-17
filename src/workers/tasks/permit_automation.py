@@ -144,6 +144,16 @@ _TECH_MARKERS = (
 )
 
 
+def _parse_gvwr(gvwr_str: str | None) -> int | None:
+    """Parse GVWR string (e.g. "80000", "80,000") to int, or None."""
+    if not gvwr_str or not gvwr_str.strip():
+        return None
+    try:
+        return int(gvwr_str.strip().replace(",", ""))
+    except (ValueError, TypeError):
+        return None
+
+
 def _is_clean_message(text: str | None) -> bool:
     """True if *text* is safe to show a user (no technical markers)."""
     if not text or not text.strip():
@@ -597,9 +607,14 @@ async def _get_document_browser(
             "UnitNumber": vehicle.unit_number or "",
             "PlateNumber": vehicle.license_plate or "",
             "RegisteredState": registered_state,
-            # Use the vehicle's recorded weight when available, falling back to
-            # a typical Class-8 combined gross weight.
-            "CombinedGrossWeight": str(vehicle.unloaded_weight_lbs or 80000),
+            # Use the vehicle's GVWR (Gross Vehicle Weight Rating) when
+            # available, falling back to unloaded weight, then to a typical
+            # Class-8 combined gross weight.
+            "CombinedGrossWeight": str(
+                _parse_gvwr(vehicle.gvwr)
+                or vehicle.unloaded_weight_lbs
+                or 80000
+            ),
             "Country": "USA",
             "ModelYear": str(vehicle.year or ""),
             "Make": vehicle.make or "",
@@ -621,6 +636,7 @@ async def _get_document_browser(
         vehicle_is_owned = vehicle.is_owned
         vehicle_fuel_type = vehicle.fuel_type or "Diesel"
         vehicle_unloaded_weight_lbs = vehicle.unloaded_weight_lbs
+        vehicle_gvwr = vehicle.gvwr
 
         cred_username = credential.username
         cred_password = credential.password
@@ -840,24 +856,22 @@ async def _get_document_browser(
 
         # Auto-enroll if vehicle not found on portal
         if _failure_info is None and not pdf_bytes:
-            # Oregon enrollment type O requires the IRP cab card base
-            # plate + 2-letter base jurisdiction — NOT the regular state
-            # license plate.  We don't store IRP data separately, so
-            # always use type T (temporary/no plate) for auto-enrollment
-            # by clearing PlateNumber.
-            or_vehicle_data = {
-                **vehicle_data,
-                "PlateNumber": "",
-                "RegisteredState": "",
-            }
-            known_unit = or_vehicle_data.get("UnitNumber", "")
+            # Use the vehicle's actual plate data for enrollment.
+            # The Oregon WMT code in fleetmule-core selects enrollment
+            # type O (proper WMT) when plate + state are present, and
+            # falls back to type T (temporary) when they are absent.
+            # Previously, this code cleared PlateNumber/RegisteredState
+            # to force Type-T, but that caused "enrolled_but_no_pdf"
+            # failures because temporary documents don't appear in
+            # Vehicle Inquiry.
+            known_unit = vehicle_data.get("UnitNumber", "")
             logger.info(
                 "permit_document_browser_auto_enroll_starting",
                 carrier_id=carrier_id,
                 permit_type=permit_type,
                 vin=vehicle_vin,
             )
-            op_result = await portal_client.add_vehicle(or_vehicle_data)
+            op_result = await portal_client.add_vehicle(vehicle_data)
             if op_result.success:
                 logger.info(
                     "permit_document_browser_auto_enroll_succeeded",
@@ -1120,9 +1134,14 @@ async def _get_document_browser(
                     "UnitNumber": vehicle_unit_number,
                     "PlateNumber": vehicle_license_plate,
                     "RegisteredState": vehicle_license_plate_state,
-                    # Use the vehicle's recorded weight when available, falling
-                    # back to a typical Class-8 combined gross weight.
-                    "CombinedGrossWeight": str(vehicle_unloaded_weight_lbs or 80000),
+                    # Use the vehicle's GVWR (Gross Vehicle Weight Rating) when
+                    # available, falling back to unloaded weight, then to a typical
+                    # Class-8 combined gross weight.
+                    "CombinedGrossWeight": str(
+                        _parse_gvwr(vehicle_gvwr)
+                        or vehicle_unloaded_weight_lbs
+                        or 80000
+                    ),
                     "Country": "US",
                     "ModelYear": str(vehicle_year or ""),
                     "Make": vehicle_make,
