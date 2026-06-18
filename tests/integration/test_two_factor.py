@@ -16,9 +16,7 @@ def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-async def _setup_and_enable(
-    client: AsyncClient, token: str
-) -> tuple[str, list[str]]:
+async def _setup_and_enable(client: AsyncClient, token: str) -> tuple[str, list[str]]:
     """Run setup + enable for the test user, returning (secret, backup_codes)."""
     setup = await client.post("/api/v1/users/me/2fa/setup", headers=_auth(token))
     assert setup.status_code == 200
