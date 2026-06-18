@@ -65,3 +65,11 @@ class ClientCredentialDetailRead(ClientCredentialRead):
     password: str
     has_totp_secret: bool = False
     mfa_backup_codes: str | None = None
+
+
+class CredentialTotpRead(SQLModel):
+    """Current TOTP code for a credential, generated server-side."""
+
+    code: str
+    period: int
+    seconds_remaining: int

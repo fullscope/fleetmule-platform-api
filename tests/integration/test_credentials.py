@@ -46,6 +46,7 @@ async def _create_credential(
     portal_url: str | None = "https://portal.fmcsa.dot.gov",
     username: str = "carrier_user",
     password: str = "s3cr3tP@ss",
+    totp_secret: str | None = None,
     mfa_backup_codes: str | None = None,
     notes: str | None = None,
     status: CredentialStatus = CredentialStatus.missing,
@@ -58,6 +59,7 @@ async def _create_credential(
         portal_url=portal_url,
         username=username,
         password=password,
+        totp_secret=totp_secret,
         mfa_backup_codes=mfa_backup_codes,
         notes=notes,
         status=status,
@@ -481,6 +483,111 @@ class TestGetCredential:
         credential = await _create_credential(db, carrier.id)
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
+        )
+        assert response.status_code == 401
+
+
+class TestGetCredentialTotp:
+    """GET /api/v1/carriers/{client_id}/credentials/{credential_id}/totp"""
+
+    @pytest.mark.asyncio
+    async def test_get_totp_returns_current_code(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A valid Base32 secret yields a 6-digit code and a 30s window."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400001")
+        credential = await _create_credential(
+            db, carrier.id, totp_secret="JBSWY3DPEHPK3PXP"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["code"].isdigit() and len(data["code"]) == 6
+        assert data["period"] == 30
+        assert 1 <= data["seconds_remaining"] <= 30
+
+    @pytest.mark.asyncio
+    async def test_get_totp_tolerates_spaced_lowercase_secret(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Secrets copied with spaces and lowercase are normalised, not rejected."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400002")
+        credential = await _create_credential(
+            db, carrier.id, totp_secret="jbsw y3dp ehpk 3pxp"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["code"].isdigit()
+
+    @pytest.mark.asyncio
+    async def test_get_totp_no_secret_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A credential without a TOTP secret returns 404."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400003")
+        credential = await _create_credential(db, carrier.id, totp_secret=None)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_totp_invalid_secret_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A stored secret that is not valid Base32 returns 422."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400004")
+        credential = await _create_credential(
+            db, carrier.id, totp_secret="not-base32!!!0189"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_get_totp_requires_authentication(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unauthenticated request is rejected with 401."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400005")
+        credential = await _create_credential(
+            db, carrier.id, totp_secret="JBSWY3DPEHPK3PXP"
+        )
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
         )
         assert response.status_code == 401
 
