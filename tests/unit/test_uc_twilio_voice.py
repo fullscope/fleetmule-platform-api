@@ -867,3 +867,189 @@ class TestTriggerCallSummary:
         assert resp.status_code == 202
         assert resp.json()["summary_status"] == "queued"
         mock_celery.send_task.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# POST /calls/{call_sid}/transcribe
+# ---------------------------------------------------------------------------
+
+
+def _mock_transcribe_message(
+    *,
+    carrier_id: int | None = None,
+    call_recording_url: str | None = "https://api.twilio.com/rec.mp3",
+    recording_url: str | None = None,
+    transcript_status: str | None = None,
+    dialogue: str | None = None,
+) -> MagicMock:
+    """Build a UcMessage stub for the transcribe endpoint.
+
+    ``call_recording_url`` is the Twilio recording field; ``recording_url``
+    is the RingCentral one. The endpoint dispatches a different task per
+    provider, so which field is set decides the task name.
+    """
+    msg = MagicMock()
+    msg.carrier_id = carrier_id
+    data: dict = {}
+    if call_recording_url is not None:
+        data["call_recording_url"] = call_recording_url
+    if recording_url is not None:
+        data["recording_url"] = recording_url
+    transcript: dict = {}
+    if transcript_status is not None:
+        transcript["status"] = transcript_status
+    if dialogue is not None:
+        transcript["dialogue"] = dialogue
+    if transcript:
+        data["transcript"] = transcript
+    msg.content_attributes = {"data": data}
+    return msg
+
+
+class TestTriggerCallTranscription:
+    """``POST /calls/{call_sid}/transcribe`` enqueues transcription for a
+    recorded call. It 404s for unknown/invisible calls, 409s when no
+    recording is attached, short-circuits cached/in-flight transcripts, and
+    picks the Twilio vs RingCentral task based on which recording field is
+    present. Tenant isolation mirrors the summarize route."""
+
+    def test_unknown_call_sid_returns_404(self):
+        app = _build_summarize_app(_mock_admin_user(), message=None)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_missing/transcribe")
+
+        assert resp.status_code == 404
+        mock_celery.send_task.assert_not_called()
+
+    def test_non_admin_without_carrier_membership_returns_404(self):
+        """A non-admin must not learn a call exists in a carrier they don't
+        belong to — 404, not 403, to avoid leaking call_sid existence."""
+        message = _mock_transcribe_message(carrier_id=42)
+        app = _build_summarize_app(
+            _mock_regular_user(), message=message, is_carrier_member=False
+        )
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/transcribe")
+
+        assert resp.status_code == 404
+        mock_celery.send_task.assert_not_called()
+
+    def test_admin_without_carrier_membership_returns_404(self):
+        """Per RBAC v2 admins do NOT bypass the carrier-membership guard for
+        carrier-scoped messages."""
+        message = _mock_transcribe_message(carrier_id=42)
+        app = _build_summarize_app(
+            _mock_admin_user(), message=message, is_carrier_member=False
+        )
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/transcribe")
+
+        assert resp.status_code == 404
+        mock_celery.send_task.assert_not_called()
+
+    def test_no_recording_attached_returns_409(self):
+        """Neither provider's recording field is set — nothing to transcribe."""
+        message = _mock_transcribe_message(
+            call_recording_url=None, recording_url=None
+        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/transcribe")
+
+        assert resp.status_code == 409
+        assert "recording" in resp.json()["detail"].lower()
+        mock_celery.send_task.assert_not_called()
+
+    def test_twilio_recording_queues_twilio_task(self):
+        message = _mock_transcribe_message(
+            call_recording_url="https://api.twilio.com/rec.mp3"
+        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/transcribe")
+
+        assert resp.status_code == 202
+        assert resp.json() == {
+            "ok": True,
+            "call_sid": "CA_xyz",
+            "transcript_status": "queued",
+        }
+        mock_celery.send_task.assert_called_once_with(
+            "src.workers.tasks.uc_calls.process_call_transcription",
+            args=[{"CallSid": "CA_xyz"}],
+        )
+
+    def test_ringcentral_recording_queues_ringcentral_task(self):
+        """Only the RingCentral ``recording_url`` is set (no Twilio field), so
+        the Gemini-audio RingCentral task is dispatched instead."""
+        message = _mock_transcribe_message(
+            call_recording_url=None,
+            recording_url="https://media.ringcentral.com/rec",
+        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/transcribe")
+
+        assert resp.status_code == 202
+        assert resp.json()["transcript_status"] == "queued"
+        mock_celery.send_task.assert_called_once_with(
+            "src.workers.tasks.uc_calls.process_ringcentral_call_transcription",
+            args=[{"CallSid": "CA_xyz"}],
+        )
+
+    def test_cached_ready_transcript_short_circuits(self):
+        """An already-ready transcript returns ``ready`` and does not
+        re-dispatch — the modal re-opens during a call and must not re-run."""
+        message = _mock_transcribe_message(
+            transcript_status="ready", dialogue="agent: hello"
+        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/transcribe")
+
+        assert resp.status_code == 202
+        assert resp.json()["transcript_status"] == "ready"
+        mock_celery.send_task.assert_not_called()
+
+    def test_in_flight_transcript_short_circuits(self):
+        """A transcript already processing must not be re-queued."""
+        message = _mock_transcribe_message(transcript_status="processing")
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/transcribe")
+
+        assert resp.status_code == 202
+        assert resp.json()["transcript_status"] == "processing"
+        mock_celery.send_task.assert_not_called()
+
+    def test_regenerate_bypasses_cached_transcript(self):
+        """``?regenerate=true`` is the retry path — it re-dispatches even when
+        a ready transcript is cached (used when only the summary half failed)."""
+        message = _mock_transcribe_message(
+            transcript_status="ready", dialogue="agent: hello"
+        )
+        app = _build_summarize_app(_mock_admin_user(), message=message)
+
+        with patch(f"{_MODULE}.celery_app") as mock_celery:
+            client = TestClient(app)
+            resp = client.post("/voice/calls/CA_xyz/transcribe?regenerate=true")
+
+        assert resp.status_code == 202
+        assert resp.json()["transcript_status"] == "queued"
+        mock_celery.send_task.assert_called_once()
