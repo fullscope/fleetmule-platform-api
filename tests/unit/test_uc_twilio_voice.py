@@ -955,9 +955,7 @@ class TestTriggerCallTranscription:
 
     def test_no_recording_attached_returns_409(self):
         """Neither provider's recording field is set — nothing to transcribe."""
-        message = _mock_transcribe_message(
-            call_recording_url=None, recording_url=None
-        )
+        message = _mock_transcribe_message(call_recording_url=None, recording_url=None)
         app = _build_summarize_app(_mock_admin_user(), message=message)
 
         with patch(f"{_MODULE}.celery_app") as mock_celery:
