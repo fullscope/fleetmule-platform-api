@@ -37,6 +37,9 @@ class UserPublic(UserBase):
     # DP.7b: junction-computed fields — authoritative source for role checks.
     is_admin: bool = False
     roles: list[str] = []
+    # Account 2FA status (the secret itself is never exposed).
+    totp_enabled: bool = False
+    totp_configured: bool = False
 
 
 class UserUpdate(SQLModel):
