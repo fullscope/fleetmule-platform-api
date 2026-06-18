@@ -1510,6 +1510,14 @@ async def query_clearinghouse_check(
 
     query_type = body.query_type if body else ClearinghouseQueryType.limited
 
+    if query_type == ClearinghouseQueryType.limited:
+        app = await candidate.get_application(db)
+        if not app or not app.clearinghouse_consent:
+            raise HTTPException(
+                status_code=400,
+                detail="Clearinghouse consent is required from the candidate before running a Limited Query",
+            )
+
     # Resolve the querying employer. The FMCSA querying employer for a hire is
     # the carrier hiring the driver (candidate.client_id); the request may pass
     # an explicit employer_id but it should resolve to that same carrier.
@@ -1633,6 +1641,20 @@ async def retry_clearinghouse_check(
         )
 
     query_type_override = body.query_type if body and body.query_type else None
+
+    # 3. Consent check for limited queries only — mirror dispatch endpoint
+    effective_query_type = (
+        query_type_override
+        or candidate.clearinghouse_query_type
+        or ClearinghouseQueryType.limited
+    )
+    if effective_query_type == ClearinghouseQueryType.limited:
+        app = await candidate.get_application(db)
+        if not app or not app.clearinghouse_consent:
+            raise HTTPException(
+                status_code=400,
+                detail="Clearinghouse consent is required from the candidate before running a Limited Query",
+            )
 
     try:
         (
