@@ -847,6 +847,52 @@ async def list_templates(
     return await paginate(db, stmt, transformer=transform)
 
 
+@router.get(
+    "/templates/library",
+    response_model=list[EsignTemplateListRead],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def list_importable_templates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """List global templates available for import into this carrier."""
+    result = await db.exec(
+        select(EsignTemplate)
+        .where(
+            EsignTemplate.is_global == True,  # noqa: E712
+            EsignTemplate.is_importable == True,  # noqa: E712
+            EsignTemplate.status == EsignStatus.active,
+        )
+        .order_by(EsignTemplate.name)
+    )
+    templates = result.all()
+    return [
+        EsignTemplateListRead(
+            **{
+                k: v
+                for k, v in t.model_dump().items()
+                if k
+                not in (
+                    "content_html",
+                    "fields_definition",
+                    "attachments",
+                    "renderer_type",
+                )
+            },
+            is_form_based=bool(t.content_html),
+            signer_count=len(
+                (t.fields_definition or {}).get("signers")
+                or (t.fields_definition or {}).get("signer_roles")
+                or []
+            ),
+            signer_roles=(t.fields_definition or {}).get("signer_roles") or None,
+        )
+        for t in templates
+    ]
+
+
 @router.get("/templates/{template_id}", response_model=EsignTemplateRead)
 async def get_template(
     db: AsyncSessionDep,
