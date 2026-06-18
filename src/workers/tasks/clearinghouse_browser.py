@@ -119,11 +119,48 @@ async def _run_check(
             state=(driver.license_state or "").strip(),
         )
 
+        async def _should_cancel() -> bool:
+            """Cooperative cancel signal.
+
+            The clearinghouse worker runs ``--pool=solo`` so Celery's
+            ``revoke(terminate=True)`` cannot interrupt a running task. The
+            cancel endpoint instead resets the driver's submission status off
+            ``dispatched``; a fresh read that no longer sees ``dispatched``
+            means the user cancelled, so the browser flow should abort.
+            """
+            async with get_async_db() as cancel_db:
+                current = await Driver.find(cancel_db, driver_id)
+                if current is None:
+                    return True
+                if qt == ClearinghouseQueryType.limited:
+                    return (
+                        current.clearinghouse_limited_submission_status
+                        != ClearinghouseSubmissionStatus.dispatched
+                    )
+                return (
+                    current.clearinghouse_submission_status
+                    != ClearinghouseSubmissionStatus.dispatched
+                )
+
         result = await service.run_check(
-            driver_info, query_type=qt, employer_usdot=employer_usdot
+            driver_info,
+            query_type=qt,
+            employer_usdot=employer_usdot,
+            should_cancel=_should_cancel,
         )
 
         now = datetime.now(UTC)
+
+        if getattr(result, "cancelled", False):
+            # User cancelled mid-run. The cancel endpoint already reset the
+            # driver's status to a clean slate and logged the activity, so leave
+            # the record untouched and just stop.
+            logger.info(
+                "clearinghouse_check_cancelled_by_user",
+                driver_id=driver_id,
+                query_type=query_type,
+            )
+            return {"success": False, "cancelled": True, "message": result.message}
 
         if not result.success:
             error_msg = result.error or "Clearinghouse check failed."
