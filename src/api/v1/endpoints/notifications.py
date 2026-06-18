@@ -1,19 +1,72 @@
+import calendar
 from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fleetmule_core.models.notification import UserNotification
+from fleetmule_core.models.notification import NotificationType, UserNotification
 from sqlmodel import func, select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.schemas.notification import (
     BulkReadResponse,
+    NotificationCalendarDay,
+    NotificationCategoryCount,
     NotificationRead,
     UnreadCountResponse,
 )
 
 router = APIRouter()
+
+# ---------------------------------------------------------------------------
+# Category → NotificationType mapping
+# ---------------------------------------------------------------------------
+
+NOTIFICATION_CATEGORY_MAP: dict[str, list[NotificationType]] = {
+    "compliance": [
+        NotificationType.document_expiring_soon,
+        NotificationType.clearinghouse_completed,
+        NotificationType.mvr_completed,
+        NotificationType.psp_completed,
+        NotificationType.pev_completed,
+        NotificationType.background_check_completed,
+    ],
+    "monitoring": [
+        NotificationType.vehicle_inspection_found,
+        NotificationType.vehicle_pm_due,
+        NotificationType.work_order_created,
+    ],
+    "system": [
+        NotificationType.system_announcement,
+        NotificationType.system,
+    ],
+    "hiring": [
+        NotificationType.candidate_application_submitted,
+        NotificationType.candidate_consents_completed,
+        NotificationType.candidate_agreement_signed,
+        NotificationType.candidate_stage_changed,
+        NotificationType.application_completed,
+        NotificationType.screening_complete,
+        NotificationType.candidate_flagged,
+    ],
+    "documents": [
+        NotificationType.document_uploaded,
+        NotificationType.esign_agreement_signed,
+        NotificationType.esign_agreement_viewed,
+        NotificationType.contract_signed,
+    ],
+    "tasks": [
+        NotificationType.task_assigned,
+        NotificationType.task_completed,
+        NotificationType.task_due_soon,
+    ],
+    "safety": [
+        NotificationType.safety_event_created,
+    ],
+}
+
+# Allowed category values (for query param validation)
+_VALID_CATEGORIES = set(NOTIFICATION_CATEGORY_MAP.keys())
 
 
 @router.get("/", response_model=FleetPage[NotificationRead])
@@ -22,12 +75,40 @@ async def list_notifications(
     current_user: CurrentUser,
     sort: SortParams = Depends(),
     is_read: bool | None = Query(default=None),
+    category: str | None = Query(default=None, description="Filter by category"),
+    date_from: datetime | None = Query(
+        default=None, description="Filter notifications from this datetime (ISO 8601)"
+    ),
+    date_to: datetime | None = Query(
+        default=None, description="Filter notifications up to this datetime (ISO 8601)"
+    ),
 ) -> Any:
-    """List notifications for the current user."""
+    """List notifications for the current user.
+
+    Optional filters:
+    - ``is_read``: filter by read/unread status
+    - ``category``: one of compliance, monitoring, system, hiring, documents, tasks, safety
+    - ``date_from`` / ``date_to``: ISO 8601 datetime range
+    """
     stmt = select(UserNotification).where(UserNotification.user_id == current_user.id)
 
     if is_read is not None:
         stmt = stmt.where(UserNotification.is_read == is_read)
+
+    if category is not None:
+        if category not in _VALID_CATEGORIES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid category '{category}'. Valid values: {sorted(_VALID_CATEGORIES)}",
+            )
+        category_types = NOTIFICATION_CATEGORY_MAP[category]
+        stmt = stmt.where(UserNotification.type.in_(category_types))
+
+    if date_from is not None:
+        stmt = stmt.where(UserNotification.created_at >= date_from)
+
+    if date_to is not None:
+        stmt = stmt.where(UserNotification.created_at <= date_to)
 
     stmt = apply_sorting(
         stmt,
@@ -53,6 +134,105 @@ async def get_unread_count(
     )
     count = result.scalar_one()
     return {"count": count}
+
+
+@router.get("/calendar", response_model=list[NotificationCalendarDay])
+async def get_notification_calendar(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    month: str = Query(
+        ...,
+        description="Month to aggregate in YYYY-MM format, e.g. 2026-06",
+        pattern=r"^\d{4}-\d{2}$",
+    ),
+) -> Any:
+    """Aggregate notifications by day for a given month.
+
+    Returns one entry per day that has at least one notification, with a count
+    and whether any are unread.
+    """
+    try:
+        year, month_num = int(month[:4]), int(month[5:7])
+    except (ValueError, IndexError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="month must be in YYYY-MM format",
+        ) from exc
+
+    _, days_in_month = calendar.monthrange(year, month_num)
+    # Build range boundaries in UTC
+    range_start = datetime(year, month_num, 1, tzinfo=UTC)
+    range_end = datetime(year, month_num, days_in_month, 23, 59, 59, 999999, tzinfo=UTC)
+
+    result = await db.execute(
+        select(UserNotification).where(
+            UserNotification.user_id == current_user.id,
+            UserNotification.created_at >= range_start,
+            UserNotification.created_at <= range_end,
+        )
+    )
+    notifications = result.scalars().all()
+
+    # Group by date
+    day_map: dict[str, dict] = {}
+    for n in notifications:
+        if n.created_at is None:
+            continue
+        # Normalise timezone — created_at may be tz-aware or naive depending on
+        # the DB driver, but is always stored in UTC.
+        ts = n.created_at
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        day_str = ts.date().isoformat()
+        if day_str not in day_map:
+            day_map[day_str] = {"count": 0, "has_unread": False}
+        day_map[day_str]["count"] += 1
+        if not n.is_read:
+            day_map[day_str]["has_unread"] = True
+
+    return [
+        NotificationCalendarDay(
+            date=day, count=data["count"], has_unread=data["has_unread"]
+        )
+        for day, data in sorted(day_map.items())
+    ]
+
+
+@router.get("/category-counts", response_model=list[NotificationCategoryCount])
+async def get_category_counts(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Return total and unread notification counts per category."""
+    result = await db.execute(
+        select(UserNotification).where(UserNotification.user_id == current_user.id)
+    )
+    notifications = result.scalars().all()
+
+    # Build a reverse map: NotificationType → category name
+    type_to_category: dict[NotificationType, str] = {}
+    for cat, types in NOTIFICATION_CATEGORY_MAP.items():
+        for t in types:
+            type_to_category[t] = cat
+
+    counts: dict[str, dict] = {
+        cat: {"total": 0, "unread": 0} for cat in NOTIFICATION_CATEGORY_MAP
+    }
+
+    for n in notifications:
+        cat = type_to_category.get(n.type)
+        if cat is None:
+            continue
+        counts[cat]["total"] += 1
+        if not n.is_read:
+            counts[cat]["unread"] += 1
+
+    return [
+        NotificationCategoryCount(
+            category=cat, total=data["total"], unread=data["unread"]
+        )
+        for cat, data in counts.items()
+    ]
 
 
 @router.post("/{notification_id}/read", response_model=NotificationRead)
