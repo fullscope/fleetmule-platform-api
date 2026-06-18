@@ -1675,6 +1675,48 @@ async def retry_clearinghouse_check(
     )
 
 
+@router.post(
+    "/{candidate_id}/clearinghouse-cancel",
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+)
+async def cancel_clearinghouse_check(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: ClearinghouseQueryRequest | None = None,
+) -> Any:
+    """Cancel an in-flight Clearinghouse check.
+
+    Revokes the running browser-automation task (best-effort) and resets the
+    cancelled query type so it can be re-run. Returns 200 OK.
+    """
+    query_type_override = body.query_type if body and body.query_type else None
+
+    try:
+        candidate, resolved_qt = await hiring_service.cancel_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type_override,
+        )
+    except DomainValidationError as exc:
+        # No in-flight check to cancel.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    logger.info(
+        "clearinghouse_check_cancelled",
+        driver_id=candidate.id,
+        query_type=str(resolved_qt),
+        user_id=current_user.id,
+    )
+
+    return {
+        "status": "cancelled",
+        "message": f"Clearinghouse {resolved_qt.value} check cancelled",
+    }
+
+
 # ──────────────────────────────────────────────
 # Verification status GET endpoints
 # ──────────────────────────────────────────────
