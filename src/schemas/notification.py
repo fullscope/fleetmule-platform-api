@@ -32,6 +32,22 @@ class BulkReadResponse(SQLModel):
     updated: int
 
 
+class NotificationCalendarDay(SQLModel):
+    """Aggregated notification data for a single calendar day."""
+
+    date: str  # ISO date string, e.g. "2026-06-01"
+    count: int
+    has_unread: bool
+
+
+class NotificationCategoryCount(SQLModel):
+    """Notification counts for a single category."""
+
+    category: str
+    total: int
+    unread: int
+
+
 class NotificationEventCatalogItem(SQLModel):
     """A single event type in the notification catalog."""
 
