@@ -248,7 +248,7 @@ async def _run_automation(permit_id: int) -> dict:
         vehicle_info = {
             "vin": vehicle.vin,
             "unit_number": vehicle.unit_number,
-            "vehicle_type": vehicle.vehicle_type,
+            "vehicle_type": vehicle.type,
         }
 
         # Load credentials for the permit portal
@@ -285,8 +285,19 @@ async def _run_automation(permit_id: int) -> dict:
                 "card_number": cards[0].card_number_decrypted,
                 "expiry": cards[0].card_expiry_decrypted,
                 "cvv": cards[0].card_cvv_decrypted,
+                "card_holder_name": cards[0].card_holder_name or "",
                 "billing_zip": cards[0].billing_zip,
             }
+            # Add CAPSolver key for Cloudflare Turnstile solving on GovHub
+            # (used by the NM TAP payment flow).
+            if permit.permit_type == "new_mexico":
+                from src.settings import get_settings as _get_settings
+
+                _capsolver_key = (
+                    _get_settings().CAPSOLVER_API_KEY.get_secret_value()
+                )
+                if _capsolver_key:
+                    payment_card["capsolver_api_key"] = _capsolver_key
 
         # Get the automation class for this permit type
         automation_class = _get_automation_class(permit.permit_type)
@@ -879,13 +890,14 @@ async def _get_document_browser(
                 action = "enrolled_and_fetched"
                 # Wait for the portal to propagate the enrollment before
                 # fetching the PDF.  Oregon TOL has a lag between cart
-                # checkout and document availability.
+                # checkout and document availability — in production this
+                # can take 10+ minutes.
                 #
-                # Total sleep budget: 20+40+60+80+100+120 = 420 s.
+                # Total sleep budget: 60+90+120+120+120+120+120+120 = 870 s (~14.5 min).
                 # The DB session was closed before entering this block so
                 # RDS idle-connection timeout cannot kill us mid-wait.
-                for attempt in range(6):
-                    wait_secs = 20 * (attempt + 1)
+                for attempt in range(8):
+                    wait_secs = min(60 + 30 * attempt, 120)
                     logger.info(
                         "permit_document_browser_pdf_retry_wait",
                         carrier_id=carrier_id,
@@ -930,8 +942,8 @@ async def _get_document_browser(
                     message=op_result.message,
                 )
                 action = "already_enrolled_fetched"
-                for attempt in range(6):
-                    wait_secs = 20 * (attempt + 1)
+                for attempt in range(8):
+                    wait_secs = min(60 + 30 * attempt, 120)
                     logger.info(
                         "permit_document_browser_pdf_retry_wait",
                         carrier_id=carrier_id,
@@ -1412,8 +1424,25 @@ async def _get_document_browser(
                 "card_number": _payment_cards_raw[0]["card_number"],
                 "expiry": _payment_cards_raw[0]["card_expiry"],
                 "cvv": _payment_cards_raw[0]["card_cvv"],
-                "billing_zip": _payment_cards_raw[0]["billing_zip"],
+                "card_holder_name": _payment_cards_raw[0].get(
+                    "card_holder_name", ""
+                ),
+                "billing_address": carrier_address,
+                "billing_city": carrier_city,
+                "billing_state": carrier_state,
+                "billing_zip": (
+                    _payment_cards_raw[0]["billing_zip"] or carrier_zip_code
+                ),
+                "billing_email": "",
+                "billing_phone": "",
             }
+
+            # Add CAPSolver key for Cloudflare Turnstile solving on GovHub payment
+            from src.settings import get_settings as _get_settings
+
+            _nm_capsolver_key = _get_settings().CAPSOLVER_API_KEY.get_secret_value()
+            if _nm_capsolver_key:
+                nm_payment_card["capsolver_api_key"] = _nm_capsolver_key
 
             nm_reg_state = vehicle_license_plate_state.strip() or carrier_state.strip()
             nm_vehicle_info = {
