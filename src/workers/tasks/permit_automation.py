@@ -293,9 +293,7 @@ async def _run_automation(permit_id: int) -> dict:
             if permit.permit_type == "new_mexico":
                 from src.settings import get_settings as _get_settings
 
-                _capsolver_key = (
-                    _get_settings().CAPSOLVER_API_KEY.get_secret_value()
-                )
+                _capsolver_key = _get_settings().CAPSOLVER_API_KEY.get_secret_value()
                 if _capsolver_key:
                     payment_card["capsolver_api_key"] = _capsolver_key
 
@@ -619,9 +617,7 @@ async def _get_document_browser(
             # available, falling back to unloaded weight, then to a typical
             # Class-8 combined gross weight.
             "CombinedGrossWeight": str(
-                _parse_gvwr(vehicle.gvwr)
-                or vehicle.unloaded_weight_lbs
-                or 80000
+                _parse_gvwr(vehicle.gvwr) or vehicle.unloaded_weight_lbs or 80000
             ),
             "Country": "USA",
             "ModelYear": str(vehicle.year or ""),
@@ -1424,9 +1420,7 @@ async def _get_document_browser(
                 "card_number": _payment_cards_raw[0]["card_number"],
                 "expiry": _payment_cards_raw[0]["card_expiry"],
                 "cvv": _payment_cards_raw[0]["card_cvv"],
-                "card_holder_name": _payment_cards_raw[0].get(
-                    "card_holder_name", ""
-                ),
+                "card_holder_name": _payment_cards_raw[0].get("card_holder_name", ""),
                 "billing_address": carrier_address,
                 "billing_city": carrier_city,
                 "billing_state": carrier_state,
