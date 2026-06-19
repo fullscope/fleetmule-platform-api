@@ -43,6 +43,7 @@ from src.schemas.document import (
     PresignedUrlResponse,
     TelegramShareResponse,
 )
+from src.schemas.document_request import DocumentRequestCreate, DocumentRequestRead
 from src.settings import get_settings
 from src.utils.filenames import sanitize_filename, sanitize_s3_segment
 
@@ -581,6 +582,177 @@ async def delete_document_label(
         .options(selectinload(EntityDocument.files))
     )
     return result.one()
+
+
+@router.post(
+    "/request",
+    response_model=DocumentRequestRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("documents.request"))],
+)
+async def request_documents_from_driver(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: DocumentRequestCreate,
+) -> Any:
+    """Request specific document types from a driver via a personalized upload link.
+
+    Creates a ``DocumentRequest`` record, generates a tokenized upload link
+    using the driver's existing ``application_token`` (the same token used in
+    the candidate application flow so the driver lands on a familiar interface),
+    and sends the link to the driver via their available contact channel.
+
+    Notification channel priority:
+    1. Email  — when ``driver.email`` is set and the email service is configured.
+    2. SMS    — when ``driver.phone`` is set and the SMS service is configured,
+                but only if email was not sent successfully.
+    3. None   — ``sent_via`` is set to ``"none"`` and the link is still returned
+                so staff can share it manually.
+
+    The endpoint always returns the created request record.  A best-effort send
+    is attempted — if the notification fails the request is still persisted
+    (``status=pending``) and ``sent_via`` is set to ``"none"``.
+    """
+    from datetime import timedelta
+
+    from fleetmule_core.models.document_request import DocumentRequest
+
+    # Validate driver belongs to this carrier
+    driver = await Driver.find(db, body.driver_id)
+    if driver is None or driver.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Driver not found",
+        )
+
+    if not body.document_types:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="document_types must contain at least one entry",
+        )
+
+    settings = get_settings()
+    now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+
+    # Ensure driver has an application_token (active drivers may not have one
+    # if they were created before the tokenized-link feature).
+    import secrets as _secrets
+
+    if not driver.application_token:
+        driver.application_token = _secrets.token_urlsafe(32)
+        await driver.save(db)
+
+    # Always refresh token expiry when a new request is made
+    driver.application_token_expires_at = now + timedelta(days=30)
+    await driver.save(db)
+
+    upload_link = (
+        f"{settings.FRONTEND_BASE_URL}/apply/{driver.application_token}/documents"
+    )
+
+    # Create the request record
+    doc_request = DocumentRequest(
+        client_id=client.id,
+        driver_id=driver.id,
+        requested_by_user_id=current_user.id,
+        document_types=body.document_types,
+        token=driver.application_token,
+        expires_at=driver.application_token_expires_at,
+    )
+    await doc_request.save(db)
+
+    # ── Attempt notification — best-effort, never fails the endpoint ────────
+    sent_via = "none"
+    sent_at = None
+
+    # Try email first
+    if driver.email:
+        try:
+            from fleetmule_core.integrations.email import get_email_service
+
+            email_service = get_email_service()
+            safe_first_name = __import__("html").escape(driver.first_name or "")
+            safe_client_name = __import__("html").escape(client.name or "")
+            safe_link = __import__("html").escape(upload_link)
+            doc_list_html = "".join(
+                f"<li>{__import__('html').escape(dt)}</li>"
+                for dt in body.document_types
+            )
+            body_html = (
+                f"<p>Hello {safe_first_name},</p>"
+                f"<p>{safe_client_name} is requesting the following document(s):</p>"
+                f"<ul>{doc_list_html}</ul>"
+                f"<p>Please upload them using the link below:</p>"
+                f"<p><a href='{safe_link}'>Upload Documents</a></p>"
+                f"<p>This link will expire in 30 days.</p>"
+            )
+            email_service._send_email_raw(
+                to=driver.email,
+                subject=f"Action Required: Documents Requested by {client.name}",
+                html=body_html,
+                from_email=email_service.get_inbox("default"),
+            )
+            sent_via = "email"
+            sent_at = now
+        except Exception:
+            logger.warning(
+                "document_request_email_failed",
+                driver_id=driver.id,
+                client_id=client.id,
+                document_request_id=doc_request.id,
+            )
+
+    # Fall back to SMS if email was not sent
+    if sent_via == "none" and driver.phone:
+        try:
+            from fleetmule_core.integrations.sms import get_sms_service
+            from fleetmule_core.integrations.sms.base import SmsNotConfiguredError
+
+            sms_service = get_sms_service()
+            if sms_service.is_configured():
+                doc_types_str = ", ".join(body.document_types)
+                message_body = (
+                    f"Hi {driver.first_name}! {client.name} is requesting the "
+                    f"following documents: {doc_types_str}. "
+                    f"Please upload them here: {upload_link}"
+                )
+                await sms_service._send(driver.phone, message_body)
+                sent_via = "sms"
+                sent_at = now
+        except SmsNotConfiguredError:
+            pass
+        except Exception:
+            logger.warning(
+                "document_request_sms_failed",
+                driver_id=driver.id,
+                client_id=client.id,
+                document_request_id=doc_request.id,
+            )
+
+    # Update the request record with the send outcome
+    from fleetmule_core.models.document_request import DocumentRequestStatus
+
+    doc_request.sent_via = sent_via
+    doc_request.sent_at = sent_at
+    doc_request.status = (
+        DocumentRequestStatus.sent
+        if sent_via != "none"
+        else DocumentRequestStatus.pending
+    )
+    await doc_request.save(db)
+
+    logger.info(
+        "document_request_created",
+        document_request_id=doc_request.id,
+        driver_id=driver.id,
+        client_id=client.id,
+        sent_via=sent_via,
+        document_types=body.document_types,
+        requested_by=current_user.id,
+    )
+
+    return doc_request
 
 
 @router.get(
