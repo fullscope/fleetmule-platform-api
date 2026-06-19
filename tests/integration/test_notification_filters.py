@@ -304,13 +304,98 @@ class TestNotificationCalendar:
 
         assert response.status_code == 200
         items = response.json()
-        # Each item must have date, count, has_unread
+        # Each item must have date, count, has_unread, categories
         for item in items:
             assert "date" in item
             assert "count" in item
             assert "has_unread" in item
+            assert "categories" in item
             assert isinstance(item["count"], int)
             assert isinstance(item["has_unread"], bool)
+            assert isinstance(item["categories"], dict)
+
+    @pytest.mark.asyncio
+    async def test_calendar_categories_breakdown(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Calendar response includes per-category counts for each day."""
+        from datetime import date
+
+        # Force all test notifications into 2020-03-15 via created_at override
+        target_dt = datetime(2020, 3, 15, 12, 0, 0, tzinfo=UTC)
+
+        n1 = await _create_notification(
+            db, test_user.id, notif_type=NotificationType.task_assigned
+        )
+        n1.created_at = target_dt
+        await n1.save(db)
+
+        n2 = await _create_notification(
+            db, test_user.id, notif_type=NotificationType.task_completed
+        )
+        n2.created_at = target_dt
+        await n2.save(db)
+
+        n3 = await _create_notification(
+            db, test_user.id, notif_type=NotificationType.system_announcement
+        )
+        n3.created_at = target_dt
+        await n3.save(db)
+
+        response = await client.get(
+            "/api/v1/notifications/calendar?month=2020-03",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()
+        # There should be exactly one day entry
+        assert len(items) == 1
+        day = items[0]
+        assert day["date"] == "2020-03-15"
+        assert day["count"] == 3
+        # tasks category: 2 (task_assigned + task_completed)
+        assert day["categories"].get("tasks") == 2
+        # system category: 1 (system_announcement)
+        assert day["categories"].get("system") == 1
+
+    @pytest.mark.asyncio
+    async def test_calendar_only_own_user_notifications(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        admin_user: User,
+        test_token: str,
+    ):
+        """Calendar aggregation only counts the authenticated user's notifications."""
+        target_dt = datetime(2020, 4, 10, 8, 0, 0, tzinfo=UTC)
+
+        n_mine = await _create_notification(
+            db, test_user.id, notif_type=NotificationType.task_assigned
+        )
+        n_mine.created_at = target_dt
+        await n_mine.save(db)
+
+        n_other = await _create_notification(
+            db, admin_user.id, notif_type=NotificationType.task_assigned
+        )
+        n_other.created_at = target_dt
+        await n_other.save(db)
+
+        response = await client.get(
+            "/api/v1/notifications/calendar?month=2020-04",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()
+        assert len(items) == 1
+        assert items[0]["count"] == 1  # only own notification counted
 
 
 # ---------------------------------------------------------------------------
