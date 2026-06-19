@@ -2,7 +2,7 @@
 
 Verifies that polling refresh-mvr when the order is complete:
   - Updates driver.mvr_status to "clear"
-  - Attaches an EntityDocument with document_type="MVR Report"
+  - Attaches an EntityDocument with document_type="Pre-hire MVR report"
   - Sets driver.mvr_report_document_id
   - Does NOT re-attach if document already exists (idempotency guard)
 
@@ -137,12 +137,12 @@ class TestRefreshMvrAttachesPdf:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "MVR Report",
+                EntityDocument.document_type == "Pre-hire MVR report",
             )
         )
         doc = result.one_or_none()
         assert doc is not None
-        assert doc.document_type == "MVR Report"
+        assert doc.document_type == "Pre-hire MVR report"
         assert doc.id == candidate.mvr_report_document_id
 
         # Verify EntityDocumentFile
@@ -212,7 +212,7 @@ class TestRefreshMvrAttachesPdf:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "MVR Report",
+                EntityDocument.document_type == "Pre-hire MVR report",
             )
         )
         all_docs = result.all()

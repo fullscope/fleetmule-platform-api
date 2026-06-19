@@ -136,7 +136,7 @@ class TestBackfillMvrPdf:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "MVR Report",
+                EntityDocument.document_type == "Pre-hire MVR report",
             )
         )
         doc = result.one_or_none()
@@ -201,7 +201,7 @@ class TestBackfillMvrPdf:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "MVR Report",
+                EntityDocument.document_type == "Pre-hire MVR report",
             )
         )
         all_docs = result.all()

@@ -2,7 +2,7 @@
 
 Verifies that after a successful PSP order:
   - driver.psp_status and psp_report_url are updated
-  - An EntityDocument row is created with document_type="PSP Report"
+  - An EntityDocument row is created with document_type="PSP report"
   - An EntityDocumentFile row links to it with mime_type="application/pdf"
   - driver.psp_report_document_id is set to the new EntityDocument.id
 
@@ -187,12 +187,12 @@ class TestRunPspAttachesDocument:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "PSP Report",
+                EntityDocument.document_type == "PSP report",
             )
         )
         doc = result.one_or_none()
         assert doc is not None
-        assert doc.document_type == "PSP Report"
+        assert doc.document_type == "PSP report"
         assert doc.entity_id == candidate.id
         assert doc.entity_type.value == "candidate"
         assert doc.id == candidate.psp_report_document_id
@@ -266,7 +266,7 @@ class TestRunPspAttachesDocument:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "PSP Report",
+                EntityDocument.document_type == "PSP report",
             )
         )
         doc = result.one_or_none()
@@ -326,7 +326,7 @@ class TestRunPspAttachesDocument:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "PSP Report",
+                EntityDocument.document_type == "PSP report",
             )
         )
         assert result.one_or_none() is None
@@ -444,12 +444,12 @@ class TestRunPspAttachesDocument:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "PSP Report",
+                EntityDocument.document_type == "PSP report",
             )
         )
         doc = result.one_or_none()
         assert doc is not None
-        assert doc.document_type == "PSP Report"
+        assert doc.document_type == "PSP report"
 
     @pytest.mark.asyncio
     async def test_run_psp_without_carrier_permission_returns_403(
