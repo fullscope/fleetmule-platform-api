@@ -267,6 +267,7 @@ class TestRunCheckNonRetryableFailure:
         """Build all mocks needed to exercise the result.success=False path."""
         mock_result = MagicMock()
         mock_result.success = False
+        mock_result.cancelled = False
         mock_result.error = error_text
         mock_result.submission_status = None
         mock_result.result = None
@@ -413,6 +414,7 @@ class TestRunCheckPdfUpload:
         """Build mocks for a successful Clearinghouse check with optional PDF."""
         mock_result = MagicMock()
         mock_result.success = True
+        mock_result.cancelled = False
         mock_result.message = "Limited query completed."
         mock_result.submission_status = "completed"
         mock_result.result = "not_prohibited"
