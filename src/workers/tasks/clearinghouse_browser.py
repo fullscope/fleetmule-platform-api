@@ -330,6 +330,132 @@ async def _run_check(
         }
 
 
+@app.task(
+    name="src.workers.tasks.clearinghouse_browser.cancel_clearinghouse_query",
+    bind=True,
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    soft_time_limit=300,
+    time_limit=360,
+    queue="clearinghouse",
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def cancel_clearinghouse_query(
+    self,
+    driver_id: int,
+    query_type: str,
+    query_id: str,
+    user_id: str | None = None,
+) -> dict | None:
+    """Cancel a submitted query directly on the FMCSA Clearinghouse portal.
+
+    Best-effort: the driver record is already reset to a clean slate by the
+    cancel endpoint before this runs. This task only unwinds the query at FMCSA
+    so it no longer counts against the employer or awaits driver consent.
+    """
+    try:
+        return run_async(_cancel_query(driver_id, query_type, query_id, user_id))
+    except Exception as exc:
+        logger.error(
+            "clearinghouse_query_cancel_failed",
+            driver_id=driver_id,
+            query_type=query_type,
+            query_id=query_id,
+            error=str(exc),
+            exc_info=True,
+        )
+        self.retry(exc=exc)
+
+
+async def _cancel_query(
+    driver_id: int,
+    query_type: str,
+    query_id: str,
+    user_id: str | None,
+) -> dict:
+    from fleetmule_core.integrations.clearinghouse import get_clearinghouse_check
+    from fleetmule_core.models.candidate import CandidateActivity
+    from fleetmule_core.models.driver import (
+        ClearinghouseQueryType,
+        ClearinghouseStatus,
+        ClearinghouseSubmissionStatus,
+        Driver,
+    )
+    from fleetmule_core.services.hiring_service import (
+        reset_clearinghouse_query_state,
+    )
+
+    from src.workers.async_bridge import get_async_db
+
+    service = get_clearinghouse_check()
+    if not service.is_configured():
+        return {"success": False, "error": "Clearinghouse check not configured"}
+
+    result = await service.cancel_query(query_id)
+    qt = ClearinghouseQueryType(query_type)
+
+    async with get_async_db() as db:
+        driver = await Driver.find(db, driver_id)
+        if driver is not None:
+            if result.success:
+                # "Cancel Query" was submitted on the portal (or the query was
+                # already gone) — now clear the local state to a clean slate so
+                # the run buttons reappear.
+                reset_clearinghouse_query_state(driver, qt)
+                driver.clearinghouse_celery_task_id = None
+                driver.clearinghouse_error_message = None
+            else:
+                # Portal cancel failed — the query is still pending at FMCSA.
+                # Restore the prior in-flight state so it shows as pending (with
+                # a Cancel button to retry) instead of being stuck on cancelling.
+                if qt == ClearinghouseQueryType.full:
+                    driver.clearinghouse_submission_status = (
+                        ClearinghouseSubmissionStatus.consent_requested
+                    )
+                    driver.clearinghouse_status = ClearinghouseStatus.consent_requested
+                else:
+                    driver.clearinghouse_limited_submission_status = (
+                        ClearinghouseSubmissionStatus.limited_query_submitted
+                    )
+                    driver.clearinghouse_limited_status = (
+                        ClearinghouseStatus.limited_query_submitted
+                    )
+                driver.clearinghouse_error_message = (
+                    "Failed to cancel the query on the FMCSA Clearinghouse portal."
+                )
+            await driver.save(db)
+
+            activity = CandidateActivity(
+                driver_id=driver.id,
+                type="clearinghouse_query_cancelled",
+                description=(
+                    f"FMCSA Clearinghouse {query_type} query cancelled on the portal"
+                    if result.success
+                    else f"Failed to cancel FMCSA Clearinghouse {query_type} query "
+                    "on the portal"
+                ),
+                metadata_={
+                    "query_type": query_type,
+                    "query_id": query_id,
+                    "method": "clearinghouse_cancel_query",
+                    "success": result.success,
+                    "already_gone": result.already_gone,
+                    "error": result.error,
+                },
+                actor_id=user_id,
+            )
+            await activity.save(db)
+
+    return {
+        "success": result.success,
+        "message": result.message,
+        "query_id": query_id,
+        "already_gone": result.already_gone,
+    }
+
+
 async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) -> None:
     """Mark driver clearinghouse status as error after permanent task failure."""
     from fleetmule_core.models.driver import (

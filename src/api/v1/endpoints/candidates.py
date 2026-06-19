@@ -1710,12 +1710,18 @@ async def cancel_clearinghouse_check(
     """Cancel an in-flight Clearinghouse check.
 
     Revokes the running browser-automation task (best-effort) and resets the
-    cancelled query type so it can be re-run. Returns 200 OK.
+    cancelled query type so it can be re-run. When the query was already recorded
+    at FMCSA, a portal-side cancel runs in the background; ``portal_cancel_pending``
+    reflects whether that background task is still running. Returns 200 OK.
     """
     query_type_override = body.query_type if body and body.query_type else None
 
     try:
-        candidate, resolved_qt = await hiring_service.cancel_clearinghouse_check(
+        (
+            candidate,
+            resolved_qt,
+            portal_cancel_pending,
+        ) = await hiring_service.cancel_clearinghouse_check(
             db,
             actor=current_user,
             client_id=candidate.client_id,
@@ -1730,12 +1736,20 @@ async def cancel_clearinghouse_check(
         "clearinghouse_check_cancelled",
         driver_id=candidate.id,
         query_type=str(resolved_qt),
+        portal_cancel_pending=portal_cancel_pending,
         user_id=current_user.id,
     )
 
+    message = (
+        f"Clearinghouse {resolved_qt.value} check cancelled — "
+        "cancelling the query on the FMCSA Clearinghouse portal…"
+        if portal_cancel_pending
+        else f"Clearinghouse {resolved_qt.value} check cancelled"
+    )
     return {
         "status": "cancelled",
-        "message": f"Clearinghouse {resolved_qt.value} check cancelled",
+        "portal_cancel_pending": portal_cancel_pending,
+        "message": message,
     }
 
 
