@@ -251,6 +251,12 @@ class TestSaveFailureProofNoProof:
                 "src.workers.tasks.permit_automation.get_async_db",
                 counting_get_async_db,
             ),
+            # The write session is only opened after a successful S3 upload, so
+            # stub get_s3_service to report success instead of hitting real AWS.
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
         ):
             try:
                 await _save_failure_proof(
