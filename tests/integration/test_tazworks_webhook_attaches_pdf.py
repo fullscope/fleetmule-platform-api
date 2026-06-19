@@ -2,7 +2,7 @@
 
 Verifies that on an ``order.completed`` TazWorks event notification:
   - driver.mvr_status is updated to "clear"
-  - An EntityDocument row is created with document_type="MVR Report"
+  - An EntityDocument row is created with document_type="Pre-hire MVR report"
   - An EntityDocumentFile row links to it with mime_type="application/pdf"
   - driver.mvr_report_document_id is set
   - Idempotency: a second identical notification does NOT create a duplicate document
@@ -174,12 +174,12 @@ class TestTazworksWebhookAttachesPdf:
         result = await db.execute(
             select(EntityDocument).where(
                 EntityDocument.entity_id == driver.id,
-                EntityDocument.document_type == "MVR Report",
+                EntityDocument.document_type == "Pre-hire MVR report",
             )
         )
         doc = result.scalars().one_or_none()
         assert doc is not None
-        assert doc.document_type == "MVR Report"
+        assert doc.document_type == "Pre-hire MVR report"
         assert doc.id == driver.mvr_report_document_id
 
         # Verify EntityDocumentFile
@@ -277,7 +277,7 @@ class TestTazworksWebhookAttachesPdf:
         result = await db.execute(
             select(EntityDocument).where(
                 EntityDocument.entity_id == driver.id,
-                EntityDocument.document_type == "MVR Report",
+                EntityDocument.document_type == "Pre-hire MVR report",
             )
         )
         all_docs = result.scalars().all()

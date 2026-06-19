@@ -7,6 +7,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fleetmule_core.constants.required_documents import MVR_REPORT_DOC_TYPE
 from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
@@ -304,7 +305,7 @@ async def _process_tazworks_order_completed(
                             db,
                             driver,
                             pdf_bytes,
-                            document_type="MVR Report",
+                            document_type=MVR_REPORT_DOC_TYPE,
                             filename=filename,
                             uploaded_by_id=None,  # webhook-initiated, no user actor
                         )

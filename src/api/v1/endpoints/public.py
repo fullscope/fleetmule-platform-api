@@ -4068,6 +4068,14 @@ async def _store_application_document(
 ) -> EntityDocument:
     """Persist an applicant-uploaded file to S3 and record it as a candidate
     document. Returns the created EntityDocument (with its file)."""
+    from fleetmule_core.constants.required_documents import APPLICATION_DOC_TYPE_MAP
+
+    # Translate the application form's short codes (mvr/psp/clearinghouse_query)
+    # into the canonical required-document type names so the file lands in its
+    # proper tab on the driver/candidate profile instead of "Other". Unknown
+    # values (e.g. "other") pass through unchanged.
+    document_type = APPLICATION_DOC_TYPE_MAP.get(document_type, document_type)
+
     safe_filename = sanitize_filename(filename or "upload")
     safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
     # Unique path segment so re-uploads (same doc_type + filename) don't

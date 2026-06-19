@@ -171,7 +171,7 @@ class TestRegeneratePspPdf:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "PSP Report",
+                EntityDocument.document_type == "PSP report",
             )
         )
         doc = result.one_or_none()
