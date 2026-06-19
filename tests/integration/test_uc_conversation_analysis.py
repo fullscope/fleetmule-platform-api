@@ -706,7 +706,7 @@ class TestAssigneeSelection:
         task = (
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
-        assert task.assignee_id == bob.id
+        assert task.assignee_ids == [bob.id]
 
     async def test_hallucinated_assignee_dropped_and_falls_back(self, db: AsyncSession):
         """A proposed id that is not a member is rejected; with a single member
@@ -733,7 +733,7 @@ class TestAssigneeSelection:
         task = (
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
-        assert task.assignee_id == alice.id  # sole-member fallback
+        assert task.assignee_ids == [alice.id]  # sole-member fallback
 
     async def test_falls_back_to_conversation_assignee(self, db: AsyncSession):
         """When the model picks nobody, prefer the conversation's own assignee
@@ -762,7 +762,7 @@ class TestAssigneeSelection:
         task = (
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
-        assert task.assignee_id == bob.id
+        assert task.assignee_ids == [bob.id]
 
     async def test_no_members_leaves_assignee_null(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)
@@ -777,7 +777,7 @@ class TestAssigneeSelection:
         task = (
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
-        assert task.assignee_id is None
+        assert task.assignee_ids == []
 
     async def test_ambiguous_members_without_signal_leave_null(self, db: AsyncSession):
         """Several members, no model pick and no conversation assignee → null
@@ -804,7 +804,7 @@ class TestAssigneeSelection:
         task = (
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
-        assert task.assignee_id is None
+        assert task.assignee_ids == []
 
 
 # ---------------------------------------------------------------------------
