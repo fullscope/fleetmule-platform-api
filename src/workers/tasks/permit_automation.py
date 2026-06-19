@@ -345,7 +345,20 @@ async def _run_automation(permit_id: int) -> dict:
                 permit_type=permit.permit_type,
                 permit_number=permit.permit_number,
             )
-            return {"success": True, "permit_number": permit.permit_number}
+            _state = str(permit.permit_type).replace("_", " ").title()
+            _msg = f"{_state} permit acquired"
+            if permit.permit_number:
+                _msg += f" (#{permit.permit_number})"
+            _msg += (
+                ". Certificate attached to the vehicle's documents."
+                if automation_result.document_bytes
+                else "."
+            )
+            return {
+                "success": True,
+                "permit_number": permit.permit_number,
+                "message": _msg,
+            }
         else:
             # Check if we should retry with backup payment card
             if (
@@ -384,9 +397,19 @@ async def _run_automation(permit_id: int) -> dict:
                             retry_result.document_bytes,
                             filename=f"{permit.permit_type}_permit_{permit.id}.pdf",
                         )
+                    _state = str(permit.permit_type).replace("_", " ").title()
+                    _msg = f"{_state} permit acquired"
+                    if retry_result.permit_number:
+                        _msg += f" (#{retry_result.permit_number})"
+                    _msg += (
+                        ". Certificate attached to the vehicle's documents."
+                        if retry_result.document_bytes
+                        else "."
+                    )
                     return {
                         "success": True,
                         "permit_number": retry_result.permit_number,
+                        "message": _msg,
                     }
 
             # Duplicate-enrollment: the vehicle is already active on the
@@ -427,7 +450,17 @@ async def _run_automation(permit_id: int) -> dict:
                     permit_type=permit.permit_type,
                     error=automation_result.error,
                 )
-                return {"success": True, "synced": True, "permit_id": permit_id}
+                _state = str(permit.permit_type).replace("_", " ").title()
+                _msg = (
+                    f"This vehicle already has an active {_state} permit. "
+                    "Syncing the existing certificate to the vehicle's documents."
+                )
+                return {
+                    "success": True,
+                    "synced": True,
+                    "permit_id": permit_id,
+                    "message": _msg,
+                }
 
             # Final failure
             permit.status = PermitStatus.failed
