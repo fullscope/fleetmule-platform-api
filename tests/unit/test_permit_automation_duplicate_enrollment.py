@@ -332,6 +332,9 @@ class TestDuplicateEnrollmentSynced:
         assert result.get("success") is True, f"Expected success=True, got {result}"
         assert result.get("synced") is True, f"Expected synced=True, got {result}"
         assert result.get("permit_id") == permit_id
+        # User-facing toast explains the vehicle already had a permit + sync.
+        assert "already has an active" in result.get("message", "").lower()
+        assert "vehicle's documents" in result.get("message", "").lower()
 
     async def test_duplicate_vin_also_treated_as_synced(self, db):
         """duplicate_vin (KY parity) must also result in status=synced."""

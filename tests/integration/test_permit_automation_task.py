@@ -233,7 +233,11 @@ class TestRunAutomationSuccess:
         assert updated.error_message is None
         mock_attach.assert_called_once()
         mock_failure_task.assert_not_called()
-        assert result == {"success": True, "permit_number": "PA-001"}
+        assert result["success"] is True
+        assert result["permit_number"] == "PA-001"
+        # User-facing toast message mentions the cert was attached.
+        assert "permit acquired" in result["message"].lower()
+        assert "vehicle's documents" in result["message"].lower()
 
     async def test_success_without_document_does_not_attach(self, db):
         """On success without document_bytes, permit is completed and no document attached."""
