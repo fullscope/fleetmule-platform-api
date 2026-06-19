@@ -380,6 +380,8 @@ class IncidentSummary(SQLModel):
     open_incidents: int = 0
     resolved_incidents: int = 0
     total_claims: int = 0
+    total_exposure: float | None = None
+    avg_days_to_close: float | None = None
 
 
 class PresignedMediaUploadRequest(SQLModel):
