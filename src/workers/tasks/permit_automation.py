@@ -287,15 +287,15 @@ async def _run_automation(permit_id: int) -> dict:
                 "cvv": cards[0].card_cvv_decrypted,
                 "card_holder_name": cards[0].card_holder_name or "",
                 "billing_zip": cards[0].billing_zip,
+                "billing_email": cards[0].billing_email or "",
+                "billing_phone": cards[0].billing_phone or "",
             }
             # Add CAPSolver key for Cloudflare Turnstile solving on GovHub
             # (used by the NM TAP payment flow).
             if permit.permit_type == "new_mexico":
                 from src.settings import get_settings as _get_settings
 
-                _capsolver_key = (
-                    _get_settings().CAPSOLVER_API_KEY.get_secret_value()
-                )
+                _capsolver_key = _get_settings().CAPSOLVER_API_KEY.get_secret_value()
                 if _capsolver_key:
                     payment_card["capsolver_api_key"] = _capsolver_key
 
@@ -365,6 +365,8 @@ async def _run_automation(permit_id: int) -> dict:
                     "expiry": backup_card.card_expiry_decrypted,
                     "cvv": backup_card.card_cvv_decrypted,
                     "billing_zip": backup_card.billing_zip,
+                    "billing_email": backup_card.billing_email or "",
+                    "billing_phone": backup_card.billing_phone or "",
                 }
                 retry_result = await automation.run()
                 if retry_result.success:
@@ -619,9 +621,7 @@ async def _get_document_browser(
             # available, falling back to unloaded weight, then to a typical
             # Class-8 combined gross weight.
             "CombinedGrossWeight": str(
-                _parse_gvwr(vehicle.gvwr)
-                or vehicle.unloaded_weight_lbs
-                or 80000
+                _parse_gvwr(vehicle.gvwr) or vehicle.unloaded_weight_lbs or 80000
             ),
             "Country": "USA",
             "ModelYear": str(vehicle.year or ""),
@@ -682,6 +682,8 @@ async def _get_document_browser(
                         "card_cvv": c.card_cvv_decrypted,
                         "card_holder_name": c.card_holder_name,
                         "billing_zip": c.billing_zip,
+                        "billing_email": c.billing_email or "",
+                        "billing_phone": c.billing_phone or "",
                         "is_default_backup": c.is_default_backup,
                     }
                 )
@@ -1424,17 +1426,15 @@ async def _get_document_browser(
                 "card_number": _payment_cards_raw[0]["card_number"],
                 "expiry": _payment_cards_raw[0]["card_expiry"],
                 "cvv": _payment_cards_raw[0]["card_cvv"],
-                "card_holder_name": _payment_cards_raw[0].get(
-                    "card_holder_name", ""
-                ),
+                "card_holder_name": _payment_cards_raw[0].get("card_holder_name", ""),
                 "billing_address": carrier_address,
                 "billing_city": carrier_city,
                 "billing_state": carrier_state,
                 "billing_zip": (
                     _payment_cards_raw[0]["billing_zip"] or carrier_zip_code
                 ),
-                "billing_email": "",
-                "billing_phone": "",
+                "billing_email": _payment_cards_raw[0].get("billing_email") or "",
+                "billing_phone": _payment_cards_raw[0].get("billing_phone") or "",
             }
 
             # Add CAPSolver key for Cloudflare Turnstile solving on GovHub payment
