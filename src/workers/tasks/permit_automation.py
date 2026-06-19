@@ -389,6 +389,46 @@ async def _run_automation(permit_id: int) -> dict:
                         "permit_number": retry_result.permit_number,
                     }
 
+            # Duplicate-enrollment: the vehicle is already active on the
+            # portal — not a failure.  Sync the permit and dispatch the
+            # document-fetch task to retrieve the existing certificate.
+            if automation_result.error in ("duplicate_enrollment", "duplicate_vin"):
+                from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+                permit.status = PermitStatus.synced
+                permit.error_message = None
+                permit.acquired_at = permit.acquired_at or datetime.now(UTC)
+                permit.last_synced_at = datetime.now(UTC)
+                await permit.save(db)
+
+                # Resolve a user_id for the document upload attribution.
+                # VehiclePermit carries no requesting-user field, so look up
+                # the first carrier-member user (deterministic).  Falls back
+                # to 0 (system-initiated).
+                _ucr_stmt = (
+                    select(UserCarrierRole.user_id)
+                    .where(UserCarrierRole.carrier_id == permit.client_id)
+                    .order_by(UserCarrierRole.user_id.asc())
+                    .limit(1)
+                )
+                _ucr_result = await db.execute(_ucr_stmt)
+                _fallback_user_id: int = _ucr_result.scalar_one_or_none() or 0
+
+                get_permit_document_browser.delay(
+                    permit.client_id,
+                    str(permit.permit_type),
+                    permit.vehicle_id,
+                    _fallback_user_id,
+                )
+
+                logger.info(
+                    "permit_automation_duplicate_enrollment_synced",
+                    permit_id=permit_id,
+                    permit_type=permit.permit_type,
+                    error=automation_result.error,
+                )
+                return {"success": True, "synced": True, "permit_id": permit_id}
+
             # Final failure
             permit.status = PermitStatus.failed
             permit.error_message = automation_result.error or automation_result.message
