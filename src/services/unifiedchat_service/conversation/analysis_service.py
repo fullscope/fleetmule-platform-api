@@ -687,7 +687,7 @@ class ConversationAnalysisService:
             module="unifiedchat",
             linked_entity_type=proposed.linked_entity_type,
             linked_entity_id=proposed.linked_entity_id,
-            assignee_id=assignee_id,
+            assignee_ids=[assignee_id] if assignee_id is not None else [],
             created_by=None,
             created_source=TaskCreatedSource.ai_agent,
             source_conversation_id=conversation.id,
