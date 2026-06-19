@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from fleetmule_core.models.notification import NotificationPriority, NotificationType
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 from sqlmodel import SQLModel
 
 
@@ -33,11 +33,17 @@ class BulkReadResponse(SQLModel):
 
 
 class NotificationCalendarDay(SQLModel):
-    """Aggregated notification data for a single calendar day."""
+    """Aggregated notification data for a single calendar day.
+
+    ``categories`` maps each category name to the number of notifications on
+    that day belonging to that category.  Only categories with at least one
+    notification are included (sparse representation).
+    """
 
     date: str  # ISO date string, e.g. "2026-06-01"
     count: int
     has_unread: bool
+    categories: dict[str, int] = Field(default_factory=dict)
 
 
 class NotificationCategoryCount(SQLModel):

@@ -173,6 +173,11 @@ async def get_notification_calendar(
     )
     notifications = result.scalars().all()
 
+    # Build a reverse map: NotificationType → category name (for per-day breakdown)
+    _type_to_category: dict[NotificationType, str] = {
+        t: cat for cat, types in NOTIFICATION_CATEGORY_MAP.items() for t in types
+    }
+
     # Group by date
     day_map: dict[str, dict] = {}
     for n in notifications:
@@ -185,14 +190,22 @@ async def get_notification_calendar(
             ts = ts.replace(tzinfo=UTC)
         day_str = ts.date().isoformat()
         if day_str not in day_map:
-            day_map[day_str] = {"count": 0, "has_unread": False}
+            day_map[day_str] = {"count": 0, "has_unread": False, "categories": {}}
         day_map[day_str]["count"] += 1
         if not n.is_read:
             day_map[day_str]["has_unread"] = True
+        cat = _type_to_category.get(n.type)
+        if cat is not None:
+            day_map[day_str]["categories"][cat] = (
+                day_map[day_str]["categories"].get(cat, 0) + 1
+            )
 
     return [
         NotificationCalendarDay(
-            date=day, count=data["count"], has_unread=data["has_unread"]
+            date=day,
+            count=data["count"],
+            has_unread=data["has_unread"],
+            categories=data["categories"],
         )
         for day, data in sorted(day_map.items())
     ]
