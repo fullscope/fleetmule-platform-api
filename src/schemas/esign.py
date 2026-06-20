@@ -18,6 +18,61 @@ from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
+# Cross-carrier "my agreements" schemas
+# ---------------------------------------------------------------------------
+
+
+class MyAgreementRead(SQLModel):
+    """Lightweight agreement read schema enriched with carrier context.
+
+    Table columns (Pencil frame 11.1):
+      - Document  → ``name``
+      - Agreement → ``template_name`` (agreement/document type)
+      - Status    → ``status``
+      - Updated   → ``updated_at``
+    """
+
+    id: int
+    carrier_id: int
+    carrier_name: str | None = None
+    name: str | None = None
+    template_name: str | None = None
+    status: EsignAgreementStatus
+    entity_type: EsignAgreementEntityType
+    entity_id: int
+    archived_at: datetime | None = None
+    completed_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class MyAgreementStatsRead(SQLModel):
+    """Aggregate agreement counts across all of the user's carriers.
+
+    KPI card mapping (Pencil frame 11.1):
+      - "Out for signature" → ``out_for_signature``  (pending + partially_signed)
+      - "Completed"        → ``completed``
+      - "Drafts"           → ``drafts``              (always 0 — no draft state exists)
+      - "Dismissed"        → ``dismissed``           (voided)
+
+    Legacy fields (``pending``, ``partially_signed``, ``voided``) are kept for
+    backward compatibility with any existing consumers.
+    """
+
+    # Design KPI card fields
+    out_for_signature: int = 0
+    completed: int = 0
+    drafts: int = 0
+    dismissed: int = 0
+    total: int = 0
+
+    # Legacy / backward-compat fields
+    pending: int = 0
+    partially_signed: int = 0
+    voided: int = 0
+
+
+# ---------------------------------------------------------------------------
 # Attachment schemas
 # ---------------------------------------------------------------------------
 
