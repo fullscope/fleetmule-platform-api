@@ -1380,7 +1380,7 @@ dev = [
 [[package]]
 name = "fleetmule-core"
 version = "0.12.0"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.12.0#3bbc7d9b0ea016328d0eb8e13dc57cf7c80776f3" }
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.12.0#a04400567390ad3f0925707d6530402eff4948bb" }
 dependencies = [
     { name = "agentmail" },
     { name = "agentphone" },
