@@ -3,7 +3,10 @@
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.document_request import DocumentRequest, DocumentRequestStatus
+from fleetmule_core.models.document_request import (
+    DocumentRequest,
+    DocumentRequestStatus,
+)
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -136,7 +139,9 @@ class TestRequestDocumentsEndpoint:
         """User with no carrier membership cannot reach the endpoint."""
         carrier = await _make_carrier(db, usdot="9900020")
         driver = await _make_driver(db, carrier.id)
-        _, token = await _make_user_no_carrier_access(db, email="noaccess20@example.com")
+        _, token = await _make_user_no_carrier_access(
+            db, email="noaccess20@example.com"
+        )
 
         resp = await client.post(
             f"/api/v1/carriers/{carrier.id}/documents/request",

@@ -68,7 +68,9 @@ async def _give_carrier_access(db: AsyncSession, user: User, carrier: Client) ->
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
 
-async def _make_template(db: AsyncSession, carrier_id: int, *, name: str) -> EsignTemplate:
+async def _make_template(
+    db: AsyncSession, carrier_id: int, *, name: str
+) -> EsignTemplate:
     t = EsignTemplate(
         client_id=carrier_id,
         name=name,
@@ -693,7 +695,17 @@ class TestMyAgreementsTableShape:
         items = resp.json()["items"]
         assert len(items) == 1
         row = items[0]
-        required_fields = ["id", "carrier_id", "carrier_name", "name", "template_name",
-                           "status", "entity_type", "entity_id", "updated_at", "created_at"]
+        required_fields = [
+            "id",
+            "carrier_id",
+            "carrier_name",
+            "name",
+            "template_name",
+            "status",
+            "entity_type",
+            "entity_id",
+            "updated_at",
+            "created_at",
+        ]
         for f in required_fields:
             assert f in row, f"Missing field: {f}"

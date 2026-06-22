@@ -420,8 +420,13 @@ class TestSkipOnboardingStep:
         data = response.json()
         # Verify all OnboardingStateRead fields present
         required_fields = [
-            "id", "client_id", "completed_steps", "skipped_steps",
-            "current_step", "is_complete", "remaining_steps",
+            "id",
+            "client_id",
+            "completed_steps",
+            "skipped_steps",
+            "current_step",
+            "is_complete",
+            "remaining_steps",
         ]
         for field in required_fields:
             assert field in data, f"Missing field: {field}"
