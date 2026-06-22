@@ -1063,6 +1063,7 @@ async def _make_clearinghouse_candidate(
     license_number: str | None = "CDL123456",
     license_state: str | None = "TX",
     date_of_birth: str | None = "1985-06-15",
+    with_consent: bool = True,
 ) -> Driver:
     from datetime import date
 
@@ -1077,6 +1078,12 @@ async def _make_clearinghouse_candidate(
         date_of_birth=dob,
     )
     await driver.save(db)
+    if with_consent:
+        app = DriverApplication(
+            driver_id=driver.id,
+            clearinghouse_consent=True,
+        )
+        await app.save(db)
     return driver
 
 
@@ -1209,22 +1216,21 @@ class TestClearinghouseCheckEndpoints:
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
         # Mock settings so is_configured check passes (endpoint reads settings
-        # directly — no playwright/pyotp import needed on the API side)
+        # directly — no playwright/pyotp import needed on the API side).
+        # Dispatch now goes through core's enqueue helper (celery send_task by
+        # name), so mock that boundary rather than the task's .delay().
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="test-task-uuid-123",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "test-task-uuid-123"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
@@ -1409,13 +1415,24 @@ class TestClearinghouseCheckEndpoints:
         admin_token: str,
     ):
         """409 when driver is not in a retryable state (e.g. never checked)."""
+        from unittest.mock import MagicMock
+
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300001")
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
-        resp = await client.post(
-            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
+        # Configure credentials so the 503 config guard passes and we reach the
+        # retryable-state check (which raises 409 from core).
+        with patch("src.settings.settings.get_settings") as mock_settings:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
 
         assert resp.status_code == 409
         assert "cannot be retried" in resp.json()["detail"].lower()
@@ -1500,18 +1517,15 @@ class TestClearinghouseCheckEndpoints:
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="retry-task-uuid-001",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "retry-task-uuid-001"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
@@ -1552,18 +1566,15 @@ class TestClearinghouseCheckEndpoints:
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="retry-stale-uuid-002",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "retry-stale-uuid-002"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
@@ -1590,6 +1601,112 @@ class TestClearinghouseCheckEndpoints:
         )
 
         assert resp.status_code == 401
+
+    # -----------------------------------------------------------------------
+    # D. Consent checks — limited query requires clearinghouse_consent
+    # -----------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_limited_query_without_consent_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Limited query without clearinghouse_consent on the application returns 400."""
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK400001")
+        candidate = await _make_clearinghouse_candidate(db, c.id, with_consent=False)
+
+        with patch("src.settings.settings.get_settings") as mock_settings:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"query_type": "limited"},
+            )
+
+        assert resp.status_code == 400
+        assert "consent" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_full_query_without_consent_proceeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Full query does NOT require clearinghouse_consent — should not 400 for consent."""
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK400002")
+        candidate = await _make_clearinghouse_candidate(db, c.id, with_consent=False)
+
+        with (
+            patch("src.settings.settings.get_settings") as mock_settings,
+            patch(
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="full-task-no-consent-001",
+            ),
+        ):
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"query_type": "full"},
+            )
+
+        # Full query should proceed without consent — expect 202 (dispatched)
+        assert resp.status_code == 202
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_retry_limited_without_consent_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Retry of a limited query without clearinghouse_consent returns 400."""
+        from unittest.mock import MagicMock
+
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK400003")
+        candidate = await _make_clearinghouse_candidate(db, c.id, with_consent=False)
+        candidate.clearinghouse_limited_submission_status = (
+            ClearinghouseSubmissionStatus.error
+        )
+        await candidate.save(db)
+
+        with patch("src.settings.settings.get_settings") as mock_settings:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"query_type": "limited"},
+            )
+
+        assert resp.status_code == 400
+        assert "consent" in resp.json()["detail"].lower()
 
 
 # ---------------------------------------------------------------------------

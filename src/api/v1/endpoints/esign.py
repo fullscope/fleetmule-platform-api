@@ -84,6 +84,8 @@ from src.schemas.esign import (
     EsignTemplatePackageUpdate,
     EsignTemplateRead,
     EsignTemplateUpdate,
+    MyAgreementRead,
+    MyAgreementStatsRead,
     OverlayAIDetectRequest,
     OverlayAIDetectResponse,
 )
@@ -845,6 +847,52 @@ async def list_templates(
         ]
 
     return await paginate(db, stmt, transformer=transform)
+
+
+@router.get(
+    "/templates/library",
+    response_model=list[EsignTemplateListRead],
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def list_importable_templates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """List global templates available for import into this carrier."""
+    result = await db.exec(
+        select(EsignTemplate)
+        .where(
+            EsignTemplate.is_global == True,  # noqa: E712
+            EsignTemplate.is_importable == True,  # noqa: E712
+            EsignTemplate.status == EsignStatus.active,
+        )
+        .order_by(EsignTemplate.name)
+    )
+    templates = result.all()
+    return [
+        EsignTemplateListRead(
+            **{
+                k: v
+                for k, v in t.model_dump().items()
+                if k
+                not in (
+                    "content_html",
+                    "fields_definition",
+                    "attachments",
+                    "renderer_type",
+                )
+            },
+            is_form_based=bool(t.content_html),
+            signer_count=len(
+                (t.fields_definition or {}).get("signers")
+                or (t.fields_definition or {}).get("signer_roles")
+                or []
+            ),
+            signer_roles=(t.fields_definition or {}).get("signer_roles") or None,
+        )
+        for t in templates
+    ]
 
 
 @router.get("/templates/{template_id}", response_model=EsignTemplateRead)
@@ -3285,3 +3333,157 @@ async def ai_detect_overlay_fields(
         detected_fields_count=fields_count,
         pages_analyzed=overlay_config.get("page_count", 0),
     )
+
+
+# ---------------------------------------------------------------------------
+# Cross-carrier MuleSign endpoints (not scoped to a specific carrier)
+# ---------------------------------------------------------------------------
+
+
+@global_router.get(
+    "/my-agreements",
+    response_model=FleetPage[MyAgreementRead],
+    tags=["esign"],
+)
+async def list_my_agreements(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    sort: SortParams = Depends(),
+    agreement_status: EsignAgreementStatus | None = Query(default=None),
+    archived: bool = Query(default=False),
+) -> Any:
+    """List eSign agreements across ALL carriers the current user has membership in.
+
+    Requires the user to have at least one carrier role membership. Results are
+    filtered to the user's own carrier memberships so no cross-tenant data leaks.
+    """
+    from fleetmule_core.models.carrier import Carrier
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    # Collect carrier IDs for this user
+    carrier_id_result = await db.execute(
+        select(UserCarrierRole.carrier_id).where(
+            UserCarrierRole.user_id == current_user.id
+        )
+    )
+    carrier_ids = list({row[0] for row in carrier_id_result.all()})
+
+    if not carrier_ids:
+        # Return a properly structured empty page consistent with FleetPage
+        return await paginate(
+            db,
+            select(EsignAgreement).where(EsignAgreement.id == -1),
+        )
+
+    stmt = (
+        select(EsignAgreement)
+        .where(EsignAgreement.client_id.in_(carrier_ids))
+        .options(
+            selectinload(EsignAgreement.template),
+        )
+    )
+
+    if archived:
+        stmt = stmt.where(EsignAgreement.archived_at.is_not(None))
+    else:
+        stmt = stmt.where(EsignAgreement.archived_at.is_(None))
+
+    if agreement_status is not None:
+        stmt = stmt.where(EsignAgreement.status == agreement_status)
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EsignAgreement.created_at,
+            "status": EsignAgreement.status,
+        },
+        default_column=EsignAgreement.created_at,
+    )
+
+    # Build a carrier name lookup
+    carrier_result = await db.execute(
+        select(Carrier.id, Carrier.name).where(Carrier.id.in_(carrier_ids))
+    )
+    carrier_names: dict[int, str] = {row[0]: row[1] for row in carrier_result.all()}
+
+    async def transform(items: list) -> list:
+        out = []
+        for agreement in items:
+            out.append(
+                MyAgreementRead(
+                    id=agreement.id,
+                    carrier_id=agreement.client_id,
+                    carrier_name=carrier_names.get(agreement.client_id),
+                    name=agreement.name,
+                    template_name=agreement.template.name
+                    if agreement.template
+                    else None,
+                    status=agreement.status,
+                    entity_type=agreement.entity_type,
+                    entity_id=agreement.entity_id,
+                    archived_at=agreement.archived_at,
+                    completed_at=agreement.completed_at,
+                    created_at=agreement.created_at,
+                    updated_at=agreement.updated_at,
+                )
+            )
+        return out
+
+    return await paginate(db, stmt, transformer=transform)
+
+
+@global_router.get(
+    "/my-stats",
+    response_model=MyAgreementStatsRead,
+    tags=["esign"],
+)
+async def get_my_agreement_stats(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Return aggregate agreement counts across all of the user's carriers."""
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    # Collect carrier IDs for this user
+    carrier_id_result = await db.execute(
+        select(UserCarrierRole.carrier_id).where(
+            UserCarrierRole.user_id == current_user.id
+        )
+    )
+    carrier_ids = list({row[0] for row in carrier_id_result.all()})
+
+    if not carrier_ids:
+        return MyAgreementStatsRead()
+
+    result = await db.execute(
+        select(EsignAgreement.status, func.count(EsignAgreement.id))
+        .where(
+            EsignAgreement.client_id.in_(carrier_ids),
+            EsignAgreement.archived_at.is_(None),
+        )
+        .group_by(EsignAgreement.status)
+    )
+    rows = result.all()
+
+    stats = MyAgreementStatsRead()
+    total = 0
+    for row_status, row_count in rows:
+        total += row_count
+        if row_status == EsignAgreementStatus.pending:
+            stats.pending = row_count
+            stats.out_for_signature += row_count
+        elif row_status == EsignAgreementStatus.partially_signed:
+            stats.partially_signed = row_count
+            stats.out_for_signature += row_count
+        elif row_status == EsignAgreementStatus.completed:
+            stats.completed = row_count
+        elif row_status == EsignAgreementStatus.voided:
+            stats.voided = row_count
+            stats.dismissed = row_count
+    stats.total = total
+    # drafts is always 0 — there is no draft/unsent state in this model;
+    # every EsignAgreement is created already in "pending" (sent) state.
+    stats.drafts = 0
+
+    return stats
