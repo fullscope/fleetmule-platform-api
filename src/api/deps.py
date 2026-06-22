@@ -167,6 +167,13 @@ async def get_current_user(
 
             payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
 
+            # Reject tokens that are not access tokens (e.g. MFA step-up tokens
+            # with type="mfa").  Without this check an MFA token — which proves
+            # only that the password step passed — could be submitted as a full
+            # bearer token, bypassing the second authentication factor entirely.
+            if payload.get("type") != "access":
+                raise credentials_exception
+
             user_id: str = payload.get("sub")
             if user_id is None:
                 raise credentials_exception
