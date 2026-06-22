@@ -248,7 +248,7 @@ async def _run_automation(permit_id: int) -> dict:
         vehicle_info = {
             "vin": vehicle.vin,
             "unit_number": vehicle.unit_number,
-            "vehicle_type": vehicle.vehicle_type,
+            "vehicle_type": vehicle.type,
         }
 
         # Load credentials for the permit portal
@@ -285,8 +285,19 @@ async def _run_automation(permit_id: int) -> dict:
                 "card_number": cards[0].card_number_decrypted,
                 "expiry": cards[0].card_expiry_decrypted,
                 "cvv": cards[0].card_cvv_decrypted,
+                "card_holder_name": cards[0].card_holder_name or "",
                 "billing_zip": cards[0].billing_zip,
+                "billing_email": cards[0].billing_email or "",
+                "billing_phone": cards[0].billing_phone or "",
             }
+            # Add CAPSolver key for Cloudflare Turnstile solving on GovHub
+            # (used by the NM TAP payment flow).
+            if permit.permit_type == "new_mexico":
+                from src.settings import get_settings as _get_settings
+
+                _capsolver_key = _get_settings().CAPSOLVER_API_KEY.get_secret_value()
+                if _capsolver_key:
+                    payment_card["capsolver_api_key"] = _capsolver_key
 
         # Get the automation class for this permit type
         automation_class = _get_automation_class(permit.permit_type)
@@ -337,7 +348,20 @@ async def _run_automation(permit_id: int) -> dict:
                 permit_type=permit.permit_type,
                 permit_number=permit.permit_number,
             )
-            return {"success": True, "permit_number": permit.permit_number}
+            _state = str(permit.permit_type).replace("_", " ").title()
+            _msg = f"{_state} permit acquired"
+            if permit.permit_number:
+                _msg += f" (#{permit.permit_number})"
+            _msg += (
+                ". Certificate attached to the vehicle's documents."
+                if automation_result.document_bytes
+                else "."
+            )
+            return {
+                "success": True,
+                "permit_number": permit.permit_number,
+                "message": _msg,
+            }
         else:
             # Check if we should retry with backup payment card
             if (
@@ -357,6 +381,8 @@ async def _run_automation(permit_id: int) -> dict:
                     "expiry": backup_card.card_expiry_decrypted,
                     "cvv": backup_card.card_cvv_decrypted,
                     "billing_zip": backup_card.billing_zip,
+                    "billing_email": backup_card.billing_email or "",
+                    "billing_phone": backup_card.billing_phone or "",
                 }
                 retry_result = await automation.run()
                 if retry_result.success:
@@ -374,10 +400,70 @@ async def _run_automation(permit_id: int) -> dict:
                             retry_result.document_bytes,
                             filename=f"{permit.permit_type}_permit_{permit.id}.pdf",
                         )
+                    _state = str(permit.permit_type).replace("_", " ").title()
+                    _msg = f"{_state} permit acquired"
+                    if retry_result.permit_number:
+                        _msg += f" (#{retry_result.permit_number})"
+                    _msg += (
+                        ". Certificate attached to the vehicle's documents."
+                        if retry_result.document_bytes
+                        else "."
+                    )
                     return {
                         "success": True,
                         "permit_number": retry_result.permit_number,
+                        "message": _msg,
                     }
+
+            # Duplicate-enrollment: the vehicle is already active on the
+            # portal — not a failure.  Sync the permit and dispatch the
+            # document-fetch task to retrieve the existing certificate.
+            if automation_result.error in ("duplicate_enrollment", "duplicate_vin"):
+                from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+                permit.status = PermitStatus.synced
+                permit.error_message = None
+                permit.acquired_at = permit.acquired_at or datetime.now(UTC)
+                permit.last_synced_at = datetime.now(UTC)
+                await permit.save(db)
+
+                # Resolve a user_id for the document upload attribution.
+                # VehiclePermit carries no requesting-user field, so look up
+                # the first carrier-member user (deterministic).  Falls back
+                # to 0 (system-initiated).
+                _ucr_stmt = (
+                    select(UserCarrierRole.user_id)
+                    .where(UserCarrierRole.carrier_id == permit.client_id)
+                    .order_by(UserCarrierRole.user_id.asc())
+                    .limit(1)
+                )
+                _ucr_result = await db.execute(_ucr_stmt)
+                _fallback_user_id: int = _ucr_result.scalar_one_or_none() or 0
+
+                get_permit_document_browser.delay(
+                    permit.client_id,
+                    str(permit.permit_type),
+                    permit.vehicle_id,
+                    _fallback_user_id,
+                )
+
+                logger.info(
+                    "permit_automation_duplicate_enrollment_synced",
+                    permit_id=permit_id,
+                    permit_type=permit.permit_type,
+                    error=automation_result.error,
+                )
+                _state = str(permit.permit_type).replace("_", " ").title()
+                _msg = (
+                    f"This vehicle already has an active {_state} permit. "
+                    "Syncing the existing certificate to the vehicle's documents."
+                )
+                return {
+                    "success": True,
+                    "synced": True,
+                    "permit_id": permit_id,
+                    "message": _msg,
+                }
 
             # Final failure
             permit.status = PermitStatus.failed
@@ -672,6 +758,8 @@ async def _get_document_browser(
                         "card_cvv": c.card_cvv_decrypted,
                         "card_holder_name": c.card_holder_name,
                         "billing_zip": c.billing_zip,
+                        "billing_email": c.billing_email or "",
+                        "billing_phone": c.billing_phone or "",
                         "is_default_backup": c.is_default_backup,
                     }
                 )
@@ -880,13 +968,14 @@ async def _get_document_browser(
                 action = "enrolled_and_fetched"
                 # Wait for the portal to propagate the enrollment before
                 # fetching the PDF.  Oregon TOL has a lag between cart
-                # checkout and document availability.
+                # checkout and document availability — in production this
+                # can take 10+ minutes.
                 #
-                # Total sleep budget: 20+40+60+80+100+120 = 420 s.
+                # Total sleep budget: 60+90+120+120+120+120+120+120 = 870 s (~14.5 min).
                 # The DB session was closed before entering this block so
                 # RDS idle-connection timeout cannot kill us mid-wait.
-                for attempt in range(6):
-                    wait_secs = 20 * (attempt + 1)
+                for attempt in range(8):
+                    wait_secs = min(60 + 30 * attempt, 120)
                     logger.info(
                         "permit_document_browser_pdf_retry_wait",
                         carrier_id=carrier_id,
@@ -931,8 +1020,8 @@ async def _get_document_browser(
                     message=op_result.message,
                 )
                 action = "already_enrolled_fetched"
-                for attempt in range(6):
-                    wait_secs = 20 * (attempt + 1)
+                for attempt in range(8):
+                    wait_secs = min(60 + 30 * attempt, 120)
                     logger.info(
                         "permit_document_browser_pdf_retry_wait",
                         carrier_id=carrier_id,
@@ -1415,8 +1504,23 @@ async def _get_document_browser(
                 "card_number": _payment_cards_raw[0]["card_number"],
                 "expiry": _payment_cards_raw[0]["card_expiry"],
                 "cvv": _payment_cards_raw[0]["card_cvv"],
-                "billing_zip": _payment_cards_raw[0]["billing_zip"],
+                "card_holder_name": _payment_cards_raw[0].get("card_holder_name", ""),
+                "billing_address": carrier_address,
+                "billing_city": carrier_city,
+                "billing_state": carrier_state,
+                "billing_zip": (
+                    _payment_cards_raw[0]["billing_zip"] or carrier_zip_code
+                ),
+                "billing_email": _payment_cards_raw[0].get("billing_email") or "",
+                "billing_phone": _payment_cards_raw[0].get("billing_phone") or "",
             }
+
+            # Add CAPSolver key for Cloudflare Turnstile solving on GovHub payment
+            from src.settings import get_settings as _get_settings
+
+            _nm_capsolver_key = _get_settings().CAPSOLVER_API_KEY.get_secret_value()
+            if _nm_capsolver_key:
+                nm_payment_card["capsolver_api_key"] = _nm_capsolver_key
 
             nm_reg_state = vehicle_license_plate_state.strip() or carrier_state.strip()
             nm_vehicle_info = {
