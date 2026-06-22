@@ -17,6 +17,10 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from fleetmule_core.constants.required_documents import (
+    MVR_REPORT_DOC_TYPE,
+    PSP_REPORT_DOC_TYPE,
+)
 from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -1875,7 +1879,7 @@ async def refresh_mvr_status(
                     db,
                     candidate,
                     pdf_bytes,
-                    document_type="MVR Report",
+                    document_type=MVR_REPORT_DOC_TYPE,
                     filename=filename,
                     uploaded_by_id=str(current_user.id),  # user-initiated poll
                 )
@@ -2195,7 +2199,7 @@ async def run_psp(
                 db,
                 candidate,
                 pdf_bytes,
-                document_type="PSP Report",
+                document_type=PSP_REPORT_DOC_TYPE,
                 filename=filename,
                 uploaded_by_id=str(current_user.id),
             )
@@ -2342,7 +2346,7 @@ async def regenerate_psp_pdf(
             db,
             candidate,
             pdf_bytes,
-            document_type="PSP Report",
+            document_type=PSP_REPORT_DOC_TYPE,
             filename=filename,
             uploaded_by_id=str(current_user.id),
         )
@@ -2423,7 +2427,7 @@ async def backfill_mvr_pdf(
         db,
         candidate,
         pdf_bytes,
-        document_type="MVR Report",
+        document_type=MVR_REPORT_DOC_TYPE,
         filename=filename,
         uploaded_by_id=str(current_user.id),
     )
