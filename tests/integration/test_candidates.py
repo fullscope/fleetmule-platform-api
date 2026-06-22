@@ -1216,22 +1216,21 @@ class TestClearinghouseCheckEndpoints:
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
         # Mock settings so is_configured check passes (endpoint reads settings
-        # directly — no playwright/pyotp import needed on the API side)
+        # directly — no playwright/pyotp import needed on the API side).
+        # Dispatch now goes through core's enqueue helper (celery send_task by
+        # name), so mock that boundary rather than the task's .delay().
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="test-task-uuid-123",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "test-task-uuid-123"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
@@ -1416,13 +1415,24 @@ class TestClearinghouseCheckEndpoints:
         admin_token: str,
     ):
         """409 when driver is not in a retryable state (e.g. never checked)."""
+        from unittest.mock import MagicMock
+
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300001")
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
-        resp = await client.post(
-            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
+        # Configure credentials so the 503 config guard passes and we reach the
+        # retryable-state check (which raises 409 from core).
+        with patch("src.settings.settings.get_settings") as mock_settings:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
 
         assert resp.status_code == 409
         assert "cannot be retried" in resp.json()["detail"].lower()
@@ -1507,18 +1517,15 @@ class TestClearinghouseCheckEndpoints:
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="retry-task-uuid-001",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "retry-task-uuid-001"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
@@ -1559,18 +1566,15 @@ class TestClearinghouseCheckEndpoints:
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="retry-stale-uuid-002",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "retry-stale-uuid-002"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
@@ -1649,18 +1653,15 @@ class TestClearinghouseCheckEndpoints:
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="full-task-no-consent-001",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "full-task-no-consent-001"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",

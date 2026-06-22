@@ -485,6 +485,29 @@ async def incidents_summary(client: ClientDep, db: AsyncSessionDep) -> IncidentS
         .join(Incident, Incident.id == IncidentClaim.incident_id)
         .where(Incident.client_id == client.id)
     )
+    # Sum of coverage_limit across claims linked to open incidents.
+    exposure_stmt = (
+        select(func.sum(IncidentClaim.coverage_limit))
+        .join(Incident, Incident.id == IncidentClaim.incident_id)
+        .where(
+            Incident.client_id == client.id,
+            Incident.status == IncidentStatus.open,
+            IncidentClaim.coverage_limit.is_not(None),
+        )
+    )
+    # Resolved incidents with both timestamps, for computing average days-to-close.
+    # Computed in Python rather than SQL because the date-diff function differs by
+    # dialect (SQLite `julianday` vs PostgreSQL `EXTRACT(EPOCH ...)`); fetching the
+    # two columns and averaging in Python is portable across both.
+    resolved_pairs_stmt = select(
+        Incident.incident_datetime,
+        Incident.resolved_at,
+    ).where(
+        Incident.client_id == client.id,
+        Incident.status == IncidentStatus.resolved,
+        Incident.resolved_at.is_not(None),
+        Incident.incident_datetime.is_not(None),
+    )
 
     def _scalar(v: Any) -> int:
         return int(v[0]) if isinstance(v, tuple) else int(v)
@@ -494,11 +517,35 @@ async def incidents_summary(client: ClientDep, db: AsyncSessionDep) -> IncidentS
     resolved_count = _scalar((await db.exec(resolved_stmt)).one())
     claims_count = _scalar((await db.exec(claims_stmt)).one())
 
+    exposure_row = (await db.exec(exposure_stmt)).one_or_none()
+    raw_exposure = exposure_row[0] if isinstance(exposure_row, tuple) else exposure_row
+    total_exposure = float(raw_exposure) if raw_exposure is not None else None
+
+    resolved_pairs = (await db.exec(resolved_pairs_stmt)).all()
+    durations_days: list[float] = []
+    for row in resolved_pairs:
+        incident_dt, resolved_dt = (
+            (row[0], row[1])
+            if isinstance(row, tuple)
+            else (
+                row.incident_datetime,
+                row.resolved_at,
+            )
+        )
+        if incident_dt is None or resolved_dt is None:
+            continue
+        durations_days.append((resolved_dt - incident_dt).total_seconds() / 86400.0)
+    avg_days_to_close = (
+        sum(durations_days) / len(durations_days) if durations_days else None
+    )
+
     return IncidentSummary(
         total_incidents=total,
         open_incidents=open_count,
         resolved_incidents=resolved_count,
         total_claims=claims_count,
+        total_exposure=total_exposure,
+        avg_days_to_close=avg_days_to_close,
     )
 
 
