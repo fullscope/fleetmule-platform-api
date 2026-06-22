@@ -67,14 +67,14 @@ async def _ensure_task_visible(
     current_user: CurrentUser,
     client_id: int,
 ) -> None:
-    """Raise 404 if non-admin user is neither creator nor assignee of the task."""
+    """Raise 404 if non-admin user is neither creator nor an assignee of the task."""
     is_task_admin = await has_carrier_permission(
         db, current_user, client_id, "tasks.delete"
     )
     if (
         not is_task_admin
         and task.created_by != current_user.id
-        and task.assignee_id != current_user.id
+        and current_user.id not in (task.assignee_ids or [])
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Task not found"
@@ -99,6 +99,7 @@ async def list_tasks(
     linked_entity_id: int | None = None,
 ) -> Any:
     """List tasks for this client with optional filters."""
+    dialect_name = db.get_bind().dialect.name
     stmt = select(Task).where(Task.client_id == client.id)
 
     # Admin users (carrier_owner/carrier_admin) see all tasks;
@@ -110,7 +111,7 @@ async def list_tasks(
         stmt = stmt.where(
             or_(
                 Task.created_by == current_user.id,
-                Task.assignee_id == current_user.id,
+                Task.assignee_match(current_user.id, dialect_name),
             )
         )
 
@@ -119,7 +120,8 @@ async def list_tasks(
     if priority is not None:
         stmt = stmt.where(Task.priority == priority)
     if assignee_id is not None:
-        stmt = stmt.where(Task.assignee_id == assignee_id)
+        # Filter to tasks where this user is among the assignees.
+        stmt = stmt.where(Task.assignee_match(assignee_id, dialect_name))
     if module is not None:
         stmt = stmt.where(Task.module == module)
     if linked_entity_type is not None:
@@ -205,21 +207,27 @@ async def create_task(
         },
     )
 
-    # Notify the assignee (if set and not self-assigning).
+    # Notify each assignee (except the creator self-assigning).
     # Wrapped in try/except: notification is a side-effect and must not abort task creation.
-    if task.assignee_id and task.assignee_id != current_user.id:
-        assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
+    assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
+    for assignee_id in task.assignee_ids:
+        if assignee_id == current_user.id:
+            continue
         try:
             await notification_service.notify_task_assigned(
                 client_id=client.id,
                 task_id=task.id,
                 task_title=task.title,
-                assignee_id=task.assignee_id,
+                assignee_id=assignee_id,
                 assigner_name=assigner_name or current_user.email,
                 db=db,
             )
         except Exception:
-            logger.exception("notify_task_assigned_failed", task_id=task.id)
+            logger.exception(
+                "notify_task_assigned_failed",
+                task_id=task.id,
+                assignee_id=assignee_id,
+            )
 
     await db.commit()
 
@@ -279,11 +287,14 @@ async def update_task(
     is_task_admin = await has_carrier_permission(
         db, current_user, client.id, "tasks.delete"
     )
-    if not is_creator and not is_task_admin and "assignee_id" in update_data:
+    if not is_creator and not is_task_admin and "assignee_ids" in update_data:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the task creator can reassign this task",
         )
+
+    # Capture the prior assignee set so we can notify only newly-added users.
+    prior_assignee_ids = set(task.assignee_ids or [])
 
     # Build changes diff BEFORE applying updates
     def _json_safe(v: Any) -> Any:
@@ -344,25 +355,29 @@ async def update_task(
             metadata={"changes": changes},
         )
 
-    # Notify the new assignee if assignee_id changed to a different user.
+    # Notify users newly added to the assignee list (excluding self-assignment).
     # Wrapped in try/except: notification is a side-effect and must not abort task update.
-    if (
-        "assignee_id" in changes
-        and task.assignee_id
-        and task.assignee_id != current_user.id
-    ):
+    if "assignee_ids" in changes:
+        newly_assigned = set(task.assignee_ids or []) - prior_assignee_ids
         assigner_name = f"{current_user.first_name} {current_user.last_name}".strip()
-        try:
-            await notification_service.notify_task_assigned(
-                client_id=client.id,
-                task_id=task.id,
-                task_title=task.title,
-                assignee_id=task.assignee_id,
-                assigner_name=assigner_name or current_user.email,
-                db=db,
-            )
-        except Exception:
-            logger.exception("notify_task_assigned_failed", task_id=task.id)
+        for assignee_id in newly_assigned:
+            if assignee_id == current_user.id:
+                continue
+            try:
+                await notification_service.notify_task_assigned(
+                    client_id=client.id,
+                    task_id=task.id,
+                    task_title=task.title,
+                    assignee_id=assignee_id,
+                    assigner_name=assigner_name or current_user.email,
+                    db=db,
+                )
+            except Exception:
+                logger.exception(
+                    "notify_task_assigned_failed",
+                    task_id=task.id,
+                    assignee_id=assignee_id,
+                )
 
     # --- Notification: Task Completed (on first transition to done) ---
     if _just_completed:

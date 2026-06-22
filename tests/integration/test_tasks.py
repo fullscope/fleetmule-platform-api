@@ -53,6 +53,11 @@ async def _make_task(
     title: str = "Test task",
     **kwargs,
 ) -> Task:
+    # Back-compat: accept a single ``assignee_id`` and fold it into the
+    # ``assignee_ids`` list the model now uses.
+    if "assignee_id" in kwargs:
+        aid = kwargs.pop("assignee_id")
+        kwargs["assignee_ids"] = [aid] if aid is not None else []
     task = Task(client_id=client_id, title=title, **kwargs)
     await task.save(db)
     return task
@@ -286,7 +291,7 @@ class TestTasksListEndpoint:
         data = response.json()
         assert len(data["items"]) == 1
         assert data["items"][0]["title"] == "Assigned task"
-        assert data["items"][0]["assignee_id"] == test_user.id
+        assert data["items"][0]["assignee_ids"] == [test_user.id]
 
 
 # ---------------------------------------------------------------------------
@@ -351,7 +356,7 @@ class TestTasksCreateEndpoint:
                 "description": "A detailed description",
                 "priority": "high",
                 "status": "in_progress",
-                "assignee_id": test_user.id,
+                "assignee_ids": [test_user.id],
                 "due_date": "2026-12-31",
                 "module": "drivers",
                 "linked_entity_type": "driver",
@@ -366,7 +371,7 @@ class TestTasksCreateEndpoint:
         assert data["description"] == "A detailed description"
         assert data["priority"] == "high"
         assert data["status"] == "in_progress"
-        assert data["assignee_id"] == test_user.id
+        assert data["assignee_ids"] == [test_user.id]
         assert data["due_date"] == "2026-12-31"
         assert data["module"] == "drivers"
         assert data["linked_entity_type"] == "driver"
@@ -1141,11 +1146,11 @@ class TestTasksReassignOwnership:
         response = await client.put(
             f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {recruiter_token}"},
-            json={"assignee_id": other.id},
+            json={"assignee_ids": [other.id]},
         )
 
         assert response.status_code == 200
-        assert response.json()["assignee_id"] == other.id
+        assert response.json()["assignee_ids"] == [other.id]
 
     @pytest.mark.asyncio
     async def test_reassign_task_by_non_creator_non_admin_returns_403(
@@ -1173,7 +1178,7 @@ class TestTasksReassignOwnership:
         response = await client.put(
             f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {recruiter_b_token}"},
-            json={"assignee_id": recruiter_b.id},
+            json={"assignee_ids": [recruiter_b.id]},
         )
 
         assert response.status_code == 403
@@ -1202,11 +1207,11 @@ class TestTasksReassignOwnership:
         response = await client.put(
             f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"assignee_id": admin_user.id},
+            json={"assignee_ids": [admin_user.id]},
         )
 
         assert response.status_code == 200
-        assert response.json()["assignee_id"] == admin_user.id
+        assert response.json()["assignee_ids"] == [admin_user.id]
 
     @pytest.mark.asyncio
     async def test_non_creator_non_admin_can_edit_other_fields(
@@ -1270,7 +1275,7 @@ class TestTasksAssignmentNotifications:
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"title": "Notified task", "assignee_id": recruiter.id},
+            json={"title": "Notified task", "assignee_ids": [recruiter.id]},
         )
 
         assert response.status_code == 201
@@ -1302,7 +1307,7 @@ class TestTasksAssignmentNotifications:
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"title": "Self-assigned", "assignee_id": admin_user.id},
+            json={"title": "Self-assigned", "assignee_ids": [admin_user.id]},
         )
 
         assert response.status_code == 201
@@ -1337,7 +1342,7 @@ class TestTasksAssignmentNotifications:
         response = await client.put(
             f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"assignee_id": recruiter.id},
+            json={"assignee_ids": [recruiter.id]},
         )
 
         assert response.status_code == 200
@@ -1377,7 +1382,7 @@ class TestTasksAssignmentNotifications:
         response = await client.put(
             f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"assignee_id": recruiter.id},
+            json={"assignee_ids": [recruiter.id]},
         )
 
         assert response.status_code == 200
