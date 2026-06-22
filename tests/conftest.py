@@ -51,6 +51,7 @@ from src.db.models import (  # noqa: F401 — registers UC tables with SQLModel.
     ChannelPhone,
     ChannelTelegram,
     ConversationStatus,
+    DocumentRequest,
     UcAutomationRule,
     UcContact,
     UcContactInbox,
