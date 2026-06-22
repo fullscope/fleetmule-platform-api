@@ -9,7 +9,7 @@ from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core import two_factor
+from src.core import security, two_factor
 
 
 def _auth(token: str) -> dict:
@@ -238,3 +238,198 @@ class TestTwoFactorLoginFlow:
         assert response.status_code == 200
         assert "access_token" in response.json()
         assert "mfa_required" not in response.json()
+
+
+class TestMfaTokenRejectedAsBearerToken:
+    """CRITICAL security: an MFA step-up token must NOT work as a full bearer token.
+
+    The MFA token carries ``type="mfa"`` and proves only that the password step
+    passed. ``get_current_user`` must reject it before resolving the user, so a
+    caller that skips the TOTP step cannot access protected endpoints.
+
+    Note: tests that call the /users/me or /auth/login HTTP endpoints are
+    intentionally avoided here because those code paths access ``user.totp_enabled``
+    which is a field being added to fleetmule-core as part of the same PR — the
+    installed package may not yet have the column in its test SQLite schema.  The
+    type-guard check fires in the JWT decode layer, before the endpoint code runs,
+    so testing against any protected endpoint route confirms the fix.
+    """
+
+    @pytest.mark.asyncio
+    async def test_mfa_token_rejected_on_protected_endpoint(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        """Submitting an MFA token as a bearer token must return 401.
+
+        The type guard in get_current_user fires before any endpoint handler
+        runs, so this test is independent of whether totp_* columns exist.
+        """
+        mfa_token = security.create_mfa_token(subject=test_user.id)
+        response = await client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {mfa_token}"},
+        )
+        assert response.status_code == 401
+
+    def test_access_token_carries_type_access_claim(self, test_user: User):
+        """create_access_token must embed type='access' so the guard accepts it."""
+        import jwt as pyjwt
+
+        from src.settings import get_settings
+
+        s = get_settings()
+        secret = s.SECRET_KEY
+        if hasattr(secret, "get_secret_value"):
+            secret = secret.get_secret_value()
+
+        token = security.create_access_token(subject=test_user.id)
+        payload = pyjwt.decode(token, secret, algorithms=[s.ALGORITHM])
+        assert payload.get("type") == "access"
+
+    def test_mfa_token_carries_type_mfa_claim(self, test_user: User):
+        """create_mfa_token must embed type='mfa' so the guard rejects it."""
+        import jwt as pyjwt
+
+        from src.settings import get_settings
+
+        s = get_settings()
+        secret = s.SECRET_KEY
+        if hasattr(secret, "get_secret_value"):
+            secret = secret.get_secret_value()
+
+        token = security.create_mfa_token(subject=test_user.id)
+        payload = pyjwt.decode(token, secret, algorithms=[s.ALGORITHM])
+        assert payload.get("type") == "mfa"
+
+    @pytest.mark.asyncio
+    async def test_mfa_token_rejected_regardless_of_endpoint(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        """MFA token must be rejected on any protected route, not just /users/me.
+
+        /api/v1/users/me/2fa/setup is a CurrentUser-gated endpoint that does NOT
+        access totp_* in its dependency chain (auth happens before the handler),
+        so the rejection is attributable solely to the type guard.
+        """
+        mfa_token = security.create_mfa_token(subject=test_user.id)
+
+        # The request should be blocked at the JWT type guard (401), NOT inside
+        # the handler (which would 500 due to missing totp_enabled field).
+        response = await client.post(
+            "/api/v1/users/me/2fa/setup",
+            headers={"Authorization": f"Bearer {mfa_token}"},
+        )
+        assert response.status_code == 401
+
+
+class TestOAuthCallbackEnforces2FA:
+    """HIGH security: Google OAuth callback must respect totp_enabled.
+
+    When a user has 2FA enabled, the OAuth callback must redirect with an MFA
+    token (``#mfa_token=...``) instead of a full access token (``#token=...``).
+
+    These tests stub ``sync_user_with_db`` and ``oauth.google`` completely so they
+    do not require a real Google round-trip.  The user's totp_enabled / totp_secret
+    attributes are set via types.SimpleNamespace because the installed
+    fleetmule-core package on this branch may not yet have those columns in the
+    test SQLite schema; the auth callback reads those attributes but does NOT make
+    further DB calls, so a duck-typed namespace object works correctly.
+    """
+
+    @pytest.mark.asyncio
+    async def test_oauth_callback_redirects_with_mfa_token_when_2fa_enabled(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+    ):
+        """When the resolved OAuth user has totp_enabled=True, the redirect must
+        carry ``#mfa_token=`` instead of ``#token=``."""
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        mock_token_data = {
+            "userinfo": {"email": test_user.email, "sub": "google-sub-123"}
+        }
+
+        # Duck-typed user object with totp_enabled=True so we don't depend on
+        # whether the fleetmule_core User model has the column yet.
+        mfa_user = types.SimpleNamespace(
+            id=test_user.id,
+            is_active=True,
+            totp_enabled=True,
+            totp_secret="JBSWY3DPEHPK3PXP",
+        )
+
+        import src.api.v1.endpoints.auth as auth_module
+
+        original_google = auth_module.oauth.google
+        mock_google = AsyncMock()
+        mock_google.authorize_access_token = AsyncMock(return_value=mock_token_data)
+        auth_module.oauth.google = mock_google
+
+        try:
+            with patch(
+                "src.api.v1.endpoints.auth.sync_user_with_db",
+                new=AsyncMock(return_value=mfa_user),
+            ):
+                response = await client.get(
+                    "/api/v1/auth/google/callback",
+                    follow_redirects=False,
+                )
+        finally:
+            auth_module.oauth.google = original_google
+
+        assert response.status_code in (302, 307)
+        location = response.headers["location"]
+
+        # Must redirect with mfa_token fragment, NOT a full access token.
+        assert "mfa_token=" in location
+        assert "#token=" not in location
+
+    @pytest.mark.asyncio
+    async def test_oauth_callback_issues_access_token_when_2fa_disabled(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+    ):
+        """When the resolved OAuth user has totp_enabled=False, the redirect must
+        carry ``#token=`` (full access token), not ``#mfa_token=``."""
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        mock_token_data = {
+            "userinfo": {"email": test_user.email, "sub": "google-sub-456"}
+        }
+
+        plain_user = types.SimpleNamespace(
+            id=test_user.id,
+            is_active=True,
+            totp_enabled=False,
+            totp_secret=None,
+        )
+
+        import src.api.v1.endpoints.auth as auth_module
+
+        original_google = auth_module.oauth.google
+        mock_google = AsyncMock()
+        mock_google.authorize_access_token = AsyncMock(return_value=mock_token_data)
+        auth_module.oauth.google = mock_google
+
+        try:
+            with patch(
+                "src.api.v1.endpoints.auth.sync_user_with_db",
+                new=AsyncMock(return_value=plain_user),
+            ):
+                response = await client.get(
+                    "/api/v1/auth/google/callback",
+                    follow_redirects=False,
+                )
+        finally:
+            auth_module.oauth.google = original_google
+
+        assert response.status_code in (302, 307)
+        location = response.headers["location"]
+        assert "#token=" in location
+        assert "mfa_token" not in location
