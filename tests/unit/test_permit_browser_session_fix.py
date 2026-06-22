@@ -245,17 +245,21 @@ class TestSaveFailureProofNoProof:
             mock_db.__aexit__ = AsyncMock(return_value=False)
             yield mock_db
 
+        # Patch S3 so the upload deterministically succeeds — otherwise the
+        # function short-circuits before opening a session and the test becomes
+        # order-dependent on the global S3 singleton's leaked state.
+        mock_s3_service = MagicMock()
+        mock_s3_service.upload_file.return_value = True
+
         proof = b"%PDF-1.4 fake"
         with (
             patch(
                 "src.workers.tasks.permit_automation.get_async_db",
                 counting_get_async_db,
             ),
-            # The write session is only opened after a successful S3 upload, so
-            # stub get_s3_service to report success instead of hitting real AWS.
             patch(
                 "fleetmule_core.integrations.s3.get_s3_service",
-                return_value=mock_s3,
+                return_value=mock_s3_service,
             ),
         ):
             try:
