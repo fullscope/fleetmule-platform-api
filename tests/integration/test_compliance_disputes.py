@@ -311,7 +311,7 @@ class TestDisputeLifecycle:
         )
         tasks = list(task_result.all())
         assert len(tasks) == 1
-        assert tasks[0].assignee_id == admin_user.id
+        assert tasks[0].assignee_ids == [admin_user.id]
         assert tasks[0].module == "compliance"
 
     @pytest.mark.asyncio
