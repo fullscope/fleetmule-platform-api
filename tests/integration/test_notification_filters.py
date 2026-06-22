@@ -20,7 +20,6 @@ from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -68,9 +67,13 @@ class TestNotificationCategoryFilter:
         test_token: str,
     ):
         """system category returns only system-type notifications."""
-        await _create_notification(db, test_user.id, notif_type=NotificationType.system_announcement)
+        await _create_notification(
+            db, test_user.id, notif_type=NotificationType.system_announcement
+        )
         await _create_notification(db, test_user.id, notif_type=NotificationType.system)
-        await _create_notification(db, test_user.id, notif_type=NotificationType.task_assigned)
+        await _create_notification(
+            db, test_user.id, notif_type=NotificationType.task_assigned
+        )
 
         response = await client.get(
             "/api/v1/notifications/?category=system",
@@ -90,9 +93,15 @@ class TestNotificationCategoryFilter:
         test_token: str,
     ):
         """tasks category returns only task-type notifications."""
-        await _create_notification(db, test_user.id, notif_type=NotificationType.task_assigned)
-        await _create_notification(db, test_user.id, notif_type=NotificationType.task_completed)
-        await _create_notification(db, test_user.id, notif_type=NotificationType.system_announcement)
+        await _create_notification(
+            db, test_user.id, notif_type=NotificationType.task_assigned
+        )
+        await _create_notification(
+            db, test_user.id, notif_type=NotificationType.task_completed
+        )
+        await _create_notification(
+            db, test_user.id, notif_type=NotificationType.system_announcement
+        )
 
         response = await client.get(
             "/api/v1/notifications/?category=tasks",
@@ -117,9 +126,13 @@ class TestNotificationCategoryFilter:
     ):
         """hiring category returns candidate-related notifications."""
         await _create_notification(
-            db, test_user.id, notif_type=NotificationType.candidate_application_submitted
+            db,
+            test_user.id,
+            notif_type=NotificationType.candidate_application_submitted,
         )
-        await _create_notification(db, test_user.id, notif_type=NotificationType.task_assigned)
+        await _create_notification(
+            db, test_user.id, notif_type=NotificationType.task_assigned
+        )
 
         response = await client.get(
             "/api/v1/notifications/?category=hiring",
@@ -441,7 +454,10 @@ class TestNotificationCategoryCounts:
             db, test_user.id, notif_type=NotificationType.task_assigned, is_read=True
         )
         await _create_notification(
-            db, test_user.id, notif_type=NotificationType.system_announcement, is_read=False
+            db,
+            test_user.id,
+            notif_type=NotificationType.system_announcement,
+            is_read=False,
         )
 
         response = await client.get(
@@ -583,9 +599,7 @@ class TestNotificationDesignTabCategories:
         test_token: str,
     ):
         """system tab: system and system_announcement types included."""
-        await _create_notification(
-            db, test_user.id, notif_type=NotificationType.system
-        )
+        await _create_notification(db, test_user.id, notif_type=NotificationType.system)
         await _create_notification(
             db, test_user.id, notif_type=NotificationType.system_announcement
         )
@@ -679,10 +693,16 @@ class TestNotificationDesignTabCategories:
     ):
         """category-counts endpoint returns compliance counts for the Compliance tab badge."""
         await _create_notification(
-            db, test_user.id, notif_type=NotificationType.clearinghouse_completed, is_read=False
+            db,
+            test_user.id,
+            notif_type=NotificationType.clearinghouse_completed,
+            is_read=False,
         )
         await _create_notification(
-            db, test_user.id, notif_type=NotificationType.background_check_completed, is_read=True
+            db,
+            test_user.id,
+            notif_type=NotificationType.background_check_completed,
+            is_read=True,
         )
 
         response = await client.get(
@@ -707,7 +727,10 @@ class TestNotificationDesignTabCategories:
     ):
         """category-counts endpoint returns monitoring counts for the Monitoring tab badge."""
         await _create_notification(
-            db, test_user.id, notif_type=NotificationType.work_order_created, is_read=False
+            db,
+            test_user.id,
+            notif_type=NotificationType.work_order_created,
+            is_read=False,
         )
 
         response = await client.get(
