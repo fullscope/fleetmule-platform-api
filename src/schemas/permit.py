@@ -1,8 +1,9 @@
+import re
 from datetime import datetime
 from typing import Any
 
 from fleetmule_core.models.permit import PermitStatus, PermitType
-from pydantic import ConfigDict
+from pydantic import ConfigDict, EmailStr, field_validator
 from sqlmodel import SQLModel
 
 
@@ -95,6 +96,9 @@ class VehicleIrpDataUpdate(SQLModel):
     usdot_number: str | None = None
 
 
+_PHONE_RE = re.compile(r"^[\d\s\+\-\(\)\.]{7,32}$")
+
+
 class ClientPaymentCardCreate(SQLModel):
     card_label: str
     card_last_four: str
@@ -103,7 +107,24 @@ class ClientPaymentCardCreate(SQLModel):
     card_expiry: str
     card_cvv: str
     billing_zip: str | None = None
+    billing_email: EmailStr | None = None
+    billing_phone: str | None = None
     is_default_backup: bool = False
+
+    @field_validator("billing_phone", mode="before")
+    @classmethod
+    def validate_billing_phone(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        v = str(v).strip()
+        if not v:
+            return None
+        if not _PHONE_RE.match(v):
+            raise ValueError(
+                "billing_phone must contain only digits, spaces, +, -, (, ), . "
+                "and be between 7 and 32 characters"
+            )
+        return v
 
 
 class ClientPaymentCardUpdate(SQLModel):
@@ -112,8 +133,25 @@ class ClientPaymentCardUpdate(SQLModel):
     card_label: str | None = None
     card_holder_name: str | None = None
     billing_zip: str | None = None
+    billing_email: EmailStr | None = None
+    billing_phone: str | None = None
     is_default_backup: bool | None = None
     is_active: bool | None = None
+
+    @field_validator("billing_phone", mode="before")
+    @classmethod
+    def validate_billing_phone(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        v = str(v).strip()
+        if not v:
+            return None
+        if not _PHONE_RE.match(v):
+            raise ValueError(
+                "billing_phone must contain only digits, spaces, +, -, (, ), . "
+                "and be between 7 and 32 characters"
+            )
+        return v
 
 
 class ClientPaymentCardRead(SQLModel):
@@ -123,6 +161,8 @@ class ClientPaymentCardRead(SQLModel):
     card_last_four: str
     card_holder_name: str
     billing_zip: str | None = None
+    billing_email: str | None = None
+    billing_phone: str | None = None
     is_default_backup: bool
     is_active: bool
     created_at: datetime | None = None
