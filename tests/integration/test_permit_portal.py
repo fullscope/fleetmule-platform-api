@@ -1341,6 +1341,239 @@ class TestGetPermitDocumentBrowserEndpoint:
 
 
 # ===========================================================================
+# POST /portal/pay-past-due-fee — pay a CA CTC past-due compliance fee
+# ===========================================================================
+
+
+class TestPayPastDueFeeEndpoint:
+    """POST /api/v1/carriers/{client_id}/permits/portal/pay-past-due-fee"""
+
+    @pytest.mark.asyncio
+    async def test_pay_past_due_fee_california_ctc_dispatches_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """For california_ctc with a valid vehicle, returns 202 and dispatches
+        the pay_ctc_past_due_fee task with (carrier_id, vehicle_id, user_id)."""
+        carrier = await _create_carrier(db, admin_user, "9960001")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            vin="CT5VIN12345678901",
+            unit_number="01",
+        )
+        await vehicle.save(db)
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-pay-fee-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/pay-past-due-fee"
+            "?permit_type=california_ctc",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 202
+        data = response.json()
+        assert data["task_id"] == "fake-pay-fee-task"
+        assert data["status"] == "dispatched"
+        assert len(dispatched) == 1
+        assert (
+            dispatched[0]["name"]
+            == "src.workers.tasks.permit_automation.pay_ctc_past_due_fee"
+        )
+        assert dispatched[0]["args"] == [carrier.id, vehicle.id, admin_user.id]
+
+    @pytest.mark.asyncio
+    async def test_pay_past_due_fee_defaults_to_california_ctc(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """permit_type defaults to california_ctc when the query param is omitted."""
+        carrier = await _create_carrier(db, admin_user, "9960002")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            vin="CTSVIN98765432101",
+            unit_number="02",
+        )
+        await vehicle.save(db)
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-pay-fee-default"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/pay-past-due-fee",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 202
+        assert len(dispatched) == 1
+
+    @pytest.mark.asyncio
+    async def test_pay_past_due_fee_non_california_portal_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Past-due fee payment is CA-CTC-only — other portals return 404."""
+        carrier = await _create_carrier(db, admin_user, "9960003")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            vin="KYVIN111122223333",
+            unit_number="03",
+        )
+        await vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/pay-past-due-fee"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_pay_past_due_fee_vehicle_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Nonexistent vehicle_id → 404."""
+        carrier = await _create_carrier(db, admin_user, "9960004")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/pay-past-due-fee"
+            "?permit_type=california_ctc",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": 999999},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_pay_past_due_fee_vehicle_wrong_carrier_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A vehicle belonging to a different carrier → 404 (tenant isolation)."""
+        carrier = await _create_carrier(db, admin_user, "9960005")
+        other_carrier = await _create_carrier(db, admin_user, "9960055")
+        other_vehicle = Vehicle(
+            client_id=other_carrier.id,
+            vin="OTHRVIN1234567890",
+            unit_number="01",
+        )
+        await other_vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/pay-past-due-fee"
+            "?permit_type=california_ctc",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": other_vehicle.id},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_pay_past_due_fee_vehicle_no_vin_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Vehicle with vin=None → 422 (cannot pay a CTC fee without a VIN)."""
+        carrier = await _create_carrier(db, admin_user, "9960006")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            vin=None,
+            unit_number="04",
+        )
+        await vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/pay-past-due-fee"
+            "?permit_type=california_ctc",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_pay_past_due_fee_requires_manage_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """viewer role (no permits.manage) → 403."""
+        carrier = await _create_carrier(db, admin_user, "9960007")
+        _viewer, viewer_token = await _create_viewer(
+            db, carrier, admin_user, "viewer_payfee@example.com"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/pay-past-due-fee"
+            "?permit_type=california_ctc",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+            json={"vehicle_id": 1},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_pay_past_due_fee_requires_auth(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """No auth header → 401."""
+        carrier = await _create_carrier(db, admin_user, "9960008")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/pay-past-due-fee"
+            "?permit_type=california_ctc",
+            json={"vehicle_id": 1},
+        )
+        assert response.status_code == 401
+
+
+# ===========================================================================
 # GET /portal/task/{task_id} — permit task status
 # ===========================================================================
 
