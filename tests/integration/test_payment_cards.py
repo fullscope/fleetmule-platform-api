@@ -220,6 +220,93 @@ class TestPaymentCardCreateEndpoint:
         )
         assert response.status_code == 422
 
+    @pytest.mark.asyncio
+    async def test_create_payment_card_with_billing_email_and_phone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Create a card with billing_email and billing_phone; both round-trip in the read response."""
+        carrier = await _create_carrier(db, admin_user, "8200003")
+
+        payload = {
+            "card_label": "NM Fleet Visa",
+            "card_last_four": "5678",
+            "card_holder_name": "Jane Smith",
+            "card_number": "4111111111115678",
+            "card_expiry": "06/28",
+            "card_cvv": "789",
+            "billing_zip": "87101",
+            "billing_email": "billing@carrier.com",
+            "billing_phone": "+1 (505) 555-0100",
+        }
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/payment-cards/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=payload,
+        )
+        assert response.status_code == 201
+        data = response.json()
+        assert data["billing_email"] == "billing@carrier.com"
+        assert data["billing_phone"] == "+1 (505) 555-0100"
+        assert data["billing_zip"] == "87101"
+
+    @pytest.mark.asyncio
+    async def test_create_payment_card_invalid_email_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Invalid email format in billing_email returns 422."""
+        carrier = await _create_carrier(db, admin_user, "8200004")
+
+        payload = {
+            "card_label": "Bad Email Visa",
+            "card_last_four": "0000",
+            "card_holder_name": "Test User",
+            "card_number": "4111111111110000",
+            "card_expiry": "01/29",
+            "card_cvv": "000",
+            "billing_email": "not-an-email",
+        }
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/payment-cards/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=payload,
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_payment_card_invalid_phone_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Invalid phone format in billing_phone returns 422."""
+        carrier = await _create_carrier(db, admin_user, "8200005")
+
+        payload = {
+            "card_label": "Bad Phone Visa",
+            "card_last_four": "1111",
+            "card_holder_name": "Test User",
+            "card_number": "4111111111111111",
+            "card_expiry": "02/30",
+            "card_cvv": "111",
+            "billing_phone": "abc!@#",
+        }
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/payment-cards/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json=payload,
+        )
+        assert response.status_code == 422
+
 
 # ===========================================================================
 # UPDATE  PATCH /api/v1/carriers/{client_id}/payment-cards/{card_id}
@@ -266,6 +353,31 @@ class TestPaymentCardUpdateEndpoint:
             json={"card_label": "Updated"},
         )
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_update_payment_card_billing_email_and_phone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH billing_email and billing_phone persists and returns updated values."""
+        carrier = await _create_carrier(db, admin_user, "8300004")
+        card = await _create_payment_card(db, carrier.id, card_label="NM Card")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/payment-cards/{card.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "billing_email": "dispatch@carrier.com",
+                "billing_phone": "505-555-0199",
+            },
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["billing_email"] == "dispatch@carrier.com"
+        assert data["billing_phone"] == "505-555-0199"
 
     @pytest.mark.asyncio
     async def test_update_payment_card_ignores_unknown_fields(

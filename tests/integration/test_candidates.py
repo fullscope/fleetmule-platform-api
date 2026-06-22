@@ -1216,7 +1216,9 @@ class TestClearinghouseCheckEndpoints:
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
         # Mock settings so is_configured check passes (endpoint reads settings
-        # directly — no playwright/pyotp import needed on the API side)
+        # directly — no playwright/pyotp import needed on the API side).
+        # Dispatch now goes through core's enqueue helper (celery send_task by
+        # name), so mock that boundary rather than the task's .delay().
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
@@ -1418,8 +1420,8 @@ class TestClearinghouseCheckEndpoints:
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300001")
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
-        # Configure credentials so the request passes the 503 config guard and
-        # reaches the retryability check that returns 409.
+        # Configure credentials so the 503 config guard passes and we reach the
+        # retryable-state check (which raises 409 from core).
         with patch("src.settings.settings.get_settings") as mock_settings:
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"

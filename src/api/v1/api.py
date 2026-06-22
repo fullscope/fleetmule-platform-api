@@ -30,6 +30,7 @@ from src.api.v1.endpoints import (
     molly_memories,
     notification_preferences,
     notifications,
+    onboarding,
     payment_cards,
     permit_portal,
     permits,
@@ -314,6 +315,13 @@ api_router.include_router(
     activity_log.router,
     prefix="/carriers/{client_id}/activity-log",
     tags=["activity-log", "mcp_exclude"],
+)
+
+# Onboarding — carrier-scoped onboarding state tracking
+api_router.include_router(
+    onboarding.router,
+    prefix="/carriers/{client_id}/onboarding",
+    tags=["onboarding", "mcp_exclude"],
 )
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)
