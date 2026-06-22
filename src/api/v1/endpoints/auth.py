@@ -177,6 +177,18 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
             url=f"{settings.FRONTEND_BASE_URL}/login?error=account_inactive"
         )
 
+    # Mirror the password-login 2FA branch: if the account has TOTP enabled,
+    # do not issue a full access token yet.  Instead redirect with a short-lived
+    # MFA token so the SPA can prompt for the second factor before exchanging it
+    # for a real access token via POST /auth/login/verify.
+    if user.totp_enabled and user.totp_secret:
+        logger.info("oauth_callback_mfa_required", user_id=user.id)
+        mfa_token = security.create_mfa_token(subject=user.id)
+        frontend_url = (
+            f"{settings.FRONTEND_BASE_URL}/auth/callback#mfa_token={mfa_token}"
+        )
+        return RedirectResponse(url=frontend_url)
+
     jwt_token = security.create_access_token(subject=user.id)
 
     # Use URL fragment (#) instead of query parameter (?) to avoid leaking
