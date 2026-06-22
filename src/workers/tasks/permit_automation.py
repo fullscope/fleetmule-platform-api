@@ -287,6 +287,8 @@ async def _run_automation(permit_id: int) -> dict:
                 "cvv": cards[0].card_cvv_decrypted,
                 "card_holder_name": cards[0].card_holder_name or "",
                 "billing_zip": cards[0].billing_zip,
+                "billing_email": cards[0].billing_email or "",
+                "billing_phone": cards[0].billing_phone or "",
             }
             # Add CAPSolver key for Cloudflare Turnstile solving on GovHub
             # (used by the NM TAP payment flow).
@@ -315,6 +317,9 @@ async def _run_automation(permit_id: int) -> dict:
             vehicle_info=vehicle_info,
             carrier_info=carrier_info,
             payment_card=payment_card,
+            # CA CTC must run headed everywhere (hCaptcha rejects headless
+            # sessions); other portals keep the default headless run.
+            headless=permit.permit_type != "california_ctc",
         )
 
         automation_result = await automation.run()
@@ -343,7 +348,20 @@ async def _run_automation(permit_id: int) -> dict:
                 permit_type=permit.permit_type,
                 permit_number=permit.permit_number,
             )
-            return {"success": True, "permit_number": permit.permit_number}
+            _state = str(permit.permit_type).replace("_", " ").title()
+            _msg = f"{_state} permit acquired"
+            if permit.permit_number:
+                _msg += f" (#{permit.permit_number})"
+            _msg += (
+                ". Certificate attached to the vehicle's documents."
+                if automation_result.document_bytes
+                else "."
+            )
+            return {
+                "success": True,
+                "permit_number": permit.permit_number,
+                "message": _msg,
+            }
         else:
             # Check if we should retry with backup payment card
             if (
@@ -363,6 +381,8 @@ async def _run_automation(permit_id: int) -> dict:
                     "expiry": backup_card.card_expiry_decrypted,
                     "cvv": backup_card.card_cvv_decrypted,
                     "billing_zip": backup_card.billing_zip,
+                    "billing_email": backup_card.billing_email or "",
+                    "billing_phone": backup_card.billing_phone or "",
                 }
                 retry_result = await automation.run()
                 if retry_result.success:
@@ -380,10 +400,70 @@ async def _run_automation(permit_id: int) -> dict:
                             retry_result.document_bytes,
                             filename=f"{permit.permit_type}_permit_{permit.id}.pdf",
                         )
+                    _state = str(permit.permit_type).replace("_", " ").title()
+                    _msg = f"{_state} permit acquired"
+                    if retry_result.permit_number:
+                        _msg += f" (#{retry_result.permit_number})"
+                    _msg += (
+                        ". Certificate attached to the vehicle's documents."
+                        if retry_result.document_bytes
+                        else "."
+                    )
                     return {
                         "success": True,
                         "permit_number": retry_result.permit_number,
+                        "message": _msg,
                     }
+
+            # Duplicate-enrollment: the vehicle is already active on the
+            # portal — not a failure.  Sync the permit and dispatch the
+            # document-fetch task to retrieve the existing certificate.
+            if automation_result.error in ("duplicate_enrollment", "duplicate_vin"):
+                from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+                permit.status = PermitStatus.synced
+                permit.error_message = None
+                permit.acquired_at = permit.acquired_at or datetime.now(UTC)
+                permit.last_synced_at = datetime.now(UTC)
+                await permit.save(db)
+
+                # Resolve a user_id for the document upload attribution.
+                # VehiclePermit carries no requesting-user field, so look up
+                # the first carrier-member user (deterministic).  Falls back
+                # to 0 (system-initiated).
+                _ucr_stmt = (
+                    select(UserCarrierRole.user_id)
+                    .where(UserCarrierRole.carrier_id == permit.client_id)
+                    .order_by(UserCarrierRole.user_id.asc())
+                    .limit(1)
+                )
+                _ucr_result = await db.execute(_ucr_stmt)
+                _fallback_user_id: int = _ucr_result.scalar_one_or_none() or 0
+
+                get_permit_document_browser.delay(
+                    permit.client_id,
+                    str(permit.permit_type),
+                    permit.vehicle_id,
+                    _fallback_user_id,
+                )
+
+                logger.info(
+                    "permit_automation_duplicate_enrollment_synced",
+                    permit_id=permit_id,
+                    permit_type=permit.permit_type,
+                    error=automation_result.error,
+                )
+                _state = str(permit.permit_type).replace("_", " ").title()
+                _msg = (
+                    f"This vehicle already has an active {_state} permit. "
+                    "Syncing the existing certificate to the vehicle's documents."
+                )
+                return {
+                    "success": True,
+                    "synced": True,
+                    "permit_id": permit_id,
+                    "message": _msg,
+                }
 
             # Final failure
             permit.status = PermitStatus.failed
@@ -678,6 +758,8 @@ async def _get_document_browser(
                         "card_cvv": c.card_cvv_decrypted,
                         "card_holder_name": c.card_holder_name,
                         "billing_zip": c.billing_zip,
+                        "billing_email": c.billing_email or "",
+                        "billing_phone": c.billing_phone or "",
                         "is_default_backup": c.is_default_backup,
                     }
                 )
@@ -1034,7 +1116,9 @@ async def _get_document_browser(
         ctc_client = CaliforniaCTCClient(
             username=cred_username,
             password=cred_password,
-            config_data={**config_data, "headless": True},
+            # CA CTC runs headed in all flows: the portal is gated by hCaptcha,
+            # whose Enterprise risk-scoring rejects headless sessions.
+            config_data={**config_data, "headless": False},
             totp_secret=cred_totp_secret,
         )
 
@@ -1427,8 +1511,8 @@ async def _get_document_browser(
                 "billing_zip": (
                     _payment_cards_raw[0]["billing_zip"] or carrier_zip_code
                 ),
-                "billing_email": "",
-                "billing_phone": "",
+                "billing_email": _payment_cards_raw[0].get("billing_email") or "",
+                "billing_phone": _payment_cards_raw[0].get("billing_phone") or "",
             }
 
             # Add CAPSolver key for Cloudflare Turnstile solving on GovHub payment
@@ -1906,15 +1990,19 @@ async def _pay_ctc_past_due_fee(
     pay_config_data = {**config_data}
     if captchasonic_key:
         pay_config_data["captchasonic_api_key"] = captchasonic_key
-    # TEMP flag to switch the CaptchaSonic solving mode while validating the live
-    # Enterprise widget: "image" drives the tile grid in the browser, "token"
-    # injects a solved response token.  Using image mode for now.
-    pay_config_data.setdefault("captchasonic_mode", "image")
+    # CaptchaSonic solving mode for the SnapPay hCaptcha Enterprise widget:
+    # "token" offloads the solve to CaptchaSonic (binding the captured Enterprise
+    # rqdata) and applies the returned token, which sidesteps our session's
+    # behavioural risk score; "image" drives the live challenge in the browser.
+    # Default to token mode; override per carrier via config_data.
+    pay_config_data.setdefault("captchasonic_mode", "token")
 
     ctc_client = CaliforniaCTCClient(
         username=cred_username,
         password=cred_password,
-        config_data={**pay_config_data, "headless": True},
+        # Headed (headless=False) for the payment flow: the SnapPay hCaptcha
+        # Enterprise widget is more reliable to solve in a real, visible browser.
+        config_data={**pay_config_data, "headless": False},
         totp_secret=cred_totp_secret,
     )
     pay_result = await ctc_client.pay_past_due_fee(
