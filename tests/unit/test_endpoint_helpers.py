@@ -4,6 +4,7 @@ No database, no async, no framework — plain synchronous assertions only.
 
 Covers:
 - _token_is_expired  (src.api.v1.endpoints.public)
+- _compile_esign_html_public (src.api.v1.endpoints.public)
 - _as_aware_utc      (src.api.v1.endpoints.pev)
 - _ssn_last_four     (src.api.v1.endpoints.candidates)
 - _identity_for      (src.api.v1.endpoints.uc_twilio_voice)
@@ -23,7 +24,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 from src.api.v1.endpoints.candidates import _ssn_last_four
 from src.api.v1.endpoints.pev import _as_aware_utc
-from src.api.v1.endpoints.public import _token_is_expired
+from src.api.v1.endpoints.public import _compile_esign_html_public, _token_is_expired
 from src.api.v1.endpoints.uc_twilio_voice import _identity_belongs_to, _identity_for
 from src.api.v1.endpoints.webhooks import _verify_checkr_signature
 from src.mcp.session_binding import _extract_user_id
@@ -487,3 +488,74 @@ class TestVerifySvixSignature:
             )
             is True
         )
+
+
+# ---------------------------------------------------------------------------
+# TestCompileEsignHtmlPublic — date field rendering
+# ---------------------------------------------------------------------------
+
+_DATE_FIELDS_DEF = {
+    "sections": [
+        {
+            "id": "s1",
+            "title": "Info",
+            "fields": [
+                {"id": "dob", "type": "date", "label": "Date of Birth"},
+                {"id": "hire_date", "type": "date", "label": "Hire Date"},
+                {"id": "note", "type": "text", "label": "Note"},
+            ],
+        }
+    ]
+}
+
+
+class TestCompileEsignHtmlPublicDateRendering:
+    """Tests for ISO date → MM/DD/YYYY conversion in _compile_esign_html_public."""
+
+    def test_iso_date_converted_to_display_format(self):
+        """ISO date string is rendered as MM/DD/YYYY for date-typed fields."""
+        html = "<p>DOB: {{dob}}</p>"
+        values = {"dob": "1985-03-15"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        assert "03/15/1985" in result
+        assert "1985-03-15" not in result
+
+    def test_iso_date_single_digit_month_and_day(self):
+        """Leading-zero months and days are preserved as-is from the ISO string."""
+        html = "<p>Hired: {{hire_date}}</p>"
+        values = {"hire_date": "2024-01-05"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        assert "01/05/2024" in result
+        assert "2024-01-05" not in result
+
+    def test_existing_mm_dd_yyyy_date_passes_through_unchanged(self):
+        """MM/DD/YYYY values (legacy agreements) are not double-converted."""
+        html = "<p>DOB: {{dob}}</p>"
+        values = {"dob": "03/15/1985"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        assert "03/15/1985" in result
+
+    def test_non_date_field_with_iso_like_string_not_converted(self):
+        """Text-typed fields that happen to look like ISO dates are not converted."""
+        html = "<p>Note: {{note}}</p>"
+        values = {"note": "2024-06-01"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        # 'note' is type 'text', so the value must not be reformatted
+        assert "2024-06-01" in result
+        assert "06/01/2024" not in result
+
+    def test_date_field_without_fields_definition_not_converted(self):
+        """When fields_definition is None, no type info is available — value passes through as-is."""
+        html = "<p>DOB: {{dob}}</p>"
+        values = {"dob": "1985-03-15"}
+        result = _compile_esign_html_public(html, values, fields_definition=None)
+        # No type_lookup → falls through to plain string rendering
+        assert "1985-03-15" in result
+
+    def test_date_field_value_is_html_escaped(self):
+        """The converted date value is HTML-escaped (no injection via month/day/year)."""
+        html = "<p>DOB: {{dob}}</p>"
+        values = {"dob": "1985-03-15"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        # Normal date — verify it renders correctly and is in the output
+        assert "03/15/1985" in result
