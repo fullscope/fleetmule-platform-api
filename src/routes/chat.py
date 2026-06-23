@@ -187,6 +187,8 @@ class ModelReadItem(BaseModel):
     is_default: bool
     supports_vision: bool
     supports_thinking: bool
+    input_price_per_mtok: float | None = None
+    output_price_per_mtok: float | None = None
 
 
 class ModelsResponse(BaseModel):
@@ -454,6 +456,8 @@ async def list_models(current_user: CurrentUser) -> Any:
                 is_default=(spec == settings.CHAT_DEFAULT_MODEL),
                 supports_vision=info.supports_vision,
                 supports_thinking=info.supports_thinking,
+                input_price_per_mtok=info.input_price_per_mtok,
+                output_price_per_mtok=info.output_price_per_mtok,
             )
         )
     return ModelsResponse(models=items, default=settings.CHAT_DEFAULT_MODEL)

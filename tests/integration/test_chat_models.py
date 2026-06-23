@@ -98,6 +98,52 @@ class TestListModels:
             assert "supports_vision" in m
             assert "supports_thinking" in m
 
+    async def test_list_models_includes_pricing_fields(
+        self,
+        client: AsyncClient,
+        test_user: User,
+        test_token: str,
+        test_settings,
+    ):
+        """Each model entry includes input_price_per_mtok and output_price_per_mtok."""
+        _chat_enabled_settings(test_settings)
+
+        response = await client.get(
+            "/api/v1/chat/models",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        for m in response.json()["models"]:
+            assert "input_price_per_mtok" in m
+            assert "output_price_per_mtok" in m
+
+    async def test_list_models_pricing_values_for_known_models(
+        self,
+        client: AsyncClient,
+        test_user: User,
+        test_token: str,
+        test_settings,
+    ):
+        """Known models return correct pricing data from the registry."""
+        _chat_enabled_settings(test_settings)
+
+        response = await client.get(
+            "/api/v1/chat/models",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        by_spec = {m["spec"]: m for m in response.json()["models"]}
+
+        sonnet = by_spec["anthropic:claude-sonnet-4-5"]
+        assert sonnet["input_price_per_mtok"] == 3.0
+        assert sonnet["output_price_per_mtok"] == 15.0
+
+        flash = by_spec["google-gla:gemini-2.5-flash"]
+        assert flash["input_price_per_mtok"] == 0.30
+        assert flash["output_price_per_mtok"] == 2.50
+
     async def test_chat_endpoints_require_auth(
         self,
         client: AsyncClient,
