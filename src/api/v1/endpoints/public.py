@@ -99,6 +99,9 @@ logger = structlog.get_logger()
 
 MAX_MEDIA_SIZE = 25 * 1024 * 1024  # 25 MB
 
+# Matches ISO 8601 date strings produced by HTML date inputs (YYYY-MM-DD).
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
 
 def _token_is_expired(expires_at: datetime | None) -> bool:
     """Return True if *expires_at* is set and is in the past.
@@ -1932,6 +1935,13 @@ def _compile_esign_html_public(
         # Render checkbox values as human-readable text
         if type_lookup.get(key) == "checkbox":
             return "Yes" if str(value).lower() in ("true", "1", "yes") else "No"
+        # Render ISO dates as human-readable MM/DD/YYYY
+        if type_lookup.get(key) == "date":
+            _val = str(value)
+            iso_m = _ISO_DATE_RE.match(_val)
+            if iso_m:
+                y, mo, d = iso_m.groups()
+                return html_module.escape(f"{mo}/{d}/{y}")
         val_str = str(value)
         if val_str.startswith("<img"):
             return val_str
