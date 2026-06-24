@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from sqlmodel.ext.asyncio.session import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import JSONResponse
+from fleetmule_core.integrations.permits.http_base import PermitOperationError
 from fleetmule_core.integrations.permits.registry import (
     PORTAL_REGISTRY,
     PortalCapability,
@@ -334,14 +335,27 @@ async def get_portal_inventory(
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
     cache = await _get_cookie_cache()
-    await portal_client.ensure_session(
-        cookie_cache=cache,
-        carrier_id=client.id,
-        portal_name=permit_type.value,
-    )
-    if cache:
-        await cache._redis.aclose()
-    raw_vehicles = await portal_client.list_vehicles()
+    try:
+        await portal_client.ensure_session(
+            cookie_cache=cache,
+            carrier_id=client.id,
+            portal_name=permit_type.value,
+        )
+        raw_vehicles = await portal_client.list_vehicles()
+    except PermitOperationError as exc:
+        logger.warning(
+            "permit_list_vehicles_failed",
+            client_id=client.id,
+            permit_type=permit_type,
+            category=exc.summary.category,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=exc.summary.detail,
+        ) from None
+    finally:
+        if cache and hasattr(cache, "_redis"):
+            await cache._redis.aclose()
 
     return [
         PortalVehicleRead(
@@ -408,6 +422,17 @@ async def add_vehicle_to_portal(
                 carrier_id=client.id,
                 portal_name=permit_type.value,
             )
+        except PermitOperationError as exc:
+            logger.warning(
+                "permit_add_vehicle_login_failed",
+                client_id=client.id,
+                permit_type=permit_type,
+                category=exc.summary.category,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=exc.summary.detail,
+            ) from None
         finally:
             if cache and hasattr(cache, "_redis"):
                 await cache._redis.aclose()
@@ -558,14 +583,27 @@ async def export_portal_csv(
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
     cache = await _get_cookie_cache()
-    await portal_client.ensure_session(
-        cookie_cache=cache,
-        carrier_id=client.id,
-        portal_name=permit_type.value,
-    )
-    if cache:
-        await cache._redis.aclose()
-    csv_bytes = await portal_client.export_csv()
+    try:
+        await portal_client.ensure_session(
+            cookie_cache=cache,
+            carrier_id=client.id,
+            portal_name=permit_type.value,
+        )
+        csv_bytes = await portal_client.export_csv()
+    except PermitOperationError as exc:
+        logger.warning(
+            "permit_export_csv_failed",
+            client_id=client.id,
+            permit_type=permit_type,
+            category=exc.summary.category,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=exc.summary.detail,
+        ) from None
+    finally:
+        if cache and hasattr(cache, "_redis"):
+            await cache._redis.aclose()
 
     return Response(
         content=csv_bytes,
@@ -603,14 +641,27 @@ async def export_portal_pdf(
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
     cache = await _get_cookie_cache()
-    await portal_client.ensure_session(
-        cookie_cache=cache,
-        carrier_id=client.id,
-        portal_name=permit_type.value,
-    )
-    if cache:
-        await cache._redis.aclose()
-    pdf_bytes = await portal_client.export_pdf()
+    try:
+        await portal_client.ensure_session(
+            cookie_cache=cache,
+            carrier_id=client.id,
+            portal_name=permit_type.value,
+        )
+        pdf_bytes = await portal_client.export_pdf()
+    except PermitOperationError as exc:
+        logger.warning(
+            "permit_export_pdf_failed",
+            client_id=client.id,
+            permit_type=permit_type,
+            category=exc.summary.category,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=exc.summary.detail,
+        ) from None
+    finally:
+        if cache and hasattr(cache, "_redis"):
+            await cache._redis.aclose()
 
     return Response(
         content=pdf_bytes,
