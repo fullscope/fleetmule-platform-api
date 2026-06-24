@@ -11,11 +11,28 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import structlog
+from fleetmule_core.integrations.permits.http_base import PermitOperationError
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
 logger = structlog.get_logger(__name__)
+
+
+def _failure_result(exc: PermitOperationError) -> dict:
+    """Convert a structured PermitOperationError into a task result dict.
+
+    Returns a dict the frontend can render in a failure modal: ``failure`` is
+    the full structured summary, while ``error``/``message`` stay populated for
+    the existing toast/branching fallbacks.
+    """
+    summary = exc.summary
+    return {
+        "success": False,
+        "error": summary.category,
+        "message": summary.detail,
+        "failure": summary.to_dict(),
+    }
 
 
 # ── sync_permit_inventory ──────────────────────────────────────────────────────
@@ -27,8 +44,8 @@ logger = structlog.get_logger(__name__)
     queue="permits",
     max_retries=3,
     retry_backoff=True,
-    soft_time_limit=240,
-    time_limit=300,
+    soft_time_limit=420,
+    time_limit=480,
 )
 def sync_permit_inventory(
     self,
@@ -108,12 +125,35 @@ async def _sync_inventory(
                 carrier_id=carrier_id,
                 portal_name=permit_type,
             )
+        except PermitOperationError as exc:
+            logger.warning(
+                "permit_sync_login_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                category=exc.summary.category,
+            )
+            await _update_config_sync_status(
+                carrier_id, permit_type, "failed", exc.summary.detail
+            )
+            return _failure_result(exc)
         finally:
             if cache:
                 await cache._redis.aclose()
 
         # 5. List vehicles from portal
-        portal_vehicles = await portal_client.list_vehicles()
+        try:
+            portal_vehicles = await portal_client.list_vehicles()
+        except PermitOperationError as exc:
+            logger.warning(
+                "permit_sync_list_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                category=exc.summary.category,
+            )
+            await _update_config_sync_status(
+                carrier_id, permit_type, "failed", exc.summary.detail
+            )
+            return _failure_result(exc)
 
         # 6. Batch-load local vehicles and existing permits (avoids N+1 queries)
         portal_vins = [pv.get("VIN", "") for pv in portal_vehicles]
@@ -195,8 +235,8 @@ async def _sync_inventory(
     queue="permits",
     max_retries=2,
     retry_backoff=True,
-    soft_time_limit=240,
-    time_limit=300,
+    soft_time_limit=420,
+    time_limit=480,
 )
 def list_vehicles_browser(
     self,
@@ -272,6 +312,14 @@ async def _list_vehicles_browser(
                     carrier_id=carrier_id,
                     portal_name=permit_type,
                 )
+            except PermitOperationError as exc:
+                logger.warning(
+                    "permit_list_vehicles_browser_login_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    category=exc.summary.category,
+                )
+                return _failure_result(exc)
             except Exception as login_exc:
                 logger.warning(
                     "permit_list_vehicles_browser_login_failed",
@@ -288,7 +336,16 @@ async def _list_vehicles_browser(
                 if cache and hasattr(cache, "_redis"):
                     await cache._redis.aclose()
 
-        raw_vehicles = await portal_client.list_vehicles()
+        try:
+            raw_vehicles = await portal_client.list_vehicles()
+        except PermitOperationError as exc:
+            logger.warning(
+                "permit_list_vehicles_browser_list_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                category=exc.summary.category,
+            )
+            return _failure_result(exc)
 
         # Normalise to snake_case so the frontend PortalVehicleRead type
         # works regardless of which portal returned the data.  Raw dicts
@@ -328,8 +385,8 @@ async def _list_vehicles_browser(
     queue="permits",
     max_retries=3,
     retry_backoff=True,
-    soft_time_limit=240,
-    time_limit=300,
+    soft_time_limit=420,
+    time_limit=480,
 )
 def add_vehicle_to_portal(
     self,
@@ -404,6 +461,15 @@ async def _add_vehicle(
                 carrier_id=carrier_id,
                 portal_name=permit_type,
             )
+        except PermitOperationError as exc:
+            logger.warning(
+                "permit_add_vehicle_login_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                category=exc.summary.category,
+            )
+            return _failure_result(exc)
         finally:
             if cache:
                 await cache._redis.aclose()
@@ -435,6 +501,7 @@ async def _add_vehicle(
             "success": op_result.success,
             "message": op_result.message,
             "error": op_result.error,
+            "failure": op_result.failure.to_dict() if op_result.failure else None,
         }
 
 
@@ -447,8 +514,8 @@ async def _add_vehicle(
     queue="permits",
     max_retries=3,
     retry_backoff=True,
-    soft_time_limit=240,
-    time_limit=300,
+    soft_time_limit=420,
+    time_limit=480,
 )
 def remove_vehicle_from_portal(
     self,
@@ -516,6 +583,15 @@ async def _remove_vehicle(
                 carrier_id=carrier_id,
                 portal_name=permit_type,
             )
+        except PermitOperationError as exc:
+            logger.warning(
+                "permit_remove_vehicle_login_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vin=vin,
+                category=exc.summary.category,
+            )
+            return _failure_result(exc)
         finally:
             if cache:
                 await cache._redis.aclose()
@@ -533,6 +609,7 @@ async def _remove_vehicle(
             "success": op_result.success,
             "message": op_result.message,
             "error": op_result.error,
+            "failure": op_result.failure.to_dict() if op_result.failure else None,
         }
 
 
@@ -544,8 +621,8 @@ async def _remove_vehicle(
     bind=True,
     queue="permits",
     max_retries=1,
-    soft_time_limit=240,
-    time_limit=300,
+    soft_time_limit=420,
+    time_limit=480,
 )
 def verify_portal_credentials(
     self,
@@ -655,6 +732,14 @@ async def _verify_credentials(
                 permit_type=permit_type,
             )
             return {"success": True, "message": "Credentials verified successfully"}
+        except PermitOperationError as exc:
+            logger.warning(
+                "permit_credential_verify_login_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                category=exc.summary.category,
+            )
+            return _failure_result(exc)
         except Exception as exc:
             logger.warning(
                 "permit_credential_verify_login_failed",
