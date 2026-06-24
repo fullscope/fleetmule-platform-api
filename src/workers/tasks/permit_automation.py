@@ -785,6 +785,9 @@ async def _get_document_browser(
     # Failure info captured during portal work; written to DB in phase 3.
     # Tuple: (error_code, message, screenshot_bytes, content_type) or None.
     _failure_info: tuple[str, str, bytes | None, str] | None = None
+    # Structured, user-facing failure summary (from the portal client) paired
+    # with _failure_info so the frontend can show a specific failure modal.
+    _failure_summary: dict | None = None
 
     # Kentucky and Oregon use BaseHTTPPermitClient subclasses with a
     # different constructor than the BasePermitAutomation classes.
@@ -818,14 +821,24 @@ async def _get_document_browser(
                 error=str(login_exc),
             )
             ky_login_shot = getattr(portal_client, "_last_login_screenshot", None)
-            _ky_err = (
-                "kyid_setup_required"
-                if "KENTUCKY_KYID_SETUP_REQUIRED" in str(login_exc)
-                else "login_failed"
-            )
+            # The KY client raises PermitLoginError carrying a structured
+            # summary (specific stage that failed + suggested action) — surface
+            # it so the user gets a precise failure modal.
+            _login_summary = getattr(login_exc, "summary", None)
+            if _login_summary is not None:
+                _failure_summary = _login_summary.to_dict()
+                _ky_err = _login_summary.category
+                _ky_msg = _login_summary.detail
+            else:
+                _ky_err = (
+                    "kyid_setup_required"
+                    if "KENTUCKY_KYID_SETUP_REQUIRED" in str(login_exc)
+                    else "login_failed"
+                )
+                _ky_msg = _user_message(permit_type, _ky_err)
             _failure_info = (
                 _ky_err,
-                _user_message(permit_type, _ky_err),
+                _ky_msg,
                 ky_login_shot,
                 "image/png",
             )
@@ -908,6 +921,12 @@ async def _get_document_browser(
                                 "image/png",
                             ),
                         )
+                        # Carry the portal's specific failure summary (e.g. the
+                        # exact validation messages) so the user sees a precise
+                        # modal rather than the generic enrollment_failed text.
+                        _op_failure = getattr(op_result, "failure", None)
+                        if _op_failure is not None:
+                            _failure_summary = _op_failure.to_dict()
 
     elif permit_type == "oregon":
         from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
@@ -1637,6 +1656,7 @@ async def _get_document_browser(
             message=f_message,
             proof_bytes=f_screenshot,
             content_type=f_content_type,
+            failure=_failure_summary,
         )
 
     # Decide what to attach.  Prefer the structured PDF/certificate; if
@@ -2070,6 +2090,7 @@ async def _save_failure_proof(
     message: str,
     proof_bytes: bytes | None,
     content_type: str = "image/png",
+    failure: dict | None = None,
 ) -> dict:
     """Attach a last-page screenshot/PDF to the vehicle when a permit attempt
     fails, then return the failure dict.
@@ -2085,6 +2106,10 @@ async def _save_failure_proof(
     timed out on the RDS side.
     """
     base = {"success": False, "error": error, "message": message}
+    if failure:
+        # Structured, user-facing failure summary so the frontend can render a
+        # specific failure modal instead of an opaque toast.
+        base["failure"] = failure
     if not proof_bytes:
         # Create a plain-text fallback so the vehicle always gets a failure record
         proof_bytes = (
