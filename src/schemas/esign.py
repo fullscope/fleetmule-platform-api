@@ -72,6 +72,7 @@ class MyAgreementRead(SQLModel):
       - Agreement → ``template_name`` (agreement/document type)
       - Status    → ``status``
       - Updated   → ``updated_at``
+      - Signer    → ``signer_name`` / ``signer_email`` (primary signer, lowest order)
     """
 
     id: int
@@ -86,6 +87,8 @@ class MyAgreementRead(SQLModel):
     completed_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    signer_name: str | None = None
+    signer_email: str | None = None
 
 
 class MyAgreementStatsRead(SQLModel):
