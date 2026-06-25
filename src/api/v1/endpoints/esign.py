@@ -86,6 +86,8 @@ from src.schemas.esign import (
     EsignTemplateUpdate,
     MyAgreementRead,
     MyAgreementStatsRead,
+    MyPackageAgreementRead,
+    MyPackageRead,
     OverlayAIDetectRequest,
     OverlayAIDetectResponse,
 )
@@ -3520,3 +3522,123 @@ async def get_my_agreement_stats(
     stats.drafts = 0
 
     return stats
+
+
+@global_router.get(
+    "/my-packages",
+    response_model=FleetPage[MyPackageRead],
+    tags=["esign"],
+)
+async def list_my_packages(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    sort: SortParams = Depends(),
+    archived: bool = Query(default=False),
+    search: str | None = Query(None, max_length=256),
+) -> Any:
+    """List eSign packages across ALL carriers the current user has membership in.
+
+    Each package includes its agreements with per-agreement status so MuleSign can
+    render the signing progress without extra round-trips.  Results are filtered to
+    the user's own carrier memberships — no cross-tenant data ever leaks.
+    """
+    from fleetmule_core.models.carrier import Carrier
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    # Collect carrier IDs for this user
+    carrier_id_result = await db.execute(
+        select(UserCarrierRole.carrier_id).where(
+            UserCarrierRole.user_id == current_user.id
+        )
+    )
+    carrier_ids = list({row[0] for row in carrier_id_result.all()})
+
+    if not carrier_ids:
+        return await paginate(
+            db,
+            select(EsignPackage).where(EsignPackage.id == -1),
+        )
+
+    stmt = (
+        select(EsignPackage)
+        .where(EsignPackage.client_id.in_(carrier_ids))
+        .options(
+            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+        )
+        .execution_options(populate_existing=True)
+    )
+
+    if archived:
+        stmt = stmt.where(EsignPackage.archived_at.is_not(None))
+    else:
+        stmt = stmt.where(EsignPackage.archived_at.is_(None))
+
+    if search:
+        pattern = f"%{escape_ilike(search)}%"
+        stmt = stmt.where(
+            or_(
+                EsignPackage.name.ilike(pattern),
+                EsignPackage.signer_name.ilike(pattern),
+                EsignPackage.signer_email.ilike(pattern),
+            )
+        )
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EsignPackage.created_at,
+            "title": EsignPackage.name,
+            "status": EsignPackage.status,
+        },
+        default_column=EsignPackage.created_at,
+    )
+
+    # Build a carrier name lookup for all the user's carriers
+    carrier_result = await db.execute(
+        select(Carrier.id, Carrier.name).where(Carrier.id.in_(carrier_ids))
+    )
+    carrier_names: dict[int, str] = {row[0]: row[1] for row in carrier_result.all()}
+
+    async def transform(items: list) -> list:
+        out = []
+        for package in items:
+            agreements_data = [
+                MyPackageAgreementRead(
+                    id=agreement.id,
+                    uuid=agreement.uuid,
+                    template_id=agreement.template_id,
+                    template_name=agreement.template.name
+                    if agreement.template
+                    else None,
+                    name=agreement.name,
+                    status=agreement.status,
+                    package_order=agreement.package_order or 0,
+                    completed_at=agreement.completed_at,
+                )
+                for agreement in sorted(
+                    package.agreements or [], key=lambda a: a.package_order or 0
+                )
+            ]
+            out.append(
+                MyPackageRead(
+                    id=package.id,
+                    uuid=package.uuid,
+                    carrier_id=package.client_id,
+                    carrier_name=carrier_names.get(package.client_id),
+                    name=package.name,
+                    entity_type=package.entity_type,
+                    entity_id=package.entity_id,
+                    signer_name=package.signer_name,
+                    signer_email=package.signer_email,
+                    status=package.status,
+                    completed_at=package.completed_at,
+                    archived_at=package.archived_at,
+                    created_at=package.created_at,
+                    updated_at=package.updated_at,
+                    agreements=agreements_data,
+                )
+            )
+        return out
+
+    return await paginate(db, stmt, transformer=transform)
