@@ -317,11 +317,7 @@ async def _run_automation(permit_id: int) -> dict:
             vehicle_info=vehicle_info,
             carrier_info=carrier_info,
             payment_card=payment_card,
-            # CA CTC must run headed everywhere (hCaptcha rejects headless
-            # sessions); NM TAP enrollment also runs headed (Cloudflare
-            # Turnstile on the GovHub payment step rejects headless sessions);
-            # other portals keep the default headless run.
-            headless=permit.permit_type not in ("california_ctc", "new_mexico"),
+            headless=True,
         )
 
         automation_result = await automation.run()
@@ -1176,9 +1172,7 @@ async def _get_document_browser(
         ctc_client = CaliforniaCTCClient(
             username=cred_username,
             password=cred_password,
-            # CA CTC runs headed in all flows: the portal is gated by hCaptcha,
-            # whose Enterprise risk-scoring rejects headless sessions.
-            config_data={**config_data, "headless": False},
+            config_data=config_data,
             totp_secret=cred_totp_secret,
         )
 
@@ -1601,9 +1595,6 @@ async def _get_document_browser(
                 totp_secret=cred_totp_secret,
                 vehicle_info=nm_vehicle_info,
                 payment_card=nm_payment_card,
-                # NM TAP enrollment runs headed: the GovHub payment step is
-                # gated by Cloudflare Turnstile, which rejects headless sessions.
-                headless=False,
             )
             enroll_result = await enroll_automation.run()
             if enroll_result.success:
@@ -2078,9 +2069,7 @@ async def _pay_ctc_past_due_fee(
     ctc_client = CaliforniaCTCClient(
         username=cred_username,
         password=cred_password,
-        # Headed (headless=False) for the payment flow: the SnapPay hCaptcha
-        # Enterprise widget is more reliable to solve in a real, visible browser.
-        config_data={**pay_config_data, "headless": False},
+        config_data=pay_config_data,
         totp_secret=cred_totp_secret,
     )
     pay_result = await ctc_client.pay_past_due_fee(
