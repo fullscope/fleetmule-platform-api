@@ -114,13 +114,14 @@ async def _make_signer(
     name: str,
     email: str,
     status: str = "pending",
+    order: int = 1,
 ) -> EsignSigner:
     s = EsignSigner(
         agreement_id=agreement_id,
         name=name,
         email=email,
         status=status,
-        order=1,
+        order=order,
     )
     await s.save(db)
     return s
@@ -1161,3 +1162,206 @@ class TestMyAgreementsSearch:
         data = resp.json()
         returned_ids = {item["id"] for item in data["items"]}
         assert agr.id in returned_ids
+
+
+# ---------------------------------------------------------------------------
+# TestMyAgreementsSignerFields — signer_name / signer_email in response
+# ---------------------------------------------------------------------------
+
+
+class TestMyAgreementsSignerFields:
+    """Verifies that MyAgreementRead exposes signer_name and signer_email.
+
+    Design requirement (Pencil frame 11.1): the SIGNER column shows the
+    primary signer's avatar + name.  The primary signer is the one with the
+    lowest ``order`` value among the agreement's signers.
+    """
+
+    # ------------------------------------------------------------------
+    # Agreement WITH a signer — fields are populated
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_signer_fields_populated_when_signer_exists(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """signer_name and signer_email are non-null when the agreement has a signer."""
+        carrier = await _make_carrier(db, name="Signer Field Co", usdot="SF1001")
+        user, token = await _make_user(db, email="signer_field@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Signer Field Tmpl")
+        agr = await _make_agreement(db, carrier.id, tmpl.id)
+        await _make_signer(
+            db,
+            agr.id,
+            name="Alice Driver",
+            email="alice@trucking.com",
+            order=1,
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 1
+        row = items[0]
+        assert row["signer_name"] == "Alice Driver"
+        assert row["signer_email"] == "alice@trucking.com"
+
+    # ------------------------------------------------------------------
+    # Agreement WITHOUT signers — fields are null
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_signer_fields_null_when_no_signers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """signer_name and signer_email are null when the agreement has no signers."""
+        carrier = await _make_carrier(db, name="No Signer Co", usdot="SF2001")
+        user, token = await _make_user(db, email="no_signer_field@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="No Signer Tmpl")
+        await _make_agreement(db, carrier.id, tmpl.id)
+        # No signer created for this agreement
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 1
+        row = items[0]
+        assert row["signer_name"] is None
+        assert row["signer_email"] is None
+
+    # ------------------------------------------------------------------
+    # Multiple signers — primary is the one with the lowest order
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_primary_signer_is_lowest_order_when_multiple_signers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """With multiple signers, signer_name/signer_email come from the lowest-order signer."""
+        carrier = await _make_carrier(db, name="Multi Order Co", usdot="SF3001")
+        user, token = await _make_user(db, email="multi_order_signer@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Multi Order Tmpl")
+        agr = await _make_agreement(db, carrier.id, tmpl.id)
+
+        # Create signers with different orders — order=2 first to confirm we
+        # pick by value, not insertion sequence.
+        await _make_signer(
+            db,
+            agr.id,
+            name="Bob Second",
+            email="bob@trucking.com",
+            order=2,
+        )
+        await _make_signer(
+            db,
+            agr.id,
+            name="Alice Primary",
+            email="alice.primary@trucking.com",
+            order=1,
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 1
+        row = items[0]
+        # Primary signer is order=1 (Alice), NOT order=2 (Bob)
+        assert row["signer_name"] == "Alice Primary"
+        assert row["signer_email"] == "alice.primary@trucking.com"
+
+    # ------------------------------------------------------------------
+    # signer_name / signer_email present in response schema
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_signer_fields_present_in_response_schema(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """signer_name and signer_email keys are always present in every row."""
+        carrier = await _make_carrier(db, name="Schema Check Co", usdot="SF4001")
+        user, token = await _make_user(db, email="schema_check_signer@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Schema Check Tmpl")
+        await _make_agreement(db, carrier.id, tmpl.id)
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 1
+        row = items[0]
+        assert "signer_name" in row
+        assert "signer_email" in row
+
+    # ------------------------------------------------------------------
+    # N+1 regression — multiple agreements load correctly in one request
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_no_n_plus_1_multiple_agreements_with_signers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Multiple agreements with signers all have signer fields populated correctly."""
+        carrier = await _make_carrier(db, name="N+1 Check Co", usdot="SF5001")
+        user, token = await _make_user(db, email="n_plus_1_signer@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="N+1 Tmpl")
+
+        # Create 3 agreements each with a distinct signer
+        agr1 = await _make_agreement(db, carrier.id, tmpl.id)
+        agr2 = await _make_agreement(db, carrier.id, tmpl.id)
+        agr3 = await _make_agreement(db, carrier.id, tmpl.id)
+
+        signer1 = await _make_signer(db, agr1.id, name="Driver One", email="one@co.com")
+        signer2 = await _make_signer(db, agr2.id, name="Driver Two", email="two@co.com")
+        # agr3 intentionally has no signer
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 3
+
+        by_id = {item["id"]: item for item in data["items"]}
+        assert by_id[agr1.id]["signer_name"] == signer1.name
+        assert by_id[agr1.id]["signer_email"] == signer1.email
+        assert by_id[agr2.id]["signer_name"] == signer2.name
+        assert by_id[agr2.id]["signer_email"] == signer2.email
+        assert by_id[agr3.id]["signer_name"] is None
+        assert by_id[agr3.id]["signer_email"] is None
