@@ -710,6 +710,17 @@ async def _verify_credentials(
                     permit_type=permit_type,
                 )
                 return {"success": True, "message": "Credentials verified successfully"}
+            except PermitOperationError as exc:
+                # Oregon's login_via_browser raises PermitLoginError carrying a
+                # structured summary (which stage failed + suggested action) —
+                # surface it so the user gets a precise failure modal.
+                logger.warning(
+                    "permit_credential_verify_login_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    category=exc.summary.category,
+                )
+                return _failure_result(exc)
             except Exception as exc:
                 logger.warning(
                     "permit_credential_verify_login_failed",
