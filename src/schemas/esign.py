@@ -22,6 +22,48 @@ from sqlmodel import SQLModel
 # ---------------------------------------------------------------------------
 
 
+class MyPackageAgreementRead(SQLModel):
+    """Per-agreement row nested inside MyPackageRead.
+
+    Carries enough information for MuleSign's package table to show each
+    document's signing status without a separate detail fetch.
+    """
+
+    id: int
+    uuid: UUID
+    template_id: int
+    template_name: str | None = None
+    name: str | None = None
+    status: EsignAgreementStatus
+    package_order: int
+    completed_at: datetime | None = None
+
+
+class MyPackageRead(SQLModel):
+    """Cross-carrier package read schema enriched with carrier context.
+
+    Returned by GET /esign/my-packages.  Mirrors EsignPackageListRead but adds
+    carrier_id + carrier_name and replaces agreements with MyPackageAgreementRead
+    so per-agreement status is always present.
+    """
+
+    id: int
+    uuid: UUID
+    carrier_id: int
+    carrier_name: str | None = None
+    name: str
+    entity_type: EsignAgreementEntityType
+    entity_id: int
+    signer_name: str
+    signer_email: str
+    status: EsignPackageStatus
+    completed_at: datetime | None = None
+    archived_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+    agreements: list[MyPackageAgreementRead] = []
+
+
 class MyAgreementRead(SQLModel):
     """Lightweight agreement read schema enriched with carrier context.
 
