@@ -1184,18 +1184,33 @@ async def _get_document_browser(
         doc_result = None
         try:
             doc_result = await ctc_client.get_compliance_document(vehicle_vin)
-        except RuntimeError as login_exc:
-            # confirm_logged_in raises RuntimeError when the Okta flow did not
-            # reach the authenticated dashboard (bad credentials / failed 2FA).
+        except Exception as portal_exc:
+            # Any browser-side failure here — a login RuntimeError (the Okta flow
+            # never reached the dashboard), a Playwright navigation TimeoutError
+            # (portal down/slow), or an unexpected selector error — must degrade
+            # to a structured failure modal rather than crashing the task with
+            # raw exception text.
             logger.warning(
-                "permit_document_browser_login_failed",
+                "permit_document_browser_ctc_failed",
                 carrier_id=carrier_id,
                 permit_type=permit_type,
-                error=str(login_exc),
+                error=str(portal_exc),
             )
+            # Classify the failure into a structured summary so the user sees a
+            # precise modal (with a "California DMV CTC portal has some issues
+            # now" banner for a sign-in/portal problem) instead of a generic
+            # toast.  Prefer any summary the exception already carries.
+            from fleetmule_core.integrations.permits.california_ctc_failures import (
+                ca_ctc_failure_summary,
+            )
+
+            _ctc_summary = getattr(
+                portal_exc, "summary", None
+            ) or ca_ctc_failure_summary("login_or_session_error", str(portal_exc))
+            _failure_summary = _ctc_summary.to_dict()
             _failure_info = (
-                "login_failed",
-                _user_message(permit_type, "login_failed"),
+                _ctc_summary.category,
+                _ctc_summary.detail,
                 None,
                 "image/png",
             )
@@ -1316,6 +1331,12 @@ async def _get_document_browser(
                         add_result.screenshot_bytes,
                         "image/png",
                     )
+                    # Carry the portal's specific failure summary so the user
+                    # sees a precise modal (portal-issue banner vs. a data fix)
+                    # rather than the generic enrollment text.
+                    _ctc_failure = getattr(add_result, "failure", None)
+                    if _ctc_failure is not None:
+                        _failure_summary = _ctc_failure.to_dict()
                 else:
                     # Vehicle registered.  A newly-added vehicle is non-compliant
                     # until its compliance fee is paid, so chain the pay task —
@@ -2106,6 +2127,9 @@ async def _pay_ctc_past_due_fee(
     if not pay_result.success:
         _code = pay_result.error or "payment_failed"
         _flash = pay_result.message if _is_clean_message(pay_result.message) else None
+        # Carry the structured failure summary so a declined card vs. a
+        # portal-side payment problem render as distinct, precise modals.
+        _pay_failure = getattr(pay_result, "failure", None)
         return await _save_failure_proof(
             carrier_id=carrier_id,
             vehicle_id=vehicle_id,
@@ -2116,6 +2140,7 @@ async def _pay_ctc_past_due_fee(
             message=_user_message(permit_type, _code, portal_flash=_flash),
             proof_bytes=pay_result.screenshot_bytes,
             content_type=pay_result.screenshot_content_type,
+            failure=_pay_failure.to_dict() if _pay_failure is not None else None,
         )
 
     # Payment accepted — fetch the now-available Compliance Certificate.  Run it
