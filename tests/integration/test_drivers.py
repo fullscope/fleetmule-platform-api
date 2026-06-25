@@ -3,9 +3,10 @@ Integration tests for Driver CRUD endpoints under clients.
 """
 
 from datetime import UTC, datetime
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import (
@@ -1556,3 +1557,249 @@ class TestDriversRecruiterFilter:
         items = response.json()["items"]
         names = sorted(d["first_name"] for d in items)
         assert names == ["Alpha", "Beta"]
+
+
+# ---------------------------------------------------------------------------
+# TestCreateDriverErrorHardening
+# ---------------------------------------------------------------------------
+
+
+class TestCreateDriverErrorHardening:
+    """POST /api/v1/carriers/{client_id}/drivers/ — CORS error-hardening.
+
+    An unhandled exception in create_driver previously bypassed CORSMiddleware
+    (same bug class fixed in integrations.py commit 1ba71d6).  These tests
+    prove that any exception is converted to a proper HTTPException with a JSON
+    ``detail`` field, ensuring CORS headers are attached by FastAPI's middleware.
+    """
+
+    async def _setup(self, db: AsyncSession, user: User, usdot: str) -> Client:
+        carrier = Client(
+            name=f"EH Carrier {usdot}",
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        membership = UserClientMembership(
+            user_id=user.id, client_id=carrier.id, access_scope="full"
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+        return carrier
+
+    @pytest.mark.asyncio
+    async def test_create_driver_happy_path_returns_201(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful create still returns 201 after the guard was added."""
+        carrier = await self._setup(db, admin_user, "EHD111111")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "first_name": "Happy",
+                "last_name": "Path",
+                "email": "happy@example.com",
+                "status": "active",
+                "driver_type": "company",
+            },
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["first_name"] == "Happy"
+        assert data["client_id"] == carrier.id
+
+    @pytest.mark.asyncio
+    async def test_create_driver_domain_validation_error_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DomainValidationError from driver_service.create_driver surfaces as 400."""
+        carrier = await self._setup(db, admin_user, "EHD222222")
+
+        with patch("src.api.v1.endpoints.drivers.driver_service") as mock_svc:
+            mock_svc.create_driver = AsyncMock(
+                side_effect=DomainValidationError("email already registered")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/drivers/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={
+                    "first_name": "Dupe",
+                    "last_name": "Email",
+                    "email": "dupe@example.com",
+                    "status": "active",
+                    "driver_type": "company",
+                },
+            )
+
+        assert response.status_code == 400
+        data = response.json()
+        assert "detail" in data
+        assert "email already registered" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_create_driver_generic_exception_returns_500_json(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """RuntimeError from driver_service.create_driver becomes a 500 JSON response.
+
+        This is the CORS-bypass class of bug: an unhandled exception escapes
+        FastAPI's exception handler and the browser sees a network-level error
+        (no JSON body, no CORS headers) instead of a parseable error.  The fix
+        converts it to HTTPException(500) so it travels through CORSMiddleware.
+        """
+        carrier = await self._setup(db, admin_user, "EHD333333")
+
+        with patch("src.api.v1.endpoints.drivers.driver_service") as mock_svc:
+            mock_svc.create_driver = AsyncMock(
+                side_effect=RuntimeError("unexpected DB failure")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/drivers/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={
+                    "first_name": "Error",
+                    "last_name": "Case",
+                    "email": "error@example.com",
+                    "status": "active",
+                    "driver_type": "company",
+                },
+            )
+
+        # Must be 500 with a JSON body — NOT an unhandled exception.
+        assert response.status_code == 500
+        data = response.json()
+        assert "detail" in data
+        assert "unexpected DB failure" in data["detail"]
+
+
+# ---------------------------------------------------------------------------
+# TestUpdateDriverErrorHardening
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateDriverErrorHardening:
+    """PATCH /api/v1/carriers/{client_id}/drivers/{driver_id} — CORS error-hardening."""
+
+    async def _setup(
+        self, db: AsyncSession, user: User, usdot: str
+    ) -> tuple[Client, Driver]:
+        carrier = Client(
+            name=f"UEH Carrier {usdot}",
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        membership = UserClientMembership(
+            user_id=user.id, client_id=carrier.id, access_scope="full"
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Update",
+            last_name="Target",
+            email=f"target_{usdot}@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+        return carrier, driver
+
+    @pytest.mark.asyncio
+    async def test_update_driver_happy_path_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful update still returns 200 after the guard was added."""
+        carrier, driver = await self._setup(db, admin_user, "UEH111111")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"first_name": "Updated"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["first_name"] == "Updated"
+
+    @pytest.mark.asyncio
+    async def test_update_driver_domain_validation_error_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DomainValidationError from driver_service.update_driver surfaces as 400."""
+        carrier, driver = await self._setup(db, admin_user, "UEH222222")
+
+        with patch("src.api.v1.endpoints.drivers.driver_service") as mock_svc:
+            mock_svc.update_driver = AsyncMock(
+                side_effect=DomainValidationError("cannot update archived driver")
+            )
+
+            response = await client.patch(
+                f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"first_name": "Blocked"},
+            )
+
+        assert response.status_code == 400
+        data = response.json()
+        assert "detail" in data
+        assert "cannot update archived driver" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_update_driver_generic_exception_returns_500_json(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """RuntimeError from driver_service.update_driver becomes a 500 JSON response.
+
+        Without the guard, the core update call could raise (e.g. a SQLAlchemy
+        error) and bypass CORSMiddleware.  With the guard it is a proper
+        HTTPException(500) that travels through the full middleware stack.
+        """
+        carrier, driver = await self._setup(db, admin_user, "UEH333333")
+
+        with patch("src.api.v1.endpoints.drivers.driver_service") as mock_svc:
+            mock_svc.update_driver = AsyncMock(
+                side_effect=RuntimeError("integrity constraint violated")
+            )
+
+            response = await client.patch(
+                f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"first_name": "Error"},
+            )
+
+        assert response.status_code == 500
+        data = response.json()
+        assert "detail" in data
+        assert "integrity constraint violated" in data["detail"]

@@ -6,8 +6,10 @@ unassign driver — all routed under /api/v1/carriers/{client_id}/vehicles.
 """
 
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import (
@@ -342,7 +344,7 @@ class TestVehiclesCreateEndpoint:
             },
         )
 
-        assert response.status_code == 200
+        assert response.status_code == 201
         data = response.json()
         assert data["unit_number"] == "NEW-001"
         assert data["vin"] == "1FTFW1ET0EKE12345"
@@ -727,3 +729,199 @@ class TestVehicleIsReviewedToggle:
         data = response.json()
         assert data["is_reviewed"] is True
         assert data["reviewed_at"] is not None
+
+
+# ---------------------------------------------------------------------------
+# TestCreateVehicleErrorHardening
+# ---------------------------------------------------------------------------
+
+
+class TestCreateVehicleErrorHardening:
+    """POST /api/v1/carriers/{client_id}/vehicles/ — CORS error-hardening.
+
+    An unhandled exception in create_vehicle previously bypassed CORSMiddleware,
+    causing the browser to report a CORS error instead of a real error.  These
+    tests prove that any exception is converted to a proper JSON HTTPException
+    (with a ``detail`` field) so FastAPI passes it through the middleware stack
+    and CORS headers are attached.
+    """
+
+    @pytest.mark.asyncio
+    async def test_create_vehicle_happy_path_returns_201(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful create returns 201 with the new vehicle resource."""
+        tc = await _make_client(db, "CEH111111", "Create Error Happy")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"unit_number": "CEH-001", "type": "tractor", "status": "active"},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["unit_number"] == "CEH-001"
+
+    @pytest.mark.asyncio
+    async def test_create_vehicle_domain_validation_error_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DomainValidationError from fleet_service.create_vehicle is surfaced as 400."""
+        tc = await _make_client(db, "CEH222222", "Create Error 400")
+        await _add_membership(db, admin_user, tc)
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.create_vehicle = AsyncMock(
+                side_effect=DomainValidationError("unit_number already exists")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"unit_number": "CEH-DUP", "type": "tractor", "status": "active"},
+            )
+
+        assert response.status_code == 400
+        data = response.json()
+        assert "detail" in data
+        assert "unit_number already exists" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_create_vehicle_generic_exception_returns_500_json(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """RuntimeError from fleet_service.create_vehicle becomes a 500 JSON response.
+
+        This is the core CORS-bypass bug: an unhandled exception skips
+        CORSMiddleware and the browser sees a network error instead of a JSON
+        error body.  With the guard in place, the exception is caught and
+        re-raised as HTTPException(500), which FastAPI routes through the full
+        middleware stack (including CORSMiddleware).
+        """
+        tc = await _make_client(db, "CEH333333", "Create Error 500")
+        await _add_membership(db, admin_user, tc)
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.create_vehicle = AsyncMock(
+                side_effect=RuntimeError("DB constraint violation")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"unit_number": "CEH-ERR", "type": "tractor", "status": "active"},
+            )
+
+        # Must be 500 with a JSON body — NOT an unhandled exception that would
+        # strip CORS headers.
+        assert response.status_code == 500
+        data = response.json()
+        assert "detail" in data
+        assert "DB constraint violation" in data["detail"]
+
+
+# ---------------------------------------------------------------------------
+# TestUpdateVehicleErrorHardening
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateVehicleErrorHardening:
+    """PATCH /api/v1/carriers/{client_id}/vehicles/{vehicle_id} — CORS error-hardening."""
+
+    @pytest.mark.asyncio
+    async def test_update_vehicle_happy_path_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful update returns 200 with the updated resource."""
+        tc = await _make_client(db, "UEH111111", "Update Error Happy")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UEH-001")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"notes": "happy path note"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["notes"] == "happy path note"
+
+    @pytest.mark.asyncio
+    async def test_update_vehicle_domain_validation_error_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DomainValidationError from fleet_service.update_vehicle is surfaced as 400."""
+        tc = await _make_client(db, "UEH222222", "Update Error 400")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UEH-002")
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.update_vehicle = AsyncMock(
+                side_effect=DomainValidationError("invalid status transition")
+            )
+
+            response = await client.patch(
+                f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"notes": "trigger error"},
+            )
+
+        assert response.status_code == 400
+        data = response.json()
+        assert "detail" in data
+        assert "invalid status transition" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_update_vehicle_generic_exception_returns_500_json(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """RuntimeError from fleet_service.update_vehicle becomes a 500 JSON response.
+
+        Without the guard, this was an unhandled exception that bypassed
+        CORSMiddleware.  With the guard, it is a proper HTTPException(500) that
+        travels through the full middleware stack.
+        """
+        tc = await _make_client(db, "UEH333333", "Update Error 500")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UEH-003")
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.update_vehicle = AsyncMock(
+                side_effect=RuntimeError("unexpected DB error")
+            )
+
+            response = await client.patch(
+                f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"notes": "trigger error"},
+            )
+
+        assert response.status_code == 500
+        data = response.json()
+        assert "detail" in data
+        assert "unexpected DB error" in data["detail"]
