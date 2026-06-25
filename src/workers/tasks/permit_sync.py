@@ -875,6 +875,26 @@ def _get_browser_automation(permit_type: str, credential, config):
             password=credential.password,
             totp_secret=credential.totp_secret,
         )
+
+    if permit_type == "new_york":
+        from fleetmule_core.integrations.permits.new_york import (
+            NewYorkPermitAutomation,
+        )
+
+        # NY OSCAR login: USDOT (username), NYS Tax ID (credential.notes), and
+        # password — passed via carrier_info the same way the acquisition flow
+        # builds it. Runs headed for now.
+        return NewYorkPermitAutomation(
+            portal_url="",
+            username=credential.username,
+            password=credential.password,
+            carrier_info={
+                "usdot": credential.username,
+                "usdot_number": credential.username,
+                "nys_tax_id": credential.notes or "",
+            },
+            headless=False,
+        )
     return None
 
 
