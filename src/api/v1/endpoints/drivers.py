@@ -57,14 +57,13 @@ async def list_drivers(
     Pass ``recruiter_user_id`` to filter to drivers assigned to that recruiter.
 
     Response items include:
-    - ``dot_medical_expiration`` — DOT medical card expiry from the driver application
+    - ``dot_medical_expiration`` — DOT medical card expiry from the driver's uploaded Medical-card document
     - ``medical_card_status`` — ``"valid"`` / ``"expiring_soon"`` / ``"expired"`` / ``null``
     - ``drug_test_status`` — pre-employment drug test status
     - ``clearinghouse_status`` — FMCSA Clearinghouse query status
     - ``mvr_status`` — provider-agnostic MVR screening status
     """
     from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
-    from fleetmule_core.models.driver_application import DriverApplication
     from sqlmodel import select
 
     stage_enum = LifecycleStage(lifecycle_stage) if lifecycle_stage else None
@@ -104,20 +103,44 @@ async def list_drivers(
         driver_dicts = [d.model_dump() for d in items]
         enriched = await fleet_service.enrich_drivers_with_vehicle(db, driver_dicts)
 
-        # Batch-load dot_medical_expiration from driver_applications to avoid N+1.
+        # Batch-load Medical-card document expiry from entity_documents to avoid
+        # N+1.  driver_ids already come from the carrier-scoped list_for_client
+        # query, so filtering entity_id IN driver_ids provides no cross-tenant
+        # leakage.
         driver_ids = [d["id"] for d in enriched]
         medical_map: dict[int, object] = {}
         if driver_ids:
-            med_stmt = select(
-                DriverApplication.driver_id,
-                DriverApplication.dot_medical_expiration,
-            ).where(DriverApplication.driver_id.in_(driver_ids))  # type: ignore[union-attr]
+            from fleetmule_core.models.document import EntityDocument, EntityType
+            from sqlalchemy import func
+
+            # Select the single latest expiry_date per driver.  Using a
+            # scalar-aggregate here avoids a subquery while still being a
+            # single round-trip.  Both "Medical card" and "Medical Card" (and
+            # any other casing variants) are matched case-insensitively.
+            med_stmt = (
+                select(
+                    EntityDocument.entity_id,
+                    func.max(EntityDocument.expiry_date).label("max_expiry"),
+                )
+                .where(
+                    EntityDocument.entity_type == EntityType.driver,
+                    EntityDocument.entity_id.in_(driver_ids),  # type: ignore[union-attr]
+                    func.lower(EntityDocument.document_type) == "medical card",
+                    EntityDocument.expiry_date.isnot(None),  # type: ignore[union-attr]
+                )
+                .group_by(EntityDocument.entity_id)
+            )
             med_result = await db.exec(med_stmt)
             for row in med_result.all():
-                medical_map[row.driver_id] = row.dot_medical_expiration
+                # expiry_date is a timezone-aware datetime; convert to date so
+                # _derive_medical_card_status can compare it to date.today().
+                raw = row.max_expiry
+                medical_map[row.entity_id] = raw.date() if hasattr(raw, "date") else raw
 
         result = []
         for d in enriched:
+            # expiry_date from the Medical-card EntityDocument (None when no
+            # document with an expiry exists — do NOT fall back to application).
             expiry = medical_map.get(d["id"])
             d["dot_medical_expiration"] = expiry
             d["medical_card_status"] = _derive_medical_card_status(expiry)
