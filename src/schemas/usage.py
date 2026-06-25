@@ -1,6 +1,32 @@
 from pydantic import BaseModel
 
 
+class MetricMoM(BaseModel):
+    """Month-over-month comparison for a single metric."""
+
+    current: int
+    """Count for the current billing cycle (month-to-date snapshot)."""
+    previous: int
+    """Count for the previous billing cycle."""
+    delta: int
+    """Absolute change: current - previous."""
+    delta_pct: float | None
+    """Percentage change relative to previous, or None when previous is 0."""
+
+
+class CountsMoMResponse(BaseModel):
+    """Active driver and tractor-unit counts for the current vs previous billing cycle."""
+
+    carrier_id: int
+    current_billing_month: str
+    """ISO month string (YYYY-MM) of the current billing cycle."""
+    previous_billing_month: str
+    """ISO month string (YYYY-MM) of the previous billing cycle."""
+    active_drivers: MetricMoM
+    active_units: MetricMoM
+    """Active vehicles of type 'tractor'."""
+
+
 class CategoryUsage(BaseModel):
     category: str
     display_name: str
