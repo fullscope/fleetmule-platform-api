@@ -96,6 +96,10 @@ _CLEAN_MESSAGES = {
         "available yet. Please try again in a few minutes."
     ),
     "not_found_on_portal": ("This vehicle isn't registered on the {p} portal yet."),
+    "payment_declined": (
+        "The payment card was declined by the {p} payment processor. Please "
+        "use a different card or contact the card issuer, then try again."
+    ),
     "no_payment_card": (
         "A payment card is required to purchase this permit. Please add one in "
         "Permits settings and try again."
@@ -317,7 +321,8 @@ async def _run_automation(permit_id: int) -> dict:
             vehicle_info=vehicle_info,
             carrier_info=carrier_info,
             payment_card=payment_card,
-            headless=True,
+            # NY OSCAR runs headed for now; other portals run headless.
+            headless=permit.permit_type != "new_york",
         )
 
         automation_result = await automation.run()
@@ -1364,6 +1369,8 @@ async def _get_document_browser(
                     "usdot_number": cred_username,
                     "nys_tax_id": cred_notes,
                 },
+                # NY OSCAR runs headed for now.
+                headless=False,
             )
         else:
             automation = automation_class(
@@ -1460,6 +1467,8 @@ async def _get_document_browser(
                     "nys_tax_id": cred_notes,
                 },
                 payment_card=payment_card,
+                # NY OSCAR runs headed for now.
+                headless=False,
             )
             purchase_result = await purchase_automation.run()
             if purchase_result.success:
@@ -1533,6 +1542,13 @@ async def _get_document_browser(
                         purchase_result.screenshot_bytes,
                         "image/png",
                     )
+                    # Structured, user-facing failure summary (mirrors New
+                    # Mexico/Oregon): lets the Get Permit modal distinguish a
+                    # New York OSCAR portal-side problem (portal_issue banner)
+                    # from a credential/data/validation issue the operator can
+                    # fix.
+                    if purchase_result.failure is not None:
+                        _failure_summary = purchase_result.failure.to_dict()
 
         elif not pdf_bytes and permit_type == "new_mexico":
             # NM auto-enrollment: $10/yr per vehicle — use Playwright automation
