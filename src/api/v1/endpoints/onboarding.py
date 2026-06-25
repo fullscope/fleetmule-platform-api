@@ -14,6 +14,7 @@ from fleetmule_core.models.onboarding import (
     CarrierOnboardingState,
     OnboardingStep,
 )
+from fleetmule_core.services import audit_service
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
@@ -160,6 +161,18 @@ async def complete_onboarding_step(
         step=body.step,
     )
 
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="onboarding_step.completed",
+        target_type="onboarding_step",
+        target_id=body.step,
+        client_id=client.id,
+        metadata={"step": body.step},
+    )
+    # Suppress the audit middleware's generic fallback — we wrote the entry above.
+    structlog.contextvars.bind_contextvars(_audit_recorded=True)
+
     return _build_read(state)
 
 
@@ -212,5 +225,17 @@ async def skip_onboarding_step(
         user_id=current_user.id,
         step=body.step,
     )
+
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="onboarding_step.skipped",
+        target_type="onboarding_step",
+        target_id=body.step,
+        client_id=client.id,
+        metadata={"step": body.step},
+    )
+    # Suppress the audit middleware's generic fallback — we wrote the entry above.
+    structlog.contextvars.bind_contextvars(_audit_recorded=True)
 
     return _build_read(state)
