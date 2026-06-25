@@ -20,11 +20,11 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.driver import (
     CDLScanResult,
     DriverCreate,
-    DriverListItem,
     DriverRead,
     DriverTerminateRequest,
     DriverUpdate,
 )
+from src.schemas.driver_list import DriverListItemExtended, _derive_medical_card_status
 from src.schemas.vehicle import VehicleAssignmentRead
 from src.utils.recruiter import resolve_recruiter_assignment
 
@@ -35,7 +35,7 @@ router = APIRouter()
 MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
-@router.get("/", response_model=FleetPage[DriverListItem])
+@router.get("/", response_model=FleetPage[DriverListItemExtended])
 async def list_drivers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -55,8 +55,17 @@ async def list_drivers(
     Pass ``archived_only=true`` to return only archived drivers, or
     ``include_archived=true`` to return all drivers regardless of archive status.
     Pass ``recruiter_user_id`` to filter to drivers assigned to that recruiter.
+
+    Response items include:
+    - ``dot_medical_expiration`` — DOT medical card expiry from the driver application
+    - ``medical_card_status`` — ``"valid"`` / ``"expiring_soon"`` / ``"expired"`` / ``null``
+    - ``drug_test_status`` — pre-employment drug test status
+    - ``clearinghouse_status`` — FMCSA Clearinghouse query status
+    - ``mvr_status`` — provider-agnostic MVR screening status
     """
     from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
+    from fleetmule_core.models.driver_application import DriverApplication
+    from sqlmodel import select
 
     stage_enum = LifecycleStage(lifecycle_stage) if lifecycle_stage else None
     status_enum = DriverStatus(driver_status) if driver_status else None
@@ -94,7 +103,26 @@ async def list_drivers(
     async def transform(items: list) -> list:
         driver_dicts = [d.model_dump() for d in items]
         enriched = await fleet_service.enrich_drivers_with_vehicle(db, driver_dicts)
-        return [DriverListItem.model_validate(d) for d in enriched]
+
+        # Batch-load dot_medical_expiration from driver_applications to avoid N+1.
+        driver_ids = [d["id"] for d in enriched]
+        medical_map: dict[int, object] = {}
+        if driver_ids:
+            med_stmt = select(
+                DriverApplication.driver_id,
+                DriverApplication.dot_medical_expiration,
+            ).where(DriverApplication.driver_id.in_(driver_ids))  # type: ignore[union-attr]
+            med_result = await db.exec(med_stmt)
+            for row in med_result.all():
+                medical_map[row.driver_id] = row.dot_medical_expiration
+
+        result = []
+        for d in enriched:
+            expiry = medical_map.get(d["id"])
+            d["dot_medical_expiration"] = expiry
+            d["medical_card_status"] = _derive_medical_card_status(expiry)
+            result.append(DriverListItemExtended.model_validate(d))
+        return result
 
     return await paginate(db, stmt, transformer=transform)
 
@@ -411,9 +439,22 @@ async def terminate_driver(
     terminate_in: DriverTerminateRequest,
 ) -> Any:
     """Terminate a driver: update status/lifecycle, end active vehicle assignments,
-    optionally send insurance emails, and log activity."""
+    optionally send insurance emails, log activity, and auto-create follow-up tasks.
+
+    Auto-created follow-up tasks:
+    - AP / final-pay closeout task
+    - Insurance-removal task
+
+    Both follow-up tasks are created non-fatally (failures are logged and
+    swallowed) and are idempotent (duplicate terminations do not create
+    duplicate tasks).
+    """
+    from src.services.termination_followup_service import (
+        create_termination_followup_tasks,
+    )
+
     try:
-        return await driver_service.terminate_driver(
+        result = await driver_service.terminate_driver(
             db,
             actor=current_user,
             client_id=client.id,
@@ -426,6 +467,24 @@ async def terminate_driver(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+
+    # Auto-create follow-up tasks (AP closeout + insurance removal).
+    # Wrapped in try/except so a failure here never breaks the termination.
+    try:
+        await create_termination_followup_tasks(
+            db,
+            driver=driver,
+            actor_id=current_user.id,
+        )
+    except Exception:
+        logger.warning(
+            "termination_followup_tasks_failed",
+            driver_id=driver.id,
+            client_id=client.id,
+            exc_info=True,
+        )
+
+    return result
 
 
 @router.post(

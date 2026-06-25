@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from typing import Literal
 
 from fleetmule_core.models.carrier import AlertSeverity, AlertStatus
 from pydantic import BaseModel, ConfigDict
@@ -280,3 +281,145 @@ class SyncResponse(SQLModel):
     insurance: dict | None = None
     linking: dict | None = None
     sync_statuses: list[SyncStatusRead] = []
+
+
+# ---------------------------------------------------------------------------
+# #6 — Manual inspection entry
+# ---------------------------------------------------------------------------
+
+
+class ManualViolationCreate(BaseModel):
+    """A single violation to include with a manually-entered inspection."""
+
+    violation_code: str
+    violation_description: str | None = None
+    violation_type: Literal["driver", "vehicle"] = "vehicle"
+    oos_status: bool = False
+    basic_category: str | None = None
+    severity: int | None = None
+    citation_number: str | None = None
+    unit_number: str | None = None
+
+
+class ManualInspectionCreate(BaseModel):
+    """Payload for creating a manual (non-FMCSA-synced) inspection record.
+
+    The ``report_number`` field acts as the de-dup key: if the same
+    report_number already exists for this carrier (even one created by an
+    FMCSA sync), the endpoint returns 409 Conflict instead of creating a
+    duplicate.
+    """
+
+    report_number: str
+    inspection_date: date
+    state: str | None = None
+    level: int | None = None
+    level_description: str | None = None
+    vin: str | None = None
+    vehicle_make: str | None = None
+    vehicle_type: str | None = None
+    oos_vehicle: bool = False
+    oos_driver: bool = False
+    hazmat: bool = False
+    driver_id: int | None = None
+    vehicle_id: int | None = None
+    notes: str | None = None
+    violations: list[ManualViolationCreate] = []
+
+
+# ---------------------------------------------------------------------------
+# #8 — Inspection CSA impact detail
+# ---------------------------------------------------------------------------
+
+
+class ViolationWithBasic(BaseModel):
+    """Violation enriched with its BASIC category and OOS indicator."""
+
+    id: int
+    violation_code: str
+    violation_description: str | None = None
+    violation_type: str
+    oos_status: bool = False
+    basic_category: str | None = None
+    severity: int | None = None
+    citation_number: str | None = None
+    unit_number: str | None = None
+
+
+class InspectionCsaImpact(BaseModel):
+    """CSA impact summary for a single inspection.
+
+    Surfaces which BASIC categories are affected, OOS indicators, and
+    the linked driver so the frontend can show "this inspection affects
+    BASIC X" without extra round-trips.
+    """
+
+    inspection_id: int
+    inspection_date: date
+    report_number: str
+    state: str | None = None
+    oos_driver: bool = False
+    oos_vehicle: bool = False
+    driver_id: int | None = None
+    driver_name: str | None = None
+    vehicle_id: int | None = None
+    vehicle_unit_number: str | None = None
+    violations: list[ViolationWithBasic] = []
+    # Distinct BASIC categories affected by this inspection (derived from violations)
+    affected_basics: list[str] = []
+    # True if any violation is OOS
+    has_oos_violation: bool = False
+    # Total OOS violations count
+    oos_violation_count: int = 0
+    is_manual: bool = False
+
+
+# ---------------------------------------------------------------------------
+# #9 — CSA score prediction / trend
+# ---------------------------------------------------------------------------
+
+
+class BasicTrendWindow(BaseModel):
+    """Time-weighted score for one BASIC category in a given look-back window.
+
+    The full algorithm is in ``_compute_basic_trend`` (compliance.py).
+    Summary:
+      1. Filter violations whose inspection_date falls within the window.
+      2. Linear recency weight per violation:
+           weight = max(0.01, 1.0 - days_ago / window_days)
+         (most-recent ~1.0; oldest in window floored at 0.01).
+      3. weighted_score = sum(effective_severity * weight) / window_months
+         (normalised to a monthly rate for comparability across window sizes).
+      4. Trend: compare first-half vs second-half weighted sums.
+         second_half / first_half >= 1.10 → "worsening";
+         <= 0.90 → "improving"; else → "stable".
+    """
+
+    window_months: int  # 6, 9, or 12
+    weighted_score: float
+    raw_violation_count: int
+    oos_count: int
+    trend: Literal["improving", "stable", "worsening"]
+    projected_score: (
+        float  # simple linear extrapolation: score + (slope * window_months/2)
+    )
+
+
+class BasicCsaTrend(BaseModel):
+    """Per-BASIC trend summary across multiple look-back windows."""
+
+    basic_category: str
+    windows: list[BasicTrendWindow] = []
+
+
+class CsaTrendResponse(BaseModel):
+    """Response for GET /compliance/csa-trend.
+
+    Returns per-BASIC time-weighted scores and projections for 6/9/12-month
+    windows.  Data is computed on-the-fly from stored violations; no ML model
+    or extra tables are needed.
+    """
+
+    carrier_id: int
+    computed_at: datetime
+    basics: list[BasicCsaTrend] = []
