@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from fleetmule_core.models.notification import NotificationPriority, NotificationType
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
 
@@ -9,17 +9,37 @@ class NotificationRead(SQLModel):
     id: int
     user_id: int
     client_id: int | None = None
-    type: NotificationType
+    type: NotificationType = NotificationType.system
     title: str
     message: str
-    priority: NotificationPriority
-    is_read: bool
+    priority: NotificationPriority = NotificationPriority.normal
+    is_read: bool = False
     action_url: str | None = None
     entity_type: str | None = None
     entity_id: int | None = None
     entity_name: str | None = None
     read_at: datetime | None = None
     created_at: datetime | None = None
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def _coerce_type(cls, v: NotificationType | str | None) -> NotificationType:
+        # DB column is NOT NULL; coerce NULL on legacy rows to neutral "system" type.
+        return NotificationType.system if v is None else v
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def _coerce_priority(
+        cls, v: NotificationPriority | str | None
+    ) -> NotificationPriority:
+        # DB column has server default "normal"; coerce NULL legacy rows.
+        return NotificationPriority.normal if v is None else v
+
+    @field_validator("is_read", mode="before")
+    @classmethod
+    def _coerce_is_read(cls, v: bool | None) -> bool:
+        # DB column has server default False; coerce NULL legacy rows.
+        return False if v is None else v
 
 
 class UnreadCountResponse(SQLModel):
