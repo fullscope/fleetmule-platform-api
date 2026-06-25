@@ -116,6 +116,23 @@ class MyAgreementStatsRead(SQLModel):
     partially_signed: int = 0
     voided: int = 0
 
+    @field_validator(
+        "out_for_signature",
+        "completed",
+        "drafts",
+        "dismissed",
+        "total",
+        "pending",
+        "partially_signed",
+        "voided",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_counts(cls, v: int | None) -> int:
+        # All count fields default to 0; coerce NULL to 0 so aggregate queries
+        # that return NULL (e.g. COUNT over empty sets) don't crash serialisation.
+        return 0 if v is None else v
+
 
 # ---------------------------------------------------------------------------
 # Attachment schemas

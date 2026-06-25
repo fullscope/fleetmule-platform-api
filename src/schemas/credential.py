@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from fleetmule_core.models.credential import CredentialStatus
-from pydantic import ConfigDict
+from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 
@@ -48,7 +48,7 @@ class ClientCredentialRead(SQLModel):
     portal_url: str | None = None
     username: str
     notes: str | None = None
-    status: CredentialStatus
+    status: CredentialStatus = CredentialStatus.missing
     is_system: bool = False
     submitted_by: int | None = None
     submitted_at: datetime | None = None
@@ -57,6 +57,12 @@ class ClientCredentialRead(SQLModel):
     last_rotated_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _coerce_status(cls, v: CredentialStatus | str | None) -> CredentialStatus:
+        # DB column default is "missing"; coerce NULL legacy rows.
+        return CredentialStatus.missing if v is None else v
 
 
 class ClientCredentialDetailRead(ClientCredentialRead):

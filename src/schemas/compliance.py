@@ -2,15 +2,15 @@ from datetime import date, datetime
 from typing import Literal
 
 from fleetmule_core.models.carrier import AlertSeverity, AlertStatus
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 
 class AlertRead(SQLModel):
     id: int
     client_id: int
-    severity: AlertSeverity
-    status: AlertStatus
+    severity: AlertSeverity = AlertSeverity.warning
+    status: AlertStatus = AlertStatus.active
     category: str
     title: str
     message: str
@@ -23,6 +23,18 @@ class AlertRead(SQLModel):
     metadata_: dict | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _coerce_severity(cls, v: AlertSeverity | str | None) -> AlertSeverity:
+        # DB column has a server default (warning); coerce NULL legacy rows.
+        return AlertSeverity.warning if v is None else v
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _coerce_status(cls, v: AlertStatus | str | None) -> AlertStatus:
+        # DB column has a server default (active); coerce NULL legacy rows.
+        return AlertStatus.active if v is None else v
 
 
 class AlertSummary(SQLModel):
@@ -98,6 +110,19 @@ class InspectionRead(SQLModel):
     driver_violations_count: int = 0
     oos_total: int = 0
     fmcsa_inspection_id: str | None = None
+
+    @field_validator(
+        "total_violations_count",
+        "vehicle_violations_count",
+        "driver_violations_count",
+        "oos_total",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_violation_counts(cls, v: int | None) -> int:
+        # DB columns have server defaults of 0; coerce NULL legacy rows.
+        return 0 if v is None else v
+
     created_at: datetime | None = None
     # Fields enriched from raw_payload
     # NOTE: license_number/license_state are always None with current FMCSA
@@ -177,12 +202,18 @@ class ViolationRead(SQLModel):
     inspection_id: int
     violation_code: str
     violation_description: str | None = None
-    violation_type: str  # "driver" or "vehicle"
+    violation_type: str = ""  # "driver" or "vehicle"
     oos_status: bool = False
     basic_category: str | None = None
     severity: int | None = None
     citation_number: str | None = None
     unit_number: str | None = None  # "Driver", "Tractor", or "Trailer"
+
+    @field_validator("violation_type", mode="before")
+    @classmethod
+    def _coerce_violation_type(cls, v: str | None) -> str:
+        # Column is a plain str; coerce NULL to empty string on legacy rows.
+        return "" if v is None else v
 
 
 class CrashRead(SQLModel):
@@ -195,6 +226,13 @@ class CrashRead(SQLModel):
     tow_away: bool = False
     hazmat_released: bool = False
     vehicle_vin: str | None = None
+
+    @field_validator("tow_away", "hazmat_released", mode="before")
+    @classmethod
+    def _coerce_crash_bools(cls, v: bool | None) -> bool:
+        # DB columns have server defaults of False; coerce NULL legacy rows.
+        return False if v is None else v
+
     vehicle_make: str | None = None
     created_at: datetime | None = None
     # Fields enriched from raw_payload
