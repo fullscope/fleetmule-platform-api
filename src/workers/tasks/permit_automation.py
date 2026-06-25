@@ -952,9 +952,21 @@ async def _get_document_browser(
                 permit_type=permit_type,
                 error=str(login_exc),
             )
+            # The Oregon client raises PermitLoginError / PermitOperationError
+            # carrying a structured summary (which stage failed + suggested
+            # action) — surface it so the user gets a precise failure modal
+            # instead of the generic "login_failed" text.
+            _login_summary = getattr(login_exc, "summary", None)
+            if _login_summary is not None:
+                _failure_summary = _login_summary.to_dict()
+                _or_err = _login_summary.category
+                _or_msg = _login_summary.detail
+            else:
+                _or_err = "login_failed"
+                _or_msg = _user_message(permit_type, "login_failed")
             _failure_info = (
-                "login_failed",
-                _user_message(permit_type, "login_failed"),
+                _or_err,
+                _or_msg,
                 getattr(portal_client, "_last_login_screenshot", None),
                 "image/png",
             )
@@ -985,8 +997,21 @@ async def _get_document_browser(
                     enroll_message=op_result.message,
                 )
                 action = "enrolled_and_fetched"
-                # Wait for the portal to propagate the enrollment before
-                # fetching the PDF.  Oregon TOL has a lag between cart
+                # Fast path: add_vehicle now captures the permit document
+                # straight off the post-checkout "Transaction Result(s)"
+                # receipt, which links it immediately. When present, use it
+                # directly and skip the slow propagation-wait retry loop.
+                receipt_pdf = getattr(op_result, "document_bytes", None)
+                if receipt_pdf:
+                    logger.info(
+                        "permit_document_browser_pdf_from_receipt",
+                        carrier_id=carrier_id,
+                        vin=vehicle_vin,
+                        size=len(receipt_pdf),
+                    )
+                    pdf_bytes = receipt_pdf
+                # Otherwise wait for the portal to propagate the enrollment
+                # before fetching the PDF.  Oregon TOL has a lag between cart
                 # checkout and document availability — in production this
                 # can take 10+ minutes.
                 #
@@ -994,6 +1019,8 @@ async def _get_document_browser(
                 # The DB session was closed before entering this block so
                 # RDS idle-connection timeout cannot kill us mid-wait.
                 for attempt in range(8):
+                    if pdf_bytes:
+                        break
                     wait_secs = min(60 + 30 * attempt, 120)
                     logger.info(
                         "permit_document_browser_pdf_retry_wait",
@@ -1030,12 +1057,16 @@ async def _get_document_browser(
                 # Vehicle IS on the portal — the initial VIN search
                 # failed but the enrollment form detected a duplicate.
                 # Retry PDF fetch with the known unit number to bypass
-                # the broken VIN search.
+                # the broken VIN search.  When the portal client resolved the
+                # vehicle's actual Unit Number (e.g. via the VIN-conflict
+                # lookup), prefer it over the local UnitNumber.
+                resolved_unit = (op_result.data or {}).get("unit_number")
+                dup_unit = resolved_unit or known_unit
                 logger.info(
                     "permit_document_browser_duplicate_retry",
                     carrier_id=carrier_id,
                     vin=vehicle_vin,
-                    unit_number=known_unit,
+                    unit_number=dup_unit,
                     message=op_result.message,
                 )
                 action = "already_enrolled_fetched"
@@ -1051,7 +1082,7 @@ async def _get_document_browser(
                     await asyncio.sleep(wait_secs)
                     pdf_bytes = await portal_client.get_permit_document(
                         vehicle_vin,
-                        unit_number=known_unit or None,
+                        unit_number=dup_unit or None,
                     )
                     if pdf_bytes:
                         logger.info(
@@ -1065,7 +1096,7 @@ async def _get_document_browser(
                 # still unavailable on an already-enrolled vehicle.
                 if not pdf_bytes:
                     proof_pdf = await portal_client.get_inventory_proof_pdf(
-                        vehicle_vin, unit_number=known_unit or None
+                        vehicle_vin, unit_number=dup_unit or None
                     )
                     if proof_pdf:
                         proof_bytes = proof_pdf
@@ -1101,6 +1132,11 @@ async def _get_document_browser(
                     getattr(op_result, "screenshot_bytes", None),
                     "image/png",
                 )
+                # Carry the portal's specific failure summary so the user sees
+                # a precise modal rather than the generic enrollment text.
+                _op_failure = getattr(op_result, "failure", None)
+                if _op_failure is not None:
+                    _failure_summary = _op_failure.to_dict()
             else:
                 logger.warning(
                     "permit_document_browser_auto_enroll_failed",
@@ -1119,6 +1155,9 @@ async def _get_document_browser(
                     getattr(op_result, "screenshot_bytes", None),
                     "image/png",
                 )
+                _op_failure = getattr(op_result, "failure", None)
+                if _op_failure is not None:
+                    _failure_summary = _op_failure.to_dict()
 
     elif permit_type == "california_ctc":
         # CA CTC get-document mirrors the list-vehicle flow: log in, open the
