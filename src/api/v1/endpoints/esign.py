@@ -3443,8 +3443,26 @@ async def list_my_agreements(
     carrier_names: dict[int, str] = {row[0]: row[1] for row in carrier_result.all()}
 
     async def transform(items: list) -> list:
+        # Fetch primary signers for the agreements on this page in one query.
+        # We cannot rely on agreement.signers (lazy relationship) because
+        # fastapi_pagination uses session.execute() which does not trigger
+        # ORM-level lazy loading on returned instances. Instead we issue one
+        # explicit SELECT, keep only the lowest-order signer per agreement,
+        # and map agreement_id → primary EsignSigner.
+        agreement_ids = [a.id for a in items]
+        primary_signers: dict[int, EsignSigner] = {}
+        if agreement_ids:
+            signer_result = await db.execute(
+                select(EsignSigner).where(EsignSigner.agreement_id.in_(agreement_ids))
+            )
+            for row in signer_result.scalars().all():
+                existing = primary_signers.get(row.agreement_id)
+                if existing is None or row.order < existing.order:
+                    primary_signers[row.agreement_id] = row
+
         out = []
         for agreement in items:
+            primary_signer = primary_signers.get(agreement.id)
             out.append(
                 MyAgreementRead(
                     id=agreement.id,
@@ -3461,6 +3479,8 @@ async def list_my_agreements(
                     completed_at=agreement.completed_at,
                     created_at=agreement.created_at,
                     updated_at=agreement.updated_at,
+                    signer_name=primary_signer.name if primary_signer else None,
+                    signer_email=primary_signer.email if primary_signer else None,
                 )
             )
         return out
