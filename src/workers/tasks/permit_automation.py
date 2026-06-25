@@ -318,8 +318,10 @@ async def _run_automation(permit_id: int) -> dict:
             carrier_info=carrier_info,
             payment_card=payment_card,
             # CA CTC must run headed everywhere (hCaptcha rejects headless
-            # sessions); other portals keep the default headless run.
-            headless=permit.permit_type != "california_ctc",
+            # sessions); NM TAP enrollment also runs headed (Cloudflare
+            # Turnstile on the GovHub payment step rejects headless sessions);
+            # other portals keep the default headless run.
+            headless=permit.permit_type not in ("california_ctc", "new_mexico"),
         )
 
         automation_result = await automation.run()
@@ -1599,6 +1601,9 @@ async def _get_document_browser(
                 totp_secret=cred_totp_secret,
                 vehicle_info=nm_vehicle_info,
                 payment_card=nm_payment_card,
+                # NM TAP enrollment runs headed: the GovHub payment step is
+                # gated by Cloudflare Turnstile, which rejects headless sessions.
+                headless=False,
             )
             enroll_result = await enroll_automation.run()
             if enroll_result.success:
@@ -1647,6 +1652,14 @@ async def _get_document_browser(
                             "success": False,
                             "error": "enrolled_but_no_pdf",
                             "message": "Vehicle is already registered on New Mexico TAP but the permit PDF could not be downloaded. Try again in a few minutes.",
+                            "failure": {
+                                "title": "Vehicle is enrolled on New Mexico TAP, but the permit PDF isn't ready yet",
+                                "detail": "The vehicle already has an active New Mexico permit, but the NM TAP portal has not made the certificate PDF available for download yet. This is timing on the portal side, not a problem with the vehicle's data.",
+                                "category": "document_not_ready",
+                                "suggested_action": "Wait a few minutes and try Get Permit again — the certificate usually becomes available shortly after enrollment.",
+                                "portal_issue": "New Mexico TAP portal has some issues now",
+                                "evidence": {"error_code": "enrolled_but_no_pdf"},
+                            },
                         }
                 else:
                     logger.warning(
@@ -1671,6 +1684,12 @@ async def _get_document_browser(
                         enroll_result.screenshot_bytes,
                         "image/png",
                     )
+                    # Structured, user-facing failure summary (mirrors Oregon):
+                    # lets the Get Permit modal distinguish a New Mexico
+                    # portal-side problem (portal_issue banner) from a
+                    # credential/data/validation issue the operator can fix.
+                    if enroll_result.failure is not None:
+                        _failure_summary = enroll_result.failure.to_dict()
 
     # ------------------------------------------------------------------
     # Phase 3: Persist results — open a fresh DB session.

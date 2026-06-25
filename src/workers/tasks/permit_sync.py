@@ -834,6 +834,23 @@ def _get_portal_client(permit_type: str, credential, config):
             config_data={**(config.config_data or {}), "headless": False},
             totp_secret=credential.totp_secret,
         )
+
+    if permit_type == "new_mexico":
+        from fleetmule_core.integrations.permits.new_mexico_http import (
+            NewMexicoTAPClient,
+        )
+
+        # NM TAP login is browser-driven (Playwright) and requires TOTP 2FA;
+        # login_via_browser() reads totp_secret from config_data, so inject it
+        # the way Kentucky injects its capsolver key.
+        nm_config_data = {**(config.config_data or {})}
+        if credential.totp_secret:
+            nm_config_data["totp_secret"] = credential.totp_secret
+        return NewMexicoTAPClient(
+            username=credential.username,
+            password=credential.password,
+            config_data=nm_config_data,
+        )
     return None
 
 
