@@ -4,8 +4,9 @@
 representation for paginated driver lists.  This module extends it locally
 with two additional surface areas that the new-UI Drivers table needs:
 
-1. **Medical card** — ``dot_medical_expiration`` (date, from
-   ``driver_applications``) plus a derived ``medical_card_status``
+1. **Medical card** — ``dot_medical_expiration`` (date, from the driver's
+   uploaded **"Medical card"** ``EntityDocument`` ``expiry_date``) plus a
+   derived ``medical_card_status``
    (``"valid"`` / ``"expiring_soon"`` / ``"expired"`` / ``None``).
 
 2. **Screening** — ``drug_test_status`` / ``clearinghouse_status`` /
@@ -97,7 +98,7 @@ class DriverListItemExtended(SQLModel):
     overall_driver_score: int | None = None
     overall_score_updated_at: datetime | None = None
 
-    # Medical — sourced from driver_applications.dot_medical_expiration
+    # Medical — sourced from the driver's "Medical card" EntityDocument expiry_date
     dot_medical_expiration: date | None = None
     medical_card_status: MedicalCardStatus | None = None
 
