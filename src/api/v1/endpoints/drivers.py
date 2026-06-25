@@ -439,9 +439,22 @@ async def terminate_driver(
     terminate_in: DriverTerminateRequest,
 ) -> Any:
     """Terminate a driver: update status/lifecycle, end active vehicle assignments,
-    optionally send insurance emails, and log activity."""
+    optionally send insurance emails, log activity, and auto-create follow-up tasks.
+
+    Auto-created follow-up tasks:
+    - AP / final-pay closeout task
+    - Insurance-removal task
+
+    Both follow-up tasks are created non-fatally (failures are logged and
+    swallowed) and are idempotent (duplicate terminations do not create
+    duplicate tasks).
+    """
+    from src.services.termination_followup_service import (
+        create_termination_followup_tasks,
+    )
+
     try:
-        return await driver_service.terminate_driver(
+        result = await driver_service.terminate_driver(
             db,
             actor=current_user,
             client_id=client.id,
@@ -454,6 +467,24 @@ async def terminate_driver(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+
+    # Auto-create follow-up tasks (AP closeout + insurance removal).
+    # Wrapped in try/except so a failure here never breaks the termination.
+    try:
+        await create_termination_followup_tasks(
+            db,
+            driver=driver,
+            actor_id=current_user.id,
+        )
+    except Exception:
+        logger.warning(
+            "termination_followup_tasks_failed",
+            driver_id=driver.id,
+            client_id=client.id,
+            exc_info=True,
+        )
+
+    return result
 
 
 @router.post(
