@@ -62,7 +62,16 @@ async def list_permits(
         default_column=VehiclePermit.created_at,
     )
 
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("list_permits_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load permits: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -96,7 +105,21 @@ async def list_permits_by_vehicle(
         default_column=VehiclePermit.created_at,
     )
 
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "list_permits_by_vehicle_failed",
+            client_id=client.id,
+            vehicle_id=vehicle_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load vehicle permits: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -223,7 +246,18 @@ async def list_failed_permits(
         },
         default_column=VehiclePermit.created_at,
     )
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "list_failed_permits_failed", client_id=client.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load failed permits: {exc}",
+        ) from exc
 
 
 @router.post(

@@ -72,7 +72,16 @@ async def list_credentials(
         default_column=ClientCredential.created_at,
     )
 
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("list_credentials_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load credentials: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -123,9 +132,20 @@ async def get_credential(
     credential: CredentialDep,
 ) -> Any:
     """Get a single credential with sensitive fields (password, mfa_backup_codes)."""
-    response_data = ClientCredentialDetailRead.model_validate(credential)
-    response_data.has_totp_secret = bool(credential.totp_secret)
-    return response_data
+    try:
+        response_data = ClientCredentialDetailRead.model_validate(credential)
+        response_data.has_totp_secret = bool(credential.totp_secret)
+        return response_data
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "get_credential_failed", credential_id=credential.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load credential: {exc}",
+        ) from exc
 
 
 @router.get(

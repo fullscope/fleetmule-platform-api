@@ -206,7 +206,16 @@ async def list_carriers(
     async def transform(items: list) -> list:
         return await _build_carrier_read_bulk(db, items)
 
-    return await paginate(db, stmt, transformer=transform)
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("list_carriers_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load carriers: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -339,7 +348,16 @@ async def get_carrier(
     carrier: CarrierDep,
 ) -> Any:
     """Get carrier detail. Verifies access (membership or admin)."""
-    return await _build_carrier_read(db, carrier)
+    try:
+        return await _build_carrier_read(db, carrier)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("get_carrier_failed", carrier_id=carrier.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load carrier: {exc}",
+        ) from exc
 
 
 @router.patch(

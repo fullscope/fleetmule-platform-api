@@ -147,7 +147,20 @@ async def list_drivers(
             result.append(DriverListItemExtended.model_validate(d))
         return result
 
-    return await paginate(db, stmt, transformer=transform)
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception("list_drivers_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load drivers: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -199,13 +212,26 @@ async def get_driver(
     driver: DriverDep,
 ) -> Any:
     """Get driver detail."""
-    vehicle_id, unit_number = await fleet_service.get_driver_current_vehicle(
-        db, driver.id
-    )
-    response_data = driver.model_dump()
-    response_data["current_vehicle_id"] = vehicle_id
-    response_data["current_vehicle_unit_number"] = unit_number
-    return DriverRead.model_validate(response_data)
+    try:
+        vehicle_id, unit_number = await fleet_service.get_driver_current_vehicle(
+            db, driver.id
+        )
+        response_data = driver.model_dump()
+        response_data["current_vehicle_id"] = vehicle_id
+        response_data["current_vehicle_unit_number"] = unit_number
+        return DriverRead.model_validate(response_data)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception("get_driver_failed", driver_id=driver.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load driver: {exc}",
+        ) from exc
 
 
 @router.get(

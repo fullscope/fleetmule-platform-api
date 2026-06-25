@@ -2,6 +2,7 @@ import calendar
 from datetime import UTC, datetime
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.notification import NotificationType, UserNotification
 from sqlmodel import func, select
@@ -17,6 +18,7 @@ from src.schemas.notification import (
 )
 
 router = APIRouter()
+logger = structlog.get_logger()
 
 # ---------------------------------------------------------------------------
 # Category → NotificationType mapping
@@ -117,7 +119,18 @@ async def list_notifications(
         default_column=UserNotification.created_at,
     )
 
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "list_notifications_failed", user_id=current_user.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load notifications: {exc}",
+        ) from exc
 
 
 @router.get("/unread-count", response_model=UnreadCountResponse)

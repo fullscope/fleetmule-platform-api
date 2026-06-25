@@ -848,7 +848,16 @@ async def list_templates(
             for t in items
         ]
 
-    return await paginate(db, stmt, transformer=transform)
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("list_templates_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load templates: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -905,12 +914,21 @@ async def get_template(
     client: ClientDep,
 ) -> Any:
     """Get a single eSign template with full content (including content_html)."""
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+        return template
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("get_template_failed", template_id=template_id, error=str(exc))
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
-        )
-    return template
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load template: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -1556,7 +1574,18 @@ async def list_template_packages(
     async def transform(items: list) -> list:
         return [_build_template_package_list_read(pkg) for pkg in items]
 
-    return await paginate(db, stmt, transformer=transform)
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "list_template_packages_failed", client_id=client.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load template packages: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -2045,26 +2074,37 @@ async def get_agreement(
     client: ClientDep,
 ) -> Any:
     """Get agreement details."""
-    stmt = (
-        select(EsignAgreement)
-        .where(EsignAgreement.id == agreement_id)
-        .options(
-            selectinload(EsignAgreement.signers),
-            selectinload(EsignAgreement.template),
+    try:
+        stmt = (
+            select(EsignAgreement)
+            .where(EsignAgreement.id == agreement_id)
+            .options(
+                selectinload(EsignAgreement.signers),
+                selectinload(EsignAgreement.template),
+            )
         )
-    )
-    result = await db.exec(stmt)
-    agreement = result.one_or_none()
-    if agreement is None or agreement.client_id != client.id:
+        result = await db.exec(stmt)
+        agreement = result.one_or_none()
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+        data = agreement.model_dump()
+        data["template_name"] = agreement.template.name if agreement.template else None
+        data["signers"] = [
+            EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
+        ]
+        return data
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "get_agreement_failed", agreement_id=agreement_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
-        )
-    data = agreement.model_dump()
-    data["template_name"] = agreement.template.name if agreement.template else None
-    data["signers"] = [
-        EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
-    ]
-    return data
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load agreement: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2968,7 +3008,16 @@ async def list_packages(
     async def transform(items: list) -> list:
         return [_build_package_read(package) for package in items]
 
-    return await paginate(db, stmt, transformer=transform)
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("list_packages_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load packages: {exc}",
+        ) from exc
 
 
 @router.get(

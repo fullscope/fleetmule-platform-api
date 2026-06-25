@@ -151,7 +151,16 @@ async def list_documents(
         },
         default_column=EntityDocument.created_at,
     )
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("list_documents_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load documents: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -183,7 +192,18 @@ async def list_unlinked_documents(
         },
         default_column=EntityDocument.created_at,
     )
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "list_unlinked_documents_failed", client_id=client.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load unlinked documents: {exc}",
+        ) from exc
 
 
 @router.post(

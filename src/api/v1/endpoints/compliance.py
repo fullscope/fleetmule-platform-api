@@ -115,7 +115,16 @@ async def list_alerts(
         },
         default_column=Alert.created_at,
     )
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("list_alerts_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load alerts: {exc}",
+        ) from exc
 
 
 @alerts_router.post(
@@ -452,39 +461,52 @@ async def get_inspection_detail(
     client: ClientDep,
 ) -> Any:
     """Get a single inspection record with driver/vehicle denormalization."""
-    has_dispute_expr = (
-        select(1)
-        .select_from(Dispute)
-        .join(FmcsaViolation, Dispute.violation_id == FmcsaViolation.id)
-        .where(FmcsaViolation.inspection_id == FmcsaInspection.id)
-        .exists()
-        .label("has_dispute")
-    )
-    stmt = (
-        select(
-            FmcsaInspection,
-            Driver.first_name,
-            Driver.last_name,
-            Vehicle.unit_number,
-            has_dispute_expr,
+    try:
+        has_dispute_expr = (
+            select(1)
+            .select_from(Dispute)
+            .join(FmcsaViolation, Dispute.violation_id == FmcsaViolation.id)
+            .where(FmcsaViolation.inspection_id == FmcsaInspection.id)
+            .exists()
+            .label("has_dispute")
         )
-        .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
-        .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
-        .where(
-            FmcsaInspection.id == inspection_id,
-            FmcsaInspection.client_id == client.id,
+        stmt = (
+            select(
+                FmcsaInspection,
+                Driver.first_name,
+                Driver.last_name,
+                Vehicle.unit_number,
+                has_dispute_expr,
+            )
+            .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
+            .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
+            .where(
+                FmcsaInspection.id == inspection_id,
+                FmcsaInspection.client_id == client.id,
+            )
         )
-    )
-    result = await db.execute(stmt)
-    row = result.one_or_none()
-    if not row:
+        result = await db.execute(stmt)
+        row = result.one_or_none()
+        if not row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+            )
+        insp, first_name, last_name, unit_number, has_dispute = row
+        return _enrich_inspection(
+            insp, first_name, last_name, unit_number, bool(has_dispute)
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "get_inspection_detail_failed",
+            inspection_id=inspection_id,
+            error=str(exc),
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
-        )
-    insp, first_name, last_name, unit_number, has_dispute = row
-    return _enrich_inspection(
-        insp, first_name, last_name, unit_number, bool(has_dispute)
-    )
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load inspection: {exc}",
+        ) from exc
 
 
 @router.patch(
@@ -1224,81 +1246,93 @@ async def get_crashes(
     client: ClientDep,
 ) -> Any:
     """Get crash records for this client from the cached database."""
-    if not client.usdot_number:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Client has no DOT number configured",
+    try:
+        if not client.usdot_number:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Client has no DOT number configured",
+            )
+
+        stmt = (
+            select(FmcsaCrash)
+            .where(FmcsaCrash.client_id == client.id)
+            .order_by(FmcsaCrash.crash_date.desc())
         )
+        result = await db.exec(stmt)
+        crashes = result.all()
 
-    stmt = (
-        select(FmcsaCrash)
-        .where(FmcsaCrash.client_id == client.id)
-        .order_by(FmcsaCrash.crash_date.desc())
-    )
-    result = await db.exec(stmt)
-    crashes = result.all()
+        enriched: list[CrashRead] = []
+        for crash in crashes:
+            data = CrashRead.model_validate(crash, from_attributes=True)
+            if crash.raw_payload:
+                data.city = crash.raw_payload.get("city")
 
-    enriched: list[CrashRead] = []
-    for crash in crashes:
-        data = CrashRead.model_validate(crash, from_attributes=True)
-        if crash.raw_payload:
-            data.city = crash.raw_payload.get("city")
+                # Decode numeric condition IDs to human-readable strings
+                data.light_condition_decoded = decode_crash_condition(
+                    "light_condition_id", crash.raw_payload.get("light_condition_id")
+                )
+                data.weather_condition_decoded = decode_crash_condition(
+                    "weather_condition_id",
+                    crash.raw_payload.get("weather_condition_id"),
+                )
+                data.road_surface_condition_decoded = decode_crash_condition(
+                    "road_surface_condition_id",
+                    crash.raw_payload.get("road_surface_condition_id"),
+                )
+                data.vehicle_configuration = decode_crash_condition(
+                    "vehicle_configuration_id",
+                    crash.raw_payload.get("vehicle_configuration_id"),
+                )
+                data.cargo_body_type = decode_crash_condition(
+                    "cargo_body_type_id", crash.raw_payload.get("cargo_body_type_id")
+                )
 
-            # Decode numeric condition IDs to human-readable strings
-            data.light_condition_decoded = decode_crash_condition(
-                "light_condition_id", crash.raw_payload.get("light_condition_id")
-            )
-            data.weather_condition_decoded = decode_crash_condition(
-                "weather_condition_id", crash.raw_payload.get("weather_condition_id")
-            )
-            data.road_surface_condition_decoded = decode_crash_condition(
-                "road_surface_condition_id",
-                crash.raw_payload.get("road_surface_condition_id"),
-            )
-            data.vehicle_configuration = decode_crash_condition(
-                "vehicle_configuration_id",
-                crash.raw_payload.get("vehicle_configuration_id"),
-            )
-            data.cargo_body_type = decode_crash_condition(
-                "cargo_body_type_id", crash.raw_payload.get("cargo_body_type_id")
-            )
+                # Populate the backward-compatible fields too with decoded values
+                data.light_condition = data.light_condition_decoded
+                data.weather_condition = data.weather_condition_decoded
+                data.road_surface_condition = data.road_surface_condition_decoded
 
-            # Populate the backward-compatible fields too with decoded values
-            data.light_condition = data.light_condition_decoded
-            data.weather_condition = data.weather_condition_decoded
-            data.road_surface_condition = data.road_surface_condition_decoded
+                # Additional context
+                data.report_time = crash.raw_payload.get("report_time")
+                data.location = crash.raw_payload.get("location")
+                data.agency = crash.raw_payload.get("agency")
+                data.crash_event_seq_id_desc = crash.raw_payload.get(
+                    "crash_event_seq_id_desc"
+                )
+                data.truck_bus_ind = crash.raw_payload.get("truck_bus_ind")
+                data.federal_recordable = (
+                    crash.raw_payload.get("federal_recordable") == "Y"
+                )
 
-            # Additional context
-            data.report_time = crash.raw_payload.get("report_time")
-            data.location = crash.raw_payload.get("location")
-            data.agency = crash.raw_payload.get("agency")
-            data.crash_event_seq_id_desc = crash.raw_payload.get(
-                "crash_event_seq_id_desc"
-            )
-            data.truck_bus_ind = crash.raw_payload.get("truck_bus_ind")
-            data.federal_recordable = crash.raw_payload.get("federal_recordable") == "Y"
+                # Vehicles in accident
+                veh_count = crash.raw_payload.get("vehicles_in_accident")
+                if veh_count is not None:
+                    try:
+                        data.vehicles_in_accident = int(veh_count)
+                    except (ValueError, TypeError):
+                        logger.debug("compliance_value_parse_failed", exc_info=True)
 
-            # Vehicles in accident
-            veh_count = crash.raw_payload.get("vehicles_in_accident")
-            if veh_count is not None:
-                try:
-                    data.vehicles_in_accident = int(veh_count)
-                except (ValueError, TypeError):
-                    logger.debug("compliance_value_parse_failed", exc_info=True)
+                # Vehicle license (fix existing logic - actual Socrata field names)
+                data.vehicle_license_number = crash.raw_payload.get(
+                    "vehicle_license_number"
+                ) or crash.raw_payload.get("license_number")
+                data.vehicle_license_state = (
+                    crash.raw_payload.get("vehicle_license_state")
+                    or crash.raw_payload.get("vehicle_lic_state")
+                    or crash.raw_payload.get("license_state")
+                )
 
-            # Vehicle license (fix existing logic - actual Socrata field names)
-            data.vehicle_license_number = crash.raw_payload.get(
-                "vehicle_license_number"
-            ) or crash.raw_payload.get("license_number")
-            data.vehicle_license_state = (
-                crash.raw_payload.get("vehicle_license_state")
-                or crash.raw_payload.get("vehicle_lic_state")
-                or crash.raw_payload.get("license_state")
-            )
+            enriched.append(data)
 
-        enriched.append(data)
-
-    return enriched
+        return enriched
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("get_crashes_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load crashes: {exc}",
+        ) from exc
 
 
 @router.get(
