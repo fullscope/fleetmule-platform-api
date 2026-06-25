@@ -278,7 +278,20 @@ async def list_candidates(
         },
         default_column=Driver.created_at,
     )
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception("list_candidates_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load candidates: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -380,10 +393,25 @@ async def get_candidate(
     candidate: DriverDep,
 ) -> Any:
     """Get candidate detail."""
-    activities = await hiring_service.get_candidate_activities(db, candidate.id)
-    detail = CandidateDetailRead.model_validate(candidate)
-    detail.activities = activities
-    return detail
+    try:
+        activities = await hiring_service.get_candidate_activities(db, candidate.id)
+        detail = CandidateDetailRead.model_validate(candidate)
+        detail.activities = activities
+        return detail
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "get_candidate_failed", candidate_id=candidate.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load candidate: {exc}",
+        ) from exc
 
 
 @router.patch(

@@ -141,32 +141,42 @@ async def list_tasks(
         },
         default_column=Task.created_at,
     )
-    result = await paginate(db, stmt)
+    try:
+        result = await paginate(db, stmt)
 
-    # Inject subtask counts for each task in the page
-    if result.items:
-        task_ids = [t.id for t in result.items]
-        count_stmt = (
-            select(
-                Subtask.task_id,
-                func.count().label("total"),
-                func.sum(
-                    case((Subtask.is_completed == True, 1), else_=0)  # noqa: E712
-                ).label("completed"),
+        # Inject subtask counts for each task in the page
+        if result.items:
+            task_ids = [t.id for t in result.items]
+            count_stmt = (
+                select(
+                    Subtask.task_id,
+                    func.count().label("total"),
+                    func.sum(
+                        case((Subtask.is_completed == True, 1), else_=0)  # noqa: E712
+                    ).label("completed"),
+                )
+                .where(Subtask.task_id.in_(task_ids))
+                .group_by(Subtask.task_id)
             )
-            .where(Subtask.task_id.in_(task_ids))
-            .group_by(Subtask.task_id)
-        )
-        count_result = await db.exec(count_stmt)
-        counts_map = {
-            row.task_id: (row.total, row.completed or 0) for row in count_result.all()
-        }
-        for item in result.items:
-            total, completed = counts_map.get(item.id, (0, 0))
-            object.__setattr__(item, "subtask_count", total)
-            object.__setattr__(item, "subtask_completed_count", completed)
+            count_result = await db.exec(count_stmt)
+            counts_map = {
+                row.task_id: (row.total, row.completed or 0)
+                for row in count_result.all()
+            }
+            for item in result.items:
+                total, completed = counts_map.get(item.id, (0, 0))
+                object.__setattr__(item, "subtask_count", total)
+                object.__setattr__(item, "subtask_completed_count", completed)
 
-    return result
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("list_tasks_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load tasks: {exc}",
+        ) from exc
 
 
 @router.post(

@@ -111,6 +111,12 @@ class InspectionRead(SQLModel):
     oos_total: int = 0
     fmcsa_inspection_id: str | None = None
 
+    @field_validator("oos_vehicle", "oos_driver", "hazmat", mode="before")
+    @classmethod
+    def _coerce_bool_flags(cls, v: bool | None) -> bool:
+        # DB columns may have NULL in legacy rows; coerce to False.
+        return False if v is None else v
+
     @field_validator(
         "total_violations_count",
         "vehicle_violations_count",
