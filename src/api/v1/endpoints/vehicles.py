@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import VehicleStatus, VehicleType
@@ -23,6 +24,8 @@ from src.schemas.vehicle import (
     VehicleRead,
     VehicleUpdate,
 )
+
+logger = structlog.get_logger()
 
 router = APIRouter()
 
@@ -91,6 +94,7 @@ async def list_vehicles(
 @router.post(
     "/",
     response_model=VehicleRead,
+    status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_vehicle(
@@ -107,8 +111,23 @@ async def create_vehicle(
             client_id=client.id,
             data=vehicle_in.model_dump(),
         )
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_vehicle_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create vehicle: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -154,8 +173,23 @@ async def update_vehicle(
             vehicle=vehicle,
             data=data,
         )
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_vehicle_failed",
+            vehicle_id=vehicle.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update vehicle: {exc}",
+        ) from exc
 
 
 @router.post(

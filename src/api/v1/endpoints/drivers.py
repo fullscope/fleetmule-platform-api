@@ -163,14 +163,33 @@ async def create_driver(
     client: ClientDep,
 ) -> Any:
     """Create a new driver under this client."""
-    data = driver_in.model_dump()
-    await resolve_recruiter_assignment(db, client.id, data)
-    return await driver_service.create_driver(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        data=data,
-    )
+    try:
+        data = driver_in.model_dump()
+        await resolve_recruiter_assignment(db, client.id, data)
+        return await driver_service.create_driver(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            data=data,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_driver_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create driver: {exc}",
+        ) from exc
 
 
 @router.get("/{driver_id}", response_model=DriverRead)
@@ -244,13 +263,33 @@ async def update_driver(
     compliance_changed = bool(COMPLIANCE_FIELDS & data.keys())
     cdl_changed = bool(CDL_FIELDS & data.keys())
 
-    result = await driver_service.update_driver(
-        db,
-        actor=current_user,
-        driver=driver,
-        data=data,
-        defer_side_effects=True,
-    )
+    try:
+        result = await driver_service.update_driver(
+            db,
+            actor=current_user,
+            driver=driver,
+            data=data,
+            defer_side_effects=True,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_driver_failed",
+            driver_id=driver.id,
+            client_id=driver.client_id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update driver: {exc}",
+        ) from exc
 
     # Dispatch heavy post-save work to Celery background tasks.
     # Wrapped in try/except so a Redis outage doesn't turn a successful
