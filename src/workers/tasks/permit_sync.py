@@ -829,9 +829,7 @@ def _get_portal_client(permit_type: str, credential, config):
         return CaliforniaCTCClient(
             username=credential.username,
             password=credential.password,
-            # CA CTC runs headed in all flows: the portal is gated by hCaptcha,
-            # whose Enterprise risk-scoring rejects headless sessions.
-            config_data={**(config.config_data or {}), "headless": False},
+            config_data=config.config_data or {},
             totp_secret=credential.totp_secret,
         )
 
@@ -876,9 +874,6 @@ def _get_browser_automation(permit_type: str, credential, config):
             username=credential.username,
             password=credential.password,
             totp_secret=credential.totp_secret,
-            # CA CTC runs headed in all flows: the portal is gated by hCaptcha,
-            # whose Enterprise risk-scoring rejects headless sessions.
-            headless=False,
         )
     return None
 
