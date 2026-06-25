@@ -174,6 +174,38 @@ async def create_permit_config(
     return config
 
 
+@router.delete(
+    "/config/{config_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+)
+async def delete_permit_config(
+    config_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> None:
+    """Delete a carrier permit config.
+
+    The config must belong to the requesting carrier — tenant isolation is
+    enforced by checking ``client_id``.  Returns 204 on success, 404 if the
+    config does not exist or belongs to another carrier.
+    """
+    config = await CarrierPermitConfig.find(db, config_id)
+    if not config or config.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Permit config not found",
+        )
+    await config.delete(db)
+    logger.info(
+        "carrier_permit_config_deleted",
+        config_id=config_id,
+        client_id=client.id,
+        user_id=current_user.id,
+    )
+
+
 @router.patch(
     "/config/{config_id}",
     response_model=CarrierPermitConfigRead,
