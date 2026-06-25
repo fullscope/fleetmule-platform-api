@@ -237,10 +237,11 @@ async def validate_integration(
 ) -> Any:
     """Validate the stored API credentials against the upstream provider."""
     integration = await _get_integration(db, client, integration_id)
-    encryption_svc = get_encryption_service()
-    token = encryption_svc.decrypt(integration.api_token_encrypted)
 
     try:
+        encryption_svc = get_encryption_service()
+        token = encryption_svc.decrypt(integration.api_token_encrypted)
+
         if integration.provider == TelematicsProvider.datatruck:
             company_name = (integration.settings or {}).get("company_name")
             if not company_name:
@@ -298,120 +299,139 @@ async def trigger_sync(
     """Manually trigger a sync for this integration. Dispatches per provider:
     Samsara → safety events; Datatruck → trucks/trailers/drivers."""
     integration = await _get_integration(db, client, integration_id)
-    encryption_svc = get_encryption_service()
 
-    if integration.provider == TelematicsProvider.datatruck:
-        datatruck_svc = get_datatruck_service()
-        result = await datatruck_sync_service.sync_fleet(
-            db, integration, datatruck_svc, encryption_svc
-        )
-        logger.info(
-            "integration_sync_triggered",
-            integration_id=integration.id,
-            client_id=client.id,
-            user_id=current_user.id,
-            provider="datatruck",
-            fetched=result["fetched"],
-            created=result["created"],
-            updated=result["updated"],
-            error_count=len(result.get("errors", [])),
-        )
-        # SyncResult is fetched/created/updated — drop extras to fit schema.
-        return {
-            "fetched": result["fetched"],
-            "created": result["created"],
-            "updated": result["updated"],
-            "summary": integration.last_sync_summary,
-        }
+    try:
+        encryption_svc = get_encryption_service()
 
-    if integration.provider == TelematicsProvider.quickmanage:
-        quickmanage_svc = get_quickmanage_service()
-        result = await quickmanage_sync_service.sync_fleet(
-            db, integration, quickmanage_svc, encryption_svc
-        )
-        logger.info(
-            "integration_sync_triggered",
-            integration_id=integration.id,
-            client_id=client.id,
-            user_id=current_user.id,
-            provider="quickmanage",
-            fetched=result["fetched"],
-            created=result["created"],
-            updated=result["updated"],
-            error_count=len(result.get("errors", [])),
-        )
-        return {
-            "fetched": result["fetched"],
-            "created": result["created"],
-            "updated": result["updated"],
-            "summary": integration.last_sync_summary,
-        }
-
-    samsara_svc = get_samsara_service()
-    result = await safety_event_service.sync_safety_events(
-        db,
-        integration,
-        samsara_svc,
-        encryption_svc,
-    )
-    logger.info(
-        "integration_sync_triggered",
-        integration_id=integration.id,
-        client_id=client.id,
-        user_id=current_user.id,
-        provider="samsara",
-        **{k: v for k, v in result.items() if k != "new_events"},
-    )
-
-    new_events = result.get("new_events", [])
-    if new_events:
-        try:
-            from src.workers.tasks.safety_event_sync import (
-                _dispatch_safety_notifications,
+        if integration.provider == TelematicsProvider.datatruck:
+            datatruck_svc = get_datatruck_service()
+            result = await datatruck_sync_service.sync_fleet(
+                db, integration, datatruck_svc, encryption_svc
             )
+            logger.info(
+                "integration_sync_triggered",
+                integration_id=integration.id,
+                client_id=client.id,
+                user_id=current_user.id,
+                provider="datatruck",
+                fetched=result["fetched"],
+                created=result["created"],
+                updated=result["updated"],
+                error_count=len(result.get("errors", [])),
+            )
+            # SyncResult is fetched/created/updated — drop extras to fit schema.
+            return {
+                "fetched": result["fetched"],
+                "created": result["created"],
+                "updated": result["updated"],
+                "summary": integration.last_sync_summary,
+            }
 
-            await _dispatch_safety_notifications(
+        if integration.provider == TelematicsProvider.quickmanage:
+            quickmanage_svc = get_quickmanage_service()
+            result = await quickmanage_sync_service.sync_fleet(
+                db, integration, quickmanage_svc, encryption_svc
+            )
+            logger.info(
+                "integration_sync_triggered",
+                integration_id=integration.id,
+                client_id=client.id,
+                user_id=current_user.id,
+                provider="quickmanage",
+                fetched=result["fetched"],
+                created=result["created"],
+                updated=result["updated"],
+                error_count=len(result.get("errors", [])),
+            )
+            return {
+                "fetched": result["fetched"],
+                "created": result["created"],
+                "updated": result["updated"],
+                "summary": integration.last_sync_summary,
+            }
+
+        samsara_svc = get_samsara_service()
+        result = await safety_event_service.sync_safety_events(
+            db,
+            integration,
+            samsara_svc,
+            encryption_svc,
+        )
+        logger.info(
+            "integration_sync_triggered",
+            integration_id=integration.id,
+            client_id=client.id,
+            user_id=current_user.id,
+            provider="samsara",
+            **{k: v for k, v in result.items() if k != "new_events"},
+        )
+
+        new_events = result.get("new_events", [])
+        if new_events:
+            try:
+                from src.workers.tasks.safety_event_sync import (
+                    _dispatch_safety_notifications,
+                )
+
+                await _dispatch_safety_notifications(
+                    db,
+                    client.id,
+                    new_events,
+                    integration.id,
+                )
+            except Exception:
+                logger.exception(
+                    "safety_notification_dispatch_failed",
+                    integration_id=integration.id,
+                    new_event_count=len(new_events),
+                )
+
+        # Auto-match drivers + sync safety scores (same as Celery task)
+        try:
+            match_result = await safety_event_service.auto_match_drivers(
                 db,
-                client.id,
-                new_events,
-                integration.id,
+                integration,
+                samsara_svc,
+                encryption_svc,
+            )
+            await db.commit()
+            score_result = await safety_event_service.sync_driver_safety_scores(
+                db,
+                integration,
+                samsara_svc,
+                encryption_svc,
+            )
+            await db.commit()
+            logger.info(
+                "integration_sync_scores",
+                integration_id=integration.id,
+                matched=match_result.get("matched", 0),
+                scores_updated=score_result.get("updated", 0),
             )
         except Exception:
             logger.exception(
-                "safety_notification_dispatch_failed",
+                "integration_sync_scores_failed",
                 integration_id=integration.id,
-                new_event_count=len(new_events),
             )
 
-    # Auto-match drivers + sync safety scores (same as Celery task)
-    try:
-        match_result = await safety_event_service.auto_match_drivers(
-            db,
-            integration,
-            samsara_svc,
-            encryption_svc,
-        )
-        await db.commit()
-        score_result = await safety_event_service.sync_driver_safety_scores(
-            db,
-            integration,
-            samsara_svc,
-            encryption_svc,
-        )
-        await db.commit()
-        logger.info(
-            "integration_sync_scores",
-            integration_id=integration.id,
-            matched=match_result.get("matched", 0),
-            scores_updated=score_result.get("updated", 0),
-        )
-    except Exception:
-        logger.exception(
-            "integration_sync_scores_failed",
-            integration_id=integration.id,
-        )
+        return {
+            **{k: v for k, v in result.items() if k != "new_events"},
+            "summary": integration.last_sync_summary,
+        }
 
-    return {
-        **{k: v for k, v in result.items() if k != "new_events"},
-        "summary": integration.last_sync_summary,
-    }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(
+            "integration_sync_failed",
+            integration_id=integration_id,
+            client_id=client.id,
+            user_id=current_user.id,
+            provider=str(integration.provider),
+            error=str(exc),
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Sync failed: {exc}",
+        ) from exc

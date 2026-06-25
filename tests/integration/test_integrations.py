@@ -4,6 +4,8 @@ Integration tests for Carrier Integration CRUD endpoints.
 Routes: /api/v1/carriers/{client_id}/integrations/
 """
 
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -58,6 +60,20 @@ async def _make_integration(
     )
     await integration.save(db)
     return integration
+
+
+def _make_valid_encrypted_token() -> str:
+    """Return a token encrypted with the test Fernet key from conftest.py.
+
+    The test encryption key is ``VuJ6W_LBvpPNDEKMirRiq2hjvj4bHsYEbToS-wIOOO4=``
+    (set via APP_ENCRYPTION_KEY in test_settings). Endpoints that call
+    ``encryption_svc.decrypt()`` will succeed for integrations created with
+    this value, allowing the mocked provider call to be reached.
+    """
+    from cryptography.fernet import Fernet
+
+    _TEST_KEY = b"VuJ6W_LBvpPNDEKMirRiq2hjvj4bHsYEbToS-wIOOO4="
+    return Fernet(_TEST_KEY).encrypt(b"test-api-token").decode()
 
 
 class TestIntegrationsListEndpoint:
@@ -401,6 +417,160 @@ class TestIntegrationsValidateEndpoint:
 
         assert response.status_code == 404
 
+    @pytest.mark.asyncio
+    async def test_validate_integration_samsara_success_returns_200_valid_true(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful Samsara token validation returns 200 with valid=True."""
+        carrier = await _make_carrier(db, admin_user, usdot="1600002")
+        # Use a properly-encrypted token so decryption succeeds and the
+        # mocked validate_token call is actually reached.
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.validate_token = AsyncMock(return_value=True)
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is True
+        assert data.get("error") is None
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_samsara_invalid_token_returns_200_valid_false(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Failed Samsara token validation returns 200 with valid=False (not a 500)."""
+        carrier = await _make_carrier(db, admin_user, usdot="1600003")
+        integration = await _make_integration(db, carrier)
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.validate_token = AsyncMock(return_value=False)
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_samsara_provider_error_returns_200_valid_false(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Samsara provider exception is caught and returns 200 valid=False — never a 500.
+
+        This is the CORS bug scenario: an unhandled 500 response bypasses
+        CORSMiddleware headers; this test confirms exceptions are absorbed.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1600004")
+        # Use a properly-encrypted token so decryption succeeds and the
+        # mocked validate_token (which raises) is actually invoked.
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.validate_token = AsyncMock(
+                side_effect=RuntimeError("Connection refused")
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        # Must NOT be 500 — that would strip CORS headers.
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert "Connection refused" in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_decrypt_error_returns_200_valid_false(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Decrypt failure (e.g. corrupt token) is caught and returns 200 valid=False.
+
+        The decrypt call was previously OUTSIDE the try/except block, so a
+        corrupt api_token_encrypted would produce an unhandled 500 that strips
+        CORS headers. This test confirms the fix: the entire operation including
+        decryption is now guarded.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1600005")
+        integration = await _make_integration(
+            db, carrier, encrypted_token="not-a-valid-fernet-token"
+        )
+
+        # No mock needed — decrypt will raise with an invalid token.
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        # Must NOT be 500 — that would strip CORS headers.
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert data.get("error") is not None
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_without_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User without carrier membership cannot validate integrations."""
+        carrier = await _make_carrier(db, admin_user, usdot="1600006")
+        integration = await _make_integration(db, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code in (403, 404)
+
 
 class TestIntegrationsSyncEndpoint:
     """Test POST /api/v1/carriers/{client_id}/integrations/{integration_id}/sync"""
@@ -422,3 +592,150 @@ class TestIntegrationsSyncEndpoint:
         )
 
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_samsara_success_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful Samsara sync returns 200 with fetched/created/updated counts."""
+        carrier = await _make_carrier(db, admin_user, usdot="1700002")
+        integration = await _make_integration(db, carrier)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.integrations.safety_event_service"
+            ) as mock_svc_mod,
+            patch(
+                "src.api.v1.endpoints.integrations.get_samsara_service"
+            ) as mock_factory,
+        ):
+            mock_factory.return_value = MagicMock()
+            mock_svc_mod.sync_safety_events = AsyncMock(
+                return_value={
+                    "fetched": 5,
+                    "created": 3,
+                    "updated": 2,
+                    "new_events": [],
+                }
+            )
+            mock_svc_mod.auto_match_drivers = AsyncMock(
+                return_value={"matched": 0, "unmatched": 0, "unmatched_names": []}
+            )
+            mock_svc_mod.sync_driver_safety_scores = AsyncMock(
+                return_value={"updated": 0, "failed": 0}
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["fetched"] == 5
+        assert data["created"] == 3
+        assert data["updated"] == 2
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_samsara_provider_error_returns_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Samsara provider exception becomes a 502 response — never an unhandled 500.
+
+        This is the core CORS bug: an unhandled 500 bypasses CORSMiddleware
+        and the browser reports "No Access-Control-Allow-Origin header". With
+        the fix, the exception is caught and converted to an HTTPException(502)
+        which FastAPI serialises through the normal middleware stack.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1700003")
+        integration = await _make_integration(db, carrier)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.integrations.safety_event_service"
+            ) as mock_svc_mod,
+            patch(
+                "src.api.v1.endpoints.integrations.get_samsara_service"
+            ) as mock_factory,
+        ):
+            mock_factory.return_value = MagicMock()
+            mock_svc_mod.sync_safety_events = AsyncMock(
+                side_effect=RuntimeError("Samsara API unreachable")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        # Must be 502 (structured error), NOT 500 (unhandled exception).
+        assert response.status_code == 502
+        data = response.json()
+        assert "detail" in data
+        assert "Samsara API unreachable" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_datatruck_missing_company_name_returns_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Datatruck sync raising ValueError (missing company_name) becomes a 502.
+
+        datatruck_sync_service.sync_fleet raises ValueError when company_name
+        is absent from integration.settings. Without the outer try/except this
+        produced an unhandled 500.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1700004")
+        integration = await _make_integration(
+            db, carrier, provider=TelematicsProvider.datatruck
+        )
+        # settings has no company_name, so sync_fleet will raise
+
+        with patch(
+            "src.api.v1.endpoints.integrations.datatruck_sync_service"
+        ) as mock_svc_mod:
+            mock_svc_mod.sync_fleet = AsyncMock(
+                side_effect=ValueError("company_name missing from integration.settings")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 502
+        data = response.json()
+        assert "detail" in data
+        assert "company_name" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_without_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User without carrier membership cannot trigger sync."""
+        carrier = await _make_carrier(db, admin_user, usdot="1700005")
+        integration = await _make_integration(db, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code in (403, 404)
