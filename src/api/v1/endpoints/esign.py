@@ -3351,11 +3351,14 @@ async def list_my_agreements(
     sort: SortParams = Depends(),
     agreement_status: EsignAgreementStatus | None = Query(default=None),
     archived: bool = Query(default=False),
+    search: str | None = Query(None, max_length=256),
 ) -> Any:
     """List eSign agreements across ALL carriers the current user has membership in.
 
     Requires the user to have at least one carrier role membership. Results are
     filtered to the user's own carrier memberships so no cross-tenant data leaks.
+    Optionally filter by a free-text ``search`` query matched against the
+    agreement name, template name, carrier name, and signer name/email.
     """
     from fleetmule_core.models.carrier import Carrier
     from fleetmule_core.models.user_carrier_role import UserCarrierRole
@@ -3390,6 +3393,36 @@ async def list_my_agreements(
 
     if agreement_status is not None:
         stmt = stmt.where(EsignAgreement.status == agreement_status)
+
+    if search:
+        pattern = f"%{escape_ilike(search)}%"
+        matching_ids = (
+            select(EsignAgreement.id)
+            .outerjoin(
+                EsignTemplate,
+                EsignTemplate.id == EsignAgreement.template_id,
+            )
+            .outerjoin(
+                EsignSigner,
+                EsignSigner.agreement_id == EsignAgreement.id,
+            )
+            .outerjoin(
+                Carrier,
+                Carrier.id == EsignAgreement.client_id,
+            )
+            .where(
+                EsignAgreement.client_id.in_(carrier_ids),
+                or_(
+                    EsignAgreement.name.ilike(pattern),
+                    EsignTemplate.name.ilike(pattern),
+                    Carrier.name.ilike(pattern),
+                    EsignSigner.name.ilike(pattern),
+                    EsignSigner.email.ilike(pattern),
+                ),
+            )
+            .distinct()
+        )
+        stmt = stmt.where(EsignAgreement.id.in_(matching_ids))
 
     stmt = apply_sorting(
         stmt,

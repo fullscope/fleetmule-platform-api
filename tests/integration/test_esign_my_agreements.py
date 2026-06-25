@@ -17,6 +17,7 @@ from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.esign import (
     EsignAgreement,
+    EsignSigner,
     EsignTemplate,
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -89,17 +90,40 @@ async def _make_agreement(
     *,
     status: str = "pending",
     archived_at: datetime | None = None,
+    name: str | None = None,
 ) -> EsignAgreement:
-    a = EsignAgreement(
-        client_id=carrier_id,
-        template_id=template_id,
-        entity_type="driver",
-        entity_id=1,
-        status=status,
-        archived_at=archived_at,
-    )
+    kwargs: dict = {
+        "client_id": carrier_id,
+        "template_id": template_id,
+        "entity_type": "driver",
+        "entity_id": 1,
+        "status": status,
+        "archived_at": archived_at,
+    }
+    if name is not None:
+        kwargs["name"] = name
+    a = EsignAgreement(**kwargs)
     await a.save(db)
     return a
+
+
+async def _make_signer(
+    db: AsyncSession,
+    agreement_id: int,
+    *,
+    name: str,
+    email: str,
+    status: str = "pending",
+) -> EsignSigner:
+    s = EsignSigner(
+        agreement_id=agreement_id,
+        name=name,
+        email=email,
+        status=status,
+        order=1,
+    )
+    await s.save(db)
+    return s
 
 
 # ---------------------------------------------------------------------------
@@ -709,3 +733,431 @@ class TestMyAgreementsTableShape:
         ]
         for f in required_fields:
             assert f in row, f"Missing field: {f}"
+
+
+# ---------------------------------------------------------------------------
+# TestMyAgreementsSearch — GET /api/v1/esign/my-agreements?search=
+# ---------------------------------------------------------------------------
+
+
+class TestMyAgreementsSearch:
+    """Tests for the search param on GET /api/v1/esign/my-agreements.
+
+    The search filter must match against:
+      - agreement name
+      - template name
+      - carrier name
+      - signer name
+      - signer email
+    and must respect tenant isolation (carrier_ids scope).
+    """
+
+    # ------------------------------------------------------------------
+    # Match by agreement name
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_matches_agreement_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """search=<term> returns agreements whose name contains the term."""
+        carrier = await _make_carrier(db, name="Agr Name Co", usdot="SR1001")
+        user, token = await _make_user(db, email="search_agrname@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Generic Template")
+        matching = await _make_agreement(
+            db, carrier.id, tmpl.id, name="Hamza Employment Contract"
+        )
+        non_matching = await _make_agreement(
+            db, carrier.id, tmpl.id, name="Other Driver Agreement"
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=hamza",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert matching.id in returned_ids
+        assert non_matching.id not in returned_ids
+
+    # ------------------------------------------------------------------
+    # Match by template name
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_matches_template_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """search=<term> returns agreements whose template name contains the term."""
+        carrier = await _make_carrier(db, name="Tmpl Search Co", usdot="SR2001")
+        user, token = await _make_user(db, email="search_tmplname@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        matching_tmpl = await _make_template(
+            db, carrier.id, name="Hamza Safety Checklist"
+        )
+        other_tmpl = await _make_template(
+            db, carrier.id, name="Standard Employment Form"
+        )
+        matching = await _make_agreement(db, carrier.id, matching_tmpl.id)
+        non_matching = await _make_agreement(db, carrier.id, other_tmpl.id)
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=safety+checklist",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert matching.id in returned_ids
+        assert non_matching.id not in returned_ids
+
+    # ------------------------------------------------------------------
+    # Match by carrier name
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_matches_carrier_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """search=<term> returns agreements whose carrier name contains the term."""
+        carrier_match = await _make_carrier(
+            db, name="Hamza Trucking LLC", usdot="SR3001"
+        )
+        carrier_other = await _make_carrier(
+            db, name="Other Logistics Inc", usdot="SR3002"
+        )
+
+        user, token = await _make_user(db, email="search_carriername@example.com")
+        await _give_carrier_access(db, user, carrier_match)
+        await _give_carrier_access(db, user, carrier_other)
+
+        tmpl_match = await _make_template(db, carrier_match.id, name="Match Tmpl")
+        tmpl_other = await _make_template(db, carrier_other.id, name="Other Tmpl")
+        matching = await _make_agreement(db, carrier_match.id, tmpl_match.id)
+        non_matching = await _make_agreement(db, carrier_other.id, tmpl_other.id)
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=hamza+trucking",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert matching.id in returned_ids
+        assert non_matching.id not in returned_ids
+
+    # ------------------------------------------------------------------
+    # Match by signer name
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_matches_signer_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """search=<signer_name> returns agreements where ANY signer name matches."""
+        carrier = await _make_carrier(db, name="Signer Name Co", usdot="SR4001")
+        user, token = await _make_user(db, email="search_signername@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Signer Tmpl")
+        matching_agr = await _make_agreement(db, carrier.id, tmpl.id)
+        non_matching_agr = await _make_agreement(db, carrier.id, tmpl.id)
+
+        await _make_signer(
+            db,
+            matching_agr.id,
+            name="Hamza Al-Rashid",
+            email="hamza@example.com",
+        )
+        await _make_signer(
+            db,
+            non_matching_agr.id,
+            name="John Smith",
+            email="john@example.com",
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=hamza",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert matching_agr.id in returned_ids
+        assert non_matching_agr.id not in returned_ids
+
+    # ------------------------------------------------------------------
+    # Match by signer email
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_matches_signer_email(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """search=<email> returns agreements where ANY signer email matches."""
+        carrier = await _make_carrier(db, name="Signer Email Co", usdot="SR5001")
+        user, token = await _make_user(db, email="search_signeremail@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Email Signer Tmpl")
+        matching_agr = await _make_agreement(db, carrier.id, tmpl.id)
+        non_matching_agr = await _make_agreement(db, carrier.id, tmpl.id)
+
+        await _make_signer(
+            db,
+            matching_agr.id,
+            name="Some Driver",
+            email="hamza.driver@truckingco.com",
+        )
+        await _make_signer(
+            db,
+            non_matching_agr.id,
+            name="Other Driver",
+            email="other.driver@example.com",
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=hamza.driver",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert matching_agr.id in returned_ids
+        assert non_matching_agr.id not in returned_ids
+
+    # ------------------------------------------------------------------
+    # Non-matching search returns empty
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_no_match_returns_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A search term that matches nothing returns an empty result set."""
+        carrier = await _make_carrier(db, name="No Match Co", usdot="SR6001")
+        user, token = await _make_user(db, email="search_nomatch@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Regular Template")
+        await _make_agreement(db, carrier.id, tmpl.id, name="Standard Agreement")
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=xyzzynosuchterm999",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 0
+        assert data["items"] == []
+
+    # ------------------------------------------------------------------
+    # Search is case-insensitive
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_is_case_insensitive(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """search is case-insensitive (ILIKE): 'HAMZA' matches 'hamza'."""
+        carrier = await _make_carrier(db, name="Case Insensitive Co", usdot="SR7001")
+        user, token = await _make_user(db, email="search_case@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Case Tmpl")
+        matching_agr = await _make_agreement(db, carrier.id, tmpl.id)
+        await _make_signer(
+            db,
+            matching_agr.id,
+            name="hamza lowercase",
+            email="hamza@example.com",
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=HAMZA",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert matching_agr.id in returned_ids
+
+    # ------------------------------------------------------------------
+    # Search combined with agreement_status filter
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_combined_with_agreement_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """search + agreement_status must both apply (intersection, not union)."""
+        carrier = await _make_carrier(db, name="Combined Filter Co", usdot="SR8001")
+        user, token = await _make_user(db, email="search_combined@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Combined Tmpl")
+
+        # Agreement that matches search but NOT status
+        pending_agr = await _make_agreement(
+            db, carrier.id, tmpl.id, name="Hamza Pending Doc", status="pending"
+        )
+        # Agreement that matches BOTH search and status
+        completed_agr = await _make_agreement(
+            db, carrier.id, tmpl.id, name="Hamza Completed Doc", status="completed"
+        )
+        # Agreement that matches status but NOT search
+        other_agr = await _make_agreement(
+            db, carrier.id, tmpl.id, name="Other Completed Doc", status="completed"
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=hamza&agreement_status=completed",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert completed_agr.id in returned_ids
+        assert pending_agr.id not in returned_ids
+        assert other_agr.id not in returned_ids
+
+    # ------------------------------------------------------------------
+    # Tenant isolation preserved under search
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_respects_tenant_isolation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """search must not leak agreements from carriers the user doesn't belong to."""
+        carrier_a = await _make_carrier(db, name="Tenant A Trucking", usdot="SR9001")
+        carrier_b = await _make_carrier(db, name="Tenant B Logistics", usdot="SR9002")
+
+        user_a, token_a = await _make_user(db, email="tenant_a_search@example.com")
+        await _give_carrier_access(db, user_a, carrier_a)
+        # user_a has NO membership in carrier_b
+
+        tmpl_a = await _make_template(db, carrier_a.id, name="Tenant A Tmpl")
+        tmpl_b = await _make_template(db, carrier_b.id, name="Tenant B Tmpl")
+
+        agr_a = await _make_agreement(
+            db, carrier_a.id, tmpl_a.id, name="Hamza Contract A"
+        )
+        agr_b = await _make_agreement(
+            db, carrier_b.id, tmpl_b.id, name="Hamza Contract B"
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=hamza",
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert agr_a.id in returned_ids
+        assert agr_b.id not in returned_ids
+
+    # ------------------------------------------------------------------
+    # No search param — original behavior unchanged
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_no_search_param_returns_all_agreements(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Omitting search returns all agreements (no filtering by name/signer)."""
+        carrier = await _make_carrier(db, name="No Search Co", usdot="SR10001")
+        user, token = await _make_user(db, email="search_absent@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="No Search Tmpl")
+        agr1 = await _make_agreement(db, carrier.id, tmpl.id, name="First Agreement")
+        agr2 = await _make_agreement(db, carrier.id, tmpl.id, name="Second Agreement")
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert agr1.id in returned_ids
+        assert agr2.id in returned_ids
+
+    # ------------------------------------------------------------------
+    # Agreement matches if ANY signer matches (not requiring all signers)
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_search_matches_if_any_signer_matches(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """An agreement with multiple signers must appear if ANY signer matches."""
+        carrier = await _make_carrier(db, name="Multi Signer Co", usdot="SR11001")
+        user, token = await _make_user(db, email="search_anysigner@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Multi Signer Tmpl")
+        agr = await _make_agreement(db, carrier.id, tmpl.id)
+
+        # Two signers — only one matches the search term
+        await _make_signer(
+            db,
+            agr.id,
+            name="Hamza Al-Rashid",
+            email="hamza@example.com",
+            status="signed",
+        )
+        await _make_signer(
+            db,
+            agr.id,
+            name="Jane Doe",
+            email="jane@example.com",
+            status="pending",
+        )
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements?search=hamza",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        returned_ids = {item["id"] for item in data["items"]}
+        assert agr.id in returned_ids
