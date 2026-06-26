@@ -8,6 +8,7 @@ from fleetmule_core.models.esign import (
     EsignAgreementStatus,
     EsignCategory,
     EsignPackageStatus,
+    EsignSignerOrderMode,
     EsignSignerRole,
     EsignSignerStatus,
     EsignSigningMode,
@@ -310,6 +311,7 @@ class EsignTemplateCreate(SQLModel):
     overlay_config: dict | None = None
     attachments: list[EsignAttachmentItem] | None = None
     signing_mode: EsignSigningMode = EsignSigningMode.guided
+    default_signer_order_mode: EsignSignerOrderMode = EsignSignerOrderMode.sequential
 
 
 class EsignTemplateUpdate(SQLModel):
@@ -327,6 +329,7 @@ class EsignTemplateUpdate(SQLModel):
     overlay_config: dict | None = None
     attachments: list[EsignAttachmentItem] | None = None
     signing_mode: EsignSigningMode | None = None
+    default_signer_order_mode: EsignSignerOrderMode | None = None
 
 
 class EsignTemplateListRead(SQLModel):
@@ -353,6 +356,7 @@ class EsignTemplateListRead(SQLModel):
     locked_at: datetime | None = None
     created_at: datetime
     updated_at: datetime | None = None
+    default_signer_order_mode: str = "sequential"
 
 
 class EsignTemplateRead(SQLModel):
@@ -370,6 +374,7 @@ class EsignTemplateRead(SQLModel):
     renderer_type: RendererType = RendererType.html
     overlay_config: dict | None = None
     signing_mode: EsignSigningMode = EsignSigningMode.guided
+    default_signer_order_mode: str = "sequential"
     locked_at: datetime | None = None
     locked_by_id: int | None = None
     created_at: datetime
@@ -392,6 +397,8 @@ class EsignAgreementCreate(SQLModel):
     attachments: list[EsignAttachmentItem] | None = (
         None  # Additional attachments shown to signer
     )
+    # None = inherit from template's default_signer_order_mode; explicit value overrides.
+    signer_order_mode: EsignSignerOrderMode | None = None
 
 
 class EsignAgreementUpdate(SQLModel):
@@ -448,6 +455,7 @@ class EsignAgreementRead(SQLModel):
     signers: list[EsignSignerRead] = []
     template_name: str | None = None
     package_id: int | None = None
+    signer_order_mode: str = "sequential"
 
 
 class EsignSignerBrief(SQLModel):
@@ -476,6 +484,7 @@ class EsignAgreementListRead(SQLModel):
     signers: list[EsignSignerBrief] = []
     template_name: str | None = None
     package_id: int | None = None
+    signer_order_mode: str = "sequential"
 
 
 # ---------------------------------------------------------------------------
@@ -594,6 +603,7 @@ class EsignPackageCreate(SQLModel):
     field_values: dict[str, dict[str, str]] | None = (
         None  # {template_id_str: {field_id: value}}
     )
+    signer_order_mode: EsignSignerOrderMode = EsignSignerOrderMode.sequential
 
 
 class EsignPackageDocumentInfo(SQLModel):
