@@ -147,7 +147,12 @@ class TestEsignPackageCreateBouncedEmail:
         admin_user: User,
         admin_token: str,
     ):
-        """Unrelated email errors must not be swallowed — they propagate up (not caught as 422)."""
+        """Unrelated email errors return 500 JSON (not swallowed as 422, not unhandled crash).
+
+        Batch C2 hardening: generic RuntimeError from the email service is now
+        caught by the outer except-Exception block and surfaced as a clean 500
+        response — it no longer bypasses CORSMiddleware.
+        """
         carrier = await _make_carrier(db, usdot="ESIGN422002")
         await _give_access(db, admin_user, carrier)
         template = await _make_esign_template(db, carrier.id)
@@ -161,9 +166,6 @@ class TestEsignPackageCreateBouncedEmail:
             ],
         }
 
-        # Under httpx ASGITransport, unhandled non-HTTPException exceptions propagate
-        # out of the test client rather than being serialised as 500 JSON responses.
-        # We verify the error is NOT swallowed as 422 — the RuntimeError must raise.
         with patch(
             "fleetmule_core.integrations.email.get_email_service"
         ) as mock_get_email:
@@ -173,12 +175,16 @@ class TestEsignPackageCreateBouncedEmail:
             )
             mock_get_email.return_value = mock_email_svc
 
-            with pytest.raises(RuntimeError, match="Unexpected connection timeout"):
-                await client.post(
-                    f"/api/v1/carriers/{carrier.id}/esign/packages",
-                    json=package_payload,
-                    headers={"Authorization": f"Bearer {admin_token}"},
-                )
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/packages",
+                json=package_payload,
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create package" in body["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +327,12 @@ class TestEsignAgreementCreateBouncedEmail:
         admin_user: User,
         admin_token: str,
     ):
-        """Unrelated email errors must not be swallowed — they propagate up (not caught as 422)."""
+        """Unrelated email errors return 500 JSON (not swallowed as 422, not unhandled crash).
+
+        Batch C2 hardening: generic RuntimeError from the email service is now
+        caught by the outer except-Exception block and surfaced as a clean 500
+        response — it no longer bypasses CORSMiddleware.
+        """
         carrier = await _make_carrier(db, usdot="ESIGNAGR422003")
         await _give_access(db, admin_user, carrier)
         template = await _make_esign_template(db, carrier.id)
@@ -344,12 +355,16 @@ class TestEsignAgreementCreateBouncedEmail:
             )
             mock_get_email.return_value = mock_email_svc
 
-            with pytest.raises(RuntimeError, match="Unexpected connection timeout"):
-                await client.post(
-                    f"/api/v1/carriers/{carrier.id}/esign/agreements",
-                    json=agreement_payload,
-                    headers={"Authorization": f"Bearer {admin_token}"},
-                )
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/agreements",
+                json=agreement_payload,
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create agreement" in body["detail"]
 
 
 # ---------------------------------------------------------------------------

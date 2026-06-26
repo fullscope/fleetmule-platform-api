@@ -5,12 +5,17 @@ Covers:
   GET  /api/v1/carriers/{client_id}/onboarding
   POST /api/v1/carriers/{client_id}/onboarding/complete-step
   POST /api/v1/carriers/{client_id}/onboarding/skip-step
+
+Also covers Bug #6 fix: activity log entries for onboarding steps record the
+actual step name (e.g. "connect_carrier") not the row ID of the state record.
 """
 
 import pytest
+from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from tests.conftest import give_carrier_access
@@ -431,3 +436,102 @@ class TestSkipOnboardingStep:
         for field in required_fields:
             assert field in data, f"Missing field: {field}"
         assert data["client_id"] == carrier.id
+
+
+# ---------------------------------------------------------------------------
+# TestOnboardingActivityLog — Bug #6 regression tests
+# ---------------------------------------------------------------------------
+
+
+class TestOnboardingActivityLog:
+    """Verify that complete-step and skip-step write audit entries with the
+    actual step name (not the onboarding state row ID) — Bug #6 fix."""
+
+    @pytest.mark.asyncio
+    async def test_complete_step_audit_records_step_name(
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        carrier_token: str,
+        db: AsyncSession,
+    ):
+        """complete-step writes an AuditLog entry whose target_id is the step name."""
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/onboarding/complete-step",
+            json={"step": "connect_carrier"},
+            headers={"Authorization": f"Bearer {carrier_token}"},
+        )
+        assert response.status_code == 200
+
+        result = await db.execute(
+            select(AuditLog).where(
+                AuditLog.action == "onboarding_step.completed",
+                AuditLog.client_id == carrier.id,
+            )
+        )
+        entry = result.scalars().first()
+        assert entry is not None, "Expected an AuditLog entry for the completed step"
+        assert entry.target_type == "onboarding_step"
+        assert entry.target_id == "connect_carrier", (
+            f"target_id should be the step name 'connect_carrier', got '{entry.target_id}'"
+        )
+
+    @pytest.mark.asyncio
+    async def test_skip_step_audit_records_step_name(
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        carrier_token: str,
+        db: AsyncSession,
+    ):
+        """skip-step writes an AuditLog entry whose target_id is the step name."""
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/onboarding/skip-step",
+            json={"step": "add_payment"},
+            headers={"Authorization": f"Bearer {carrier_token}"},
+        )
+        assert response.status_code == 200
+
+        result = await db.execute(
+            select(AuditLog).where(
+                AuditLog.action == "onboarding_step.skipped",
+                AuditLog.client_id == carrier.id,
+            )
+        )
+        entry = result.scalars().first()
+        assert entry is not None, "Expected an AuditLog entry for the skipped step"
+        assert entry.target_type == "onboarding_step"
+        assert entry.target_id == "add_payment", (
+            f"target_id should be the step name 'add_payment', got '{entry.target_id}'"
+        )
+
+    @pytest.mark.asyncio
+    async def test_each_step_gets_distinct_audit_entry(
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        carrier_token: str,
+        db: AsyncSession,
+    ):
+        """Different steps produce audit entries with distinct target_ids (not all step #5)."""
+        steps_to_complete = ["connect_carrier", "setup_paperwork"]
+        for step in steps_to_complete:
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/onboarding/complete-step",
+                json={"step": step},
+                headers={"Authorization": f"Bearer {carrier_token}"},
+            )
+            assert resp.status_code == 200
+
+        result = await db.execute(
+            select(AuditLog).where(
+                AuditLog.action == "onboarding_step.completed",
+                AuditLog.client_id == carrier.id,
+            )
+        )
+        entries = list(result.scalars().all())
+        assert len(entries) == 2
+        recorded_ids = {e.target_id for e in entries}
+        assert recorded_ids == {"connect_carrier", "setup_paperwork"}, (
+            f"Expected step names as target_ids, got: {recorded_ids}"
+        )

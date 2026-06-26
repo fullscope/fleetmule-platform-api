@@ -7,6 +7,11 @@ from pydantic import ConfigDict, EmailStr, field_validator
 from sqlmodel import SQLModel
 
 
+def _coerce_int_none(v: int | None, default: int = 0) -> int:
+    """Return *default* when v is None (NULL from DB); otherwise return v unchanged."""
+    return default if v is None else v
+
+
 class VehiclePermitCreate(SQLModel):
     vehicle_id: int
     permit_type: PermitType
@@ -41,8 +46,15 @@ class VehiclePermitRead(SQLModel):
     renewal_due_at: datetime | None = None
     cost_cents: int | None = None
     error_message: str | None = None
-    retry_count: int
+    retry_count: int = 0
     permit_number: str | None = None
+
+    @field_validator("retry_count", mode="before")
+    @classmethod
+    def _coerce_retry_count(cls, v: int | None) -> int:
+        # DB column is NOT NULL with default 0, but legacy rows may carry NULL.
+        return _coerce_int_none(v, 0)
+
     notes: str | None = None
     document_id: int | None = None
     auto_renew: bool = False

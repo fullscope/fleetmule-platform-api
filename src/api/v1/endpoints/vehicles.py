@@ -140,8 +140,25 @@ async def get_vehicle_detail(
     db: AsyncSessionDep,
 ):
     """Get detailed information for a specific vehicle."""
-    response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
-    return VehicleRead.model_validate(response_data)
+    try:
+        response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
+        return VehicleRead.model_validate(response_data)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "get_vehicle_detail_failed",
+            vehicle_id=vehicle.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load vehicle detail: {exc}",
+        ) from exc
 
 
 @router.patch(

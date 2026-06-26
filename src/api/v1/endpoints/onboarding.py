@@ -9,11 +9,13 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.onboarding import (
     ONBOARDING_STEP_ORDER,
     CarrierOnboardingState,
     OnboardingStep,
 )
+from fleetmule_core.services import audit_service
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
@@ -126,41 +128,69 @@ async def complete_onboarding_step(
     - Advances ``current_step`` to the next incomplete, non-skipped step.
     - Sets ``completed_at`` when all steps are either completed or skipped.
     """
-    if body.step not in _VALID_STEPS:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid step '{body.step}'. Valid steps: {sorted(_VALID_STEPS)}",
+    try:
+        if body.step not in _VALID_STEPS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid step '{body.step}'. Valid steps: {sorted(_VALID_STEPS)}",
+            )
+
+        state = await _get_or_create_state(db, client.id)
+
+        completed = set(state.completed_steps or [])
+        skipped = set(state.skipped_steps or [])
+
+        if body.step not in completed:
+            completed.add(body.step)
+        # Remove from skipped if previously skipped
+        skipped.discard(body.step)
+
+        state.completed_steps = list(completed)
+        state.skipped_steps = list(skipped)
+        state.current_step = _next_step(completed, skipped)
+
+        # Mark fully complete when no steps remain
+        all_done = all(s in completed or s in skipped for s in ONBOARDING_STEP_ORDER)
+        if all_done and state.completed_at is None:
+            state.completed_at = datetime.now(UTC)
+
+        await state.save(db)
+
+        logger.info(
+            "onboarding_step_completed",
+            carrier_id=client.id,
+            user_id=current_user.id,
+            step=body.step,
         )
 
-    state = await _get_or_create_state(db, client.id)
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="onboarding_step.completed",
+            target_type="onboarding_step",
+            target_id=body.step,
+            client_id=client.id,
+            metadata={"step": body.step},
+        )
+        # Suppress the audit middleware's generic fallback — we wrote the entry above.
+        structlog.contextvars.bind_contextvars(_audit_recorded=True)
 
-    completed = set(state.completed_steps or [])
-    skipped = set(state.skipped_steps or [])
-
-    if body.step not in completed:
-        completed.add(body.step)
-    # Remove from skipped if previously skipped
-    skipped.discard(body.step)
-
-    state.completed_steps = list(completed)
-    state.skipped_steps = list(skipped)
-    state.current_step = _next_step(completed, skipped)
-
-    # Mark fully complete when no steps remain
-    all_done = all(s in completed or s in skipped for s in ONBOARDING_STEP_ORDER)
-    if all_done and state.completed_at is None:
-        state.completed_at = datetime.now(UTC)
-
-    await state.save(db)
-
-    logger.info(
-        "onboarding_step_completed",
-        carrier_id=client.id,
-        user_id=current_user.id,
-        step=body.step,
-    )
-
-    return _build_read(state)
+        return _build_read(state)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "complete_onboarding_step_failed",
+            carrier_id=client.id,
+            step=body.step,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to complete onboarding step: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -182,35 +212,63 @@ async def skip_onboarding_step(
     - Advances ``current_step`` to the next eligible step.
     - Sets ``completed_at`` when all steps are either completed or skipped.
     """
-    if body.step not in _VALID_STEPS:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid step '{body.step}'. Valid steps: {sorted(_VALID_STEPS)}",
+    try:
+        if body.step not in _VALID_STEPS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid step '{body.step}'. Valid steps: {sorted(_VALID_STEPS)}",
+            )
+
+        state = await _get_or_create_state(db, client.id)
+
+        completed = set(state.completed_steps or [])
+        skipped = set(state.skipped_steps or [])
+
+        if body.step not in skipped:
+            skipped.add(body.step)
+
+        state.skipped_steps = list(skipped)
+        state.current_step = _next_step(completed, skipped)
+
+        # Mark fully complete when no steps remain
+        all_done = all(s in completed or s in skipped for s in ONBOARDING_STEP_ORDER)
+        if all_done and state.completed_at is None:
+            state.completed_at = datetime.now(UTC)
+
+        await state.save(db)
+
+        logger.info(
+            "onboarding_step_skipped",
+            carrier_id=client.id,
+            user_id=current_user.id,
+            step=body.step,
         )
 
-    state = await _get_or_create_state(db, client.id)
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="onboarding_step.skipped",
+            target_type="onboarding_step",
+            target_id=body.step,
+            client_id=client.id,
+            metadata={"step": body.step},
+        )
+        # Suppress the audit middleware's generic fallback — we wrote the entry above.
+        structlog.contextvars.bind_contextvars(_audit_recorded=True)
 
-    completed = set(state.completed_steps or [])
-    skipped = set(state.skipped_steps or [])
-
-    if body.step not in skipped:
-        skipped.add(body.step)
-
-    state.skipped_steps = list(skipped)
-    state.current_step = _next_step(completed, skipped)
-
-    # Mark fully complete when no steps remain
-    all_done = all(s in completed or s in skipped for s in ONBOARDING_STEP_ORDER)
-    if all_done and state.completed_at is None:
-        state.completed_at = datetime.now(UTC)
-
-    await state.save(db)
-
-    logger.info(
-        "onboarding_step_skipped",
-        carrier_id=client.id,
-        user_id=current_user.id,
-        step=body.step,
-    )
-
-    return _build_read(state)
+        return _build_read(state)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "skip_onboarding_step_failed",
+            carrier_id=client.id,
+            step=body.step,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to skip onboarding step: {exc}",
+        ) from exc
