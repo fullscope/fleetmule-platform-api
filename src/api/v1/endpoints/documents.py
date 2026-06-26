@@ -634,30 +634,41 @@ async def delete_document_label(
     label_index: int,
 ) -> Any:
     """Remove a label from the document by its position index (0-based)."""
-    current_labels = list(document.labels or [])
-    if label_index < 0 or label_index >= len(current_labels):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Label index {label_index} out of range (0–{len(current_labels) - 1})",
+    try:
+        current_labels = list(document.labels or [])
+        if label_index < 0 or label_index >= len(current_labels):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Label index {label_index} out of range (0–{len(current_labels) - 1})",
+            )
+
+        label = current_labels.pop(label_index)
+        document.labels = current_labels
+        flag_modified(document, "labels")
+        await document.save(db)
+        logger.info(
+            "document_label_deleted",
+            label=label,
+            document_id=document.id,
+            user_id=current_user.id,
         )
 
-    label = current_labels.pop(label_index)
-    document.labels = current_labels
-    flag_modified(document, "labels")
-    await document.save(db)
-    logger.info(
-        "document_label_deleted",
-        label=label,
-        document_id=document.id,
-        user_id=current_user.id,
-    )
-
-    result = await db.exec(
-        select(EntityDocument)
-        .where(EntityDocument.id == document.id)
-        .options(selectinload(EntityDocument.files))
-    )
-    return result.one()
+        result = await db.exec(
+            select(EntityDocument)
+            .where(EntityDocument.id == document.id)
+            .options(selectinload(EntityDocument.files))
+        )
+        return result.one()
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("delete_document_label_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete document label: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -1039,13 +1050,29 @@ async def delete_document(
     document: DocumentDep,
 ) -> None:
     """Hard delete the document record and its associated EntityDocumentFile rows."""
-    await document.delete(db)
-    logger.info(
-        "document_deleted",
-        document_id=document.id,
-        user_id=current_user.id,
-        client_id=client.id,
-    )
+    try:
+        await document.delete(db)
+        logger.info(
+            "document_deleted",
+            document_id=document.id,
+            user_id=current_user.id,
+            client_id=client.id,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_document_failed",
+            document_id=document.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete document: {exc}",
+        ) from exc
 
 
 @router.patch(
@@ -1204,45 +1231,60 @@ async def send_documents_to_telegram(
     Requires the user to have a telegram_chat_id set on their profile and
     APP_TELEGRAM_BOT_TOKEN to be configured.
     """
-    settings = get_settings()
-    chat_id, bot_token = _validate_telegram_config(current_user, settings)
-
-    # Fetch carrier-level EntityDocumentFile records only
-    stmt = (
-        select(EntityDocumentFile)
-        .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
-        .where(
-            EntityDocument.client_id == client.id,
-            EntityDocument.entity_type == EntityType.carrier,
-        )
-    )
-    result = await db.exec(stmt)
-    doc_files = list(result.all())
-
-    s3_service = get_s3_service()
-    tg_service = TelegramShareService(bot_token=bot_token)
     try:
-        share_result = await tg_service.send_all_client_documents(
-            chat_id=chat_id,
-            documents=doc_files,
-            s3_service=s3_service,
+        settings = get_settings()
+        chat_id, bot_token = _validate_telegram_config(current_user, settings)
+
+        # Fetch carrier-level EntityDocumentFile records only
+        stmt = (
+            select(EntityDocumentFile)
+            .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
+            .where(
+                EntityDocument.client_id == client.id,
+                EntityDocument.entity_type == EntityType.carrier,
+            )
         )
+        result = await db.exec(stmt)
+        doc_files = list(result.all())
+
+        s3_service = get_s3_service()
+        tg_service = TelegramShareService(bot_token=bot_token)
+        try:
+            share_result = await tg_service.send_all_client_documents(
+                chat_id=chat_id,
+                documents=doc_files,
+                s3_service=s3_service,
+            )
+        except Exception as exc:
+            logger.error(
+                "telegram_share_failed",
+                client_id=client.id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Telegram document sharing service is unavailable",
+            ) from None
+
+        return TelegramShareResponse(
+            sent_count=share_result.sent_count,
+            failed_count=share_result.failed_count,
+            errors=share_result.errors,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        logger.error(
-            "telegram_share_failed",
+        logger.exception(
+            "send_documents_to_telegram_failed",
             client_id=client.id,
             error=str(exc),
         )
         raise HTTPException(
-            status_code=502,
-            detail="Telegram document sharing service is unavailable",
-        ) from None
-
-    return TelegramShareResponse(
-        sent_count=share_result.sent_count,
-        failed_count=share_result.failed_count,
-        errors=share_result.errors,
-    )
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send documents to Telegram: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -1275,46 +1317,64 @@ async def send_driver_documents_to_telegram(
     Returns a summary with the number of documents sent, failed, and any
     per-file error messages.
     """
-    settings = get_settings()
-    chat_id, bot_token = _validate_telegram_config(current_user, settings)
-
-    stmt = (
-        select(EntityDocumentFile)
-        .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
-        .where(
-            EntityDocument.client_id == client.id,
-            EntityDocument.entity_type.in_([EntityType.driver, EntityType.candidate]),
-            EntityDocument.entity_id == driver.id,
-        )
-    )
-    result = await db.exec(stmt)
-    doc_files = list(result.all())
-
-    s3_service = get_s3_service()
-    tg_service = TelegramShareService(bot_token=bot_token)
     try:
-        share_result = await tg_service.send_all_client_documents(
-            chat_id=chat_id,
-            documents=doc_files,
-            s3_service=s3_service,
+        settings = get_settings()
+        chat_id, bot_token = _validate_telegram_config(current_user, settings)
+
+        stmt = (
+            select(EntityDocumentFile)
+            .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
+            .where(
+                EntityDocument.client_id == client.id,
+                EntityDocument.entity_type.in_(
+                    [EntityType.driver, EntityType.candidate]
+                ),
+                EntityDocument.entity_id == driver.id,
+            )
         )
+        result = await db.exec(stmt)
+        doc_files = list(result.all())
+
+        s3_service = get_s3_service()
+        tg_service = TelegramShareService(bot_token=bot_token)
+        try:
+            share_result = await tg_service.send_all_client_documents(
+                chat_id=chat_id,
+                documents=doc_files,
+                s3_service=s3_service,
+            )
+        except Exception as exc:
+            logger.error(
+                "telegram_share_failed",
+                client_id=client.id,
+                driver_id=driver.id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Telegram document sharing service is unavailable",
+            ) from None
+
+        return TelegramShareResponse(
+            sent_count=share_result.sent_count,
+            failed_count=share_result.failed_count,
+            errors=share_result.errors,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        logger.error(
-            "telegram_share_failed",
+        logger.exception(
+            "send_driver_documents_to_telegram_failed",
             client_id=client.id,
             driver_id=driver.id,
             error=str(exc),
         )
         raise HTTPException(
-            status_code=502,
-            detail="Telegram document sharing service is unavailable",
-        ) from None
-
-    return TelegramShareResponse(
-        sent_count=share_result.sent_count,
-        failed_count=share_result.failed_count,
-        errors=share_result.errors,
-    )
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send driver documents to Telegram: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -1345,46 +1405,62 @@ async def send_vehicle_documents_to_telegram(
     Returns a summary with the number of documents sent, failed, and any
     per-file error messages.
     """
-    settings = get_settings()
-    chat_id, bot_token = _validate_telegram_config(current_user, settings)
-
-    stmt = (
-        select(EntityDocumentFile)
-        .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
-        .where(
-            EntityDocument.client_id == client.id,
-            EntityDocument.entity_type == EntityType.vehicle,
-            EntityDocument.entity_id == vehicle.id,
-        )
-    )
-    result = await db.exec(stmt)
-    doc_files = list(result.all())
-
-    s3_service = get_s3_service()
-    tg_service = TelegramShareService(bot_token=bot_token)
     try:
-        share_result = await tg_service.send_all_client_documents(
-            chat_id=chat_id,
-            documents=doc_files,
-            s3_service=s3_service,
+        settings = get_settings()
+        chat_id, bot_token = _validate_telegram_config(current_user, settings)
+
+        stmt = (
+            select(EntityDocumentFile)
+            .join(EntityDocument, EntityDocumentFile.document_id == EntityDocument.id)
+            .where(
+                EntityDocument.client_id == client.id,
+                EntityDocument.entity_type == EntityType.vehicle,
+                EntityDocument.entity_id == vehicle.id,
+            )
         )
+        result = await db.exec(stmt)
+        doc_files = list(result.all())
+
+        s3_service = get_s3_service()
+        tg_service = TelegramShareService(bot_token=bot_token)
+        try:
+            share_result = await tg_service.send_all_client_documents(
+                chat_id=chat_id,
+                documents=doc_files,
+                s3_service=s3_service,
+            )
+        except Exception as exc:
+            logger.error(
+                "telegram_share_failed",
+                client_id=client.id,
+                vehicle_id=vehicle.id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Telegram document sharing service is unavailable",
+            ) from None
+
+        return TelegramShareResponse(
+            sent_count=share_result.sent_count,
+            failed_count=share_result.failed_count,
+            errors=share_result.errors,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        logger.error(
-            "telegram_share_failed",
+        logger.exception(
+            "send_vehicle_documents_to_telegram_failed",
             client_id=client.id,
             vehicle_id=vehicle.id,
             error=str(exc),
         )
         raise HTTPException(
-            status_code=502,
-            detail="Telegram document sharing service is unavailable",
-        ) from None
-
-    return TelegramShareResponse(
-        sent_count=share_result.sent_count,
-        failed_count=share_result.failed_count,
-        errors=share_result.errors,
-    )
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send vehicle documents to Telegram: {exc}",
+        ) from exc
 
 
 @router.post(

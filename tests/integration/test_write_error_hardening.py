@@ -1,4 +1,4 @@
-"""Integration tests for write-path handler try/except hardening (Batch C1 + C2 + C3 + C4).
+"""Integration tests for write-path handler try/except hardening (Batch C1 + C2 + C3 + C4 + C5).
 
 Verifies that POST/PATCH write handlers wrap their internals so an unexpected
 RuntimeError from a service/DB call surfaces as a clean JSON 500 response
@@ -15,6 +15,11 @@ Batch C4 covered handlers: update_template, preview_template, delete_template,
   link_package_to_entity, delete_agreement, archive_agreement, restore_agreement,
   update_agreement, void_package, delete_package, archive_package, restore_package,
   ai_detect_overlay_fields.
+Batch C5 covered handlers: delete_task, presign_task_attachment,
+  delete_task_attachment, create_subtask, update_subtask, toggle_subtask,
+  delete_subtask, reorder_subtasks (tasks.py); delete_document_label,
+  delete_document, send_documents_to_telegram, send_driver_documents_to_telegram,
+  send_vehicle_documents_to_telegram (documents.py).
 
 Also includes one happy-path smoke test each for create_candidate and
 create_task to confirm the hardening does not alter normal behaviour.
@@ -674,3 +679,124 @@ class TestUpdateTemplateErrorHardening:
         body = response.json()
         assert "detail" in body
         assert "Failed to update template" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C5: delete_task — db.delete raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteTaskErrorHardening:
+    """delete_task raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_delete_task_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_delete_task@example.com")
+        carrier = await _make_carrier(db, "Delete Task Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        # create_by must match current_user or user needs tasks.delete perm
+        task = await _make_task(db, carrier.id, user.id, "Task To Delete")
+
+        with patch(
+            "src.api.v1.endpoints.tasks.audit_service.record",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated audit service explosion"),
+        ):
+            response = await client.delete(
+                f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to delete task" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C5: create_subtask — db.exec raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestCreateSubtaskErrorHardening:
+    """create_subtask raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_create_subtask_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_create_subtask@example.com")
+        carrier = await _make_carrier(db, "Create Subtask Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        task = await _make_task(db, carrier.id, user.id, "Parent Task For Subtask")
+
+        with patch(
+            "src.api.v1.endpoints.tasks.Subtask.save",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated subtask save failure"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/subtasks",
+                json={"title": "Exploding Subtask"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create subtask" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C5: delete_document — document.delete raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteDocumentErrorHardening:
+    """delete_document raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_delete_document_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        from fleetmule_core.models.document import EntityDocument, EntityType
+
+        user = await _make_user(db, "harden_delete_document@example.com")
+        carrier = await _make_carrier(db, "Delete Document Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        document = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.carrier,
+            entity_id=carrier.id,
+            document_type="Insurance Certificate",
+        )
+        await document.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.documents.EntityDocument.delete",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated document delete failure"),
+        ):
+            response = await client.delete(
+                f"/api/v1/carriers/{carrier.id}/documents/{document.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to delete document" in body["detail"]
