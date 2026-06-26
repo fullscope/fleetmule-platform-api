@@ -1,23 +1,25 @@
-"""Integration tests for write-path handler try/except hardening (Batch C1).
+"""Integration tests for write-path handler try/except hardening (Batch C1 + C2).
 
 Verifies that POST/PATCH write handlers wrap their internals so an unexpected
 RuntimeError from a service/DB call surfaces as a clean JSON 500 response
 (with a ``detail`` key) — NOT an unhandled exception that would bypass
 CORSMiddleware and produce a browser net::ERR_FAILED.
 
-Covered handlers: create_candidate, create_task, complete_task.
+Batch C1 covered handlers: create_candidate, create_task, complete_task.
+Batch C2 covered handlers: create_document, create_agreement, create_package.
 
 Also includes one happy-path smoke test each for create_candidate and
 create_task to confirm the hardening does not alter normal behaviour.
 """
 
 from datetime import timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.esign import EsignStatus, EsignTemplate
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -281,3 +283,163 @@ class TestCompleteTaskErrorHardening:
         body = response.json()
         assert "detail" in body
         assert "Failed to complete task" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C2: create_document — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestCreateDocumentErrorHardening:
+    """create_document raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_create_document_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_create_document@example.com")
+        carrier = await _make_carrier(db, "Doc Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        with patch(
+            "src.api.v1.endpoints.documents.EntityDocument.save",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated DB save failure"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/documents/",
+                json={
+                    "entity_type": "driver",
+                    "entity_id": 9999,
+                    "document_type": "CDL",
+                    "s3_key": "clients/1/driver/9999/CDL/test.pdf",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create document" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C2: create_agreement — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestCreateAgreementErrorHardening:
+    """create_agreement raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_create_agreement_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_create_agreement@example.com")
+        carrier = await _make_carrier(db, "ESign Agreement Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        # Create an EsignTemplate so the handler can look it up before the
+        # RuntimeError is injected at EsignAgreement.save.
+        template = EsignTemplate(
+            client_id=carrier.id,
+            name="Test Contract",
+            category="contract",
+            s3_key="esign/templates/test.pdf",
+            status=EsignStatus.active,
+            fields_definition={},
+        )
+        await template.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.esign.EsignAgreement.save",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated ORM save failure on agreement"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/agreements",
+                json={
+                    "template_id": template.id,
+                    "entity_type": "driver",
+                    "entity_id": 1,
+                    "signers": [
+                        {
+                            "name": "Test Driver",
+                            "email": "driver@example.com",
+                            "order": 1,
+                        }
+                    ],
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create agreement" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C2: create_package — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestCreatePackageErrorHardening:
+    """create_package raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_create_package_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_create_package@example.com")
+        carrier = await _make_carrier(db, "ESign Package Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        # Create a template so the handler passes template validation before the
+        # RuntimeError is injected at EsignPackage flush/save.
+        template = EsignTemplate(
+            client_id=carrier.id,
+            name="Package Contract",
+            category="contract",
+            s3_key="esign/templates/pkg.pdf",
+            status=EsignStatus.active,
+            fields_definition={},
+            is_global=False,
+        )
+        await template.save(db)
+
+        with patch(
+            "sqlmodel.ext.asyncio.session.AsyncSession.flush",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated DB flush failure on package"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/packages",
+                json={
+                    "template_ids": [template.id],
+                    "entity_type": "driver",
+                    "entity_id": 1,
+                    "signers": [
+                        {
+                            "name": "Test Driver",
+                            "email": "pkgdriver@example.com",
+                            "order": 1,
+                        }
+                    ],
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create package" in body["detail"]
