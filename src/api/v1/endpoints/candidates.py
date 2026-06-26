@@ -2663,11 +2663,21 @@ async def regenerate_psp_pdf(
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
     try:
-        if candidate.psp_raw_response is None:
-            raise HTTPException(
-                status_code=400,
-                detail="No stored PSP response — re-run PSP to generate a fresh report.",
-            )
+        # Determine the FMCSA payload to render from. Older PSP runs (e.g.
+        # initiated via the Molly agent before the raw response was persisted)
+        # may have no stored raw payload. We still generate a report from the
+        # stored summary counts + driver identity; detail tables (inspections /
+        # violations / crashes) simply render empty when the underlying records
+        # aren't available. Only refuse when no PSP has ever been run for this
+        # candidate (nothing at all to report).
+        raw_response = candidate.psp_raw_response
+        if raw_response is None:
+            if not candidate.psp_status and not candidate.psp_order_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No PSP check on record — run PSP to generate a report.",
+                )
+            raw_response = {}
 
         order = PspOrderResult(
             status=candidate.psp_status or "",
@@ -2677,7 +2687,7 @@ async def regenerate_psp_pdf(
             violation_count=candidate.psp_violation_count,
             crash_count=candidate.psp_crash_count,
             oos_rate=candidate.psp_oos_rate,
-            raw=candidate.psp_raw_response,
+            raw=raw_response,
             auth_code=None,
         )
 
@@ -2691,7 +2701,7 @@ async def regenerate_psp_pdf(
                 extract_auth_code,
             )
 
-            auth_code = extract_auth_code(candidate.psp_raw_response)
+            auth_code = extract_auth_code(raw_response)
             if auth_code and candidate.psp_ordered_at:
                 ordered_at = candidate.psp_ordered_at
                 # SQLite returns naive datetimes; treat them as UTC.
@@ -2728,7 +2738,7 @@ async def regenerate_psp_pdf(
             # Fallback: build from the stored JSON response.
             if not pdf_bytes:
                 pdf_bytes = await asyncio.to_thread(
-                    build_psp_pdf, candidate, candidate.psp_raw_response, order
+                    build_psp_pdf, candidate, raw_response, order
                 )
 
             filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
