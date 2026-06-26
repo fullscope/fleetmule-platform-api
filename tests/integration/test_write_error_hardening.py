@@ -800,3 +800,124 @@ class TestDeleteDocumentErrorHardening:
         body = response.json()
         assert "detail" in body
         assert "Failed to delete document" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C6: create_credential — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestCreateCredentialErrorHardening:
+    """create_credential raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_create_credential_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_create_credential@example.com")
+        carrier = await _make_carrier(db, "Create Credential Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        with patch(
+            "src.api.v1.endpoints.credentials.ClientCredential.save",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated DB save failure on credential"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/credentials/",
+                json={
+                    "portal_name": "DOT Portal",
+                    "username": "testuser",
+                    "password": "secret123",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create credential" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C6: create_permit — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestCreatePermitErrorHardening:
+    """create_permit raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_create_permit_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_create_permit@example.com")
+        carrier = await _make_carrier(db, "Create Permit Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        with patch(
+            "src.api.v1.endpoints.permits.VehiclePermit.save",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated DB save failure on permit"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/permits/vehicles/9999",
+                json={
+                    "vehicle_id": 9999,
+                    "permit_type": "oregon",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create permit" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C6: invite_client_user — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestInviteClientUserErrorHardening:
+    """invite_client_user raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_invite_client_user_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_invite_user_actor@example.com")
+        carrier = await _make_carrier(db, "Invite User Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        # Patch db.flush to fail after role/user pre-checks pass
+        with patch(
+            "sqlmodel.ext.asyncio.session.AsyncSession.flush",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated DB flush failure on invite"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/users/invite",
+                json={
+                    "email": "newmember_hardening@example.com",
+                    "first_name": "New",
+                    "last_name": "Member",
+                    "carrier_role": "recruiter",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to invite user" in body["detail"]
