@@ -1,4 +1,4 @@
-"""Integration tests for write-path handler try/except hardening (Batch C1 + C2 + C3 + C4 + C5).
+"""Integration tests for write-path handler try/except hardening (Batch C1–C7).
 
 Verifies that POST/PATCH write handlers wrap their internals so an unexpected
 RuntimeError from a service/DB call surfaces as a clean JSON 500 response
@@ -20,6 +20,8 @@ Batch C5 covered handlers: delete_task, presign_task_attachment,
   delete_subtask, reorder_subtasks (tasks.py); delete_document_label,
   delete_document, send_documents_to_telegram, send_driver_documents_to_telegram,
   send_vehicle_documents_to_telegram (documents.py).
+Batch C7 covered handlers: fleet_maintenance.py mutation handlers —
+  create_work_order, create_pm_schedule (and all others in the file).
 
 Also includes one happy-path smoke test each for create_candidate and
 create_task to confirm the hardening does not alter normal behaviour.
@@ -921,3 +923,107 @@ class TestInviteClientUserErrorHardening:
         body = response.json()
         assert "detail" in body
         assert "Failed to invite user" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C7 helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_fleet_carrier(db: AsyncSession, usdot: str) -> Client:
+    carrier = Client(
+        name=f"Fleet Hardening Carrier {usdot}",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await carrier.save(db)
+    return carrier
+
+
+async def _make_fleet_vehicle(db: AsyncSession, client_id: int, unit: str = "U-1"):
+    from fleetmule_core.models.driver import Vehicle
+
+    v = Vehicle(client_id=client_id, unit_number=unit, type="tractor", status="active")
+    await v.save(db)
+    return v
+
+
+# ---------------------------------------------------------------------------
+# Batch C7: create_work_order — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestCreateWorkOrderErrorHardening:
+    """create_work_order: fleet_service.create_work_order raises RuntimeError → 500 JSON."""
+
+    @pytest.mark.asyncio
+    async def test_create_work_order_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_c7_create_wo@example.com")
+        carrier = await _make_fleet_carrier(db, "97100001")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+        vehicle = await _make_fleet_vehicle(db, carrier.id, "HARD-001")
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.fleet_service.create_work_order",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated DB explosion in create_work_order"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/vehicles/{vehicle.id}/work-orders",
+                json={
+                    "title": "Exploding Work Order",
+                    "priority": "medium",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create work order" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C7: create_pm_schedule — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestCreatePMScheduleErrorHardening:
+    """create_pm_schedule: fleet_service.create_pm_schedule raises RuntimeError → 500 JSON."""
+
+    @pytest.mark.asyncio
+    async def test_create_pm_schedule_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_c7_create_pm@example.com")
+        carrier = await _make_fleet_carrier(db, "97200001")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+        vehicle = await _make_fleet_vehicle(db, carrier.id, "HARD-PM-001")
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.fleet_service.create_pm_schedule",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated service failure in create_pm_schedule"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/vehicles/{vehicle.id}/pm-schedules",
+                json={
+                    "service_name": "Oil Change",
+                    "interval_miles": 5000,
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to create PM schedule" in body["detail"]
