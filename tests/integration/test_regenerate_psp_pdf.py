@@ -196,7 +196,7 @@ class TestRegeneratePspPdf:
         admin_user: User,
         admin_token: str,
     ):
-        """psp_raw_response is None → 400 with descriptive error message."""
+        """No PSP ever run (no status, no order, no raw) → 400."""
         carrier = await _make_carrier_with_membership(db, admin_user, usdot="RG100002")
         candidate = await _make_candidate_no_raw(db, carrier.id, last_name="NoRaw")
 
@@ -206,7 +206,104 @@ class TestRegeneratePspPdf:
         )
 
         assert resp.status_code == 400
-        assert "No stored PSP response" in resp.json()["detail"]
+        assert "No PSP check on record" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_regenerate_clear_without_raw_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Clear PSP with no records and no stored raw → 200, builds empty report.
+
+        Covers PSP checks run via the Molly agent path before the raw response
+        was persisted: a 'clear' result with zero inspections/violations/crashes
+        can still be rebuilt from the stored summary counts + driver identity.
+        """
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="RG100009")
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Clear",
+            last_name="NoRaw",
+            license_number="DL777777",
+            license_state="NV",
+            date_of_birth=date(1991, 2, 2),
+            lifecycle_stage=LifecycleStage.screening,
+            psp_raw_response=None,
+            psp_order_id="CLEAR_NORAW_001",
+            psp_status="clear",
+            psp_inspection_count=0,
+            psp_violation_count=0,
+            psp_crash_count=0,
+            psp_oos_rate=0.0,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/regenerate-psp-pdf",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.psp_report_document_id is not None
+
+    @pytest.mark.asyncio
+    async def test_regenerate_without_raw_but_with_records_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A PSP that was run must always produce a PDF — even with no stored raw.
+
+        The summary counts still render; detail tables are empty when the raw
+        records aren't available.
+        """
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="RG100010")
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Review",
+            last_name="NoRaw",
+            license_number="DL888888",
+            license_state="AZ",
+            date_of_birth=date(1989, 3, 3),
+            lifecycle_stage=LifecycleStage.screening,
+            psp_raw_response=None,
+            psp_order_id="REVIEW_NORAW_001",
+            psp_status="review",
+            psp_inspection_count=2,
+            psp_violation_count=1,
+            psp_crash_count=1,
+            psp_oos_rate=0.0,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{driver.id}/regenerate-psp-pdf",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.psp_report_document_id is not None
 
     @pytest.mark.asyncio
     async def test_regenerate_creates_activity_entry(
