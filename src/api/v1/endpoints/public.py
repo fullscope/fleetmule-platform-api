@@ -3450,6 +3450,10 @@ async def sign_esign_document(
         signing_url = (
             f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{next_signer.token}"
         )
+        next_signer_carrier = await Carrier.find(db, agreement.client_id)
+        next_signer_carrier_name = (
+            next_signer_carrier.name if next_signer_carrier else None
+        )
 
         next_signer_email_event = EsignEvent(
             agreement_id=agreement.id,
@@ -3476,6 +3480,7 @@ async def sign_esign_document(
                     signer_email=next_signer_email,
                     agreement_title=agreement_title,
                     signing_url=signing_url,
+                    client_name=next_signer_carrier_name,
                     **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req"),
                 ),
             )

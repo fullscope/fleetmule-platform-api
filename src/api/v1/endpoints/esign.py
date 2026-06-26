@@ -2161,6 +2161,7 @@ async def create_agreement(
                     signer_email=first_signer.email,
                     agreement_title=agreement_title,
                     signing_url=signing_url,
+                    client_name=client.name,
                     **idem_kwargs(
                         f"esign:agr:{agreement.id}:sgn:{first_signer.id}:req"
                     ),
@@ -3180,6 +3181,7 @@ async def create_package(
                     document_count=len(resolved_template_ids),
                     document_names=template_names,
                     signing_url=signing_url,
+                    client_name=client.name,
                     **idem_kwargs(f"esign:pkg:{package.id}:req"),
                 )
             except MessageRejectedError as exc:
