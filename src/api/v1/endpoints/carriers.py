@@ -22,7 +22,13 @@ from fastapi import (
 )
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
+from fleetmule_core.models.driver import (
+    Driver,
+    DriverStatus,
+    LifecycleStage,
+    Vehicle,
+    VehicleStatus,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_admin_service import (
     create_custom_carrier_role,
@@ -97,6 +103,7 @@ async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRe
         .where(
             Driver.client_id == carrier.id,
             Driver.lifecycle_stage == LifecycleStage.active,
+            Driver.status == DriverStatus.active,
             Driver.archived_at.is_(None),
         )
     )
@@ -139,6 +146,7 @@ async def _build_carrier_read_bulk(
         .where(
             col(Driver.client_id).in_(carrier_ids),
             Driver.lifecycle_stage == LifecycleStage.active,
+            Driver.status == DriverStatus.active,
             Driver.archived_at.is_(None),
         )
         .group_by(col(Driver.client_id))
