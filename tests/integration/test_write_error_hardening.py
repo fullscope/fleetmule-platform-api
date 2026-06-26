@@ -1,4 +1,4 @@
-"""Integration tests for write-path handler try/except hardening (Batch C1 + C2).
+"""Integration tests for write-path handler try/except hardening (Batch C1 + C2 + C3).
 
 Verifies that POST/PATCH write handlers wrap their internals so an unexpected
 RuntimeError from a service/DB call surfaces as a clean JSON 500 response
@@ -7,6 +7,8 @@ CORSMiddleware and produce a browser net::ERR_FAILED.
 
 Batch C1 covered handlers: create_candidate, create_task, complete_task.
 Batch C2 covered handlers: create_document, create_agreement, create_package.
+Batch C3 covered handlers: archive_candidate (DELETE), send_application, complete_step,
+  and all other remaining mutation handlers in candidates.py.
 
 Also includes one happy-path smoke test each for create_candidate and
 create_task to confirm the hardening does not alter normal behaviour.
@@ -443,3 +445,76 @@ class TestCreatePackageErrorHardening:
         body = response.json()
         assert "detail" in body
         assert "Failed to create package" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C3: archive_candidate (DELETE) — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestArchiveCandidateErrorHardening:
+    """archive_candidate (DELETE) raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_archive_candidate_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_archive_candidate@example.com")
+        carrier = await _make_carrier(db, "Archive Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+        candidate = await _make_candidate(db, carrier.id)
+
+        with patch(
+            "src.api.v1.endpoints.candidates.hiring_service.archive_candidate",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated archive service explosion"),
+        ):
+            response = await client.delete(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to delete candidate" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C3: complete_step_manually — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestCompleteStepErrorHardening:
+    """complete_step_manually raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_complete_step_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_complete_step@example.com")
+        carrier = await _make_carrier(db, "Complete Step Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+        candidate = await _make_candidate(db, carrier.id)
+
+        with patch(
+            "src.api.v1.endpoints.candidates.hiring_service.complete_step_manually",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated step completion failure"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/complete-step",
+                json={"step": "cdl_review"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to complete step" in body["detail"]

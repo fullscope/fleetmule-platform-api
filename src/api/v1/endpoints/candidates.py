@@ -390,18 +390,31 @@ async def update_application_link(
     - ``enabled``: toggle the link on/off.
     - ``regenerate``: issue a new token, invalidating the old shared URL.
     """
-    if body.enabled is not None:
-        client.public_application_enabled = body.enabled
+    try:
+        if body.enabled is not None:
+            client.public_application_enabled = body.enabled
 
-    if body.regenerate:
-        client.public_application_token = secrets.token_urlsafe(32)
+        if body.regenerate:
+            client.public_application_token = secrets.token_urlsafe(32)
 
-    # Lazily generate a token if one doesn't exist yet
-    if client.public_application_token is None:
-        client.public_application_token = secrets.token_urlsafe(32)
+        # Lazily generate a token if one doesn't exist yet
+        if client.public_application_token is None:
+            client.public_application_token = secrets.token_urlsafe(32)
 
-    await client.save(db)
-    return _build_application_link_read(client)
+        await client.save(db)
+        return _build_application_link_read(client)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_application_link_failed", client_id=client.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update application link: {exc}",
+        ) from exc
 
 
 @router.get("/{candidate_id}", response_model=CandidateDetailRead)
@@ -512,10 +525,22 @@ async def archive_candidate(
         await hiring_service.archive_candidate(
             db, actor=current_user, client_id=candidate.client_id, candidate=candidate
         )
+    except HTTPException:
+        raise
     except DomainPermissionDenied:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "archive_candidate_failed", candidate_id=candidate.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete candidate: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -530,17 +555,30 @@ async def restore_candidate(
     candidate_id: int,
 ) -> Any:
     """Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."""
-    candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client.id)
     try:
-        return await hiring_service.restore_candidate(
-            db, actor=current_user, client_id=client.id, candidate=candidate
+        candidate = await hiring_service.find_by_id_for_client(
+            db, candidate_id, client.id
         )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
-    except DomainPermissionDenied:
+        try:
+            return await hiring_service.restore_candidate(
+                db, actor=current_user, client_id=client.id, candidate=candidate
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
+        except DomainPermissionDenied:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+            ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "restore_candidate_failed", candidate_id=candidate_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-        ) from None
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to restore candidate: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -668,48 +706,60 @@ async def send_application(
     send_sms = body.send_sms if body else False
 
     try:
-        result = await hiring_service.send_application_link(
-            db,
-            actor=current_user,
+        try:
+            result = await hiring_service.send_application_link(
+                db,
+                actor=current_user,
+                client_id=client.id,
+                candidate=candidate,
+                client_name=client.name,
+                frontend_base_url=get_settings().FRONTEND_BASE_URL,
+                send_email=send_email,
+                send_sms=send_sms,
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
+
+        # Send SMS inline so delivery errors surface as actionable 4xx responses
+        if send_sms and "sms_pending" in result.get("channels", []):
+            application_link = f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
+            sms_service = get_sms_service()
+            if sms_service.is_configured():
+                try:
+                    await sms_service.send_hiring_sms(
+                        candidate,
+                        "application_link",
+                        {
+                            "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                            "clientName": client.name,
+                            "applicationLink": application_link,
+                        },
+                    )
+                except SmsInvalidNumberError as exc:
+                    phone = candidate.phone or "unknown"
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"SMS could not be sent — the phone number {phone} appears to be "
+                            "invalid. Please update the candidate's phone number."
+                        ),
+                    ) from exc
+
+        warnings = result.get("warnings", [])
+        return SendApplicationResponse(candidate=candidate, warnings=warnings)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "send_application_failed",
+            candidate_id=candidate.id,
             client_id=client.id,
-            candidate=candidate,
-            client_name=client.name,
-            frontend_base_url=get_settings().FRONTEND_BASE_URL,
-            send_email=send_email,
-            send_sms=send_sms,
+            error=str(exc),
         )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
-
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
-    if send_sms and "sms_pending" in result.get("channels", []):
-        application_link = (
-            f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
-        )
-        sms_service = get_sms_service()
-        if sms_service.is_configured():
-            try:
-                await sms_service.send_hiring_sms(
-                    candidate,
-                    "application_link",
-                    {
-                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                        "clientName": client.name,
-                        "applicationLink": application_link,
-                    },
-                )
-            except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
-
-    warnings = result.get("warnings", [])
-    return SendApplicationResponse(candidate=candidate, warnings=warnings)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send application: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -729,46 +779,60 @@ async def send_consents(
     send_sms = body.send_sms if body else False
 
     try:
-        result = await hiring_service.send_consent_link(
-            db,
-            actor=current_user,
+        try:
+            result = await hiring_service.send_consent_link(
+                db,
+                actor=current_user,
+                client_id=client.id,
+                candidate=candidate,
+                client_name=client.name,
+                frontend_base_url=get_settings().FRONTEND_BASE_URL,
+                send_email=send_email,
+                send_sms=send_sms,
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
+
+        # Send SMS inline so delivery errors surface as actionable 4xx responses
+        if send_sms and "sms_pending" in result.get("channels", []):
+            consent_url = result.get("consent_url", "")
+            sms_service = get_sms_service()
+            if sms_service.is_configured():
+                try:
+                    await sms_service.send_hiring_sms(
+                        candidate,
+                        "consent_link",
+                        {
+                            "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                            "clientName": client.name,
+                            "applicationLink": consent_url,
+                        },
+                    )
+                except SmsInvalidNumberError as exc:
+                    phone = candidate.phone or "unknown"
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"SMS could not be sent — the phone number {phone} appears to be "
+                            "invalid. Please update the candidate's phone number."
+                        ),
+                    ) from exc
+
+        warnings = result.get("warnings", [])
+        return SendConsentsResponse(candidate=candidate, warnings=warnings)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "send_consents_failed",
+            candidate_id=candidate.id,
             client_id=client.id,
-            candidate=candidate,
-            client_name=client.name,
-            frontend_base_url=get_settings().FRONTEND_BASE_URL,
-            send_email=send_email,
-            send_sms=send_sms,
+            error=str(exc),
         )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
-
-    # Send SMS inline so delivery errors surface as actionable 4xx responses
-    if send_sms and "sms_pending" in result.get("channels", []):
-        consent_url = result.get("consent_url", "")
-        sms_service = get_sms_service()
-        if sms_service.is_configured():
-            try:
-                await sms_service.send_hiring_sms(
-                    candidate,
-                    "consent_link",
-                    {
-                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                        "clientName": client.name,
-                        "applicationLink": consent_url,
-                    },
-                )
-            except SmsInvalidNumberError as exc:
-                phone = candidate.phone or "unknown"
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"SMS could not be sent — the phone number {phone} appears to be "
-                        "invalid. Please update the candidate's phone number."
-                    ),
-                ) from exc
-
-    warnings = result.get("warnings", [])
-    return SendConsentsResponse(candidate=candidate, warnings=warnings)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send consents: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -787,17 +851,28 @@ async def withdraw_application(
     reason = body.reason if body else None
 
     try:
-        await hiring_service.withdraw_application_link(
-            db,
-            actor=user,
-            candidate=candidate,
-            reason=reason,
-        )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
+        try:
+            await hiring_service.withdraw_application_link(
+                db,
+                actor=user,
+                candidate=candidate,
+                reason=reason,
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
 
-    await db.commit()
-    return {"status": "withdrawn"}
+        await db.commit()
+        return {"status": "withdrawn"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "withdraw_application_failed", candidate_id=candidate.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to withdraw application: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -816,17 +891,28 @@ async def withdraw_consents(
     reason = body.reason if body else None
 
     try:
-        await hiring_service.withdraw_consent_link(
-            db,
-            actor=user,
-            candidate=candidate,
-            reason=reason,
-        )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
+        try:
+            await hiring_service.withdraw_consent_link(
+                db,
+                actor=user,
+                candidate=candidate,
+                reason=reason,
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
 
-    await db.commit()
-    return {"status": "withdrawn"}
+        await db.commit()
+        return {"status": "withdrawn"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "withdraw_consents_failed", candidate_id=candidate.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to withdraw consents: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -845,17 +931,28 @@ async def reject_application(
     reason = body.reason if body else None
 
     try:
-        await hiring_service.reject_application(
-            db,
-            actor=user,
-            candidate=candidate,
-            reason=reason,
-        )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
+        try:
+            await hiring_service.reject_application(
+                db,
+                actor=user,
+                candidate=candidate,
+                reason=reason,
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
 
-    await db.commit()
-    return {"status": "rejected"}
+        await db.commit()
+        return {"status": "rejected"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "reject_application_failed", candidate_id=candidate.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to reject application: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -1509,11 +1606,25 @@ async def run_mvr(
 ) -> Any:
     """Initiate an MVR (Motor Vehicle Report) check."""
     try:
-        return await hiring_service.run_mvr(
-            db, actor=current_user, client_id=client.id, candidate=candidate
+        try:
+            return await hiring_service.run_mvr(
+                db, actor=current_user, client_id=client.id, candidate=candidate
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "run_mvr_failed",
+            candidate_id=candidate.id,
+            client_id=client.id,
+            error=str(exc),
         )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to run MVR check: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -1673,30 +1784,45 @@ async def query_clearinghouse_check(
             ),
         )
 
-    # Core sets DB status AND enqueues the Celery task in one call.
-    candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
-        db,
-        actor=current_user,
-        client_id=candidate.client_id,
-        candidate=candidate,
-        query_type=query_type,
-        employer_usdot=employer_usdot,
-    )
-
-    if task_id is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Clearinghouse queue is unavailable, please retry shortly",
+    try:
+        # Core sets DB status AND enqueues the Celery task in one call.
+        candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type,
+            employer_usdot=employer_usdot,
         )
 
-    return JSONResponse(
-        status_code=202,
-        content={
-            "task_id": task_id,
-            "status": ClearinghouseSubmissionStatus.dispatched.value,
-            "message": f"Clearinghouse {query_type.value} check dispatched",
-        },
-    )
+        if task_id is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Clearinghouse queue is unavailable, please retry shortly",
+            )
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "task_id": task_id,
+                "status": ClearinghouseSubmissionStatus.dispatched.value,
+                "message": f"Clearinghouse {query_type.value} check dispatched",
+            },
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "query_clearinghouse_check_failed",
+            candidate_id=candidate.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to run clearinghouse check: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -1783,44 +1909,57 @@ async def retry_clearinghouse_check(
             )
 
     try:
-        (
-            candidate,
-            resolved_qt,
-            task_id,
-        ) = await hiring_service.retry_clearinghouse_check(
-            db,
-            actor=current_user,
-            client_id=candidate.client_id,
-            candidate=candidate,
-            query_type=query_type_override,
-        )
-    except DomainValidationError as exc:
-        # Core raises ValidationError for non-retryable state (not missing
-        # fields -- those are now caught by the pre-check above with 400).
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        try:
+            (
+                candidate,
+                resolved_qt,
+                task_id,
+            ) = await hiring_service.retry_clearinghouse_check(
+                db,
+                actor=current_user,
+                client_id=candidate.client_id,
+                candidate=candidate,
+                query_type=query_type_override,
+            )
+        except DomainValidationError as exc:
+            # Core raises ValidationError for non-retryable state (not missing
+            # fields -- those are now caught by the pre-check above with 400).
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    if task_id is None:
+        if task_id is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Clearinghouse queue is unavailable, please retry shortly",
+            )
+
+        logger.info(
+            "clearinghouse_check_retried",
+            driver_id=candidate.id,
+            query_type=str(resolved_qt),
+            task_id=task_id,
+            user_id=current_user.id,
+        )
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "task_id": task_id,
+                "status": ClearinghouseSubmissionStatus.dispatched.value,
+                "message": f"Clearinghouse {resolved_qt.value} check retry dispatched",
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "retry_clearinghouse_check_failed",
+            candidate_id=candidate.id,
+            error=str(exc),
+        )
         raise HTTPException(
-            status_code=503,
-            detail="Clearinghouse queue is unavailable, please retry shortly",
-        )
-
-    logger.info(
-        "clearinghouse_check_retried",
-        driver_id=candidate.id,
-        query_type=str(resolved_qt),
-        task_id=task_id,
-        user_id=current_user.id,
-    )
-
-    return JSONResponse(
-        status_code=202,
-        content={
-            "task_id": task_id,
-            "status": ClearinghouseSubmissionStatus.dispatched.value,
-            "message": f"Clearinghouse {resolved_qt.value} check retry dispatched",
-        },
-    )
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to retry clearinghouse check: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -1843,40 +1982,53 @@ async def cancel_clearinghouse_check(
     query_type_override = body.query_type if body and body.query_type else None
 
     try:
-        (
-            candidate,
-            resolved_qt,
-            portal_cancel_pending,
-        ) = await hiring_service.cancel_clearinghouse_check(
-            db,
-            actor=current_user,
-            client_id=candidate.client_id,
-            candidate=candidate,
-            query_type=query_type_override,
+        try:
+            (
+                candidate,
+                resolved_qt,
+                portal_cancel_pending,
+            ) = await hiring_service.cancel_clearinghouse_check(
+                db,
+                actor=current_user,
+                client_id=candidate.client_id,
+                candidate=candidate,
+                query_type=query_type_override,
+            )
+        except DomainValidationError as exc:
+            # No in-flight check to cancel.
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        logger.info(
+            "clearinghouse_check_cancelled",
+            driver_id=candidate.id,
+            query_type=str(resolved_qt),
+            portal_cancel_pending=portal_cancel_pending,
+            user_id=current_user.id,
         )
-    except DomainValidationError as exc:
-        # No in-flight check to cancel.
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    logger.info(
-        "clearinghouse_check_cancelled",
-        driver_id=candidate.id,
-        query_type=str(resolved_qt),
-        portal_cancel_pending=portal_cancel_pending,
-        user_id=current_user.id,
-    )
-
-    message = (
-        f"Clearinghouse {resolved_qt.value} check cancelled — "
-        "cancelling the query on the FMCSA Clearinghouse portal…"
-        if portal_cancel_pending
-        else f"Clearinghouse {resolved_qt.value} check cancelled"
-    )
-    return {
-        "status": "cancelled",
-        "portal_cancel_pending": portal_cancel_pending,
-        "message": message,
-    }
+        message = (
+            f"Clearinghouse {resolved_qt.value} check cancelled — "
+            "cancelling the query on the FMCSA Clearinghouse portal…"
+            if portal_cancel_pending
+            else f"Clearinghouse {resolved_qt.value} check cancelled"
+        )
+        return {
+            "status": "cancelled",
+            "portal_cancel_pending": portal_cancel_pending,
+            "message": message,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "cancel_clearinghouse_check_failed",
+            candidate_id=candidate.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to cancel clearinghouse check: {exc}",
+        ) from exc
 
 
 # ──────────────────────────────────────────────
@@ -1916,106 +2068,121 @@ async def refresh_mvr_status(
     candidate: DriverDep,
 ) -> Any:
     """Poll the MVR provider for the latest order status and update the DB."""
-    if not candidate.mvr_order_id:
-        raise HTTPException(status_code=400, detail="No MVR order to refresh")
-
-    if (
-        candidate.mvr_status not in (None, "pending")
-        and candidate.mvr_report_document_id
-    ):
-        # Already terminal AND PDF already attached — nothing to do.
-        # If the status is terminal but mvr_report_document_id is still None
-        # (e.g., the PDF attach failed on the webhook postback), we fall through
-        # so the user-initiated poll can retry attaching the PDF.
-        return candidate
-
-    from fleetmule_core.services.mvr_service import get_mvr_service
-
-    mvr_service = get_mvr_service()
     try:
-        status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
-    except (ValueError, NotImplementedError):
-        raise HTTPException(
-            status_code=502, detail="Unable to fetch status from MVR provider"
-        ) from None
+        if not candidate.mvr_order_id:
+            raise HTTPException(status_code=400, detail="No MVR order to refresh")
 
-    # The status polling endpoint returns nested: {"orderDetail": {"status": ..., "reportUrl": ...}}
-    # while the webhook postback sends flat: {"orderStatus": ..., "reportUrl": ...}
-    order_detail = status_data.get("orderDetail") or {}
-    raw_status: str = (
-        (order_detail.get("status") or status_data.get("orderStatus") or "")
-        .strip()
-        .lower()
-    )
+        if (
+            candidate.mvr_status not in (None, "pending")
+            and candidate.mvr_report_document_id
+        ):
+            # Already terminal AND PDF already attached — nothing to do.
+            # If the status is terminal but mvr_report_document_id is still None
+            # (e.g., the PDF attach failed on the webhook postback), we fall through
+            # so the user-initiated poll can retry attaching the PDF.
+            return candidate
 
-    STATUS_MAP: dict[str, str] = {
-        "new": "pending",
-        "pending": "pending",
-        "app-pending": "pending",
-        "app-ready": "pending",
-        "dispatched qc": "pending",
-        "draft": "pending",
-        "end-user": "pending",
-        "pre-pull": "pending",
-        "pending review": "pending",
-        "qa review": "pending",
-        "client message": "pending",
-        "archived": "pending",
-        "complete": "clear",
-        "internal-error": "error",
-        "canceled": "cancelled",
-    }
-    normalized = STATUS_MAP.get(raw_status, "pending")
-    is_complete = raw_status == "complete"
-    report_url: str | None = (
-        order_detail.get("reportUrl") or status_data.get("reportUrl") or None
-    )
+        from fleetmule_core.services.mvr_service import get_mvr_service
 
-    candidate.mvr_status = normalized
-    if normalized == "clear":
-        candidate.mvr_result = "pass"
-    elif normalized in ("error", "cancelled"):
-        candidate.mvr_result = None
-    elif normalized != "pending":
-        candidate.mvr_result = "review"
-    if report_url:
-        candidate.mvr_report_url = report_url
-    if is_complete:
-        candidate.mvr_completed_at = datetime.now(UTC)
-    await candidate.save(db)
-
-    # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
-    # Guard against re-delivery: skip if a document is already attached.
-    if is_complete and not candidate.mvr_report_document_id:
+        mvr_service = get_mvr_service()
         try:
-            from fleetmule_core.services.mvr_service import get_mvr_service as _get_mvr
-            from fleetmule_core.services.screening_report_service import (
-                attach_screening_report,
-            )
+            status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
+        except (ValueError, NotImplementedError):
+            raise HTTPException(
+                status_code=502, detail="Unable to fetch status from MVR provider"
+            ) from None
 
-            _mvr_service = _get_mvr()
-            pdf_bytes = await _mvr_service.get_order_report_pdf(candidate.mvr_order_id)
-            if pdf_bytes:
-                filename = f"MVR_{candidate.last_name}_{candidate.mvr_order_id}.pdf"
-                _, doc_id = await attach_screening_report(
-                    db,
-                    candidate,
-                    pdf_bytes,
-                    document_type=MVR_REPORT_DOC_TYPE,
-                    filename=filename,
-                    uploaded_by_id=str(current_user.id),  # user-initiated poll
+        # The status polling endpoint returns nested: {"orderDetail": {"status": ..., "reportUrl": ...}}
+        # while the webhook postback sends flat: {"orderStatus": ..., "reportUrl": ...}
+        order_detail = status_data.get("orderDetail") or {}
+        raw_status: str = (
+            (order_detail.get("status") or status_data.get("orderStatus") or "")
+            .strip()
+            .lower()
+        )
+
+        STATUS_MAP: dict[str, str] = {
+            "new": "pending",
+            "pending": "pending",
+            "app-pending": "pending",
+            "app-ready": "pending",
+            "dispatched qc": "pending",
+            "draft": "pending",
+            "end-user": "pending",
+            "pre-pull": "pending",
+            "pending review": "pending",
+            "qa review": "pending",
+            "client message": "pending",
+            "archived": "pending",
+            "complete": "clear",
+            "internal-error": "error",
+            "canceled": "cancelled",
+        }
+        normalized = STATUS_MAP.get(raw_status, "pending")
+        is_complete = raw_status == "complete"
+        report_url: str | None = (
+            order_detail.get("reportUrl") or status_data.get("reportUrl") or None
+        )
+
+        candidate.mvr_status = normalized
+        if normalized == "clear":
+            candidate.mvr_result = "pass"
+        elif normalized in ("error", "cancelled"):
+            candidate.mvr_result = None
+        elif normalized != "pending":
+            candidate.mvr_result = "review"
+        if report_url:
+            candidate.mvr_report_url = report_url
+        if is_complete:
+            candidate.mvr_completed_at = datetime.now(UTC)
+        await candidate.save(db)
+
+        # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
+        # Guard against re-delivery: skip if a document is already attached.
+        if is_complete and not candidate.mvr_report_document_id:
+            try:
+                from fleetmule_core.services.mvr_service import (
+                    get_mvr_service as _get_mvr,
                 )
-                candidate.mvr_report_document_id = doc_id
-                await candidate.save(db)
-        except Exception as exc:
-            logger.error(
-                "mvr_pdf_attach_failed",
-                driver_id=candidate.id,
-                order_guid=candidate.mvr_order_id,
-                error=str(exc),
-            )
+                from fleetmule_core.services.screening_report_service import (
+                    attach_screening_report,
+                )
 
-    return candidate
+                _mvr_service = _get_mvr()
+                pdf_bytes = await _mvr_service.get_order_report_pdf(
+                    candidate.mvr_order_id
+                )
+                if pdf_bytes:
+                    filename = f"MVR_{candidate.last_name}_{candidate.mvr_order_id}.pdf"
+                    _, doc_id = await attach_screening_report(
+                        db,
+                        candidate,
+                        pdf_bytes,
+                        document_type=MVR_REPORT_DOC_TYPE,
+                        filename=filename,
+                        uploaded_by_id=str(current_user.id),  # user-initiated poll
+                    )
+                    candidate.mvr_report_document_id = doc_id
+                    await candidate.save(db)
+            except Exception as exc:
+                logger.error(
+                    "mvr_pdf_attach_failed",
+                    driver_id=candidate.id,
+                    order_guid=candidate.mvr_order_id,
+                    error=str(exc),
+                )
+
+        return candidate
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "refresh_mvr_status_failed", candidate_id=candidate.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to refresh MVR status: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -2079,14 +2246,30 @@ async def cdl_review(
     body: CdlReviewUpdate,
 ) -> Any:
     """Record CDL review result."""
-    return await hiring_service.record_cdl_review(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        status=body.status,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.record_cdl_review(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            status=body.status,
+            notes=body.notes,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "cdl_review_failed",
+            candidate_id=candidate.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record CDL review: {exc}",
+        ) from exc
 
 
 # ──────────────────────────────────────────────
@@ -2108,20 +2291,34 @@ async def send_insurance_notification(
 ) -> Any:
     """Send insurance notification emails for a candidate."""
     try:
-        result = await hiring_service.send_insurance_notification(
-            db,
-            actor=current_user,
+        try:
+            result = await hiring_service.send_insurance_notification(
+                db,
+                actor=current_user,
+                client_id=client.id,
+                candidate=candidate,
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
+        except DomainPermissionDenied:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+            ) from None
+        await db.commit()
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "send_insurance_notification_failed",
+            candidate_id=candidate.id,
             client_id=client.id,
-            candidate=candidate,
+            error=str(exc),
         )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
-    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-        ) from None
-    await db.commit()
-    return result
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send insurance notification: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2139,20 +2336,36 @@ async def record_insurance_response(
 ) -> Any:
     """Record insurance company's response for a candidate."""
     try:
-        result = await hiring_service.record_insurance_response(
-            db,
-            actor=current_user,
+        try:
+            result = await hiring_service.record_insurance_response(
+                db,
+                actor=current_user,
+                client_id=client.id,
+                candidate=candidate,
+                result=body.result,
+                notes=body.notes,
+            )
+        except DomainPermissionDenied:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+            ) from None
+        await db.commit()
+        return result
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "record_insurance_response_failed",
+            candidate_id=candidate.id,
             client_id=client.id,
-            candidate=candidate,
-            result=body.result,
-            notes=body.notes,
+            error=str(exc),
         )
-    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-        ) from None
-    await db.commit()
-    return result
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record insurance response: {exc}",
+        ) from exc
 
 
 # ──────────────────────────────────────────────
@@ -2174,16 +2387,32 @@ async def schedule_drug_test(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Send scheduling link and update drug test status to scheduled."""
-    return await hiring_service.schedule_drug_test(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        client_name=client.name,
-        scheduling_url=body.scheduling_url,
-        clinic_name=body.clinic_name,
-        scheduled_date=body.scheduled_date,
-    )
+    try:
+        return await hiring_service.schedule_drug_test(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            client_name=client.name,
+            scheduling_url=body.scheduling_url,
+            clinic_name=body.clinic_name,
+            scheduled_date=body.scheduled_date,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "schedule_drug_test_failed",
+            candidate_id=candidate.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to schedule drug test: {exc}",
+        ) from exc
 
 
 @router.put(
@@ -2199,14 +2428,30 @@ async def record_drug_test_result(
     body: DrugTestResultRequest,
 ) -> Any:
     """Record drug test result (passed/failed/cancelled)."""
-    return await hiring_service.record_drug_test_result(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        result=body.result,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.record_drug_test_result(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            result=body.result,
+            notes=body.notes,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "record_drug_test_result_failed",
+            candidate_id=candidate.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record drug test result: {exc}",
+        ) from exc
 
 
 # Terminal PSP statuses that lock the step against re-runs. A terminal result has
@@ -2417,111 +2662,126 @@ async def regenerate_psp_pdf(
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
-    if candidate.psp_raw_response is None:
-        raise HTTPException(
-            status_code=400,
-            detail="No stored PSP response — re-run PSP to generate a fresh report.",
-        )
-
-    order = PspOrderResult(
-        status=candidate.psp_status or "",
-        order_id=candidate.psp_order_id or "",
-        report_url=candidate.psp_report_url,
-        inspection_count=candidate.psp_inspection_count,
-        violation_count=candidate.psp_violation_count,
-        crash_count=candidate.psp_crash_count,
-        oos_rate=candidate.psp_oos_rate,
-        raw=candidate.psp_raw_response,
-        auth_code=None,
-    )
-
     try:
-        pdf_bytes: bytes | None = None
-
-        # Try downloading the original FMCSA PDF if within the 5-day window.
-        # FMCSA PSP reports expire 120 hours (5 days) after the /Records call.
-        _PSP_REPORT_EXPIRY_HOURS = 120
-        from fleetmule_core.services.psp_service.fmcsa_provider import extract_auth_code
-
-        auth_code = extract_auth_code(candidate.psp_raw_response)
-        if auth_code and candidate.psp_ordered_at:
-            ordered_at = candidate.psp_ordered_at
-            # SQLite returns naive datetimes; treat them as UTC.
-            if ordered_at.tzinfo is None:
-                ordered_at = ordered_at.replace(tzinfo=UTC)
-            expiry = ordered_at + timedelta(hours=_PSP_REPORT_EXPIRY_HOURS)
-            if datetime.now(UTC) < expiry:
-                from fleetmule_core.services.psp_service import (
-                    get_psp_service as _get_psp,
-                )
-
-                try:
-                    pdf_bytes = await _get_psp().download_report_pdf(
-                        auth_code,
-                    )
-                    if pdf_bytes:
-                        logger.info(
-                            "psp_regenerate_fmcsa_pdf_downloaded",
-                            candidate_id=candidate.id,
-                            size_bytes=len(pdf_bytes),
-                        )
-                except Exception:
-                    logger.warning(
-                        "psp_regenerate_fmcsa_pdf_download_failed",
-                        candidate_id=candidate.id,
-                        exc_info=True,
-                    )
-            else:
-                logger.info(
-                    "psp_regenerate_report_expired",
-                    candidate_id=candidate.id,
-                )
-
-        # Fallback: build from the stored JSON response.
-        if not pdf_bytes:
-            pdf_bytes = await asyncio.to_thread(
-                build_psp_pdf, candidate, candidate.psp_raw_response, order
+        if candidate.psp_raw_response is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No stored PSP response — re-run PSP to generate a fresh report.",
             )
 
-        filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
-        _, doc_id = await attach_screening_report(
-            db,
-            candidate,
-            pdf_bytes,
-            document_type=PSP_REPORT_DOC_TYPE,
-            filename=filename,
-            uploaded_by_id=str(current_user.id),
+        order = PspOrderResult(
+            status=candidate.psp_status or "",
+            order_id=candidate.psp_order_id or "",
+            report_url=candidate.psp_report_url,
+            inspection_count=candidate.psp_inspection_count,
+            violation_count=candidate.psp_violation_count,
+            crash_count=candidate.psp_crash_count,
+            oos_rate=candidate.psp_oos_rate,
+            raw=candidate.psp_raw_response,
+            auth_code=None,
         )
+
+        try:
+            pdf_bytes: bytes | None = None
+
+            # Try downloading the original FMCSA PDF if within the 5-day window.
+            # FMCSA PSP reports expire 120 hours (5 days) after the /Records call.
+            _PSP_REPORT_EXPIRY_HOURS = 120
+            from fleetmule_core.services.psp_service.fmcsa_provider import (
+                extract_auth_code,
+            )
+
+            auth_code = extract_auth_code(candidate.psp_raw_response)
+            if auth_code and candidate.psp_ordered_at:
+                ordered_at = candidate.psp_ordered_at
+                # SQLite returns naive datetimes; treat them as UTC.
+                if ordered_at.tzinfo is None:
+                    ordered_at = ordered_at.replace(tzinfo=UTC)
+                expiry = ordered_at + timedelta(hours=_PSP_REPORT_EXPIRY_HOURS)
+                if datetime.now(UTC) < expiry:
+                    from fleetmule_core.services.psp_service import (
+                        get_psp_service as _get_psp,
+                    )
+
+                    try:
+                        pdf_bytes = await _get_psp().download_report_pdf(
+                            auth_code,
+                        )
+                        if pdf_bytes:
+                            logger.info(
+                                "psp_regenerate_fmcsa_pdf_downloaded",
+                                candidate_id=candidate.id,
+                                size_bytes=len(pdf_bytes),
+                            )
+                    except Exception:
+                        logger.warning(
+                            "psp_regenerate_fmcsa_pdf_download_failed",
+                            candidate_id=candidate.id,
+                            exc_info=True,
+                        )
+                else:
+                    logger.info(
+                        "psp_regenerate_report_expired",
+                        candidate_id=candidate.id,
+                    )
+
+            # Fallback: build from the stored JSON response.
+            if not pdf_bytes:
+                pdf_bytes = await asyncio.to_thread(
+                    build_psp_pdf, candidate, candidate.psp_raw_response, order
+                )
+
+            filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
+            _, doc_id = await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type=PSP_REPORT_DOC_TYPE,
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.error(
+                "psp_pdf_regenerate_failed",
+                candidate_id=candidate.id,
+                order_id=candidate.psp_order_id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="PDF regeneration failed. Please try again or contact support.",
+            ) from exc
+
+        candidate.psp_report_document_id = doc_id
+        await candidate.save(db)
+
+        activity = CandidateActivity(
+            driver_id=candidate.id,
+            type="psp_pdf_regenerated",
+            description=(
+                f"PSP PDF regenerated by {current_user.first_name} {current_user.last_name}"
+            ),
+            metadata_={
+                "order_id": candidate.psp_order_id,
+                "document_id": doc_id,
+            },
+            actor_id=str(current_user.id),
+        )
+        await activity.save(db)
+
+        return candidate
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.error(
-            "psp_pdf_regenerate_failed",
-            candidate_id=candidate.id,
-            order_id=candidate.psp_order_id,
-            error=str(exc),
+        logger.exception(
+            "regenerate_psp_pdf_failed", candidate_id=candidate.id, error=str(exc)
         )
         raise HTTPException(
-            status_code=500,
-            detail="PDF regeneration failed. Please try again or contact support.",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to regenerate PSP PDF: {exc}",
         ) from exc
-
-    candidate.psp_report_document_id = doc_id
-    await candidate.save(db)
-
-    activity = CandidateActivity(
-        driver_id=candidate.id,
-        type="psp_pdf_regenerated",
-        description=(
-            f"PSP PDF regenerated by {current_user.first_name} {current_user.last_name}"
-        ),
-        metadata_={
-            "order_id": candidate.psp_order_id,
-            "document_id": doc_id,
-        },
-        actor_id=str(current_user.id),
-    )
-    await activity.save(db)
-
-    return candidate
 
 
 @router.post(
@@ -2539,59 +2799,70 @@ async def backfill_mvr_pdf(
     from fleetmule_core.services.mvr_service import get_mvr_service
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
-    if candidate.mvr_order_id is None:
-        raise HTTPException(status_code=400, detail="No MVR order on file.")
-
-    if candidate.mvr_report_document_id is not None:
-        # Already attached — return current state (idempotent)
-        return candidate
-
-    mvr_service = get_mvr_service()
     try:
-        pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+        if candidate.mvr_order_id is None:
+            raise HTTPException(status_code=400, detail="No MVR order on file.")
+
+        if candidate.mvr_report_document_id is not None:
+            # Already attached — return current state (idempotent)
+            return candidate
+
+        mvr_service = get_mvr_service()
+        try:
+            pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+        except Exception as exc:
+            logger.error(
+                "mvr_report_fetch_failed", candidate_id=candidate.id, error=str(exc)
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="MVR report service is unavailable. Please try again later.",
+            ) from None
+
+        if pdf_bytes is None:
+            raise HTTPException(
+                status_code=502,
+                detail="TazWorks report not available yet — try again shortly.",
+            )
+
+        filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
+        _, doc_id = await attach_screening_report(
+            db,
+            candidate,
+            pdf_bytes,
+            document_type=MVR_REPORT_DOC_TYPE,
+            filename=filename,
+            uploaded_by_id=str(current_user.id),
+        )
+
+        candidate.mvr_report_document_id = doc_id
+        await candidate.save(db)
+
+        activity = CandidateActivity(
+            driver_id=candidate.id,
+            type="mvr_pdf_backfilled",
+            description=(
+                f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
+            ),
+            metadata_={
+                "order_guid": candidate.mvr_order_id,
+                "document_id": doc_id,
+            },
+            actor_id=str(current_user.id),
+        )
+        await activity.save(db)
+
+        return candidate
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.error(
-            "mvr_report_fetch_failed", candidate_id=candidate.id, error=str(exc)
+        logger.exception(
+            "backfill_mvr_pdf_failed", candidate_id=candidate.id, error=str(exc)
         )
         raise HTTPException(
-            status_code=502,
-            detail="MVR report service is unavailable. Please try again later.",
-        ) from None
-
-    if pdf_bytes is None:
-        raise HTTPException(
-            status_code=502,
-            detail="TazWorks report not available yet — try again shortly.",
-        )
-
-    filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
-    _, doc_id = await attach_screening_report(
-        db,
-        candidate,
-        pdf_bytes,
-        document_type=MVR_REPORT_DOC_TYPE,
-        filename=filename,
-        uploaded_by_id=str(current_user.id),
-    )
-
-    candidate.mvr_report_document_id = doc_id
-    await candidate.save(db)
-
-    activity = CandidateActivity(
-        driver_id=candidate.id,
-        type="mvr_pdf_backfilled",
-        description=(
-            f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
-        ),
-        metadata_={
-            "order_guid": candidate.mvr_order_id,
-            "document_id": doc_id,
-        },
-        actor_id=str(current_user.id),
-    )
-    await activity.save(db)
-
-    return candidate
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to backfill MVR PDF: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -2633,12 +2904,23 @@ async def refresh_psp(
     There is never a pending state to poll, so re-ordering would just
     consume a paid FMCSA credit for no benefit.
     """
-    if candidate.psp_status is None:
-        raise HTTPException(
-            status_code=400,
-            detail="No PSP check has been run for this candidate.",
+    try:
+        if candidate.psp_status is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No PSP check has been run for this candidate.",
+            )
+        return candidate
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "refresh_psp_failed", candidate_id=candidate.id, error=str(exc)
         )
-    return candidate
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to refresh PSP: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2655,20 +2937,34 @@ async def complete_step_manually(
 ) -> Any:
     """Manually mark any hiring pipeline step as complete."""
     try:
-        return await hiring_service.complete_step_manually(
-            db,
-            actor=current_user,
+        try:
+            return await hiring_service.complete_step_manually(
+                db,
+                actor=current_user,
+                client_id=client.id,
+                candidate=candidate,
+                step=body.step,
+                notes=body.notes,
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
+        except DomainPermissionDenied:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+            ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "complete_step_manually_failed",
+            candidate_id=candidate.id,
             client_id=client.id,
-            candidate=candidate,
-            step=body.step,
-            notes=body.notes,
+            error=str(exc),
         )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
-    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-        ) from None
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to complete step: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2685,20 +2981,34 @@ async def undo_step_completion(
 ) -> Any:
     """Clear a hiring pipeline step's completion marker."""
     try:
-        return await hiring_service.undo_step_completion(
-            db,
-            actor=current_user,
+        try:
+            return await hiring_service.undo_step_completion(
+                db,
+                actor=current_user,
+                client_id=client.id,
+                candidate=candidate,
+                step=body.step,
+                notes=body.notes,
+            )
+        except DomainValidationError as exc:
+            _raise_domain_error(exc)
+        except DomainPermissionDenied:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+            ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "undo_step_completion_failed",
+            candidate_id=candidate.id,
             client_id=client.id,
-            candidate=candidate,
-            step=body.step,
-            notes=body.notes,
+            error=str(exc),
         )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
-    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-        ) from None
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to undo step: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2714,14 +3024,30 @@ async def schedule_orientation(
     body: OrientationScheduleRequest,
 ) -> Any:
     """Schedule orientation for a candidate."""
-    return await hiring_service.schedule_orientation(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        scheduled_date=body.scheduled_date,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.schedule_orientation(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            scheduled_date=body.scheduled_date,
+            notes=body.notes,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "schedule_orientation_failed",
+            candidate_id=candidate.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to schedule orientation: {exc}",
+        ) from exc
 
 
 @router.put(
@@ -2737,14 +3063,30 @@ async def record_orientation_result(
     body: OrientationResultRequest,
 ) -> Any:
     """Record orientation result (completed or no_show)."""
-    return await hiring_service.record_orientation_result(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        result=body.result,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.record_orientation_result(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            result=body.result,
+            notes=body.notes,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "record_orientation_result_failed",
+            candidate_id=candidate.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record orientation result: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2760,14 +3102,30 @@ async def schedule_road_test(
     body: RoadTestScheduleRequest,
 ) -> Any:
     """Schedule road test for a candidate."""
-    return await hiring_service.schedule_road_test(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        scheduled_date=body.scheduled_date,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.schedule_road_test(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            scheduled_date=body.scheduled_date,
+            notes=body.notes,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "schedule_road_test_failed",
+            candidate_id=candidate.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to schedule road test: {exc}",
+        ) from exc
 
 
 @router.put(
@@ -2783,14 +3141,30 @@ async def record_road_test_result(
     body: RoadTestResultRequest,
 ) -> Any:
     """Record road test result (passed or failed)."""
-    return await hiring_service.record_road_test_result(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        result=body.result,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.record_road_test_result(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            result=body.result,
+            notes=body.notes,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "record_road_test_result_failed",
+            candidate_id=candidate.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record road test result: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2807,36 +3181,50 @@ async def send_sms(
     """Send an SMS to the candidate using a hiring template."""
     sms_service = get_sms_service()
     try:
-        await sms_service.send_hiring_sms(
-            candidate,
-            body.sms_type,
-            {
-                "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                "clientName": client.name,
-                "customMessage": body.custom_message,
-            },
+        try:
+            await sms_service.send_hiring_sms(
+                candidate,
+                body.sms_type,
+                {
+                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                    "clientName": client.name,
+                    "customMessage": body.custom_message,
+                },
+            )
+        except SmsNotConfiguredError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="SMS service is not configured on this server",
+            ) from exc
+        except SmsInvalidNumberError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid or missing phone number: {exc}",
+            ) from exc
+        except SmsAuthenticationError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="SMS service authentication failed. Contact your administrator.",
+            ) from exc
+        except SmsDeliveryError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="Failed to deliver SMS. Please check the recipient's phone number and try again.",
+            ) from exc
+        return {"success": True}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "send_sms_failed",
+            candidate_id=candidate.id,
+            client_id=client.id,
+            error=str(exc),
         )
-    except SmsNotConfiguredError as exc:
         raise HTTPException(
-            status_code=503,
-            detail="SMS service is not configured on this server",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send SMS: {exc}",
         ) from exc
-    except SmsInvalidNumberError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Invalid or missing phone number: {exc}",
-        ) from exc
-    except SmsAuthenticationError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail="SMS service authentication failed. Contact your administrator.",
-        ) from exc
-    except SmsDeliveryError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail="Failed to deliver SMS. Please check the recipient's phone number and try again.",
-        ) from exc
-    return {"success": True}
 
 
 # ──────────────────────────────────────────────
@@ -2928,65 +3316,78 @@ async def scan_cdl(
         preprocess_image,
     )
 
-    front_bytes = await front.read()
-    if len(front_bytes) > MAX_CDL_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
-    if not front_bytes:
-        raise HTTPException(status_code=400, detail="Front image file is empty")
-
-    processed_front = preprocess_image(front_bytes)
-
-    doc_validation = await detect_document_type(processed_front)
-    quality_issues = list(doc_validation.quality_issues)
-
-    cdl_data = await extract_cdl_data(processed_front)
-
-    if back:
-        back_bytes = await back.read()
-        if len(back_bytes) > MAX_CDL_FILE_SIZE:
+    try:
+        front_bytes = await front.read()
+        if len(front_bytes) > MAX_CDL_FILE_SIZE:
             raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
-        if back_bytes:
-            processed_back = preprocess_image(back_bytes)
-            back_validation = await detect_document_type(processed_back)
-            quality_issues.extend(back_validation.quality_issues)
+        if not front_bytes:
+            raise HTTPException(status_code=400, detail="Front image file is empty")
 
-            try:
-                back_data = await extract_cdl_data(processed_back)
-                if back_data.endorsements:
-                    all_e = set(cdl_data.endorsements) | set(back_data.endorsements)
-                    cdl_data.endorsements = sorted(all_e)
-                supplement_fields = (
-                    "first_name",
-                    "middle_name",
-                    "last_name",
-                    "date_of_birth",
-                    "license_number",
-                    "state",
-                    "expiration_date",
-                    "cdl_class",
+        processed_front = preprocess_image(front_bytes)
+
+        doc_validation = await detect_document_type(processed_front)
+        quality_issues = list(doc_validation.quality_issues)
+
+        cdl_data = await extract_cdl_data(processed_front)
+
+        if back:
+            back_bytes = await back.read()
+            if len(back_bytes) > MAX_CDL_FILE_SIZE:
+                raise HTTPException(
+                    status_code=413, detail="File too large (max 10 MB)"
                 )
-                for field in supplement_fields:
-                    if not getattr(cdl_data, field) and getattr(back_data, field):
-                        setattr(cdl_data, field, getattr(back_data, field))
-            except Exception:
-                logger.warning("cdl_back_extraction_failed", exc_info=True)
+            if back_bytes:
+                processed_back = preprocess_image(back_bytes)
+                back_validation = await detect_document_type(processed_back)
+                quality_issues.extend(back_validation.quality_issues)
 
-    exp = cdl_data.expiration_date
-    return CDLScanResult(
-        first_name=cdl_data.first_name,
-        middle_name=cdl_data.middle_name,
-        last_name=cdl_data.last_name,
-        date_of_birth=(str(cdl_data.date_of_birth) if cdl_data.date_of_birth else None),
-        license_number=cdl_data.license_number,
-        license_state=cdl_data.state,
-        license_class=cdl_data.cdl_class,
-        license_expiry=str(exp) if exp else None,
-        endorsements=cdl_data.endorsements,
-        confidence_score=cdl_data.confidence_score,
-        document_type=doc_validation.document_type,
-        quality_issues=quality_issues,
-        is_limited_term=cdl_data.is_limited_term,
-    )
+                try:
+                    back_data = await extract_cdl_data(processed_back)
+                    if back_data.endorsements:
+                        all_e = set(cdl_data.endorsements) | set(back_data.endorsements)
+                        cdl_data.endorsements = sorted(all_e)
+                    supplement_fields = (
+                        "first_name",
+                        "middle_name",
+                        "last_name",
+                        "date_of_birth",
+                        "license_number",
+                        "state",
+                        "expiration_date",
+                        "cdl_class",
+                    )
+                    for field in supplement_fields:
+                        if not getattr(cdl_data, field) and getattr(back_data, field):
+                            setattr(cdl_data, field, getattr(back_data, field))
+                except Exception:
+                    logger.warning("cdl_back_extraction_failed", exc_info=True)
+
+        exp = cdl_data.expiration_date
+        return CDLScanResult(
+            first_name=cdl_data.first_name,
+            middle_name=cdl_data.middle_name,
+            last_name=cdl_data.last_name,
+            date_of_birth=(
+                str(cdl_data.date_of_birth) if cdl_data.date_of_birth else None
+            ),
+            license_number=cdl_data.license_number,
+            license_state=cdl_data.state,
+            license_class=cdl_data.cdl_class,
+            license_expiry=str(exp) if exp else None,
+            endorsements=cdl_data.endorsements,
+            confidence_score=cdl_data.confidence_score,
+            document_type=doc_validation.document_type,
+            quality_issues=quality_issues,
+            is_limited_term=cdl_data.is_limited_term,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("scan_cdl_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to scan CDL: {exc}",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -3254,74 +3655,91 @@ async def ai_review_step(
     Enqueues a Celery task and returns 202 Accepted.
     For CDL review, use the dedicated POST /ai-cdl-review endpoint instead.
     """
-    if step_id not in _ASYNC_REVIEW_STEPS:
-        valid = ", ".join(sorted(_ASYNC_REVIEW_STEPS))
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid step: {step_id}. Valid steps: {valid}",
+    try:
+        if step_id not in _ASYNC_REVIEW_STEPS:
+            valid = ", ".join(sorted(_ASYNC_REVIEW_STEPS))
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid step: {step_id}. Valid steps: {valid}",
+            )
+
+        _STEP_STATUS_FIELDS = {
+            "mvr": "mvr_status",
+            "clearinghouse": "clearinghouse_status",
+            "psp": "psp_status",
+        }
+        status_field = _STEP_STATUS_FIELDS.get(step_id)
+        has_screening_data = (
+            status_field and getattr(candidate, status_field, None) is not None
         )
 
-    _STEP_STATUS_FIELDS = {
-        "mvr": "mvr_status",
-        "clearinghouse": "clearinghouse_status",
-        "psp": "psp_status",
-    }
-    status_field = _STEP_STATUS_FIELDS.get(step_id)
-    has_screening_data = (
-        status_field and getattr(candidate, status_field, None) is not None
-    )
+        # Always look up a document for this step — pass it to the task so the
+        # AI can review the actual PDF when one is available.
+        document_id: int | None = None
 
-    # Always look up a document for this step — pass it to the task so the
-    # AI can review the actual PDF when one is available.
-    document_id: int | None = None
+        # Check FK shortcut first (MVR/PSP have direct document FKs)
+        fk_field = _STEP_DOC_FK.get(step_id)
+        if fk_field:
+            document_id = getattr(candidate, fk_field, None)
 
-    # Check FK shortcut first (MVR/PSP have direct document FKs)
-    fk_field = _STEP_DOC_FK.get(step_id)
-    if fk_field:
-        document_id = getattr(candidate, fk_field, None)
+        # Fallback: query EntityDocument by document type
+        if not document_id:
+            doc_types = _STEP_DOC_TYPES.get(step_id, [])
+            if doc_types:
+                from fleetmule_core.models.document import EntityDocument
 
-    # Fallback: query EntityDocument by document type
-    if not document_id:
-        doc_types = _STEP_DOC_TYPES.get(step_id, [])
-        if doc_types:
-            from fleetmule_core.models.document import EntityDocument
-
-            entity_type = (
-                "candidate"
-                if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
-                else "driver"
-            )
-            stmt = (
-                select(EntityDocument)
-                .where(
-                    EntityDocument.client_id == client.id,
-                    EntityDocument.entity_type == entity_type,
-                    EntityDocument.entity_id == candidate.id,
-                    EntityDocument.document_type.in_(doc_types),
+                entity_type = (
+                    "candidate"
+                    if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
+                    else "driver"
                 )
-                .order_by(EntityDocument.created_at.desc())
-                .limit(1)
-            )
-            result = await db.execute(stmt)
-            doc = result.scalar_one_or_none()
-            if doc:
-                document_id = doc.id
+                stmt = (
+                    select(EntityDocument)
+                    .where(
+                        EntityDocument.client_id == client.id,
+                        EntityDocument.entity_type == entity_type,
+                        EntityDocument.entity_id == candidate.id,
+                        EntityDocument.document_type.in_(doc_types),
+                    )
+                    .order_by(EntityDocument.created_at.desc())
+                    .limit(1)
+                )
+                result = await db.execute(stmt)
+                doc = result.scalar_one_or_none()
+                if doc:
+                    document_id = doc.id
 
-    # Only raise 400 when NEITHER screening data NOR a document is available
-    if not has_screening_data and not document_id:
-        raise HTTPException(
-            status_code=400,
-            detail=f"No {step_id.upper()} screening data or uploaded report found. "
-            f"Run the {step_id.upper()} screening or upload a report document first.",
+        # Only raise 400 when NEITHER screening data NOR a document is available
+        if not has_screening_data and not document_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No {step_id.upper()} screening data or uploaded report found. "
+                f"Run the {step_id.upper()} screening or upload a report document first.",
+            )
+
+        from src.workers.tasks.screening_ai_review import run_screening_ai_review
+
+        run_screening_ai_review.delay(
+            driver_id=candidate.id,
+            screening_type=step_id,
+            send_notification=False,
+            document_id=document_id,
         )
 
-    from src.workers.tasks.screening_ai_review import run_screening_ai_review
-
-    run_screening_ai_review.delay(
-        driver_id=candidate.id,
-        screening_type=step_id,
-        send_notification=False,
-        document_id=document_id,
-    )
-
-    return {"status": "accepted", "message": f"AI review for {step_id} has been queued"}
+        return {
+            "status": "accepted",
+            "message": f"AI review for {step_id} has been queued",
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "ai_review_step_failed",
+            candidate_id=candidate.id,
+            step_id=step_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to queue AI review: {exc}",
+        ) from exc
