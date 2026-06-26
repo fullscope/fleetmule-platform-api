@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import httpx
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import Vehicle
@@ -128,8 +128,18 @@ async def record_odometer(
         await db.commit()
         await db.refresh(event)
         return event
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "record_odometer_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record odometer event: {exc}",
+        ) from exc
 
 
 @vehicle_router.get(
@@ -184,11 +194,22 @@ async def create_service_type(
     db: AsyncSessionDep,
     data: ServiceTypeCreate,
 ):
-    st = MaintenanceServiceType(client_id=client.id, **data.model_dump())
-    db.add(st)
-    await db.commit()
-    await db.refresh(st)
-    return st
+    try:
+        st = MaintenanceServiceType(client_id=client.id, **data.model_dump())
+        db.add(st)
+        await db.commit()
+        await db.refresh(st)
+        return st
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "create_service_type_failed", client_id=client.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create service type: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -221,16 +242,29 @@ async def create_pm_schedule(
     db: AsyncSessionDep,
     data: PMScheduleCreate,
 ):
-    schedule = await fleet_service.create_pm_schedule(
-        db,
-        actor=current_user,
-        vehicle=vehicle,
-        client_id=client.id,
-        data=data.model_dump(),
-    )
-    await db.commit()
-    await db.refresh(schedule)
-    return schedule
+    try:
+        schedule = await fleet_service.create_pm_schedule(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            client_id=client.id,
+            data=data.model_dump(),
+        )
+        await db.commit()
+        await db.refresh(schedule)
+        return schedule
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_pm_schedule_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create PM schedule: {exc}",
+        ) from exc
 
 
 @vehicle_router.put(
@@ -244,15 +278,28 @@ async def update_pm_schedule(
     db: AsyncSessionDep,
     data: PMScheduleUpdate,
 ):
-    updated = await fleet_service.update_pm_schedule(
-        db,
-        actor=current_user,
-        schedule=schedule,
-        data=data.model_dump(exclude_unset=True),
-    )
-    await db.commit()
-    await db.refresh(updated)
-    return updated
+    try:
+        updated = await fleet_service.update_pm_schedule(
+            db,
+            actor=current_user,
+            schedule=schedule,
+            data=data.model_dump(exclude_unset=True),
+        )
+        await db.commit()
+        await db.refresh(updated)
+        return updated
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_pm_schedule_failed", schedule_id=schedule.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update PM schedule: {exc}",
+        ) from exc
 
 
 @vehicle_router.delete(
@@ -264,8 +311,19 @@ async def delete_pm_schedule(
     schedule: PMScheduleDep,
     db: AsyncSessionDep,
 ):
-    await db.delete(schedule)
-    await db.commit()
+    try:
+        await db.delete(schedule)
+        await db.commit()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "delete_pm_schedule_failed", schedule_id=schedule.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete PM schedule: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -297,15 +355,28 @@ async def create_maintenance_record(
     db: AsyncSessionDep,
     data: MaintenanceRecordCreate,
 ):
-    record = await fleet_service.create_maintenance_record(
-        db,
-        actor=current_user,
-        vehicle=vehicle,
-        data=data.model_dump(),
-    )
-    await db.commit()
-    await db.refresh(record)
-    return record
+    try:
+        record = await fleet_service.create_maintenance_record(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            data=data.model_dump(),
+        )
+        await db.commit()
+        await db.refresh(record)
+        return record
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_maintenance_record_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create maintenance record: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -411,36 +482,49 @@ async def create_work_order(
     db: AsyncSessionDep,
     data: WorkOrderCreate,
 ):
-    wo_data = await fleet_service.create_work_order(
-        db,
-        actor=current_user,
-        vehicle=vehicle,
-        client_id=client.id,
-        data=data.model_dump(),
-    )
-
-    # --- Notification: Work Order Created ---
     try:
-        from fleetmule_core.services.notification_service import (
-            notify_work_order_created,
-        )
-
-        await notify_work_order_created(
+        wo_data = await fleet_service.create_work_order(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
             client_id=client.id,
-            work_order_id=wo_data["id"],
-            vehicle_unit=vehicle.unit_number or f"Vehicle #{vehicle.id}",
-            description=wo_data.get("description")
-            or wo_data.get("title")
-            or "Maintenance",
-            db=db,
-        )
-    except Exception:
-        logger.exception(
-            "work_order_notification_failed", work_order_id=wo_data.get("id")
+            data=data.model_dump(),
         )
 
-    await db.commit()
-    return WorkOrderRead.model_validate(wo_data)
+        # --- Notification: Work Order Created (best-effort, swallowed) ---
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_work_order_created,
+            )
+
+            await notify_work_order_created(
+                client_id=client.id,
+                work_order_id=wo_data["id"],
+                vehicle_unit=vehicle.unit_number or f"Vehicle #{vehicle.id}",
+                description=wo_data.get("description")
+                or wo_data.get("title")
+                or "Maintenance",
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "work_order_notification_failed", work_order_id=wo_data.get("id")
+            )
+
+        await db.commit()
+        return WorkOrderRead.model_validate(wo_data)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_work_order_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create work order: {exc}",
+        ) from exc
 
 
 @client_router.get(
@@ -468,16 +552,29 @@ async def update_work_order(
     db: AsyncSessionDep,
     data: WorkOrderUpdate,
 ):
-    update_data = data.model_dump(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(wo, key, value)
-    db.add(wo)
-    await db.commit()
-    await db.refresh(wo)
-    v = await Vehicle.find(db, wo.vehicle_id)
-    return WorkOrderRead.model_validate(
-        fleet_service.enrich_work_order(wo, v.unit_number if v else None)
-    )
+    try:
+        update_data = data.model_dump(exclude_unset=True)
+        for key, value in update_data.items():
+            setattr(wo, key, value)
+        db.add(wo)
+        await db.commit()
+        await db.refresh(wo)
+        v = await Vehicle.find(db, wo.vehicle_id)
+        return WorkOrderRead.model_validate(
+            fleet_service.enrich_work_order(wo, v.unit_number if v else None)
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_work_order_failed", work_order_id=wo.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update work order: {exc}",
+        ) from exc
 
 
 @client_router.post(
@@ -501,8 +598,18 @@ async def change_work_order_status(
         )
         await db.commit()
         return WorkOrderRead.model_validate(wo_data)
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "change_work_order_status_failed", work_order_id=wo.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to change work order status: {exc}",
+        ) from exc
 
 
 @client_router.post(
@@ -526,8 +633,18 @@ async def complete_work_order(
         )
         await db.commit()
         return WorkOrderRead.model_validate(wo_data)
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "complete_work_order_failed", work_order_id=wo.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to complete work order: {exc}",
+        ) from exc
 
 
 @client_router.get(
@@ -557,8 +674,19 @@ async def delete_work_order(
     wo: WorkOrderDep,
     db: AsyncSessionDep,
 ):
-    await db.delete(wo)
-    await db.commit()
+    try:
+        await db.delete(wo)
+        await db.commit()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "delete_work_order_failed", work_order_id=wo.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete work order: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -601,14 +729,25 @@ async def update_maintenance_alert(
     alert_id: int,
     data: MaintenanceAlertUpdate,
 ):
-    alert = await MaintenanceAlert.find(db, alert_id)
-    if alert is None or alert.client_id != client.id:
-        raise HTTPException(status_code=404, detail="Alert not found")
-    alert.is_read = data.is_read
-    db.add(alert)
-    await db.commit()
-    await db.refresh(alert)
-    return alert
+    try:
+        alert = await MaintenanceAlert.find(db, alert_id)
+        if alert is None or alert.client_id != client.id:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        alert.is_read = data.is_read
+        db.add(alert)
+        await db.commit()
+        await db.refresh(alert)
+        return alert
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "update_maintenance_alert_failed", alert_id=alert_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update maintenance alert: {exc}",
+        ) from exc
 
 
 @client_router.post(
@@ -620,13 +759,24 @@ async def recompute_maintenance_alerts(
     current_user: CurrentUser,
     db: AsyncSessionDep,
 ):
-    result = await fleet_service.recompute_maintenance_alerts(
-        db,
-        actor=current_user,
-        client_id=client.id,
-    )
-    await db.commit()
-    return result
+    try:
+        result = await fleet_service.recompute_maintenance_alerts(
+            db,
+            actor=current_user,
+            client_id=client.id,
+        )
+        await db.commit()
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "recompute_maintenance_alerts_failed", client_id=client.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to recompute maintenance alerts: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -733,21 +883,34 @@ async def create_dvir_report(
     db: AsyncSessionDep,
     data: DVIRReportCreate,
 ):
-    result_data = await fleet_service.create_dvir_report(
-        db,
-        actor=current_user,
-        vehicle=vehicle,
-        client_id=client.id,
-        inspection_type=data.inspection_type,
-        driver_id=data.driver_id,
-        odometer=data.odometer,
-        location=data.location,
-        notes=data.notes,
-        driver_signature=data.driver_signature,
-        items=data.items,
-    )
-    await db.commit()
-    return DVIRReportRead.model_validate(result_data)
+    try:
+        result_data = await fleet_service.create_dvir_report(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            client_id=client.id,
+            inspection_type=data.inspection_type,
+            driver_id=data.driver_id,
+            odometer=data.odometer,
+            location=data.location,
+            notes=data.notes,
+            driver_signature=data.driver_signature,
+            items=data.items,
+        )
+        await db.commit()
+        return DVIRReportRead.model_validate(result_data)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_dvir_report_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create DVIR report: {exc}",
+        ) from exc
 
 
 @client_router.get(
@@ -782,13 +945,24 @@ async def update_dvir_report(
     db: AsyncSessionDep,
     data: DVIRReportUpdate,
 ):
-    update_data = data.model_dump(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(dvir, key, value)
-    db.add(dvir)
-    await db.commit()
-    await db.refresh(dvir)
-    return dvir
+    try:
+        update_data = data.model_dump(exclude_unset=True)
+        for key, value in update_data.items():
+            setattr(dvir, key, value)
+        db.add(dvir)
+        await db.commit()
+        await db.refresh(dvir)
+        return dvir
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("update_dvir_report_failed", dvir_id=dvir.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update DVIR report: {exc}",
+        ) from exc
 
 
 @client_router.get(
@@ -876,37 +1050,48 @@ async def update_dvir_defect(
     defect_id: int,
     data: DVIRDefectUpdate,
 ):
-    defect = await DVIRDefect.find(db, defect_id)
-    if defect is None or defect.client_id != client.id:
-        raise HTTPException(status_code=404, detail="Defect not found")
+    try:
+        defect = await DVIRDefect.find(db, defect_id)
+        if defect is None or defect.client_id != client.id:
+            raise HTTPException(status_code=404, detail="Defect not found")
 
-    if data.status is not None:
-        valid_transitions: dict[str, list[str]] = {
-            "open": ["acknowledged"],
-            "acknowledged": ["work_order_created", "resolved"],
-            "work_order_created": ["resolved"],
-            "resolved": [],
-        }
-        allowed = valid_transitions.get(defect.status.value, [])
-        if data.status.value not in allowed:
+        if data.status is not None:
+            valid_transitions: dict[str, list[str]] = {
+                "open": ["acknowledged"],
+                "acknowledged": ["work_order_created", "resolved"],
+                "work_order_created": ["resolved"],
+                "resolved": [],
+            }
+            allowed = valid_transitions.get(defect.status.value, [])
+            if data.status.value not in allowed:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid status transition from {defect.status.value} to {data.status.value}",
+                )
+
+        if data.requires_repair is not None and defect.work_order_id:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid status transition from {defect.status.value} to {data.status.value}",
+                detail="Cannot change requires_repair after work order is created",
             )
 
-    if data.requires_repair is not None and defect.work_order_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot change requires_repair after work order is created",
+        update_data = data.model_dump(exclude_unset=True)
+        for key, value in update_data.items():
+            setattr(defect, key, value)
+        db.add(defect)
+        await db.commit()
+        await db.refresh(defect)
+        return defect
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "update_dvir_defect_failed", defect_id=defect_id, error=str(exc)
         )
-
-    update_data = data.model_dump(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(defect, key, value)
-    db.add(defect)
-    await db.commit()
-    await db.refresh(defect)
-    return defect
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update DVIR defect: {exc}",
+        ) from exc
 
 
 @client_router.post(
@@ -931,7 +1116,7 @@ async def create_work_order_from_defect(
             defect=defect,
         )
 
-        # --- Notification: Work Order Created ---
+        # --- Notification: Work Order Created (best-effort, swallowed) ---
         try:
             from fleetmule_core.services.notification_service import (
                 notify_work_order_created,
@@ -957,8 +1142,18 @@ async def create_work_order_from_defect(
 
         await db.commit()
         return WorkOrderRead.model_validate(wo_data)
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_work_order_from_defect_failed", defect_id=defect_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create work order from defect: {exc}",
+        ) from exc
 
 
 @vehicle_router.get(

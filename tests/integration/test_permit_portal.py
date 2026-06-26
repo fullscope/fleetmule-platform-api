@@ -551,6 +551,158 @@ class TestUpdatePermitConfigEndpoint:
 
 
 # ===========================================================================
+# DELETE /config/{config_id} — delete permit config (Bug #5 fix)
+# ===========================================================================
+
+
+class TestDeletePermitConfigEndpoint:
+    """DELETE /api/v1/carriers/{client_id}/permits/config/{config_id}"""
+
+    @pytest.mark.asyncio
+    async def test_delete_config_success(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Create → delete → GET list returns empty (config removed)."""
+        carrier = await _create_carrier(db, admin_user, "9550001")
+        config = CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            is_active=True,
+            auto_sync=False,
+            sync_interval_minutes=60,
+            config_data={},
+        )
+        await config.save(db)
+        config_id = config.id
+
+        # DELETE returns 204 No Content
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/permits/config/{config_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 204
+
+        # Subsequent GET /config shows no configs
+        list_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/config",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert list_resp.status_code == 200
+        assert list_resp.json() == []
+
+    @pytest.mark.asyncio
+    async def test_delete_config_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DELETE on a non-existent config_id returns 404."""
+        carrier = await _create_carrier(db, admin_user, "9550002")
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/permits/config/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_delete_config_wrong_carrier_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Cannot delete another carrier's config — returns 404 (tenant isolation)."""
+        carrier_a = await _create_carrier(db, admin_user, "9550003")
+        carrier_b = await _create_carrier(db, admin_user, "9550004")
+
+        config_b = CarrierPermitConfig(
+            client_id=carrier_b.id,
+            permit_type=PermitType.kentucky,
+            is_active=True,
+            auto_sync=False,
+            sync_interval_minutes=60,
+            config_data={},
+        )
+        await config_b.save(db)
+
+        # Attempt to delete carrier_b's config using carrier_a's URL
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier_a.id}/permits/config/{config_b.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_delete_config_requires_credentials_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """fleet_manager has no permits.credentials → 403 on DELETE /config/{id}."""
+        carrier = await _create_carrier(db, admin_user, "9550005")
+        config = CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            is_active=True,
+            auto_sync=False,
+            sync_interval_minutes=60,
+            config_data={},
+        )
+        await config.save(db)
+        _fm, fm_token = await _create_fleet_manager(
+            db, carrier, admin_user, "fm_cfg_delete@example.com"
+        )
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/permits/config/{config.id}",
+            headers={"Authorization": f"Bearer {fm_token}"},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_delete_config_second_delete_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Deleting an already-deleted config returns 404 (idempotent safety)."""
+        carrier = await _create_carrier(db, admin_user, "9550006")
+        config = CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            is_active=True,
+            auto_sync=False,
+            sync_interval_minutes=60,
+            config_data={},
+        )
+        await config.save(db)
+
+        # First delete succeeds
+        r1 = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/permits/config/{config.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert r1.status_code == 204
+
+        # Second delete returns 404
+        r2 = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/permits/config/{config.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert r2.status_code == 404
+
+
+# ===========================================================================
 # POST /portal/sync — trigger inventory sync
 # ===========================================================================
 

@@ -2,7 +2,9 @@ import calendar
 from datetime import UTC, datetime
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.notification import NotificationType, UserNotification
 from sqlmodel import func, select
 
@@ -17,6 +19,7 @@ from src.schemas.notification import (
 )
 
 router = APIRouter()
+logger = structlog.get_logger()
 
 # ---------------------------------------------------------------------------
 # Category → NotificationType mapping
@@ -117,7 +120,18 @@ async def list_notifications(
         default_column=UserNotification.created_at,
     )
 
-    return await paginate(db, stmt)
+    try:
+        return await paginate(db, stmt)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "list_notifications_failed", user_id=current_user.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load notifications: {exc}",
+        ) from exc
 
 
 @router.get("/unread-count", response_model=UnreadCountResponse)
@@ -269,12 +283,27 @@ async def mark_as_read(
     notification_id: int,
 ) -> Any:
     """Mark a single notification as read."""
-    notification = await _get_user_notification(db, current_user.id, notification_id)
-    if not notification.is_read:
-        notification.is_read = True
-        notification.read_at = datetime.now(UTC)
-        await notification.save(db)
-    return notification
+    try:
+        notification = await _get_user_notification(
+            db, current_user.id, notification_id
+        )
+        if not notification.is_read:
+            notification.is_read = True
+            notification.read_at = datetime.now(UTC)
+            await notification.save(db)
+        return notification
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "mark_as_read_failed", notification_id=notification_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to mark notification as read: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -285,21 +314,34 @@ async def mark_all_as_read(
     current_user: CurrentUser,
 ) -> Any:
     """Mark all notifications as read for the current user."""
-    now = datetime.now(UTC)
-    result = await db.exec(
-        select(UserNotification).where(
-            UserNotification.user_id == current_user.id,
-            UserNotification.is_read == False,  # noqa: E712
+    try:
+        now = datetime.now(UTC)
+        result = await db.exec(
+            select(UserNotification).where(
+                UserNotification.user_id == current_user.id,
+                UserNotification.is_read == False,  # noqa: E712
+            )
         )
-    )
-    notifications = result.all()
-    for n in notifications:
-        n.is_read = True
-        n.read_at = now
-        db.add(n)
+        notifications = result.all()
+        for n in notifications:
+            n.is_read = True
+            n.read_at = now
+            db.add(n)
 
-    await db.commit()
-    return {"updated": len(notifications)}
+        await db.commit()
+        return {"updated": len(notifications)}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "mark_all_as_read_failed", user_id=current_user.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to mark all notifications as read: {exc}",
+        ) from exc
 
 
 @router.delete("/{notification_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -309,8 +351,25 @@ async def delete_notification(
     notification_id: int,
 ) -> None:
     """Delete a notification."""
-    notification = await _get_user_notification(db, current_user.id, notification_id)
-    await notification.delete(db)
+    try:
+        notification = await _get_user_notification(
+            db, current_user.id, notification_id
+        )
+        await notification.delete(db)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_notification_failed",
+            notification_id=notification_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete notification: {exc}",
+        ) from exc
 
 
 async def _get_user_notification(
