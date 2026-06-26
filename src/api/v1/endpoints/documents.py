@@ -5,6 +5,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.document import (
@@ -249,49 +250,60 @@ async def create_document(
     client: ClientDep,
 ) -> Any:
     """Record a document upload in the database."""
-    # Create document record
-    document = EntityDocument(client_id=client.id, **document_in.model_dump())
-    await document.save(db)
+    try:
+        # Create document record
+        document = EntityDocument(client_id=client.id, **document_in.model_dump())
+        await document.save(db)
 
-    # In-app notification for document upload (skip for eSign template docs)
-    _doc_type_lower = (document_in.document_type or "").lower()
-    if not _doc_type_lower.startswith("esign"):
-        try:
-            from fleetmule_core.services.notification_service import (
-                notify_document_uploaded,
-            )
+        # In-app notification for document upload (skip for eSign template docs)
+        _doc_type_lower = (document_in.document_type or "").lower()
+        if not _doc_type_lower.startswith("esign"):
+            try:
+                from fleetmule_core.services.notification_service import (
+                    notify_document_uploaded,
+                )
 
-            _et_str = (
-                document_in.entity_type.value
-                if hasattr(document_in.entity_type, "value")
-                else str(document_in.entity_type)
-            )
-            await notify_document_uploaded(
-                client_id=client.id,
-                entity_type=_et_str,
-                entity_id=document_in.entity_id,
-                entity_name=await _resolve_entity_display_name(
-                    db, _et_str, document_in.entity_id
-                ),
-                doc_name=document_in.document_type or "Document",
-                db=db,
-            )
-        except Exception:
-            logger.exception(
-                "document_uploaded_notification_failed",
-                client_id=client.id,
-            )
+                _et_str = (
+                    document_in.entity_type.value
+                    if hasattr(document_in.entity_type, "value")
+                    else str(document_in.entity_type)
+                )
+                await notify_document_uploaded(
+                    client_id=client.id,
+                    entity_type=_et_str,
+                    entity_id=document_in.entity_id,
+                    entity_name=await _resolve_entity_display_name(
+                        db, _et_str, document_in.entity_id
+                    ),
+                    doc_name=document_in.document_type or "Document",
+                    db=db,
+                )
+            except Exception:
+                logger.exception(
+                    "document_uploaded_notification_failed",
+                    client_id=client.id,
+                )
 
-    # Trigger OCR (async)
-    # ocr_service.process_document.delay(document.id)
+        # Trigger OCR (async)
+        # ocr_service.process_document.delay(document.id)
 
-    # Reload with files relationship to avoid MissingGreenlet on serialization
-    result = await db.exec(
-        select(EntityDocument)
-        .where(EntityDocument.id == document.id)
-        .options(selectinload(EntityDocument.files))
-    )
-    return result.one()
+        # Reload with files relationship to avoid MissingGreenlet on serialization
+        result = await db.exec(
+            select(EntityDocument)
+            .where(EntityDocument.id == document.id)
+            .options(selectinload(EntityDocument.files))
+        )
+        return result.one()
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("create_document_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create document: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -322,117 +334,128 @@ async def upload_document(
     document will include ``labels``, ``summary``, and ``extracted_data`` when
     extraction succeeds.
     """
-    # Validate entity_type
-    from fleetmule_core.models.document import EntityType as ET
-
     try:
-        et = ET(entity_type)
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid entity_type: {entity_type}. Must be one of: {[e.value for e in ET]}",
-        ) from e
+        # Validate entity_type
+        from fleetmule_core.models.document import EntityType as ET
 
-    # Read file content
-    file_content = await file.read()
-    file_size = len(file_content)
+        try:
+            et = ET(entity_type)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid entity_type: {entity_type}. Must be one of: {[e.value for e in ET]}",
+            ) from e
 
-    MAX_FILE_SIZE = 25 * 1024 * 1024  # 25MB
-    if file_size > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail=f"File size exceeds maximum allowed size of {MAX_FILE_SIZE // (1024 * 1024)}MB",
+        # Read file content
+        file_content = await file.read()
+        file_size = len(file_content)
+
+        MAX_FILE_SIZE = 25 * 1024 * 1024  # 25MB
+        if file_size > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"File size exceeds maximum allowed size of {MAX_FILE_SIZE // (1024 * 1024)}MB",
+            )
+
+        filename = sanitize_filename(file.filename or "")
+        safe_doc_type_segment = sanitize_s3_segment(document_type, fallback="Other")
+        from src.utils.filenames import resolve_content_type
+
+        content_type = resolve_content_type(
+            file_content, file.content_type or "application/octet-stream"
         )
 
-    filename = sanitize_filename(file.filename or "")
-    safe_doc_type_segment = sanitize_s3_segment(document_type, fallback="Other")
-    from src.utils.filenames import resolve_content_type
+        # Build S3 key
+        s3_key = f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type_segment}/{filename}"
 
-    content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream"
-    )
+        # Upload to S3
+        s3_service = get_s3_service()
+        success = s3_service.upload_file(
+            file_content=file_content,
+            object_name=s3_key,
+            content_type=content_type,
+        )
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to upload file to storage",
+            )
 
-    # Build S3 key
-    s3_key = (
-        f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type_segment}/{filename}"
-    )
+        # Create document record — store the original document_type (with spaces
+        # preserved) so the frontend can match it against required-document lists.
+        document = EntityDocument(
+            client_id=client.id,
+            entity_type=et,
+            entity_id=entity_id,
+            document_type=document_type.strip() or "Other",
+            notes=f"Uploaded: {filename}",
+        )
+        await document.save(db)
 
-    # Upload to S3
-    s3_service = get_s3_service()
-    success = s3_service.upload_file(
-        file_content=file_content,
-        object_name=s3_key,
-        content_type=content_type,
-    )
-    if not success:
+        # Create file record
+        file_record = EntityDocumentFile(
+            document_id=document.id,
+            s3_key=s3_key,
+            filename=filename,
+            mime_type=content_type,
+            size_bytes=file_size,
+            uploaded_by_id=str(current_user.id),
+        )
+        await file_record.save(db)
+
+        # In-app notification for document upload (skip for eSign template docs)
+        if not document_type.lower().startswith("esign"):
+            try:
+                from fleetmule_core.services.notification_service import (
+                    notify_document_uploaded,
+                )
+
+                await notify_document_uploaded(
+                    client_id=client.id,
+                    entity_type=et.value,
+                    entity_id=entity_id,
+                    entity_name=await _resolve_entity_display_name(
+                        db, et.value, entity_id
+                    ),
+                    doc_name=filename,
+                    db=db,
+                )
+            except Exception:
+                logger.exception(
+                    "document_uploaded_notification_failed",
+                    client_id=client.id,
+                )
+
+        # Auto-extract with AI when requested (best-effort, never fails the upload)
+        if use_ai:
+            try:
+                from fleetmule_core.services.docs.documents import extract_document_data
+
+                await extract_document_data(db, document.id)
+            except Exception as exc:
+                import structlog
+
+                structlog.get_logger(__name__).warning(
+                    "auto_extraction_failed", document_id=document.id, error=str(exc)
+                )
+
+        # Reload with files relationship
+        result = await db.exec(
+            select(EntityDocument)
+            .where(EntityDocument.id == document.id)
+            .options(selectinload(EntityDocument.files))
+        )
+        return result.one()
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("upload_document_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to upload file to storage",
-        )
-
-    # Create document record — store the original document_type (with spaces
-    # preserved) so the frontend can match it against required-document lists.
-    document = EntityDocument(
-        client_id=client.id,
-        entity_type=et,
-        entity_id=entity_id,
-        document_type=document_type.strip() or "Other",
-        notes=f"Uploaded: {filename}",
-    )
-    await document.save(db)
-
-    # Create file record
-    file_record = EntityDocumentFile(
-        document_id=document.id,
-        s3_key=s3_key,
-        filename=filename,
-        mime_type=content_type,
-        size_bytes=file_size,
-        uploaded_by_id=str(current_user.id),
-    )
-    await file_record.save(db)
-
-    # In-app notification for document upload (skip for eSign template docs)
-    if not document_type.lower().startswith("esign"):
-        try:
-            from fleetmule_core.services.notification_service import (
-                notify_document_uploaded,
-            )
-
-            await notify_document_uploaded(
-                client_id=client.id,
-                entity_type=et.value,
-                entity_id=entity_id,
-                entity_name=await _resolve_entity_display_name(db, et.value, entity_id),
-                doc_name=filename,
-                db=db,
-            )
-        except Exception:
-            logger.exception(
-                "document_uploaded_notification_failed",
-                client_id=client.id,
-            )
-
-    # Auto-extract with AI when requested (best-effort, never fails the upload)
-    if use_ai:
-        try:
-            from fleetmule_core.services.docs.documents import extract_document_data
-
-            await extract_document_data(db, document.id)
-        except Exception as exc:
-            import structlog
-
-            structlog.get_logger(__name__).warning(
-                "auto_extraction_failed", document_id=document.id, error=str(exc)
-            )
-
-    # Reload with files relationship
-    result = await db.exec(
-        select(EntityDocument)
-        .where(EntityDocument.id == document.id)
-        .options(selectinload(EntityDocument.files))
-    )
-    return result.one()
+            detail=f"Failed to upload document: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -508,28 +531,39 @@ async def add_document_label(
     - ``warning``: needs attention
     - ``danger``: critical issue requiring action
     """
-    from datetime import UTC, datetime
+    try:
+        from datetime import UTC, datetime
 
-    current_labels = list(document.labels or [])
-    current_labels.append(
-        {
-            "name": label_in.name,
-            "severity": label_in.severity,
-            "category": label_in.category,
-            "source": "manual",
-            "created_at": datetime.now(UTC).isoformat(),
-        }
-    )
-    document.labels = current_labels
-    flag_modified(document, "labels")
-    await document.save(db)
+        current_labels = list(document.labels or [])
+        current_labels.append(
+            {
+                "name": label_in.name,
+                "severity": label_in.severity,
+                "category": label_in.category,
+                "source": "manual",
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        document.labels = current_labels
+        flag_modified(document, "labels")
+        await document.save(db)
 
-    result = await db.exec(
-        select(EntityDocument)
-        .where(EntityDocument.id == document.id)
-        .options(selectinload(EntityDocument.files))
-    )
-    return result.one()
+        result = await db.exec(
+            select(EntityDocument)
+            .where(EntityDocument.id == document.id)
+            .options(selectinload(EntityDocument.files))
+        )
+        return result.one()
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("add_document_label_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to add document label: {exc}",
+        ) from exc
 
 
 @router.patch(
@@ -549,28 +583,43 @@ async def update_document_label(
     Only the provided fields are updated. The ``source`` field is preserved
     from the original label.
     """
-    current_labels = list(document.labels or [])
-    if label_index < 0 or label_index >= len(current_labels):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Label index {label_index} out of range (0–{len(current_labels) - 1})",
+    try:
+        current_labels = list(document.labels or [])
+        if label_index < 0 or label_index >= len(current_labels):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Label index {label_index} out of range (0–{len(current_labels) - 1})",
+            )
+
+        existing = dict(
+            current_labels[label_index]
+        )  # copy to avoid shared-ref mutation
+        update_data = label_in.model_dump(exclude_unset=True)
+        for field, value in update_data.items():
+            existing[field] = value
+        current_labels[label_index] = existing
+        document.labels = current_labels
+        flag_modified(
+            document, "labels"
+        )  # force SQLAlchemy to emit UPDATE for JSON column
+        await document.save(db)
+
+        result = await db.exec(
+            select(EntityDocument)
+            .where(EntityDocument.id == document.id)
+            .options(selectinload(EntityDocument.files))
         )
-
-    existing = dict(current_labels[label_index])  # copy to avoid shared-ref mutation
-    update_data = label_in.model_dump(exclude_unset=True)
-    for field, value in update_data.items():
-        existing[field] = value
-    current_labels[label_index] = existing
-    document.labels = current_labels
-    flag_modified(document, "labels")  # force SQLAlchemy to emit UPDATE for JSON column
-    await document.save(db)
-
-    result = await db.exec(
-        select(EntityDocument)
-        .where(EntityDocument.id == document.id)
-        .options(selectinload(EntityDocument.files))
-    )
-    return result.one()
+        return result.one()
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("update_document_label_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update document label: {exc}",
+        ) from exc
 
 
 @router.delete(
@@ -641,137 +690,148 @@ async def request_documents_from_driver(
     is attempted — if the notification fails the request is still persisted
     (``status=pending``) and ``sent_via`` is set to ``"none"``.
     """
-    from datetime import UTC, datetime
+    try:
+        from datetime import UTC, datetime
 
-    # Validate driver belongs to this carrier
-    driver = await Driver.find(db, body.driver_id)
-    if driver is None or driver.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Driver not found",
+        # Validate driver belongs to this carrier
+        driver = await Driver.find(db, body.driver_id)
+        if driver is None or driver.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Driver not found",
+            )
+
+        settings = get_settings()
+        now = datetime.now(UTC)
+
+        # Ensure driver has an application_token (active drivers may not have one
+        # if they were created before the tokenized-link feature).
+        if not driver.application_token:
+            driver.application_token = secrets.token_urlsafe(32)
+
+        # Set both fields in one go, then save once
+        driver.application_token_expires_at = now + timedelta(days=30)
+        await driver.save(db)
+
+        upload_link = (
+            f"{settings.FRONTEND_BASE_URL}/apply/{driver.application_token}/documents"
         )
 
-    settings = get_settings()
-    now = datetime.now(UTC)
+        # Create the request record
+        doc_request = DocumentRequest(
+            client_id=client.id,
+            driver_id=driver.id,
+            requested_by_user_id=current_user.id,
+            document_types=body.document_types,
+            token=driver.application_token,
+            expires_at=driver.application_token_expires_at,
+        )
+        await doc_request.save(db)
 
-    # Ensure driver has an application_token (active drivers may not have one
-    # if they were created before the tokenized-link feature).
-    if not driver.application_token:
-        driver.application_token = secrets.token_urlsafe(32)
+        # ── Attempt notification — best-effort, never fails the endpoint ────────
+        sent_via = "none"
+        sent_at = None
 
-    # Set both fields in one go, then save once
-    driver.application_token_expires_at = now + timedelta(days=30)
-    await driver.save(db)
+        # Try email first
+        if driver.email:
+            try:
+                from fleetmule_core.integrations.email import get_email_service
 
-    upload_link = (
-        f"{settings.FRONTEND_BASE_URL}/apply/{driver.application_token}/documents"
-    )
-
-    # Create the request record
-    doc_request = DocumentRequest(
-        client_id=client.id,
-        driver_id=driver.id,
-        requested_by_user_id=current_user.id,
-        document_types=body.document_types,
-        token=driver.application_token,
-        expires_at=driver.application_token_expires_at,
-    )
-    await doc_request.save(db)
-
-    # ── Attempt notification — best-effort, never fails the endpoint ────────
-    sent_via = "none"
-    sent_at = None
-
-    # Try email first
-    if driver.email:
-        try:
-            from fleetmule_core.integrations.email import get_email_service
-
-            email_service = get_email_service()
-            safe_first_name = html.escape(driver.first_name or "")
-            safe_client_name = html.escape(client.name or "")
-            safe_link = html.escape(upload_link)
-            doc_list_html = "".join(
-                f"<li>{html.escape(dt)}</li>" for dt in body.document_types
-            )
-            body_html = (
-                f"<p>Hello {safe_first_name},</p>"
-                f"<p>{safe_client_name} is requesting the following document(s):</p>"
-                f"<ul>{doc_list_html}</ul>"
-                f"<p>Please upload them using the link below:</p>"
-                f"<p><a href='{safe_link}'>Upload Documents</a></p>"
-                f"<p>This link will expire in 30 days.</p>"
-            )
-            # Strip newlines/carriage-returns to prevent email header injection
-            safe_subject_name = (
-                (client.name or "").replace("\n", " ").replace("\r", " ")
-            )
-            email_service._send_email_raw(
-                to=driver.email,
-                subject=f"Action Required: Documents Requested by {safe_subject_name}",
-                html=body_html,
-                from_email=email_service.get_inbox("default"),
-            )
-            sent_via = "email"
-            sent_at = now
-        except Exception:
-            logger.warning(
-                "document_request_email_failed",
-                driver_id=driver.id,
-                client_id=client.id,
-                document_request_id=doc_request.id,
-            )
-
-    # Fall back to SMS if email was not sent
-    if sent_via == "none" and driver.phone:
-        try:
-            from fleetmule_core.integrations.sms import get_sms_service
-            from fleetmule_core.integrations.sms.base import SmsNotConfiguredError
-
-            sms_service = get_sms_service()
-            if sms_service.is_configured():
-                doc_types_str = ", ".join(body.document_types)
-                message_body = (
-                    f"Hi {driver.first_name}! {client.name} is requesting the "
-                    f"following documents: {doc_types_str}. "
-                    f"Please upload them here: {upload_link}"
+                email_service = get_email_service()
+                safe_first_name = html.escape(driver.first_name or "")
+                safe_client_name = html.escape(client.name or "")
+                safe_link = html.escape(upload_link)
+                doc_list_html = "".join(
+                    f"<li>{html.escape(dt)}</li>" for dt in body.document_types
                 )
-                # NOTE: _send is the private raw-send method; no suitable public
-                # single-message API exists on the SMS service base class yet.
-                await sms_service._send(driver.phone, message_body)
-                sent_via = "sms"
+                body_html = (
+                    f"<p>Hello {safe_first_name},</p>"
+                    f"<p>{safe_client_name} is requesting the following document(s):</p>"
+                    f"<ul>{doc_list_html}</ul>"
+                    f"<p>Please upload them using the link below:</p>"
+                    f"<p><a href='{safe_link}'>Upload Documents</a></p>"
+                    f"<p>This link will expire in 30 days.</p>"
+                )
+                # Strip newlines/carriage-returns to prevent email header injection
+                safe_subject_name = (
+                    (client.name or "").replace("\n", " ").replace("\r", " ")
+                )
+                email_service._send_email_raw(
+                    to=driver.email,
+                    subject=f"Action Required: Documents Requested by {safe_subject_name}",
+                    html=body_html,
+                    from_email=email_service.get_inbox("default"),
+                )
+                sent_via = "email"
                 sent_at = now
-        except SmsNotConfiguredError:
-            pass
-        except Exception:
-            logger.warning(
-                "document_request_sms_failed",
-                driver_id=driver.id,
-                client_id=client.id,
-                document_request_id=doc_request.id,
-            )
+            except Exception:
+                logger.warning(
+                    "document_request_email_failed",
+                    driver_id=driver.id,
+                    client_id=client.id,
+                    document_request_id=doc_request.id,
+                )
 
-    # Update the request record with the send outcome
-    doc_request.sent_via = sent_via
-    doc_request.sent_at = sent_at
-    doc_request.status = (
-        DocumentRequestStatus.sent
-        if sent_via != "none"
-        else DocumentRequestStatus.pending
-    )
-    await doc_request.save(db)
+        # Fall back to SMS if email was not sent
+        if sent_via == "none" and driver.phone:
+            try:
+                from fleetmule_core.integrations.sms import get_sms_service
+                from fleetmule_core.integrations.sms.base import SmsNotConfiguredError
 
-    logger.info(
-        "document_request_created",
-        document_request_id=doc_request.id,
-        driver_id=driver.id,
-        client_id=client.id,
-        sent_via=sent_via,
-        document_types=body.document_types,
-        requested_by=current_user.id,
-    )
+                sms_service = get_sms_service()
+                if sms_service.is_configured():
+                    doc_types_str = ", ".join(body.document_types)
+                    message_body = (
+                        f"Hi {driver.first_name}! {client.name} is requesting the "
+                        f"following documents: {doc_types_str}. "
+                        f"Please upload them here: {upload_link}"
+                    )
+                    # NOTE: _send is the private raw-send method; no suitable public
+                    # single-message API exists on the SMS service base class yet.
+                    await sms_service._send(driver.phone, message_body)
+                    sent_via = "sms"
+                    sent_at = now
+            except SmsNotConfiguredError:
+                pass
+            except Exception:
+                logger.warning(
+                    "document_request_sms_failed",
+                    driver_id=driver.id,
+                    client_id=client.id,
+                    document_request_id=doc_request.id,
+                )
 
-    return doc_request
+        # Update the request record with the send outcome
+        doc_request.sent_via = sent_via
+        doc_request.sent_at = sent_at
+        doc_request.status = (
+            DocumentRequestStatus.sent
+            if sent_via != "none"
+            else DocumentRequestStatus.pending
+        )
+        await doc_request.save(db)
+
+        logger.info(
+            "document_request_created",
+            document_request_id=doc_request.id,
+            driver_id=driver.id,
+            client_id=client.id,
+            sent_via=sent_via,
+            document_types=body.document_types,
+            requested_by=current_user.id,
+        )
+
+        return doc_request
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("request_documents_from_driver_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to request documents from driver: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -804,18 +864,29 @@ async def update_document(
     document_in: EntityDocumentUpdate,
 ) -> Any:
     """Update document metadata (type, status, dates, notes)."""
-    update_data = document_in.model_dump(exclude_unset=True)
-    for field, value in update_data.items():
-        setattr(document, field, value)
-    await document.save(db)
+    try:
+        update_data = document_in.model_dump(exclude_unset=True)
+        for field, value in update_data.items():
+            setattr(document, field, value)
+        await document.save(db)
 
-    # Reload with files relationship
-    result = await db.exec(
-        select(EntityDocument)
-        .where(EntityDocument.id == document.id)
-        .options(selectinload(EntityDocument.files))
-    )
-    return result.one()
+        # Reload with files relationship
+        result = await db.exec(
+            select(EntityDocument)
+            .where(EntityDocument.id == document.id)
+            .options(selectinload(EntityDocument.files))
+        )
+        return result.one()
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("update_document_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update document: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -831,14 +902,25 @@ async def create_document_file(
     file_in: EntityDocumentFileCreate,
 ) -> Any:
     """Record a file uploaded to S3 for a document."""
-    file_record = EntityDocumentFile(
-        document_id=document.id,
-        uploaded_by_id=str(current_user.id),
-        **file_in.model_dump(),
-    )
-    await file_record.save(db)
+    try:
+        file_record = EntityDocumentFile(
+            document_id=document.id,
+            uploaded_by_id=str(current_user.id),
+            **file_in.model_dump(),
+        )
+        await file_record.save(db)
 
-    return file_record
+        return file_record
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("create_document_file_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create document file: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -922,16 +1004,27 @@ async def rename_document_file(
     file_in: EntityDocumentFileUpdate,
 ) -> Any:
     """Rename a document file."""
-    file_record = await EntityDocumentFile.find(db, file_id)
-    if file_record is None or file_record.document_id != document.id:
+    try:
+        file_record = await EntityDocumentFile.find(db, file_id)
+        if file_record is None or file_record.document_id != document.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="File not found"
+            )
+
+        file_record.filename = file_in.filename
+        await file_record.save(db)
+
+        return file_record
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("rename_document_file_failed", error=str(exc))
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="File not found"
-        )
-
-    file_record.filename = file_in.filename
-    await file_record.save(db)
-
-    return file_record
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to rename document file: {exc}",
+        ) from exc
 
 
 @router.delete(
@@ -1318,89 +1411,100 @@ async def bulk_document_intake(
     Supports: CDL, Driver License, Vehicle Registration, Vehicle Title,
     Insurance Certificate, Medical Card, W-9, Agreements, and general documents.
     """
-    if len(files) > 20:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Maximum 20 files per batch",
-        )
-
-    if not files:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="At least one file is required",
-        )
-
-    # Enforce usage limits before processing files.
-    # Usage service is guarded: enforcement activates once the
-    # feat/usage-limits core branch is merged and the module is installed.
     try:
-        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
-            CATEGORY_DOCUMENT_AI,
-            SOURCE_BULK_INTAKE,
-        )
-        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
-            check_count_limit,
-            check_credit_limit,
-        )
-
-        _usage_available = True
-    except ImportError:
-        _usage_available = False
-
-    if _usage_available:
-        _credit_allowed, _, _ = await check_credit_limit(
-            db, client.id, CATEGORY_DOCUMENT_AI
-        )
-        if not _credit_allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Monthly Document AI credit limit reached.",
-            )
-
-        _count_allowed, _used, _limit = await check_count_limit(
-            db, client.id, SOURCE_BULK_INTAKE
-        )
-        if not _count_allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Monthly bulk intake upload limit reached ({_limit} uploads).",
-            )
-
-    MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
-    file_data: list[tuple[str, bytes, str]] = []
-    for f in files:
-        content = await f.read()
-        if len(content) > MAX_FILE_SIZE:
+        if len(files) > 20:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"File '{f.filename}' exceeds 10MB limit",
+                detail="Maximum 20 files per batch",
             )
-        file_data.append(
-            (
-                sanitize_filename(f.filename or ""),
-                content,
-                f.content_type or "application/octet-stream",
+
+        if not files:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="At least one file is required",
             )
-        )
 
-    from fleetmule_core.services.bulk_intake import process_bulk_intake
+        # Enforce usage limits before processing files.
+        # Usage service is guarded: enforcement activates once the
+        # feat/usage-limits core branch is merged and the module is installed.
+        try:
+            from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+                CATEGORY_DOCUMENT_AI,
+                SOURCE_BULK_INTAKE,
+            )
+            from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+                check_count_limit,
+                check_credit_limit,
+            )
 
-    try:
-        result = await process_bulk_intake(
-            client_id=client.id,
-            files=file_data,
-            user_id=current_user.id,
-            db=db,
-        )
+            _usage_available = True
+        except ImportError:
+            _usage_available = False
+
+        if _usage_available:
+            _credit_allowed, _, _ = await check_credit_limit(
+                db, client.id, CATEGORY_DOCUMENT_AI
+            )
+            if not _credit_allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Monthly Document AI credit limit reached.",
+                )
+
+            _count_allowed, _used, _limit = await check_count_limit(
+                db, client.id, SOURCE_BULK_INTAKE
+            )
+            if not _count_allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Monthly bulk intake upload limit reached ({_limit} uploads).",
+                )
+
+        MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
+        file_data: list[tuple[str, bytes, str]] = []
+        for f in files:
+            content = await f.read()
+            if len(content) > MAX_FILE_SIZE:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"File '{f.filename}' exceeds 10MB limit",
+                )
+            file_data.append(
+                (
+                    sanitize_filename(f.filename or ""),
+                    content,
+                    f.content_type or "application/octet-stream",
+                )
+            )
+
+        from fleetmule_core.services.bulk_intake import process_bulk_intake
+
+        try:
+            result = await process_bulk_intake(
+                client_id=client.id,
+                files=file_data,
+                user_id=current_user.id,
+                db=db,
+            )
+        except Exception as exc:
+            logger.error(
+                "bulk_intake_failed",
+                client_id=client.id,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Document processing service encountered an error",
+            ) from None
+        await db.commit()
+        return result
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        logger.error(
-            "bulk_intake_failed",
-            client_id=client.id,
-            error=str(exc),
-        )
+        logger.exception("bulk_document_intake_failed", error=str(exc))
         raise HTTPException(
-            status_code=502,
-            detail="Document processing service encountered an error",
-        ) from None
-    await db.commit()
-    return result
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to process bulk document intake: {exc}",
+        ) from exc
