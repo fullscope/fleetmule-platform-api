@@ -96,6 +96,10 @@ _CLEAN_MESSAGES = {
         "available yet. Please try again in a few minutes."
     ),
     "not_found_on_portal": ("This vehicle isn't registered on the {p} portal yet."),
+    "payment_declined": (
+        "The payment card was declined by the {p} payment processor. Please "
+        "use a different card or contact the card issuer, then try again."
+    ),
     "no_payment_card": (
         "A payment card is required to purchase this permit. Please add one in "
         "Permits settings and try again."
@@ -317,9 +321,8 @@ async def _run_automation(permit_id: int) -> dict:
             vehicle_info=vehicle_info,
             carrier_info=carrier_info,
             payment_card=payment_card,
-            # CA CTC must run headed everywhere (hCaptcha rejects headless
-            # sessions); other portals keep the default headless run.
-            headless=permit.permit_type != "california_ctc",
+            # NY OSCAR runs headed for now; other portals run headless.
+            headless=permit.permit_type != "new_york",
         )
 
         automation_result = await automation.run()
@@ -1174,27 +1177,40 @@ async def _get_document_browser(
         ctc_client = CaliforniaCTCClient(
             username=cred_username,
             password=cred_password,
-            # CA CTC runs headed in all flows: the portal is gated by hCaptcha,
-            # whose Enterprise risk-scoring rejects headless sessions.
-            config_data={**config_data, "headless": False},
+            config_data=config_data,
             totp_secret=cred_totp_secret,
         )
 
         doc_result = None
         try:
             doc_result = await ctc_client.get_compliance_document(vehicle_vin)
-        except RuntimeError as login_exc:
-            # confirm_logged_in raises RuntimeError when the Okta flow did not
-            # reach the authenticated dashboard (bad credentials / failed 2FA).
+        except Exception as portal_exc:
+            # Any browser-side failure here — a login RuntimeError (the Okta flow
+            # never reached the dashboard), a Playwright navigation TimeoutError
+            # (portal down/slow), or an unexpected selector error — must degrade
+            # to a structured failure modal rather than crashing the task with
+            # raw exception text.
             logger.warning(
-                "permit_document_browser_login_failed",
+                "permit_document_browser_ctc_failed",
                 carrier_id=carrier_id,
                 permit_type=permit_type,
-                error=str(login_exc),
+                error=str(portal_exc),
             )
+            # Classify the failure into a structured summary so the user sees a
+            # precise modal (with a "California DMV CTC portal has some issues
+            # now" banner for a sign-in/portal problem) instead of a generic
+            # toast.  Prefer any summary the exception already carries.
+            from fleetmule_core.integrations.permits.california_ctc_failures import (
+                ca_ctc_failure_summary,
+            )
+
+            _ctc_summary = getattr(
+                portal_exc, "summary", None
+            ) or ca_ctc_failure_summary("login_or_session_error", str(portal_exc))
+            _failure_summary = _ctc_summary.to_dict()
             _failure_info = (
-                "login_failed",
-                _user_message(permit_type, "login_failed"),
+                _ctc_summary.category,
+                _ctc_summary.detail,
                 None,
                 "image/png",
             )
@@ -1315,6 +1331,12 @@ async def _get_document_browser(
                         add_result.screenshot_bytes,
                         "image/png",
                     )
+                    # Carry the portal's specific failure summary so the user
+                    # sees a precise modal (portal-issue banner vs. a data fix)
+                    # rather than the generic enrollment text.
+                    _ctc_failure = getattr(add_result, "failure", None)
+                    if _ctc_failure is not None:
+                        _failure_summary = _ctc_failure.to_dict()
                 else:
                     # Vehicle registered.  A newly-added vehicle is non-compliant
                     # until its compliance fee is paid, so chain the pay task —
@@ -1368,6 +1390,8 @@ async def _get_document_browser(
                     "usdot_number": cred_username,
                     "nys_tax_id": cred_notes,
                 },
+                # NY OSCAR runs headed for now.
+                headless=False,
             )
         else:
             automation = automation_class(
@@ -1464,6 +1488,8 @@ async def _get_document_browser(
                     "nys_tax_id": cred_notes,
                 },
                 payment_card=payment_card,
+                # NY OSCAR runs headed for now.
+                headless=False,
             )
             purchase_result = await purchase_automation.run()
             if purchase_result.success:
@@ -1537,6 +1563,13 @@ async def _get_document_browser(
                         purchase_result.screenshot_bytes,
                         "image/png",
                     )
+                    # Structured, user-facing failure summary (mirrors New
+                    # Mexico/Oregon): lets the Get Permit modal distinguish a
+                    # New York OSCAR portal-side problem (portal_issue banner)
+                    # from a credential/data/validation issue the operator can
+                    # fix.
+                    if purchase_result.failure is not None:
+                        _failure_summary = purchase_result.failure.to_dict()
 
         elif not pdf_bytes and permit_type == "new_mexico":
             # NM auto-enrollment: $10/yr per vehicle — use Playwright automation
@@ -1647,6 +1680,14 @@ async def _get_document_browser(
                             "success": False,
                             "error": "enrolled_but_no_pdf",
                             "message": "Vehicle is already registered on New Mexico TAP but the permit PDF could not be downloaded. Try again in a few minutes.",
+                            "failure": {
+                                "title": "Vehicle is enrolled on New Mexico TAP, but the permit PDF isn't ready yet",
+                                "detail": "The vehicle already has an active New Mexico permit, but the NM TAP portal has not made the certificate PDF available for download yet. This is timing on the portal side, not a problem with the vehicle's data.",
+                                "category": "document_not_ready",
+                                "suggested_action": "Wait a few minutes and try Get Permit again — the certificate usually becomes available shortly after enrollment.",
+                                "portal_issue": "New Mexico TAP portal has some issues now",
+                                "evidence": {"error_code": "enrolled_but_no_pdf"},
+                            },
                         }
                 else:
                     logger.warning(
@@ -1671,6 +1712,12 @@ async def _get_document_browser(
                         enroll_result.screenshot_bytes,
                         "image/png",
                     )
+                    # Structured, user-facing failure summary (mirrors Oregon):
+                    # lets the Get Permit modal distinguish a New Mexico
+                    # portal-side problem (portal_issue banner) from a
+                    # credential/data/validation issue the operator can fix.
+                    if enroll_result.failure is not None:
+                        _failure_summary = enroll_result.failure.to_dict()
 
     # ------------------------------------------------------------------
     # Phase 3: Persist results — open a fresh DB session.
@@ -2059,9 +2106,7 @@ async def _pay_ctc_past_due_fee(
     ctc_client = CaliforniaCTCClient(
         username=cred_username,
         password=cred_password,
-        # Headed (headless=False) for the payment flow: the SnapPay hCaptcha
-        # Enterprise widget is more reliable to solve in a real, visible browser.
-        config_data={**pay_config_data, "headless": False},
+        config_data=pay_config_data,
         totp_secret=cred_totp_secret,
     )
     pay_result = await ctc_client.pay_past_due_fee(
@@ -2082,6 +2127,9 @@ async def _pay_ctc_past_due_fee(
     if not pay_result.success:
         _code = pay_result.error or "payment_failed"
         _flash = pay_result.message if _is_clean_message(pay_result.message) else None
+        # Carry the structured failure summary so a declined card vs. a
+        # portal-side payment problem render as distinct, precise modals.
+        _pay_failure = getattr(pay_result, "failure", None)
         return await _save_failure_proof(
             carrier_id=carrier_id,
             vehicle_id=vehicle_id,
@@ -2092,6 +2140,7 @@ async def _pay_ctc_past_due_fee(
             message=_user_message(permit_type, _code, portal_flash=_flash),
             proof_bytes=pay_result.screenshot_bytes,
             content_type=pay_result.screenshot_content_type,
+            failure=_pay_failure.to_dict() if _pay_failure is not None else None,
         )
 
     # Payment accepted — fetch the now-available Compliance Certificate.  Run it

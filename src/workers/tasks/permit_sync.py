@@ -829,10 +829,25 @@ def _get_portal_client(permit_type: str, credential, config):
         return CaliforniaCTCClient(
             username=credential.username,
             password=credential.password,
-            # CA CTC runs headed in all flows: the portal is gated by hCaptcha,
-            # whose Enterprise risk-scoring rejects headless sessions.
-            config_data={**(config.config_data or {}), "headless": False},
+            config_data=config.config_data or {},
             totp_secret=credential.totp_secret,
+        )
+
+    if permit_type == "new_mexico":
+        from fleetmule_core.integrations.permits.new_mexico_http import (
+            NewMexicoTAPClient,
+        )
+
+        # NM TAP login is browser-driven (Playwright) and requires TOTP 2FA;
+        # login_via_browser() reads totp_secret from config_data, so inject it
+        # the way Kentucky injects its capsolver key.
+        nm_config_data = {**(config.config_data or {})}
+        if credential.totp_secret:
+            nm_config_data["totp_secret"] = credential.totp_secret
+        return NewMexicoTAPClient(
+            username=credential.username,
+            password=credential.password,
+            config_data=nm_config_data,
         )
     return None
 
@@ -859,8 +874,25 @@ def _get_browser_automation(permit_type: str, credential, config):
             username=credential.username,
             password=credential.password,
             totp_secret=credential.totp_secret,
-            # CA CTC runs headed in all flows: the portal is gated by hCaptcha,
-            # whose Enterprise risk-scoring rejects headless sessions.
+        )
+
+    if permit_type == "new_york":
+        from fleetmule_core.integrations.permits.new_york import (
+            NewYorkPermitAutomation,
+        )
+
+        # NY OSCAR login: USDOT (username), NYS Tax ID (credential.notes), and
+        # password — passed via carrier_info the same way the acquisition flow
+        # builds it. Runs headed for now.
+        return NewYorkPermitAutomation(
+            portal_url="",
+            username=credential.username,
+            password=credential.password,
+            carrier_info={
+                "usdot": credential.username,
+                "usdot_number": credential.username,
+                "nys_tax_id": credential.notes or "",
+            },
             headless=False,
         )
     return None
