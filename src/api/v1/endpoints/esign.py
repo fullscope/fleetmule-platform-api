@@ -1000,20 +1000,33 @@ async def update_template(
     client: ClientDep,
 ) -> Any:
     """Update an eSign template."""
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+        if template.locked_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Template is locked and cannot be modified. Copy it first to make changes.",
+            )
+        for key, value in template_in.model_dump(exclude_unset=True).items():
+            setattr(template, key, value)
+        await template.save(db)
+        return template
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_template_failed", template_id=template_id, error=str(exc)
         )
-    if template.locked_at is not None:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Template is locked and cannot be modified. Copy it first to make changes.",
-        )
-    for key, value in template_in.model_dump(exclude_unset=True).items():
-        setattr(template, key, value)
-    await template.save(db)
-    return template
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update template: {exc}",
+        ) from exc
 
 
 @router.get("/templates/{template_id}/download", response_model=DownloadUrlResponse)
@@ -1078,32 +1091,45 @@ async def preview_template(
     on each field's type.  An optional ``custom_values`` dict in the request
     body can override individual sample values.
     """
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+
+        if not template.content_html:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Template has no HTML content for preview",
+            )
+
+        # Collect all field defs for the response
+        fields_definition = template.fields_definition or {}
+        all_fields: list[dict] = []
+        for section in fields_definition.get("sections", []):
+            all_fields.extend(section.get("fields", []))
+
+        # Build sample values, then apply any caller-supplied overrides
+        sample_values = build_sample_values(fields_definition)
+        if preview_in and preview_in.custom_values:
+            sample_values.update(preview_in.custom_values)
+
+        compiled_html = compile_esign_html(template.content_html, sample_values)
+
+        return EsignTemplatePreviewResponse(html=compiled_html, fields=all_fields)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "preview_template_failed", template_id=template_id, error=str(exc)
         )
-
-    if not template.content_html:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Template has no HTML content for preview",
-        )
-
-    # Collect all field defs for the response
-    fields_definition = template.fields_definition or {}
-    all_fields: list[dict] = []
-    for section in fields_definition.get("sections", []):
-        all_fields.extend(section.get("fields", []))
-
-    # Build sample values, then apply any caller-supplied overrides
-    sample_values = build_sample_values(fields_definition)
-    if preview_in and preview_in.custom_values:
-        sample_values.update(preview_in.custom_values)
-
-    compiled_html = compile_esign_html(template.content_html, sample_values)
-
-    return EsignTemplatePreviewResponse(html=compiled_html, fields=all_fields)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to preview template: {exc}",
+        ) from exc
 
 
 @router.delete(
@@ -1118,14 +1144,27 @@ async def delete_template(
     client: ClientDep,
 ) -> Response:
     """Soft-delete (archive) a template."""
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+        template.status = EsignStatus.archived
+        await template.save(db)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_template_failed", template_id=template_id, error=str(exc)
         )
-    template.status = EsignStatus.archived
-    await template.save(db)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete template: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -1143,16 +1182,29 @@ async def lock_template(
 
     Idempotent — if already locked, returns the current state without error.
     """
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+        if template.locked_at is None:
+            template.locked_at = datetime.now(UTC)
+            template.locked_by_id = current_user.id
+            await template.save(db)
+        return template
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "lock_template_failed", template_id=template_id, error=str(exc)
         )
-    if template.locked_at is None:
-        template.locked_at = datetime.now(UTC)
-        template.locked_by_id = current_user.id
-        await template.save(db)
-    return template
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to lock template: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -1377,34 +1429,49 @@ async def import_global_template(
     client: ClientDep,
 ) -> Any:
     """Import a global template into this client's scope."""
-    template = await EsignTemplate.find(db, global_template_id)
-    if not template or not template.is_global:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Global template not found",
-        )
-    if not template.is_importable:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Global template not found",
-        )
+    try:
+        template = await EsignTemplate.find(db, global_template_id)
+        if not template or not template.is_global:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Global template not found",
+            )
+        if not template.is_importable:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Global template not found",
+            )
 
-    new_template = EsignTemplate(
-        client_id=client.id,
-        name=template.name,
-        description=template.description,
-        category=template.category,
-        s3_key=template.s3_key,
-        content_html=template.content_html,
-        fields_definition=template.fields_definition,
-        renderer_type=template.renderer_type,
-        overlay_config=template.overlay_config,
-        status=EsignStatus.active,
-        is_global=False,
-        is_importable=False,
-    )
-    await new_template.save(db)
-    return new_template
+        new_template = EsignTemplate(
+            client_id=client.id,
+            name=template.name,
+            description=template.description,
+            category=template.category,
+            s3_key=template.s3_key,
+            content_html=template.content_html,
+            fields_definition=template.fields_definition,
+            renderer_type=template.renderer_type,
+            overlay_config=template.overlay_config,
+            status=EsignStatus.active,
+            is_global=False,
+            is_importable=False,
+        )
+        await new_template.save(db)
+        return new_template
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "import_global_template_failed",
+            global_template_id=global_template_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to import global template: {exc}",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1673,46 +1740,61 @@ async def update_template_package(
     package_in: EsignTemplatePackageUpdate,
 ) -> Any:
     """Update a template package (name, description, and/or templates)."""
-    pkg = await _load_template_package_for_read(
-        db, package_id=template_package_id, client_id=client.id
-    )
-    if pkg is None:
+    try:
+        pkg = await _load_template_package_for_read(
+            db, package_id=template_package_id, client_id=client.id
+        )
+        if pkg is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Template package not found",
+            )
+
+        update_data = package_in.model_dump(exclude_unset=True)
+        template_ids = update_data.pop("template_ids", None)
+
+        for key, value in update_data.items():
+            setattr(pkg, key, value)
+
+        if template_ids is not None:
+            await _validate_template_ids_for_client(db, template_ids, client.id)
+            # Replace items in a single statement, then re-insert
+            await db.execute(
+                sa_delete(EsignTemplatePackageItem).where(
+                    EsignTemplatePackageItem.package_id == pkg.id
+                )
+            )
+            await db.flush()
+            for order_idx, template_id in enumerate(template_ids, start=1):
+                item = EsignTemplatePackageItem(
+                    package_id=pkg.id,
+                    template_id=template_id,
+                    order=order_idx,
+                )
+                db.add(item)
+
+        await db.commit()
+        # Re-fetch with nested relationships loaded so the response can serialize
+        # the new items + their templates without a lazy-load.
+        loaded_pkg = await _load_template_package_for_read(
+            db, package_id=pkg.id, client_id=client.id
+        )
+        assert loaded_pkg is not None  # we just updated it
+        return _build_template_package_read(loaded_pkg)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_template_package_failed",
+            template_package_id=template_package_id,
+            error=str(exc),
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Template package not found",
-        )
-
-    update_data = package_in.model_dump(exclude_unset=True)
-    template_ids = update_data.pop("template_ids", None)
-
-    for key, value in update_data.items():
-        setattr(pkg, key, value)
-
-    if template_ids is not None:
-        await _validate_template_ids_for_client(db, template_ids, client.id)
-        # Replace items in a single statement, then re-insert
-        await db.execute(
-            sa_delete(EsignTemplatePackageItem).where(
-                EsignTemplatePackageItem.package_id == pkg.id
-            )
-        )
-        await db.flush()
-        for order_idx, template_id in enumerate(template_ids, start=1):
-            item = EsignTemplatePackageItem(
-                package_id=pkg.id,
-                template_id=template_id,
-                order=order_idx,
-            )
-            db.add(item)
-
-    await db.commit()
-    # Re-fetch with nested relationships loaded so the response can serialize
-    # the new items + their templates without a lazy-load.
-    loaded_pkg = await _load_template_package_for_read(
-        db, package_id=pkg.id, client_id=client.id
-    )
-    assert loaded_pkg is not None  # we just updated it
-    return _build_template_package_read(loaded_pkg)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update template package: {exc}",
+        ) from exc
 
 
 @router.delete(
@@ -1727,22 +1809,37 @@ async def archive_template_package(
     template_package_id: int,
 ) -> Any:
     """Archive a template package (soft delete)."""
-    pkg = await _load_template_package_for_read(
-        db, package_id=template_package_id, client_id=client.id
-    )
-    if pkg is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Template package not found",
+    try:
+        pkg = await _load_template_package_for_read(
+            db, package_id=template_package_id, client_id=client.id
         )
-    pkg.status = EsignStatus.archived
-    await db.commit()
-    # Do NOT call db.refresh(pkg) here — bare refresh expires the `items`
-    # relationship, which would force a lazy-load inside
-    # `_build_template_package_read` and raise MissingGreenlet. The only
-    # thing we mutated is `status`, which is already persisted, and the
-    # already-loaded items are still valid in the session.
-    return _build_template_package_read(pkg)
+        if pkg is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Template package not found",
+            )
+        pkg.status = EsignStatus.archived
+        await db.commit()
+        # Do NOT call db.refresh(pkg) here — bare refresh expires the `items`
+        # relationship, which would force a lazy-load inside
+        # `_build_template_package_read` and raise MissingGreenlet. The only
+        # thing we mutated is `status`, which is already persisted, and the
+        # already-loaded items are still valid in the session.
+        return _build_template_package_read(pkg)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_template_package_failed",
+            template_package_id=template_package_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete template package: {exc}",
+        ) from exc
 
 
 @router.get(
@@ -2422,57 +2519,70 @@ async def link_agreement_to_entity(
     Creates an EntityDocument + EntityDocumentFile record referencing the
     agreement's final PDF artifact so it appears in the entity's documents tab.
     """
-    from fleetmule_core.models.esign import EsignArtifact
+    try:
+        from fleetmule_core.models.esign import EsignArtifact
 
-    agreement = await EsignAgreement.find(db, agreement_id)
-    if agreement is None or agreement.client_id != client.id:
+        agreement = await EsignAgreement.find(db, agreement_id)
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+
+        if agreement.status != EsignAgreementStatus.completed:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Agreement is not completed yet",
+            )
+
+        # Find the final PDF artifact
+        result = await db.exec(
+            select(EsignArtifact).where(
+                EsignArtifact.agreement_id == agreement.id,
+                EsignArtifact.type == EsignArtifactType.final_pdf,
+            )
+        )
+        artifact = result.one_or_none()
+        if not artifact:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Signed PDF artifact not found for this agreement",
+            )
+
+        # Validate target entity exists and belongs to this client
+        await _validate_link_entity(db, client, body)
+
+        # Create the EntityDocument + EntityDocumentFile records
+        document = await _create_linked_document(
+            db, client, current_user, agreement, artifact, body
+        )
+
+        logger.info(
+            "esign_agreement_linked_to_entity",
+            agreement_id=agreement.id,
+            document_id=document.id,
+            entity_type=body.entity_type.value,
+            entity_id=body.entity_id,
+        )
+
+        return {
+            "document_id": document.id,
+            "agreement_id": agreement.id,
+            "entity_type": body.entity_type.value,
+            "entity_id": body.entity_id,
+            "message": f"Agreement linked to {body.entity_type.value} #{body.entity_id}",
+        }
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "link_agreement_to_entity_failed", agreement_id=agreement_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
-        )
-
-    if agreement.status != EsignAgreementStatus.completed:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agreement is not completed yet",
-        )
-
-    # Find the final PDF artifact
-    result = await db.exec(
-        select(EsignArtifact).where(
-            EsignArtifact.agreement_id == agreement.id,
-            EsignArtifact.type == EsignArtifactType.final_pdf,
-        )
-    )
-    artifact = result.one_or_none()
-    if not artifact:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Signed PDF artifact not found for this agreement",
-        )
-
-    # Validate target entity exists and belongs to this client
-    await _validate_link_entity(db, client, body)
-
-    # Create the EntityDocument + EntityDocumentFile records
-    document = await _create_linked_document(
-        db, client, current_user, agreement, artifact, body
-    )
-
-    logger.info(
-        "esign_agreement_linked_to_entity",
-        agreement_id=agreement.id,
-        document_id=document.id,
-        entity_type=body.entity_type.value,
-        entity_id=body.entity_id,
-    )
-
-    return {
-        "document_id": document.id,
-        "agreement_id": agreement.id,
-        "entity_type": body.entity_type.value,
-        "entity_id": body.entity_id,
-        "message": f"Agreement linked to {body.entity_type.value} #{body.entity_id}",
-    }
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to link agreement to entity: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2494,71 +2604,86 @@ async def link_package_to_entity(
     Non-completed agreements or those without a final artifact are skipped and
     counted in `skipped_count`.
     """
-    from fleetmule_core.models.esign import EsignArtifact
+    try:
+        from fleetmule_core.models.esign import EsignArtifact
 
-    # Load the package with all agreements (and their templates for name resolution)
-    result = await db.exec(
-        select(EsignPackage)
-        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
-        .options(
-            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
-        )
-    )
-    package = result.one_or_none()
-    if package is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
-
-    # Validate the target entity once up-front for all agreements
-    await _validate_link_entity(db, client, body)
-
-    agreements = package.agreements or []
-    linked_count = 0
-    skipped_count = 0
-
-    for agreement in agreements:
-        if agreement.status != EsignAgreementStatus.completed:
-            skipped_count += 1
-            continue
-
-        # Look up the final PDF artifact for this agreement
-        artifact_result = await db.exec(
-            select(EsignArtifact).where(
-                EsignArtifact.agreement_id == agreement.id,
-                EsignArtifact.type == EsignArtifactType.final_pdf,
+        # Load the package with all agreements (and their templates for name resolution)
+        result = await db.exec(
+            select(EsignPackage)
+            .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+            .options(
+                selectinload(EsignPackage.agreements).selectinload(
+                    EsignAgreement.template
+                )
             )
         )
-        artifact = artifact_result.one_or_none()
-        if not artifact:
-            skipped_count += 1
-            continue
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
 
-        await _create_linked_document(
-            db, client, current_user, agreement, artifact, body
+        # Validate the target entity once up-front for all agreements
+        await _validate_link_entity(db, client, body)
+
+        agreements = package.agreements or []
+        linked_count = 0
+        skipped_count = 0
+
+        for agreement in agreements:
+            if agreement.status != EsignAgreementStatus.completed:
+                skipped_count += 1
+                continue
+
+            # Look up the final PDF artifact for this agreement
+            artifact_result = await db.exec(
+                select(EsignArtifact).where(
+                    EsignArtifact.agreement_id == agreement.id,
+                    EsignArtifact.type == EsignArtifactType.final_pdf,
+                )
+            )
+            artifact = artifact_result.one_or_none()
+            if not artifact:
+                skipped_count += 1
+                continue
+
+            await _create_linked_document(
+                db, client, current_user, agreement, artifact, body
+            )
+            linked_count += 1
+
+        total = len(agreements)
+        logger.info(
+            "esign_package_bulk_linked_to_entity",
+            package_id=package.id,
+            entity_type=body.entity_type.value,
+            entity_id=body.entity_id,
+            linked_count=linked_count,
+            skipped_count=skipped_count,
+            total=total,
         )
-        linked_count += 1
 
-    total = len(agreements)
-    logger.info(
-        "esign_package_bulk_linked_to_entity",
-        package_id=package.id,
-        entity_type=body.entity_type.value,
-        entity_id=body.entity_id,
-        linked_count=linked_count,
-        skipped_count=skipped_count,
-        total=total,
-    )
-
-    return {
-        "linked_count": linked_count,
-        "skipped_count": skipped_count,
-        "total": total,
-        "message": (
-            f"Linked {linked_count} of {total} agreements to"
-            f" {body.entity_type.value} #{body.entity_id}"
-        ),
-    }
+        return {
+            "linked_count": linked_count,
+            "skipped_count": skipped_count,
+            "total": total,
+            "message": (
+                f"Linked {linked_count} of {total} agreements to"
+                f" {body.entity_type.value} #{body.entity_id}"
+            ),
+        }
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "link_package_to_entity_failed", package_id=package_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to link package to entity: {exc}",
+        ) from exc
 
 
 @router.delete(
@@ -2572,14 +2697,27 @@ async def delete_agreement(
     client: ClientDep,
 ) -> Any:
     """Delete an agreement permanently."""
-    agreement = await EsignAgreement.find(db, agreement_id)
-    if agreement is None or agreement.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
-        )
+    try:
+        agreement = await EsignAgreement.find(db, agreement_id)
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
 
-    await agreement.delete(db)
-    return {"detail": "Agreement deleted"}
+        await agreement.delete(db)
+        return {"detail": "Agreement deleted"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_agreement_failed", agreement_id=agreement_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete agreement: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2593,19 +2731,32 @@ async def archive_agreement(
     client: ClientDep,
 ) -> Any:
     """Archive an agreement."""
-    agreement = await EsignAgreement.find(db, agreement_id)
-    if agreement is None or agreement.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+    try:
+        agreement = await EsignAgreement.find(db, agreement_id)
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+        if agreement.archived_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Agreement is already archived",
+            )
+        agreement.archived_at = datetime.now(UTC)
+        await agreement.save(db)
+        return {"detail": "Agreement archived"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "archive_agreement_failed", agreement_id=agreement_id, error=str(exc)
         )
-    if agreement.archived_at is not None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agreement is already archived",
-        )
-    agreement.archived_at = datetime.now(UTC)
-    await agreement.save(db)
-    return {"detail": "Agreement archived"}
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to archive agreement: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -2619,19 +2770,32 @@ async def restore_agreement(
     client: ClientDep,
 ) -> Any:
     """Restore an archived agreement."""
-    agreement = await EsignAgreement.find(db, agreement_id)
-    if agreement is None or agreement.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+    try:
+        agreement = await EsignAgreement.find(db, agreement_id)
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+        if agreement.archived_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Agreement is not archived",
+            )
+        agreement.archived_at = None
+        await agreement.save(db)
+        return {"detail": "Agreement restored"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "restore_agreement_failed", agreement_id=agreement_id, error=str(exc)
         )
-    if agreement.archived_at is None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agreement is not archived",
-        )
-    agreement.archived_at = None
-    await agreement.save(db)
-    return {"detail": "Agreement restored"}
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to restore agreement: {exc}",
+        ) from exc
 
 
 @router.patch(
@@ -2647,31 +2811,44 @@ async def update_agreement(
     client: ClientDep,
 ) -> Any:
     """Update an agreement's mutable fields (e.g. name)."""
-    stmt = (
-        select(EsignAgreement)
-        .where(EsignAgreement.id == agreement_id)
-        .options(
-            selectinload(EsignAgreement.signers),
-            selectinload(EsignAgreement.template),
+    try:
+        stmt = (
+            select(EsignAgreement)
+            .where(EsignAgreement.id == agreement_id)
+            .options(
+                selectinload(EsignAgreement.signers),
+                selectinload(EsignAgreement.template),
+            )
         )
-    )
-    result = await db.exec(stmt)
-    agreement = result.one_or_none()
-    if agreement is None or agreement.client_id != client.id:
+        result = await db.exec(stmt)
+        agreement = result.one_or_none()
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+
+        for key, value in agreement_in.model_dump(exclude_unset=True).items():
+            setattr(agreement, key, value)
+        await agreement.save(db)
+
+        data = agreement.model_dump()
+        data["template_name"] = agreement.template.name if agreement.template else None
+        data["signers"] = [
+            EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
+        ]
+        return data
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_agreement_failed", agreement_id=agreement_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
-        )
-
-    for key, value in agreement_in.model_dump(exclude_unset=True).items():
-        setattr(agreement, key, value)
-    await agreement.save(db)
-
-    data = agreement.model_dump()
-    data["template_name"] = agreement.template.name if agreement.template else None
-    data["signers"] = [
-        EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
-    ]
-    return data
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update agreement: {exc}",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -3198,34 +3375,47 @@ async def void_package(
     client: ClientDep,
 ) -> Any:
     """Void a package and all its non-completed child agreements."""
-    result = await db.exec(
-        select(EsignPackage)
-        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
-        .options(
-            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+    try:
+        result = await db.exec(
+            select(EsignPackage)
+            .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+            .options(
+                selectinload(EsignPackage.agreements).selectinload(
+                    EsignAgreement.template
+                )
+            )
         )
-    )
-    package = result.one_or_none()
-    if package is None:
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
+
+        if package.status in (EsignPackageStatus.completed, EsignPackageStatus.voided):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot void a package that is already {package.status.value}",
+            )
+
+        package.status = EsignPackageStatus.voided
+        await package.save(db)
+
+        for agreement in package.agreements or []:
+            if agreement.status != EsignAgreementStatus.completed:
+                agreement.status = EsignAgreementStatus.voided
+                await agreement.save(db)
+
+        return _build_package_read(package)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("void_package_failed", package_id=package_id, error=str(exc))
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
-
-    if package.status in (EsignPackageStatus.completed, EsignPackageStatus.voided):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot void a package that is already {package.status.value}",
-        )
-
-    package.status = EsignPackageStatus.voided
-    await package.save(db)
-
-    for agreement in package.agreements or []:
-        if agreement.status != EsignAgreementStatus.completed:
-            agreement.status = EsignAgreementStatus.voided
-            await agreement.save(db)
-
-    return _build_package_read(package)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to void package: {exc}",
+        ) from exc
 
 
 @router.delete(
@@ -3239,19 +3429,30 @@ async def delete_package(
     client: ClientDep,
 ) -> Any:
     """Delete a package permanently."""
-    result = await db.exec(
-        select(EsignPackage).where(
-            EsignPackage.id == package_id, EsignPackage.client_id == client.id
+    try:
+        result = await db.exec(
+            select(EsignPackage).where(
+                EsignPackage.id == package_id, EsignPackage.client_id == client.id
+            )
         )
-    )
-    package = result.one_or_none()
-    if package is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
 
-    await package.delete(db)
-    return {"detail": "Package deleted"}
+        await package.delete(db)
+        return {"detail": "Package deleted"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("delete_package_failed", package_id=package_id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete package: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -3265,32 +3466,45 @@ async def archive_package(
     client: ClientDep,
 ) -> Any:
     """Archive a package and all its child agreements."""
-    result = await db.exec(
-        select(EsignPackage).where(
-            EsignPackage.id == package_id, EsignPackage.client_id == client.id
+    try:
+        result = await db.exec(
+            select(EsignPackage).where(
+                EsignPackage.id == package_id, EsignPackage.client_id == client.id
+            )
         )
-    )
-    package = result.one_or_none()
-    if package is None:
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
+        if package.archived_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Package is already archived",
+            )
+        now = datetime.now(UTC)
+        package.archived_at = now
+        await package.save(db)
+        # Cascade archived_at to child agreements via direct query
+        child_result = await db.exec(
+            select(EsignAgreement).where(EsignAgreement.package_id == package_id)
+        )
+        for agreement in child_result.all():
+            agreement.archived_at = now
+            await agreement.save(db)
+        return {"detail": "Package archived"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "archive_package_failed", package_id=package_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
-    if package.archived_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Package is already archived",
-        )
-    now = datetime.now(UTC)
-    package.archived_at = now
-    await package.save(db)
-    # Cascade archived_at to child agreements via direct query
-    child_result = await db.exec(
-        select(EsignAgreement).where(EsignAgreement.package_id == package_id)
-    )
-    for agreement in child_result.all():
-        agreement.archived_at = now
-        await agreement.save(db)
-    return {"detail": "Package archived"}
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to archive package: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -3304,31 +3518,44 @@ async def restore_package(
     client: ClientDep,
 ) -> Any:
     """Restore an archived package and all its child agreements."""
-    result = await db.exec(
-        select(EsignPackage).where(
-            EsignPackage.id == package_id, EsignPackage.client_id == client.id
+    try:
+        result = await db.exec(
+            select(EsignPackage).where(
+                EsignPackage.id == package_id, EsignPackage.client_id == client.id
+            )
         )
-    )
-    package = result.one_or_none()
-    if package is None:
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
+        if package.archived_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Package is not archived",
+            )
+        package.archived_at = None
+        await package.save(db)
+        # Cascade archived_at clear to child agreements via direct query
+        child_result = await db.exec(
+            select(EsignAgreement).where(EsignAgreement.package_id == package_id)
+        )
+        for agreement in child_result.all():
+            agreement.archived_at = None
+            await agreement.save(db)
+        return {"detail": "Package restored"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "restore_package_failed", package_id=package_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
-    if package.archived_at is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Package is not archived",
-        )
-    package.archived_at = None
-    await package.save(db)
-    # Cascade archived_at clear to child agreements via direct query
-    child_result = await db.exec(
-        select(EsignAgreement).where(EsignAgreement.package_id == package_id)
-    )
-    for agreement in child_result.all():
-        agreement.archived_at = None
-        await agreement.save(db)
-    return {"detail": "Package restored"}
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to restore package: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -3352,129 +3579,140 @@ async def ai_detect_overlay_fields(
     Optionally accepts a fields_definition dict as a semantic hint so the AI
     can map detected areas to known field IDs.
     """
-    import asyncio
-
-    from fleetmule_core.integrations.s3 import get_s3_service
-
-    from src.services.overlay_ai_service import (
-        MAX_AI_DETECT_PDF_BYTES,
-        detect_overlay_fields,
-    )
-
-    # Usage service imports — guarded because the module lands with the
-    # feat/usage-limits core branch; before that branch is merged the
-    # enforcement and recording are silently skipped.
     try:
-        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
-            CATEGORY_DOCUMENT_AI,
-            SOURCE_DOC_EXTRACTION,
-        )
-        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
-            check_count_limit,
-            check_credit_limit,
-            record_usage,
-        )
+        import asyncio
 
-        _usage_available = True
-    except ImportError:
-        _usage_available = False
+        from fleetmule_core.integrations.s3 import get_s3_service
 
-    # Validate S3 key to prevent path traversal and cross-tenant access
-    _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
-    if (
-        not request.s3_key
-        or ".." in request.s3_key
-        or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
-    ):
-        raise HTTPException(status_code=400, detail="Invalid PDF reference.")
-
-    # Enforce per-tenant S3 key ownership — the key must belong to this carrier.
-    _TENANT_PREFIXES = (f"clients/{client.id}/", f"esign/{client.id}/")
-    if not any(request.s3_key.startswith(p) for p in _TENANT_PREFIXES):
-        raise HTTPException(
-            status_code=403,
-            detail="Access denied: S3 key does not belong to this carrier.",
+        from src.services.overlay_ai_service import (
+            MAX_AI_DETECT_PDF_BYTES,
+            detect_overlay_fields,
         )
 
-    # Enforce usage limits before running the AI extraction.
-    if _usage_available:
-        _credit_allowed, _, _ = await check_credit_limit(
-            db, client.id, CATEGORY_DOCUMENT_AI
-        )
-        if not _credit_allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Monthly Document AI credit limit reached.",
-            )
-
-        _count_allowed, _, _ = await check_count_limit(
-            db, client.id, SOURCE_DOC_EXTRACTION
-        )
-        if not _count_allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Monthly document extraction limit reached.",
-            )
-
-    s3_service = get_s3_service()
-
-    # Run blocking S3 download off the event loop
-    pdf_bytes = await asyncio.get_running_loop().run_in_executor(
-        None, s3_service.download_file, request.s3_key
-    )
-    if not pdf_bytes:
-        raise HTTPException(status_code=404, detail="PDF file not found in storage")
-
-    if len(pdf_bytes) > MAX_AI_DETECT_PDF_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"PDF exceeds maximum allowed size of {MAX_AI_DETECT_PDF_BYTES // (1024 * 1024)} MB for AI detection.",
-        )
-
-    try:
-        overlay_config, input_tokens, output_tokens = await detect_overlay_fields(
-            pdf_bytes=pdf_bytes,
-            fields_definition=request.fields_definition,
-        )
-    except Exception as exc:
-        logger.error("ai_overlay_detection_failed", error=str(exc))
-        raise HTTPException(
-            status_code=503,
-            detail="AI overlay detection is temporarily unavailable",
-        ) from exc
-
-    # Record usage after a successful extraction (best-effort).
-    if _usage_available:
+        # Usage service imports — guarded because the module lands with the
+        # feat/usage-limits core branch; before that branch is merged the
+        # enforcement and recording are silently skipped.
         try:
-            await record_usage(
-                db=db,
-                carrier_id=client.id,
-                user_id=current_user.id,
-                category=CATEGORY_DOCUMENT_AI,
-                source=SOURCE_DOC_EXTRACTION,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                model_spec="gemini-2.5-flash",
+            from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+                CATEGORY_DOCUMENT_AI,
+                SOURCE_DOC_EXTRACTION,
             )
-            await db.commit()
-        except Exception:
-            logger.warning(
-                "esign_overlay_usage_record_failed",
-                carrier_id=client.id,
-                exc_info=True,
+            from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+                check_count_limit,
+                check_credit_limit,
+                record_usage,
             )
 
-    fields_count = (
-        len(overlay_config.get("fields", {}))
-        + len(overlay_config.get("checkboxes", {}))
-        + len(overlay_config.get("signatures", {}))
-    )
+            _usage_available = True
+        except ImportError:
+            _usage_available = False
 
-    return OverlayAIDetectResponse(
-        overlay_config=overlay_config,
-        detected_fields_count=fields_count,
-        pages_analyzed=overlay_config.get("page_count", 0),
-    )
+        # Validate S3 key to prevent path traversal and cross-tenant access
+        _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
+        if (
+            not request.s3_key
+            or ".." in request.s3_key
+            or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
+        ):
+            raise HTTPException(status_code=400, detail="Invalid PDF reference.")
+
+        # Enforce per-tenant S3 key ownership — the key must belong to this carrier.
+        _TENANT_PREFIXES = (f"clients/{client.id}/", f"esign/{client.id}/")
+        if not any(request.s3_key.startswith(p) for p in _TENANT_PREFIXES):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied: S3 key does not belong to this carrier.",
+            )
+
+        # Enforce usage limits before running the AI extraction.
+        if _usage_available:
+            _credit_allowed, _, _ = await check_credit_limit(
+                db, client.id, CATEGORY_DOCUMENT_AI
+            )
+            if not _credit_allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Monthly Document AI credit limit reached.",
+                )
+
+            _count_allowed, _, _ = await check_count_limit(
+                db, client.id, SOURCE_DOC_EXTRACTION
+            )
+            if not _count_allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Monthly document extraction limit reached.",
+                )
+
+        s3_service = get_s3_service()
+
+        # Run blocking S3 download off the event loop
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
+            None, s3_service.download_file, request.s3_key
+        )
+        if not pdf_bytes:
+            raise HTTPException(status_code=404, detail="PDF file not found in storage")
+
+        if len(pdf_bytes) > MAX_AI_DETECT_PDF_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"PDF exceeds maximum allowed size of {MAX_AI_DETECT_PDF_BYTES // (1024 * 1024)} MB for AI detection.",
+            )
+
+        try:
+            overlay_config, input_tokens, output_tokens = await detect_overlay_fields(
+                pdf_bytes=pdf_bytes,
+                fields_definition=request.fields_definition,
+            )
+        except Exception as exc:
+            logger.error("ai_overlay_detection_failed", error=str(exc))
+            raise HTTPException(
+                status_code=503,
+                detail="AI overlay detection is temporarily unavailable",
+            ) from exc
+
+        # Record usage after a successful extraction (best-effort).
+        if _usage_available:
+            try:
+                await record_usage(
+                    db=db,
+                    carrier_id=client.id,
+                    user_id=current_user.id,
+                    category=CATEGORY_DOCUMENT_AI,
+                    source=SOURCE_DOC_EXTRACTION,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    model_spec="gemini-2.5-flash",
+                )
+                await db.commit()
+            except Exception:
+                logger.warning(
+                    "esign_overlay_usage_record_failed",
+                    carrier_id=client.id,
+                    exc_info=True,
+                )
+
+        fields_count = (
+            len(overlay_config.get("fields", {}))
+            + len(overlay_config.get("checkboxes", {}))
+            + len(overlay_config.get("signatures", {}))
+        )
+
+        return OverlayAIDetectResponse(
+            overlay_config=overlay_config,
+            detected_fields_count=fields_count,
+            pages_analyzed=overlay_config.get("page_count", 0),
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("ai_detect_overlay_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to detect overlay fields: {exc}",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------

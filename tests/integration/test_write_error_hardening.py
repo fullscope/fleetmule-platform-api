@@ -1,4 +1,4 @@
-"""Integration tests for write-path handler try/except hardening (Batch C1 + C2 + C3).
+"""Integration tests for write-path handler try/except hardening (Batch C1 + C2 + C3 + C4).
 
 Verifies that POST/PATCH write handlers wrap their internals so an unexpected
 RuntimeError from a service/DB call surfaces as a clean JSON 500 response
@@ -9,6 +9,12 @@ Batch C1 covered handlers: create_candidate, create_task, complete_task.
 Batch C2 covered handlers: create_document, create_agreement, create_package.
 Batch C3 covered handlers: archive_candidate (DELETE), send_application, complete_step,
   and all other remaining mutation handlers in candidates.py.
+Batch C4 covered handlers: update_template, preview_template, delete_template,
+  lock_template, import_global_template, update_template_package,
+  delete_template_package (archive_template_package), link_agreement_to_entity,
+  link_package_to_entity, delete_agreement, archive_agreement, restore_agreement,
+  update_agreement, void_package, delete_package, archive_package, restore_package,
+  ai_detect_overlay_fields.
 
 Also includes one happy-path smoke test each for create_candidate and
 create_task to confirm the hardening does not alter normal behaviour.
@@ -518,3 +524,153 @@ class TestCompleteStepErrorHardening:
         body = response.json()
         assert "detail" in body
         assert "Failed to complete step" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C4: delete_agreement — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteAgreementErrorHardening:
+    """delete_agreement raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_delete_agreement_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_delete_agreement@example.com")
+        carrier = await _make_carrier(db, "Delete Agreement Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        # Create a template and agreement so the 404 pre-check passes
+        template = EsignTemplate(
+            client_id=carrier.id,
+            name="Delete Agreement Contract",
+            category="contract",
+            s3_key="esign/templates/del_agr.pdf",
+            status=EsignStatus.active,
+            fields_definition={},
+        )
+        await template.save(db)
+
+        from fleetmule_core.models.esign import EsignAgreement, EsignAgreementEntityType
+
+        agreement = EsignAgreement(
+            client_id=carrier.id,
+            template_id=template.id,
+            name="Agreement To Delete",
+            entity_type=EsignAgreementEntityType.driver,
+            entity_id=1,
+        )
+        await agreement.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.esign.EsignAgreement.delete",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated DB delete failure"),
+        ):
+            response = await client.delete(
+                f"/api/v1/carriers/{carrier.id}/esign/agreements/{agreement.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to delete agreement" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C4: void_package — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestVoidPackageErrorHardening:
+    """void_package raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_void_package_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_void_package@example.com")
+        carrier = await _make_carrier(db, "Void Package Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        from fleetmule_core.models.esign import EsignAgreementEntityType, EsignPackage
+
+        package = EsignPackage(
+            client_id=carrier.id,
+            name="Package To Void",
+            entity_type=EsignAgreementEntityType.driver,
+            entity_id=1,
+            signer_name="Test Driver",
+            signer_email="voiddriver@example.com",
+        )
+        await package.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.esign.EsignPackage.save",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated DB save failure on void"),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/packages/{package.id}/void",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to void package" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Batch C4: update_template — service raises RuntimeError → clean 500
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateTemplateErrorHardening:
+    """update_template raises RuntimeError → should return 500 JSON, not crash."""
+
+    @pytest.mark.asyncio
+    async def test_update_template_service_error_returns_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_update_template@example.com")
+        carrier = await _make_carrier(db, "Update Template Hardening Carrier")
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        template = EsignTemplate(
+            client_id=carrier.id,
+            name="Template To Update",
+            category="contract",
+            s3_key="esign/templates/upd_tpl.pdf",
+            status=EsignStatus.active,
+            fields_definition={},
+        )
+        await template.save(db)
+
+        with patch(
+            "src.api.v1.endpoints.esign.EsignTemplate.save",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("simulated DB save failure on update"),
+        ):
+            response = await client.patch(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/{template.id}",
+                json={"name": "Updated Name"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" in body
+        assert "Failed to update template" in body["detail"]
