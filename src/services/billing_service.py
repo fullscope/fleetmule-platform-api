@@ -126,8 +126,8 @@ async def generate_and_deliver_receipt(db: AsyncSession, topup: Topup) -> None:
             return
         _, pdf_bytes = stored
 
-    receipt_number = (
-        topup.receipt_number or receipt_service.generate_receipt_number(topup)
+    receipt_number = topup.receipt_number or receipt_service.generate_receipt_number(
+        topup
     )
 
     # Email it (raw bytes — providers handle encoding).
@@ -186,6 +186,19 @@ async def finalize_topup_succeeded(
         amount_cents=topup.amount_cents,
     )
 
+    # Re-evaluate delinquency now the balance has been credited — a top-up that
+    # clears the negative balance restores the owner to Active immediately.
+    try:
+        from fleetmule_core.services.billing import (  # noqa: PLC0415
+            delinquency_service,
+        )
+
+        await delinquency_service.evaluate_for_owner(db, topup.user_id)
+    except Exception:
+        logger.warning(
+            "topup_delinquency_eval_failed", topup_id=topup.id, exc_info=True
+        )
+
     # Hand receipt PDF generation, S3 upload, and email off to a background
     # worker. The download endpoint generates on demand if a user clicks before
     # the worker finishes (see ``ensure_receipt_stored``).
@@ -197,3 +210,96 @@ async def finalize_topup_succeeded(
         logger.warning("topup_receipt_enqueue_failed", topup_id=topup.id, exc_info=True)
 
     return topup
+
+
+# Carrier role whose holders own the prepaid balance (mirrors
+# ``src.deps.rbac.CARRIER_OWNER_ROLE``; duplicated as a literal to avoid pulling
+# the FastAPI dependency module into this service layer).
+_CARRIER_OWNER_ROLE = "carrier_owner"
+
+
+def _low_balance_email_html(balance_cents: int, requester_name: str) -> str:
+    owed = f"${abs(balance_cents) / 100:,.2f}"
+    from src.settings.settings import get_settings  # noqa: PLC0415
+
+    base = (get_settings().FRONTEND_BASE_URL or "").rstrip("/")
+    link = f"{base}/settings/balance" if base else "/settings/balance"
+    return (
+        f"<p>{requester_name} ran a screening that left your Fleetmule prepaid "
+        f"balance negative.</p>"
+        f"<p>Your balance is currently <strong>-{owed}</strong>. New paid "
+        f"screenings (MVR, PSP, Clearinghouse) may be paused until you add "
+        f"funds.</p>"
+        f'<p><a href="{link}">Add funds</a> from your billing settings to '
+        f"restore your balance.</p>"
+    )
+
+
+async def notify_billing_owner_low_balance(
+    db: AsyncSession, *, carrier_id: int, requested_by: User
+) -> int:
+    """Email the carrier's billing owner(s) that the prepaid balance is negative.
+
+    Triggered by a non-owner member via the post-screening "Notify owner" button.
+    Only owners whose balance is actually negative are emailed, and the send is
+    throttled to once per owner per day through a date-stamped idempotency key so
+    repeated clicks can't spam them.  Returns the number of owners emailed.
+    """
+    from fleetmule_core.rbac.carrier_role_service import (  # noqa: PLC0415
+        list_carrier_members,
+    )
+
+    from src.utils.email_compat import idem_kwargs  # noqa: PLC0415
+
+    members = await list_carrier_members(db, carrier_id)
+    owners = [
+        user
+        for user, roles in members
+        if any(role.name == _CARRIER_OWNER_ROLE for role in roles)
+    ]
+    if not owners:
+        logger.warning("notify_owner_no_owner", carrier_id=carrier_id)
+        return 0
+
+    today = datetime.now(UTC).date().isoformat()
+    email_service = get_email_service()
+    requester_name = (
+        " ".join(
+            p for p in [requested_by.first_name, requested_by.last_name] if p
+        ).strip()
+        or requested_by.email
+    )
+
+    notified = 0
+    for owner in owners:
+        account = await balance_service.get_account(db, owner.id)
+        balance_cents = account.balance_cents if account else 0
+        if balance_cents >= 0:
+            # Owner already topped up (or never went negative) — nothing to nudge.
+            continue
+        try:
+            await asyncio.to_thread(
+                email_service._send_email_raw,
+                to=owner.email,
+                subject="Action needed: your Fleetmule balance is negative",
+                html=_low_balance_email_html(balance_cents, requester_name),
+                from_email=email_service.get_inbox("notifications"),
+                **idem_kwargs(f"balance-nudge:{owner.id}:{today}"),
+            )
+            notified += 1
+        except Exception:
+            logger.warning(
+                "notify_owner_email_failed",
+                carrier_id=carrier_id,
+                owner_id=owner.id,
+                exc_info=True,
+            )
+
+    logger.info(
+        "notify_owner_low_balance",
+        carrier_id=carrier_id,
+        requested_by=requested_by.id,
+        owners=len(owners),
+        notified=notified,
+    )
+    return notified

@@ -21,6 +21,14 @@ class CarrierMembershipRead(SQLModel):
     permissions: list[str] = Field(default_factory=list)
 
 
+class DelinquencyStatus(SQLModel):
+    """Effective delinquency enforcement for the current user."""
+
+    step: str = "Active"
+    blocks_charges: bool = False
+    blocks_platform: bool = False
+
+
 class UserPublic(UserBase):
     id: int
     uuid: UUID
@@ -40,6 +48,8 @@ class UserPublic(UserBase):
     # Account 2FA status (the secret itself is never exposed).
     totp_enabled: bool = False
     totp_configured: bool = False
+    # Effective delinquency status (drives web charge-gating + /suspended redirect).
+    delinquency: DelinquencyStatus | None = None
 
 
 class UserUpdate(SQLModel):

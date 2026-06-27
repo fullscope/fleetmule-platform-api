@@ -160,6 +160,40 @@ class CarrierUsageLimitUpdate(SQLModel):
     uc_conversation_analysis_credits_limit: int | None = Field(default=None, ge=0)
 
 
+class DelinquencyStepRead(SQLModel):
+    """A single step in the global delinquency flow."""
+
+    id: int
+    position: int
+    name: str
+    min_balance_cents: int
+    max_days: int | None = None
+    blocks_charges: bool
+    blocks_platform: bool
+
+
+class DelinquencyStepInput(SQLModel):
+    """One step in a flow-replacement payload (order = position)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = Field(min_length=1, max_length=80)
+    # Exit threshold in signed cents (negative for the usual below-zero
+    # thresholds; positive values are also accepted).
+    min_balance_cents: int
+    max_days: int | None = Field(default=None, ge=0)
+    blocks_charges: bool = False
+    blocks_platform: bool = False
+
+
+class DelinquencyFlowUpdate(SQLModel):
+    """Bulk-replace the whole delinquency flow (ordered list of steps)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    steps: list[DelinquencyStepInput] = Field(min_length=1)
+
+
 class AuditLogAdminRead(SQLModel):
     """Single audit log entry for the admin audit log viewer."""
 
