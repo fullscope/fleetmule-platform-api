@@ -12,3 +12,7 @@ CH_PRICE_CENTS = 125  # Clearinghouse limited query — $1.25
 
 # Minimum allowed top-up.
 MIN_TOPUP_CENTS = 5000  # $50.00
+
+# Auto top-up: minimum time between charge attempts for one account. Guards a
+# repeatedly-declining saved card from being charged on every screening run.
+AUTO_TOPUP_COOLDOWN_SECONDS = 6 * 3600  # 6 hours

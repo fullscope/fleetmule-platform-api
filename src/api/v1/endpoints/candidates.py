@@ -215,18 +215,34 @@ async def _debit_screening(
             reference=reference,
             created_by=actor.id,
         )
+
+        # Auto top-up: if the owner has it configured and this debit dropped them
+        # to/below their threshold, charge their saved card off-session now so
+        # the balance is restored before we evaluate delinquency or alert anyone.
+        effective_balance = entry.balance_after_cents
+        from src.services import billing_service  # noqa: PLC0415
+
+        auto = await billing_service.maybe_trigger_auto_topup(
+            db, owner.id, actor_id=actor.id
+        )
+        if auto is not None:
+            refreshed = await balance_service.get_account(db, owner.id)
+            if refreshed is not None:
+                effective_balance = refreshed.balance_cents
+
         # Re-evaluate the owner's delinquency step now that the balance moved.
         # (Crossing into negative advances Active → Grace, which fires the
-        # owner's in-app + email "add funds" alert with a /settings/balance link.)
+        # owner's in-app + email "add funds" alert with a /settings/balance link.
+        # A successful auto top-up restores Active via finalize_topup_succeeded.)
         from fleetmule_core.services.billing import (  # noqa: PLC0415
             delinquency_service,
         )
 
         await delinquency_service.evaluate_for_owner(db, owner.id)
 
-        if entry.balance_after_cents < 0:
+        if effective_balance < 0:
             return BalanceAlert(
-                balance_cents=entry.balance_after_cents,
+                balance_cents=effective_balance,
                 is_negative=True,
                 # Only the billing owner whose balance was debited can top it up;
                 # everyone else gets a "Notify owner" button instead.

@@ -13,14 +13,23 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 
+import stripe
 import structlog
 from fleetmule_core.integrations.email import get_email_service
 from fleetmule_core.integrations.s3 import get_s3_service
-from fleetmule_core.models.billing import LedgerEntryType, Topup, TopupStatus
+from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
+from fleetmule_core.models.billing import (
+    LedgerEntryType,
+    Topup,
+    TopupStatus,
+    UserBillingAccount,
+)
 from fleetmule_core.models.user import User
 from fleetmule_core.services.billing import balance_service, receipt_service
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.core.billing_constants import AUTO_TOPUP_COOLDOWN_SECONDS
 
 logger = structlog.get_logger()
 
@@ -213,6 +222,141 @@ async def finalize_topup_succeeded(
         logger.warning("topup_receipt_enqueue_failed", topup_id=topup.id, exc_info=True)
 
     return topup
+
+
+# ---------------------------------------------------------------------------
+# Auto top-up
+# ---------------------------------------------------------------------------
+async def _fail_auto_topup(
+    db: AsyncSession,
+    account: UserBillingAccount,
+    topup: Topup,
+    reason: str,
+) -> None:
+    """Mark an auto top-up failed and record the error on the account.
+
+    The error is surfaced in the billing UI so the owner knows their saved card
+    needs attention; the failed attempt's timestamp (already stamped before the
+    charge) throttles the next retry.
+    """
+    clean = (reason or "")[:512] or None
+    topup.status = TopupStatus.failed
+    topup.failure_reason = clean
+    await topup.save(db)
+    account.auto_topup_last_error = clean
+    await account.save(db)
+
+
+async def maybe_trigger_auto_topup(
+    db: AsyncSession, owner_id: int, *, actor_id: int | None = None
+) -> Topup | None:
+    """Charge the owner's saved card off-session when auto top-up should fire.
+
+    Fires only when auto top-up is enabled, fully configured, and the current
+    balance is at/below the configured threshold.  Throttled by
+    ``auto_topup_last_attempt_at`` (see ``AUTO_TOPUP_COOLDOWN_SECONDS``) so a
+    repeatedly-declining card isn't re-charged on every screening run.  On
+    success the balance is credited via :func:`finalize_topup_succeeded` (which
+    also clears delinquency and emails a receipt).
+
+    Best-effort: returns the succeeded :class:`Topup`, or ``None`` when nothing
+    was charged (not configured, above threshold, throttled, or the charge
+    failed).  Never raises — a billing hiccup must not break the screening that
+    triggered it.
+    """
+    account = await balance_service.get_account(db, owner_id)
+    if account is None or not account.auto_topup_enabled:
+        return None
+
+    threshold = account.auto_topup_threshold_cents
+    amount = account.auto_topup_amount_cents
+    payment_method_id = account.auto_topup_payment_method_id
+    if (
+        threshold is None
+        or amount is None
+        or amount <= 0
+        or not payment_method_id
+        or not account.stripe_customer_id
+    ):
+        return None
+    if account.balance_cents > threshold:
+        return None  # still funded — nothing to do
+
+    # Throttle: skip if the last attempt was within the cooldown window.
+    now = datetime.now(UTC)
+    last = account.auto_topup_last_attempt_at
+    if last is not None:
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=UTC)
+        if (now - last).total_seconds() < AUTO_TOPUP_COOLDOWN_SECONDS:
+            return None
+
+    svc = get_stripe_service()
+    if not svc.configured:
+        return None
+
+    # Stamp the attempt up front (and commit) so a concurrent screening in the
+    # same cooldown window can't fire a second charge.
+    account.auto_topup_last_attempt_at = now
+    await account.save(db)
+
+    topup = Topup(
+        user_id=owner_id,
+        amount_cents=amount,
+        status=TopupStatus.pending,
+        stripe_payment_method_id=payment_method_id,
+        is_auto=True,
+        created_by=actor_id,
+    )
+    topup = await topup.save(db)
+    metadata = {"topup_id": str(topup.id), "user_id": str(owner_id), "auto": "true"}
+
+    try:
+        pm = await asyncio.to_thread(svc.get_payment_method, payment_method_id)
+        topup.card_brand, topup.card_last4 = pm.get("brand"), pm.get("last4")
+        intent = await asyncio.to_thread(
+            lambda: svc.create_payment_intent(
+                customer_id=account.stripe_customer_id,
+                amount_cents=amount,
+                payment_method_id=payment_method_id,
+                metadata=metadata,
+                off_session=True,
+            )
+        )
+    except stripe.CardError as exc:
+        await _fail_auto_topup(db, account, topup, exc.user_message or str(exc))
+        logger.info("auto_topup_card_declined", topup_id=topup.id, user_id=owner_id)
+        return None
+    except (stripe.StripeError, StripeNotConfigured):
+        await _fail_auto_topup(db, account, topup, "Payment processing failed")
+        logger.warning("auto_topup_charge_failed", topup_id=topup.id, exc_info=True)
+        return None
+
+    topup.stripe_payment_intent_id = intent.id
+    await topup.save(db)
+
+    if intent.status == "succeeded":
+        account.auto_topup_last_error = None
+        await account.save(db)
+        await finalize_topup_succeeded(db, intent.id)
+        await db.refresh(topup)
+        logger.info(
+            "auto_topup_succeeded",
+            topup_id=topup.id,
+            user_id=owner_id,
+            amount_cents=amount,
+        )
+        return topup
+
+    # An off-session charge can't complete 3-D Secure, so treat anything other
+    # than ``succeeded`` as a failure the owner must resolve with a new card.
+    await _fail_auto_topup(
+        db,
+        account,
+        topup,
+        "Your saved card requires authentication. Update it to resume auto top-up.",
+    )
+    return None
 
 
 # Carrier role whose holders own the prepaid balance (mirrors

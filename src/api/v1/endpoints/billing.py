@@ -25,6 +25,8 @@ from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.billing_constants import MIN_TOPUP_CENTS
 from src.deps.rbac import require_carrier_owner
 from src.schemas.billing import (
+    AutoTopupRead,
+    AutoTopupUpdate,
     BalanceRead,
     BillingDetailsRead,
     BillingDetailsUpdate,
@@ -49,6 +51,7 @@ def _to_topup_read(topup: Topup) -> TopupRead:
         user_id=topup.user_id,
         amount_cents=topup.amount_cents,
         status=str(topup.status),
+        is_auto=bool(topup.is_auto),
         stripe_payment_intent_id=topup.stripe_payment_intent_id,
         card_brand=topup.card_brand,
         card_last4=topup.card_last4,
@@ -149,6 +152,88 @@ async def save_billing_details(
     account.billing_details_saved_at = datetime.now(UTC)
     await account.save(db)
     return _billing_details_read(account, owner)
+
+
+# ---------------------------------------------------------------------------
+# Auto top-up configuration
+# ---------------------------------------------------------------------------
+def _auto_topup_read(account: Any) -> AutoTopupRead:
+    is_active = bool(
+        account.auto_topup_enabled
+        and account.auto_topup_payment_method_id
+        and account.auto_topup_threshold_cents is not None
+        and account.auto_topup_amount_cents
+        and account.auto_topup_amount_cents >= MIN_TOPUP_CENTS
+    )
+    return AutoTopupRead(
+        enabled=account.auto_topup_enabled,
+        is_active=is_active,
+        threshold_cents=account.auto_topup_threshold_cents,
+        amount_cents=account.auto_topup_amount_cents,
+        payment_method_id=account.auto_topup_payment_method_id,
+        last_attempt_at=account.auto_topup_last_attempt_at,
+        last_error=account.auto_topup_last_error,
+        min_topup_cents=MIN_TOPUP_CENTS,
+    )
+
+
+@router.get("/auto-topup", response_model=AutoTopupRead)
+async def get_auto_topup(owner: CarrierOwnerDep, db: AsyncSessionDep) -> AutoTopupRead:
+    account = await balance_service.get_or_create_account(db, owner)
+    return _auto_topup_read(account)
+
+
+@router.put("/auto-topup", response_model=AutoTopupRead)
+async def save_auto_topup(
+    payload: AutoTopupUpdate, owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> AutoTopupRead:
+    """Save the owner's auto top-up rule.
+
+    When enabling, the threshold, amount, and a saved card are all required and
+    the card is verified against the customer's saved methods.  Saving always
+    clears the retry throttle + last error so a corrected rule can fire on the
+    next screening instead of waiting out the cooldown.
+    """
+    account = await balance_service.get_or_create_account(db, owner)
+
+    if payload.enabled:
+        if payload.amount_cents is None or payload.amount_cents < MIN_TOPUP_CENTS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Auto top-up amount must be at least "
+                f"${MIN_TOPUP_CENTS / 100:,.2f}",
+            )
+        if payload.threshold_cents is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Set the balance threshold that triggers auto top-up",
+            )
+        if not payload.payment_method_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Choose a saved card for auto top-up",
+            )
+        # The card must be one of the customer's saved payment methods (a
+        # detached card can't be charged off-session later).
+        if account.stripe_customer_id:
+            svc = _require_stripe()
+            methods = await asyncio.to_thread(
+                svc.list_payment_methods, account.stripe_customer_id
+            )
+            if payload.payment_method_id not in {m["id"] for m in methods}:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="That card is no longer saved. Choose another.",
+                )
+
+    account.auto_topup_enabled = payload.enabled
+    account.auto_topup_threshold_cents = payload.threshold_cents
+    account.auto_topup_amount_cents = payload.amount_cents
+    account.auto_topup_payment_method_id = payload.payment_method_id
+    account.auto_topup_last_attempt_at = None
+    account.auto_topup_last_error = None
+    await account.save(db)
+    return _auto_topup_read(account)
 
 
 # ---------------------------------------------------------------------------
