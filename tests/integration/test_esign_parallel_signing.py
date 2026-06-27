@@ -29,7 +29,6 @@ from httpx import AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -253,9 +252,7 @@ class TestParallelSigningTurnValidation:
         assert status_code == 200
 
         # Re-fetch signer B and agreement to check DB state
-        result = await db.exec(
-            select(EsignSigner).where(EsignSigner.id == signer_b.id)
-        )
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer_b.id))
         signer_b_refreshed = result.one()
         assert signer_b_refreshed.status == EsignSignerStatus.signed, (
             f"Expected signer B status=signed, got {signer_b_refreshed.status}"
@@ -271,9 +268,7 @@ class TestParallelSigningTurnValidation:
         )
 
         # Signer A is still pending
-        result = await db.exec(
-            select(EsignSigner).where(EsignSigner.id == signer_a.id)
-        )
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer_a.id))
         signer_a_refreshed = result.one()
         assert signer_a_refreshed.status == EsignSignerStatus.pending
 
@@ -580,9 +575,7 @@ class TestSingleSignerParallelMode:
         assert status_code == 200
 
         # Signer must be signed
-        result = await db.exec(
-            select(EsignSigner).where(EsignSigner.id == signer.id)
-        )
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer.id))
         signer_refreshed = result.one()
         assert signer_refreshed.status == EsignSignerStatus.signed
 
