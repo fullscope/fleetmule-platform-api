@@ -9,6 +9,7 @@ from src.api.v1.endpoints import (
     admin_carriers,
     admin_usage,
     auth,
+    billing,
     bot_dms,
     bot_groups,
     candidates,
@@ -94,6 +95,13 @@ api_router.include_router(
     users.router,
     prefix="/users",
     tags=["users", "mcp_exclude"],
+)
+# Carrier-owner prepaid balance / topups / ledger — global, keyed to the user
+# (not a carrier). Hidden from the MCP surface (payment surface).
+api_router.include_router(
+    billing.router,
+    prefix="/users/me/billing",
+    tags=["billing", "mcp_exclude"],
 )
 api_router.include_router(admin.router, prefix="/admin", tags=["admin", "mcp_exclude"])
 api_router.include_router(

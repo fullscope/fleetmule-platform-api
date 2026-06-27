@@ -1,0 +1,14 @@
+"""Carrier-owner prepaid balance pricing — fixed platform constants.
+
+These are deliberately code constants (not env-configurable): they are the
+platform's published screening prices and the minimum top-up amount. Change
+them here in a deploy, not via environment overrides. Amounts are integer cents.
+"""
+
+# Amount debited from the owner's balance per screening run.
+MVR_PRICE_CENTS = 950  # MVR pull — $9.50
+PSP_PRICE_CENTS = 1000  # PSP report (FMCSA) — $10.00
+CH_PRICE_CENTS = 125  # Clearinghouse limited query — $1.25
+
+# Minimum allowed top-up.
+MIN_TOPUP_CENTS = 5000  # $50.00

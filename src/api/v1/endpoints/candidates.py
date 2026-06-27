@@ -143,6 +143,80 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     raise HTTPException(status_code=400, detail=msg) from exc
 
 
+async def _debit_screening(
+    db: AsyncSession,
+    *,
+    client_id: int,
+    candidate,
+    kind: str,
+    actor,
+    reference: str | None = None,
+) -> None:
+    """Debit the carrier-owner's prepaid balance for a screening run.
+
+    The balance is allowed to go negative — this never blocks the screening,
+    and any failure here is logged but swallowed so a billing hiccup can't break
+    a compliance operation.  ``kind`` is ``"mvr"``, ``"psp"``, or ``"ch"``
+    (Clearinghouse limited query).
+    """
+    from fleetmule_core.models.billing import LedgerEntryType  # noqa: PLC0415
+    from fleetmule_core.services.billing import balance_service  # noqa: PLC0415
+
+    from src.core.billing_constants import (  # noqa: PLC0415
+        CH_PRICE_CENTS,
+        MVR_PRICE_CENTS,
+        PSP_PRICE_CENTS,
+    )
+
+    _PRICING = {
+        "mvr": (MVR_PRICE_CENTS, LedgerEntryType.mvr, "MVR screening"),
+        "psp": (PSP_PRICE_CENTS, LedgerEntryType.psp, "PSP screening"),
+        "ch": (
+            CH_PRICE_CENTS,
+            LedgerEntryType.clearinghouse,
+            "Clearinghouse limited query",
+        ),
+    }
+
+    try:
+        if kind not in _PRICING:
+            logger.warning("screening_debit_unknown_kind", kind=kind)
+            return
+        amount_cents, entry_type, label = _PRICING[kind]
+        if amount_cents <= 0:
+            return
+
+        owner = await balance_service.resolve_billing_owner(db, client_id)
+        if owner is None:
+            logger.warning(
+                "screening_debit_no_owner", client_id=client_id, kind=kind
+            )
+            return
+
+        name = " ".join(
+            p for p in [candidate.first_name, candidate.last_name] if p
+        ).strip() or f"driver #{candidate.id}"
+        await balance_service.debit(
+            db,
+            owner.id,
+            amount_cents,
+            entry_type=entry_type,
+            description=f"{label} for {name}",
+            carrier_id=client_id,
+            driver_id=candidate.id,
+            reference=reference,
+            created_by=actor.id,
+        )
+    except Exception:
+        logger.warning(
+            "screening_debit_failed",
+            client_id=client_id,
+            candidate_id=getattr(candidate, "id", None),
+            kind=kind,
+            exc_info=True,
+        )
+
+
 def _parse_mc_number(raw: str | None) -> int | None:
     """Extract the integer MC number Datatruck requires from a stored string.
 
@@ -1607,11 +1681,21 @@ async def run_mvr(
     """Initiate an MVR (Motor Vehicle Report) check."""
     try:
         try:
-            return await hiring_service.run_mvr(
+            result = await hiring_service.run_mvr(
                 db, actor=current_user, client_id=client.id, candidate=candidate
             )
         except DomainValidationError as exc:
             _raise_domain_error(exc)
+        # Debit the carrier-owner's prepaid balance (never blocks the run).
+        await _debit_screening(
+            db,
+            client_id=client.id,
+            candidate=candidate,
+            kind="mvr",
+            actor=current_user,
+            reference=getattr(candidate, "mvr_order_id", None),
+        )
+        return result
     except HTTPException:
         raise
     except Exception as exc:
@@ -1799,6 +1883,18 @@ async def query_clearinghouse_check(
             raise HTTPException(
                 status_code=503,
                 detail="Clearinghouse queue is unavailable, please retry shortly",
+            )
+
+        # Debit the carrier-owner's prepaid balance for a limited query (never
+        # blocks the dispatch). Full queries are not billed through this path.
+        if query_type == ClearinghouseQueryType.limited:
+            await _debit_screening(
+                db,
+                client_id=candidate.client_id,
+                candidate=candidate,
+                kind="ch",
+                actor=current_user,
+                reference=task_id,
             )
 
         return JSONResponse(
@@ -2597,6 +2693,18 @@ async def run_psp(
             actor_id=str(current_user.id),
         )
         await activity.save(db)
+
+        # Debit the carrier-owner's prepaid balance for the PSP run (the order
+        # was placed unless the provider returned an error). Never blocks.
+        if order.status != "error":
+            await _debit_screening(
+                db,
+                client_id=client.id,
+                candidate=candidate,
+                kind="psp",
+                actor=current_user,
+                reference=order.order_id,
+            )
 
         # Enqueue AI review + notification for terminal statuses
         if order.status in ("clear", "review", "not-found", "error"):
