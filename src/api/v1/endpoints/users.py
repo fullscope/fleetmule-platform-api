@@ -11,6 +11,7 @@ from fleetmule_core.rbac.carrier_role_service import get_carrier_permissions_for
 from fleetmule_core.rbac.seed import _CARRIER_PERMISSIONS
 from fleetmule_core.rbac.system_role_service import get_system_permissions_for
 from fleetmule_core.services import user_service
+from fleetmule_core.services.billing import delinquency_service
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -114,6 +115,11 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
             entry["permissions"] = sorted(perms)
 
     user_data["carriers"] = list(carrier_map.values())
+
+    # Effective delinquency status: the owner's own step, or — for members — the
+    # most-severe step among their carriers' billing owners.  Drives the web
+    # charge-gating and /suspended redirect.
+    user_data["delinquency"] = await delinquency_service.evaluate_user_status(db, user)
 
     return user_data
 

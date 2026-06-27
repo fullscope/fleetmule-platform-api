@@ -7,12 +7,14 @@ from src.api.v1.endpoints import (
     admin_audit_log,
     admin_carrier_limits,
     admin_carriers,
+    admin_delinquency,
     admin_usage,
     auth,
     billing,
     bot_dms,
     bot_groups,
     candidates,
+    carrier_billing,
     carriers,
     claim_pipeline,
     client_users,
@@ -120,6 +122,11 @@ api_router.include_router(
     tags=["admin", "mcp_exclude"],
 )
 api_router.include_router(
+    admin_delinquency.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+)
+api_router.include_router(
     admin_audit_log.router,
     prefix="/admin",
     tags=["admin", "mcp_exclude"],
@@ -165,6 +172,14 @@ api_router.include_router(
     pev.router,
     prefix="/carriers/{client_id}/candidates/{driver_id}/pev",
     tags=["pev", "agent:hiring"],
+)
+# carrier billing: member-facing actions on the carrier's shared prepaid balance
+# (e.g. nudge the owner to add funds). Owner-only balance/topup lives at
+# /users/me/billing. Payment surface — hidden from the MCP tool surface.
+api_router.include_router(
+    carrier_billing.router,
+    prefix="/carriers/{client_id}/billing",
+    tags=["billing", "mcp_exclude"],
 )
 # documents: docs_esign owns workflow; driver_ops attaches/lists CDLs, MVRs
 api_router.include_router(

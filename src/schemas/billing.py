@@ -66,3 +66,26 @@ class LedgerEntryRead(SQLModel):
 
 class ReceiptUrlRead(BaseModel):
     url: str
+
+
+class BalanceAlert(BaseModel):
+    """Inline alert returned by a screening run when the debit left the
+    carrier-owner's prepaid balance negative.
+
+    Surfaced in the screening response so the frontend can show a banner to
+    whoever ran the query, immediately.  ``can_topup`` is True only when the
+    actor is the billing owner whose balance was debited — they see a button to
+    :data:`topup_url`.  Everyone else (non-owner members) sees a "Notify owner"
+    button that calls ``POST /carriers/{client_id}/billing/notify-owner``.
+    """
+
+    balance_cents: int
+    is_negative: bool = True
+    can_topup: bool = False
+    topup_url: str = "/settings/balance"
+
+
+class NotifyOwnerResult(BaseModel):
+    """Result of a member asking the carrier's billing owner to add funds."""
+
+    notified: int
