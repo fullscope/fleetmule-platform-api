@@ -52,10 +52,12 @@ async def _store_receipt_pdf(
     Returns ``(s3_key, pdf_bytes)`` on success or ``None`` if the PDF couldn't be
     built or stored.  Best-effort: failures are logged, never raised.
     """
-    # Build the PDF (blocking — run off the event loop).
+    # Build the PDF (blocking — run off the event loop).  The owner's saved
+    # billing details fill the receipt's "Bill to" block.
+    account = await balance_service.get_account(db, user.id)
     try:
         pdf_bytes = await asyncio.to_thread(
-            receipt_service.build_receipt_pdf, topup, user
+            receipt_service.build_receipt_pdf, topup, user, account
         )
     except Exception:
         logger.exception("topup_receipt_pdf_failed", topup_id=topup.id)
@@ -113,9 +115,10 @@ async def generate_and_deliver_receipt(db: AsyncSession, topup: Topup) -> None:
 
     # Build + store the PDF (reuses an already-stored receipt if present).
     if topup.receipt_s3_key:
+        account = await balance_service.get_account(db, user.id)
         try:
             pdf_bytes = await asyncio.to_thread(
-                receipt_service.build_receipt_pdf, topup, user
+                receipt_service.build_receipt_pdf, topup, user, account
             )
         except Exception:
             logger.exception("topup_receipt_pdf_failed", topup_id=topup.id)

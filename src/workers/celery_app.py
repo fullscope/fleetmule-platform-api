@@ -94,8 +94,7 @@ app.conf.beat_schedule = {
     },
     "scan-delinquency-daily": {
         "task": "src.workers.tasks.delinquency_scan.scan_delinquency",
-        "schedule": 60.0,
-        # "schedule": crontab(hour=7, minute=0),  # Run daily at 7:00 AM UTC
+        "schedule": crontab(hour=7, minute=0),  # Run daily at 7:00 AM UTC
     },
 }
 

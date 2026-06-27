@@ -26,6 +26,8 @@ from src.core.billing_constants import MIN_TOPUP_CENTS
 from src.deps.rbac import require_carrier_owner
 from src.schemas.billing import (
     BalanceRead,
+    BillingDetailsRead,
+    BillingDetailsUpdate,
     LedgerEntryRead,
     PaymentMethodRead,
     ReceiptUrlRead,
@@ -87,6 +89,66 @@ async def get_balance(owner: CarrierOwnerDep, db: AsyncSessionDep) -> BalanceRea
         min_topup_cents=MIN_TOPUP_CENTS,
         updated_at=account.updated_at,
     )
+
+
+# ---------------------------------------------------------------------------
+# Billing details (the receipt "Bill to" block)
+# ---------------------------------------------------------------------------
+def _billing_details_read(account: Any, owner: User) -> BillingDetailsRead:
+    """Serialize saved billing details, or a profile-based prefill when unsaved."""
+    if account.billing_details_saved_at:
+        return BillingDetailsRead(
+            is_saved=True,
+            name=account.billing_name,
+            email=account.billing_email,
+            phone=account.billing_phone,
+            address_line1=account.billing_address_line1,
+            address_line2=account.billing_address_line2,
+            city=account.billing_city,
+            state=account.billing_state,
+            postal_code=account.billing_postal_code,
+            country=account.billing_country,
+        )
+    # Unsaved: best-effort prefill so the form opens populated and editable.
+    full_name = (
+        " ".join(p for p in [owner.first_name, owner.last_name] if p).strip() or None
+    )
+    return BillingDetailsRead(
+        is_saved=False,
+        name=full_name,
+        email=owner.email,
+        country="United States",
+    )
+
+
+@router.get("/billing-details", response_model=BillingDetailsRead)
+async def get_billing_details(
+    owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> BillingDetailsRead:
+    account = await balance_service.get_or_create_account(db, owner)
+    return _billing_details_read(account, owner)
+
+
+@router.put("/billing-details", response_model=BillingDetailsRead)
+async def save_billing_details(
+    details: BillingDetailsUpdate, owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> BillingDetailsRead:
+    """Save/replace the owner's billing details, reused on every receipt."""
+    from datetime import UTC, datetime  # noqa: PLC0415
+
+    account = await balance_service.get_or_create_account(db, owner)
+    account.billing_name = details.name
+    account.billing_email = details.email
+    account.billing_phone = details.phone
+    account.billing_address_line1 = details.address_line1
+    account.billing_address_line2 = details.address_line2
+    account.billing_city = details.city
+    account.billing_state = details.state
+    account.billing_postal_code = details.postal_code
+    account.billing_country = details.country
+    account.billing_details_saved_at = datetime.now(UTC)
+    await account.save(db)
+    return _billing_details_read(account, owner)
 
 
 # ---------------------------------------------------------------------------
