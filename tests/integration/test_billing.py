@@ -98,3 +98,79 @@ class TestLedgerAndBalance:
         assert items[0]["entry_type"] == "psp"
         assert items[0]["amount_cents"] == -10000
         assert items[0]["balance_after_cents"] == -10000
+
+
+class TestBillingDetails:
+    _VALID = {
+        "name": "Asrorbek Arabjanov",
+        "address_line1": "942 Rose Blossom Drive",
+        "city": "Cupertino",
+        "state": "California",
+        "postal_code": "95014",
+        "country": "United States",
+        "email": "arabjnv@alumni.stanford.edu",
+    }
+
+    async def _owner(self, db, user, usdot):
+        carrier = await _make_carrier(db, usdot=usdot)
+        await give_carrier_access(db, user, carrier)
+
+    async def test_get_unsaved_returns_profile_prefill(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        await self._owner(db, test_user, "9990010")
+        res = await client.get(
+            "/api/v1/users/me/billing/billing-details",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["is_saved"] is False
+        assert body["email"] == test_user.email
+        assert body["country"] == "United States"
+
+    async def test_put_then_get_roundtrips_saved_details(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        await self._owner(db, test_user, "9990011")
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        put = await client.put(
+            "/api/v1/users/me/billing/billing-details",
+            headers=headers,
+            json=self._VALID,
+        )
+        assert put.status_code == 200
+        assert put.json()["is_saved"] is True
+
+        got = await client.get(
+            "/api/v1/users/me/billing/billing-details", headers=headers
+        )
+        assert got.status_code == 200
+        body = got.json()
+        assert body["is_saved"] is True
+        assert body["name"] == self._VALID["name"]
+        assert body["city"] == "Cupertino"
+
+    async def test_put_missing_required_field_rejected(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        await self._owner(db, test_user, "9990012")
+        bad = {k: v for k, v in self._VALID.items() if k != "postal_code"}
+        res = await client.put(
+            "/api/v1/users/me/billing/billing-details",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json=bad,
+        )
+        assert res.status_code == 422
+
+    async def test_put_blank_name_rejected(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        await self._owner(db, test_user, "9990013")
+        res = await client.put(
+            "/api/v1/users/me/billing/billing-details",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={**self._VALID, "name": "   "},
+        )
+        assert res.status_code == 422

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlmodel import SQLModel
 
 
@@ -62,6 +62,64 @@ class LedgerEntryRead(SQLModel):
     topup_id: int | None = None
     reference: str | None = None
     created_at: datetime | None = None
+
+
+class BillingDetailsRead(BaseModel):
+    """The owner's saved billing details (the receipt "Bill to" block).
+
+    ``is_saved`` is False when the owner hasn't saved details yet — the fields
+    are then a best-effort prefill from the user's profile and the UI shows the
+    form in editable mode rather than as a saved record.
+    """
+
+    is_saved: bool = False
+    name: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    address_line1: str | None = None
+    address_line2: str | None = None
+    city: str | None = None
+    state: str | None = None
+    postal_code: str | None = None
+    country: str | None = None
+
+
+class BillingDetailsUpdate(BaseModel):
+    """Save/replace the owner's billing details.
+
+    Name + full address are required (line 2, email, and phone are optional);
+    values are trimmed so blank-but-present strings don't pass the min-length
+    check.
+    """
+
+    name: str = Field(..., min_length=1, max_length=255)
+    email: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, max_length=32)
+    address_line1: str = Field(..., min_length=1, max_length=255)
+    address_line2: str | None = Field(default=None, max_length=255)
+    city: str = Field(..., min_length=1, max_length=128)
+    state: str = Field(..., min_length=1, max_length=128)
+    postal_code: str = Field(..., min_length=1, max_length=32)
+    country: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator(
+        "name",
+        "email",
+        "phone",
+        "address_line1",
+        "address_line2",
+        "city",
+        "state",
+        "postal_code",
+        "country",
+        mode="before",
+    )
+    @classmethod
+    def _trim(cls, v: object) -> object:
+        if isinstance(v, str):
+            v = v.strip()
+            return v or None
+        return v
 
 
 class ReceiptUrlRead(BaseModel):
