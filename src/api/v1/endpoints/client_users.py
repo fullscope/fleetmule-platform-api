@@ -53,7 +53,7 @@ async def _build_client_user_read(
     return ClientUserRead(**u_dict)
 
 
-@router.get("/", response_model=FleetPage[ClientUserRead])
+@router.get("/", response_model=FleetPage[ClientUserRead], operation_id="list_carrier_members")
 async def list_client_users(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -120,7 +120,10 @@ async def list_client_users(
 
 
 @router.post(
-    "/invite", response_model=ClientUserRead, status_code=status.HTTP_201_CREATED
+    "/invite",
+    response_model=ClientUserRead,
+    status_code=status.HTTP_201_CREATED,
+    operation_id="invite_carrier_member",
 )
 async def invite_client_user(
     *,
@@ -250,5 +253,5 @@ async def invite_client_user(
         log.exception("invite_client_user_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to invite user: {exc}",
+            detail="Failed to invite user. Please try again or contact support.",
         ) from exc

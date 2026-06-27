@@ -19,6 +19,7 @@ router = APIRouter()
     "/",
     response_model=list[BotAllowedGroupRead],
     dependencies=[Depends(require_carrier_permission("clients.view"))],
+    operation_id="list_bot_groups",
 )
 async def list_bot_groups(
     db: AsyncSessionDep,
@@ -40,6 +41,7 @@ async def list_bot_groups(
     response_model=BotAllowedGroupRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
+    operation_id="add_bot_group",
 )
 async def add_bot_group(
     db: AsyncSessionDep,
@@ -74,6 +76,7 @@ async def add_bot_group(
     "/{group_id}",
     response_model=BotAllowedGroupRead,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
+    operation_id="update_bot_group",
 )
 async def update_bot_group(
     db: AsyncSessionDep,
@@ -102,6 +105,7 @@ async def update_bot_group(
     "/{group_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
+    operation_id="delete_bot_group",
 )
 async def delete_bot_group(
     db: AsyncSessionDep,

@@ -1,0 +1,206 @@
+name: Agent Tool Manifest
+
+# Regenerates artifacts/agent_tool_manifest.json from the app's OpenAPI schema.
+#
+# On PRs:  validates the committed manifest matches the code (fails if stale).
+# On main: regenerates, commits locally, and pushes directly to fleetmule-agents
+#          main so Molly picks up new/changed tools on next deploy — no PR needed.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: agent-tool-manifest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── PR gate: just verify the manifest is current ──────────────────────────
+  check-manifest:
+    name: Verify agent tool manifest is up-to-date
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Mint GitHub App token for private deps
+        id: deps-token
+        uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+        with:
+          client-id: ${{ secrets.DEPS_APP_ID }}
+          private-key: ${{ secrets.DEPS_APP_PRIVATE_KEY }}
+          owner: fleetmule
+          repositories: |
+            fleetmule-agents
+            fleetmule-core
+
+      - name: Configure git auth for private deps
+        env:
+          GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
+        run: |
+          echo "machine github.com login x-access-token password ${GH_APP_TOKEN}" > ~/.netrc
+          chmod 600 ~/.netrc
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
+
+      - name: Install dependencies
+        run: uv sync --frozen
+        env:
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_0: "ssh://git@github.com/"
+          GIT_CONFIG_KEY_1: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_1: "git@github.com:"
+
+      - name: Regenerate manifest
+        run: uv run python scripts/generate_agent_tool_manifest.py
+        env:
+          APP_ENV: dev
+          APP_DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+          APP_SECRET_KEY: ci-placeholder-secret-key-minimum-32-bytes
+          APP_BOT_API_KEY: ci-placeholder-bot-api-key
+
+      - name: Fail if manifest has changed
+        run: |
+          if ! git diff --exit-code artifacts/agent_tool_manifest.json; then
+            echo ""
+            echo "ERROR: artifacts/agent_tool_manifest.json is out of date."
+            echo "Run 'python scripts/generate_agent_tool_manifest.py' locally and commit the result."
+            exit 1
+          fi
+
+  # ── Main: regenerate and push directly to fleetmule-agents main ───────────
+  sync-manifest:
+    name: Sync manifest to fleetmule-agents
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Mint GitHub App token for private deps + agents push
+        id: deps-token
+        uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+        with:
+          client-id: ${{ secrets.DEPS_APP_ID }}
+          private-key: ${{ secrets.DEPS_APP_PRIVATE_KEY }}
+          owner: fleetmule
+          repositories: |
+            fleetmule-agents
+            fleetmule-core
+
+      - name: Configure git auth for private deps
+        env:
+          GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
+        run: |
+          echo "machine github.com login x-access-token password ${GH_APP_TOKEN}" > ~/.netrc
+          chmod 600 ~/.netrc
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
+
+      - name: Install dependencies
+        run: uv sync --frozen
+        env:
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_0: "ssh://git@github.com/"
+          GIT_CONFIG_KEY_1: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_1: "git@github.com:"
+
+      - name: Regenerate manifest
+        run: uv run python scripts/generate_agent_tool_manifest.py
+        env:
+          APP_ENV: dev
+          APP_DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+          APP_SECRET_KEY: ci-placeholder-secret-key-minimum-32-bytes
+          APP_BOT_API_KEY: ci-placeholder-bot-api-key
+
+      - name: Commit manifest to this repo
+        run: |
+          git add artifacts/agent_tool_manifest.json
+          if git diff --cached --quiet; then
+            echo "Manifest unchanged — nothing to sync."
+            echo "MANIFEST_CHANGED=false" >> "$GITHUB_ENV"
+          else
+            git config user.name "fleetmule-bot"
+            git config user.email "bot@fleetmule.com"
+            git commit -m "🔧 chore: regenerate agent tool manifest"
+            git push
+            echo "MANIFEST_CHANGED=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Push manifest to fleetmule-agents
+        if: env.MANIFEST_CHANGED == 'true'
+        env:
+          GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
+        run: |
+          MANIFEST_SRC="artifacts/agent_tool_manifest.json"
+          AGENTS_DEST="src/fleetmule_agents/data/agent_tool_manifest.json"
+
+          # Clone fleetmule-agents (shallow, just main)
+          git clone --depth 1 \
+            "https://x-access-token:${GH_APP_TOKEN}@github.com/fleetmule/fleetmule-agents.git" \
+            /tmp/fleetmule-agents
+
+          # Copy manifest
+          cp "$MANIFEST_SRC" "/tmp/fleetmule-agents/${AGENTS_DEST}"
+
+          cd /tmp/fleetmule-agents
+
+          git add "$AGENTS_DEST"
+          if git diff --cached --quiet; then
+            echo "Manifest already up-to-date in fleetmule-agents."
+          else
+            git config user.name "fleetmule-bot"
+            git config user.email "bot@fleetmule.com"
+            ENTRY_COUNT=$(python3 -c "import json; print(len(json.load(open('${AGENTS_DEST}'))['tools']))")
+            COMMIT_SHA="${GITHUB_SHA::8}"
+            git commit -m "$(cat <<EOF
+          🔧 chore: sync agent tool manifest (${ENTRY_COUNT} tools)
+
+          Auto-synced from fleetmule-api@${COMMIT_SHA}.
+          Trigger: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}
+          EOF
+            )"
+            git push
+            echo "✅ Manifest pushed to fleetmule-agents main (${ENTRY_COUNT} tools)."
+          fi
+
+      - name: Upload manifest as artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agent-tool-manifest
+          path: artifacts/agent_tool_manifest.json
+          retention-days: 30

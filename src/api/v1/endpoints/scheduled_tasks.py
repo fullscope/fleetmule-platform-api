@@ -189,6 +189,7 @@ TASK_TYPES = [
     "/available-tools",
     response_model=list[AvailableToolRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_available_tools",
 )
 async def list_available_tools(
     current_user: CurrentUser,
@@ -202,6 +203,7 @@ async def list_available_tools(
     "/task-types",
     response_model=list[TaskTypeInfo],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_task_types",
 )
 async def list_task_types(
     current_user: CurrentUser,
@@ -215,6 +217,7 @@ async def list_task_types(
     "/",
     response_model=FleetPage[ScheduledTaskRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_scheduled_tasks",
 )
 async def list_scheduled_tasks(
     db: AsyncSessionDep,
@@ -240,6 +243,7 @@ async def list_scheduled_tasks(
     response_model=ScheduledTaskRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="create_scheduled_task",
 )
 async def create_scheduled_task(
     db: AsyncSessionDep,
@@ -314,6 +318,7 @@ async def create_scheduled_task(
     "/{scheduled_task_id}",
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="get_scheduled_task",
 )
 async def get_scheduled_task(
     db: AsyncSessionDep,
@@ -335,6 +340,7 @@ async def get_scheduled_task(
     "/{scheduled_task_id}",
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="update_scheduled_task",
 )
 async def update_scheduled_task(
     db: AsyncSessionDep,
@@ -377,6 +383,7 @@ async def update_scheduled_task(
     "/{scheduled_task_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="delete_scheduled_task",
 )
 async def delete_scheduled_task(
     db: AsyncSessionDep,
@@ -404,6 +411,7 @@ async def delete_scheduled_task(
     response_model=ScheduledTaskRunRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="trigger_scheduled_task",
 )
 async def trigger_scheduled_task(
     db: AsyncSessionDep,
@@ -454,6 +462,7 @@ async def trigger_scheduled_task(
     "/{scheduled_task_id}/runs",
     response_model=list[ScheduledTaskRunRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_scheduled_task_runs",
 )
 async def list_scheduled_task_runs(
     db: AsyncSessionDep,

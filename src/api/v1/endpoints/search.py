@@ -301,7 +301,7 @@ async def _get_matching_actions(
     return matches
 
 
-@router.get("/", response_model=SearchResponse)
+@router.get("/", response_model=SearchResponse, operation_id="search_carrier")
 async def search_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -393,7 +393,7 @@ async def search_carrier(
     )
 
 
-@global_router.get("/", response_model=SearchResponse)
+@global_router.get("/", response_model=SearchResponse, operation_id="search_global")
 async def search_global(
     db: AsyncSessionDep,
     current_user: CurrentUser,

@@ -328,6 +328,7 @@ async def _sync_pev_with_employment(
     response_model=PevRequestRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_pev_request",
 )
 async def create_pev_request(
     db: AsyncSessionDep,
@@ -377,6 +378,7 @@ async def create_pev_request(
     "/",
     response_model=list[PevRequestRead],
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="list_pev_requests",
 )
 async def list_pev_requests(
     db: AsyncSessionDep,
@@ -462,6 +464,7 @@ async def list_pev_requests(
     "/{pev_id}",
     response_model=PevRequestDetailRead,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_pev_request",
 )
 async def get_pev_request(
     db: AsyncSessionDep,
@@ -510,6 +513,7 @@ async def get_pev_request(
     "/{pev_id}/send",
     response_model=PevRequestRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_pev_request",
 )
 async def send_pev_request(
     db: AsyncSessionDep,
@@ -557,6 +561,7 @@ async def send_pev_request(
     "/{pev_id}",
     response_model=PevRequestRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="update_pev_request",
 )
 async def update_pev_request(
     db: AsyncSessionDep,
@@ -641,6 +646,7 @@ async def update_pev_request(
     "/{pev_id}/schedules",
     response_model=PevScheduledSendRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_pev_schedule",
 )
 async def create_pev_schedule(
     db: AsyncSessionDep,
@@ -693,6 +699,7 @@ async def create_pev_schedule(
     "/{pev_id}/schedules/{schedule_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="cancel_pev_schedule",
 )
 async def cancel_pev_schedule(
     db: AsyncSessionDep,
@@ -728,6 +735,7 @@ async def cancel_pev_schedule(
     "/{pev_id}/call-logs",
     response_model=PevAttemptRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_pev_call_log",
 )
 async def create_pev_call_log(
     db: AsyncSessionDep,
@@ -773,6 +781,7 @@ async def create_pev_call_log(
     "/send-all",
     response_model=PevBulkSendResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_all_pev_requests",
 )
 async def send_all_pev_requests(
     db: AsyncSessionDep,
@@ -843,6 +852,7 @@ async def send_all_pev_requests(
     "/{pev_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="delete_pev_request",
 )
 async def delete_pev_request(
     db: AsyncSessionDep,
@@ -875,6 +885,7 @@ async def delete_pev_request(
     "/{pev_id}/download",
     response_model=DownloadUrlResponse,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="download_pev_pdf",
 )
 async def download_pev_pdf(
     db: AsyncSessionDep,
@@ -954,6 +965,7 @@ async def download_pev_pdf(
     "/report",
     response_model=DownloadUrlResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="generate_pev_report",
 )
 async def generate_pev_report(
     db: AsyncSessionDep,

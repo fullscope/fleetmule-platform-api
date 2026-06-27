@@ -30,6 +30,7 @@ logger = structlog.get_logger(__name__)
     "/",
     response_model=list[DriverMappingRead],
     dependencies=[Depends(require_carrier_permission("integrations.view"))],
+    operation_id="list_driver_mappings",
 )
 async def list_driver_mappings(
     db: AsyncSessionDep,
@@ -53,6 +54,7 @@ async def list_driver_mappings(
     response_model=DriverMappingRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    operation_id="create_driver_mapping",
 )
 async def create_driver_mapping(
     db: AsyncSessionDep,
@@ -108,6 +110,7 @@ async def create_driver_mapping(
     "/{mapping_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    operation_id="delete_driver_mapping",
 )
 async def delete_driver_mapping(
     db: AsyncSessionDep,
@@ -147,6 +150,7 @@ async def delete_driver_mapping(
     "/auto-match",
     response_model=AutoMatchResult,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    operation_id="auto_match_drivers",
 )
 async def auto_match_drivers(
     db: AsyncSessionDep,
