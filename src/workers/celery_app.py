@@ -133,6 +133,8 @@ app.conf.include = [
     "src.workers.tasks.quickmanage_poll",
     # Driver composite score recompute (nightly batch + on-demand single-driver)
     "src.workers.tasks.driver_scoring_sync",
+    # Billing — topup receipt PDF generation + email
+    "src.workers.tasks.topup_receipt",
 ]
 
 app.conf.task_routes = {

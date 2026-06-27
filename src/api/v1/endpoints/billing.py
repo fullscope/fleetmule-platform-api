@@ -1,0 +1,295 @@
+"""Carrier-owner prepaid balance, saved cards, topups, and ledger.
+
+Mounted globally at ``/api/v1/users/me/billing`` (not nested under a carrier):
+the balance belongs to the carrier-owner *user*, and any MVR/PSP run in any of
+their carriers debits it.  Access is gated by :func:`require_carrier_owner`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Annotated, Any
+
+import stripe
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.integrations.s3 import get_s3_service
+from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
+from fleetmule_core.models.billing import LedgerEntry, Topup, TopupStatus
+from fleetmule_core.models.user import User
+from fleetmule_core.services.billing import balance_service
+from sqlmodel import select
+
+from src.api.deps import AsyncSessionDep
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.core.billing_constants import MIN_TOPUP_CENTS
+from src.deps.rbac import require_carrier_owner
+from src.schemas.billing import (
+    BalanceRead,
+    LedgerEntryRead,
+    PaymentMethodRead,
+    ReceiptUrlRead,
+    TopupCreate,
+    TopupRead,
+)
+from src.services import billing_service
+
+logger = structlog.get_logger()
+
+router = APIRouter()
+
+CarrierOwnerDep = Annotated[User, Depends(require_carrier_owner)]
+
+
+def _to_topup_read(topup: Topup) -> TopupRead:
+    return TopupRead(
+        id=topup.id,
+        user_id=topup.user_id,
+        amount_cents=topup.amount_cents,
+        status=str(topup.status),
+        stripe_payment_intent_id=topup.stripe_payment_intent_id,
+        card_brand=topup.card_brand,
+        card_last4=topup.card_last4,
+        receipt_number=topup.receipt_number,
+        has_receipt=bool(topup.receipt_s3_key),
+        created_at=topup.created_at,
+    )
+
+
+def _require_stripe() -> Any:
+    svc = get_stripe_service()
+    if not svc.configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Stripe is not configured",
+        )
+    return svc
+
+
+async def _fail_save(db: AsyncSessionDep, topup: Topup, reason: str) -> None:
+    """Mark a topup failed and persist the reason."""
+    topup.status = TopupStatus.failed
+    topup.failure_reason = (reason or "")[:512] or None
+    await topup.save(db)
+
+
+# ---------------------------------------------------------------------------
+# Balance
+# ---------------------------------------------------------------------------
+@router.get("/balance", response_model=BalanceRead)
+async def get_balance(owner: CarrierOwnerDep, db: AsyncSessionDep) -> BalanceRead:
+    account = await balance_service.get_or_create_account(db, owner)
+    return BalanceRead(
+        balance_cents=account.balance_cents,
+        stripe_customer_id=account.stripe_customer_id,
+        default_payment_method_id=account.default_payment_method_id,
+        has_payment_method=bool(account.default_payment_method_id),
+        min_topup_cents=MIN_TOPUP_CENTS,
+        updated_at=account.updated_at,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Saved cards (Stripe PaymentMethods)
+# ---------------------------------------------------------------------------
+@router.get("/payment-methods", response_model=list[PaymentMethodRead])
+async def list_payment_methods(
+    owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> list[PaymentMethodRead]:
+    account = await balance_service.get_or_create_account(db, owner)
+    if not account.stripe_customer_id:
+        return []
+    svc = _require_stripe()
+    methods = await asyncio.to_thread(
+        svc.list_payment_methods, account.stripe_customer_id
+    )
+    return [
+        PaymentMethodRead(
+            **pm, is_default=pm["id"] == account.default_payment_method_id
+        )
+        for pm in methods
+    ]
+
+
+@router.delete(
+    "/payment-methods/{payment_method_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+async def delete_payment_method(
+    payment_method_id: str, owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> None:
+    svc = _require_stripe()
+    await asyncio.to_thread(svc.detach_payment_method, payment_method_id)
+    account = await balance_service.get_account(db, owner.id)
+    if account and account.default_payment_method_id == payment_method_id:
+        account.default_payment_method_id = None
+        await account.save(db)
+
+
+# ---------------------------------------------------------------------------
+# Topup
+# ---------------------------------------------------------------------------
+@router.post("/topup", response_model=TopupRead, status_code=status.HTTP_201_CREATED)
+async def create_topup(
+    topup_in: TopupCreate, owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> TopupRead:
+    """Charge a top-up server-side and credit the balance.
+
+    ``payment_method_id`` is a Stripe PaymentMethod — a saved card or a token
+    created client-side by Stripe.js (raw card data never reaches us).  The
+    PaymentIntent is confirmed immediately; on success the balance is credited
+    and a receipt emailed inline.  When ``save_card`` is set, a freshly-tokenized
+    card is attached to the customer for reuse.
+    """
+    if topup_in.amount_cents < MIN_TOPUP_CENTS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Minimum top-up is ${MIN_TOPUP_CENTS / 100:,.2f}",
+        )
+
+    svc = _require_stripe()
+    account = await balance_service.get_or_create_account(db, owner)
+    if not account.stripe_customer_id:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not create a Stripe customer",
+        )
+
+    payment_method_id = topup_in.payment_method_id
+    topup = Topup(
+        user_id=owner.id,
+        amount_cents=topup_in.amount_cents,
+        status=TopupStatus.pending,
+        stripe_payment_method_id=payment_method_id,
+        created_by=owner.id,
+    )
+    topup = await topup.save(db)
+    metadata = {"topup_id": str(topup.id), "user_id": str(owner.id)}
+
+    try:
+        # Capture card metadata for the receipt.
+        pm = await asyncio.to_thread(svc.get_payment_method, payment_method_id)
+        topup.card_brand, topup.card_last4 = pm.get("brand"), pm.get("last4")
+
+        intent = await asyncio.to_thread(
+            lambda: svc.create_payment_intent(
+                customer_id=account.stripe_customer_id,
+                amount_cents=topup_in.amount_cents,
+                payment_method_id=payment_method_id,
+                metadata=metadata,
+                off_session=False,
+                setup_future_usage="off_session" if topup_in.save_card else None,
+            )
+        )
+    except stripe.CardError as exc:
+        await _fail_save(db, topup, exc.user_message or str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=exc.user_message or "Your card was declined",
+        ) from exc
+    except (stripe.StripeError, StripeNotConfigured) as exc:
+        await _fail_save(db, topup, str(exc))
+        logger.exception("topup_charge_failed", topup_id=topup.id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Payment processing failed",
+        ) from exc
+
+    topup.stripe_payment_intent_id = intent.id
+    await topup.save(db)
+
+    if intent.status == "succeeded":
+        if topup_in.save_card:
+            account.default_payment_method_id = payment_method_id
+            await account.save(db)
+        await billing_service.finalize_topup_succeeded(db, intent.id)
+        await db.refresh(topup)
+        return _to_topup_read(topup)
+
+    # 3-D Secure (requires_action) needs client-side confirmation we don't do
+    # here; treat any non-succeeded status as a failure with a clear message.
+    await _fail_save(
+        db,
+        topup,
+        "This card requires additional authentication. Please try another card.",
+    )
+    raise HTTPException(
+        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+        detail=topup.failure_reason,
+    )
+
+
+# ---------------------------------------------------------------------------
+# History (paginated)
+# ---------------------------------------------------------------------------
+@router.get("/topups", response_model=FleetPage[TopupRead])
+async def list_topups(
+    owner: CarrierOwnerDep,
+    db: AsyncSessionDep,
+    sort: SortParams = Depends(),
+) -> Any:
+    stmt = select(Topup).where(Topup.user_id == owner.id)
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": Topup.created_at,
+            "amount_cents": Topup.amount_cents,
+            "status": Topup.status,
+        },
+        default_column=Topup.created_at,
+    )
+    return await paginate(
+        db,
+        stmt,
+        transformer=lambda items: [_to_topup_read(t) for t in items],
+    )
+
+
+@router.get("/ledger", response_model=FleetPage[LedgerEntryRead])
+async def list_ledger(
+    owner: CarrierOwnerDep,
+    db: AsyncSessionDep,
+    sort: SortParams = Depends(),
+) -> Any:
+    stmt = select(LedgerEntry).where(LedgerEntry.user_id == owner.id)
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": LedgerEntry.created_at,
+            "amount_cents": LedgerEntry.amount_cents,
+        },
+        default_column=LedgerEntry.created_at,
+    )
+    return await paginate(db, stmt)
+
+
+@router.get("/topups/{topup_id}/receipt", response_model=ReceiptUrlRead)
+async def get_topup_receipt(
+    topup_id: int, owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> ReceiptUrlRead:
+    topup = await Topup.find(db, topup_id)
+    if topup is None or topup.user_id != owner.id:
+        raise HTTPException(status_code=404, detail="Topup not found")
+    if topup.status != TopupStatus.succeeded:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Receipt is only available for successful top-ups",
+        )
+
+    # Generate + store the receipt on demand if the background worker hasn't yet
+    # (idempotent — returns the existing key when one is already stored).
+    s3_key = await billing_service.ensure_receipt_stored(db, topup)
+    if not s3_key:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not generate the receipt. Please try again shortly.",
+        )
+
+    url = get_s3_service().get_presigned_download_url(
+        object_name=s3_key,
+        filename=f"{topup.receipt_number or f'topup-{topup.id}'}.pdf",
+    )
+    if not url:
+        raise HTTPException(status_code=500, detail="Could not generate download URL")
+    return ReceiptUrlRead(url=url)
