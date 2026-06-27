@@ -42,12 +42,47 @@ class TopupRead(SQLModel):
     user_id: int
     amount_cents: int
     status: str
+    is_auto: bool = False
     stripe_payment_intent_id: str | None = None
     card_brand: str | None = None
     card_last4: str | None = None
     receipt_number: str | None = None
     has_receipt: bool = False
     created_at: datetime | None = None
+
+
+class AutoTopupRead(BaseModel):
+    """The owner's auto top-up configuration + last-run status.
+
+    ``enabled`` reflects the raw toggle; ``is_active`` is True only when the
+    configuration is complete enough to actually fire (a saved card and a valid
+    threshold/amount).  ``last_error`` carries the most recent failure (e.g. a
+    declined card) so the UI can prompt the owner to fix it.
+    """
+
+    enabled: bool = False
+    is_active: bool = False
+    threshold_cents: int | None = None
+    amount_cents: int | None = None
+    payment_method_id: str | None = None
+    last_attempt_at: datetime | None = None
+    last_error: str | None = None
+    min_topup_cents: int
+
+
+class AutoTopupUpdate(BaseModel):
+    """Save the owner's auto top-up configuration.
+
+    When ``enabled`` is True the other fields are required and validated; when
+    False they may be omitted (the rule simply won't fire).  ``threshold_cents``
+    is the balance at/below which a top-up triggers; ``amount_cents`` is how much
+    to add and must clear the platform minimum.
+    """
+
+    enabled: bool
+    threshold_cents: int | None = Field(default=None, ge=0)
+    amount_cents: int | None = Field(default=None, gt=0)
+    payment_method_id: str | None = Field(default=None, max_length=255)
 
 
 class LedgerEntryRead(SQLModel):
