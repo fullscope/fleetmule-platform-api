@@ -1,3 +1,4 @@
+import hmac
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -206,7 +207,11 @@ async def get_current_user(
             pass
 
     if effective_user_id and x_bot_api_key:
-        if x_bot_api_key != settings.BOT_API_KEY.get_secret_value():
+        # Use constant-time comparison to prevent timing attacks when
+        # checking the shared bot API key.
+        if not hmac.compare_digest(
+            x_bot_api_key, settings.BOT_API_KEY.get_secret_value()
+        ):
             logger.warning("bot_auth_invalid_key")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -226,6 +231,19 @@ async def get_current_user(
         # default to "tgbot_legacy".
         surface = x_fleetmule_surface or "tgbot_legacy"
 
+        # Defense in depth: validate surface against the allowlist before
+        # passing caller-controlled input to _resolve_user_by_surface.
+        if surface not in ALLOWED_SURFACES:
+            logger.warning(
+                "agents_rest_auth.invalid_surface",
+                surface=surface,
+                sub=effective_user_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid surface",
+            )
+
         user = await _resolve_user_by_surface(db, effective_user_id, surface)
         if not user:
             raise HTTPException(
@@ -240,6 +258,15 @@ async def get_current_user(
         structlog.contextvars.bind_contextvars(
             user_id=user.id,
             surface=surface,
+            auth_method="agents_rest",  # Tier-2 stateless REST call via bot headers
+        )
+        # Structured log so operators can monitor agent-acted-as-user REST calls
+        # separately from MCP calls (auth_method="mcp_bot_jwt").
+        logger.info(
+            "agents_rest_auth_resolved",
+            user_id=user.id,
+            surface=surface,
+            external_user_id=effective_user_id,
         )
         return user
 
@@ -308,14 +335,14 @@ async def _resolve_user_by_surface(
     """Resolve a User from an external user-id string based on the calling surface.
 
     Surface routing:
-    - ``tgbot`` / ``tgbot_legacy``: look up by ``users.telegram_chat_id``.
+    - ``telegram`` / ``tgbot`` / ``tgbot_legacy``: look up by ``users.telegram_chat_id``.
     - All other surfaces (e.g. ``web_chat``): look up by ``users.id`` (integer PK).
 
     The legacy ``isdigit()`` numeric-fallback that silently crossed identity
     domains is intentionally absent.  A numeric telegram id that collides with
     a web user.id will NOT resolve to the wrong user.
     """
-    if surface in ("tgbot", "tgbot_legacy"):
+    if surface in ("tgbot", "tgbot_legacy", "telegram"):
         return await user_service.find_by_telegram_id(db, user_id_str)
 
     # All other surfaces: user_id_str must be an integer PK.

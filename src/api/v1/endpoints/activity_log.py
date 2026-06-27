@@ -14,6 +14,7 @@ router = APIRouter()
     response_model=ActivityLogPage,
     dependencies=[Depends(require_carrier_permission("activity_log.view"))],
     summary="List carrier activity log",
+    operation_id="list_activity_log",
 )
 async def list_activity_log(
     db: AsyncSessionDep,

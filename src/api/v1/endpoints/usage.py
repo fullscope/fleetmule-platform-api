@@ -118,7 +118,9 @@ def _parse_month(month_str: str | None) -> date:
     return today.replace(day=1)
 
 
-@router.get("/summary", response_model=UsageSummaryResponse)
+@router.get(
+    "/summary", response_model=UsageSummaryResponse, operation_id="get_usage_summary"
+)
 async def get_usage_summary(
     db: AsyncSessionDep,
     client: ClientDep,
@@ -384,7 +386,7 @@ async def get_usage_summary(
     )
 
 
-@router.get("/daily", response_model=DailyUsageResponse)
+@router.get("/daily", response_model=DailyUsageResponse, operation_id="get_usage_daily")
 async def get_usage_daily(
     db: AsyncSessionDep,
     client: ClientDep,
@@ -441,7 +443,9 @@ async def get_usage_daily(
     )
 
 
-@router.get("/members", response_model=MemberUsageResponse)
+@router.get(
+    "/members", response_model=MemberUsageResponse, operation_id="get_usage_members"
+)
 async def get_usage_members(
     db: AsyncSessionDep,
     client: ClientDep,
@@ -579,7 +583,9 @@ def _build_metric(current: int, previous: int) -> MetricMoM:
     )
 
 
-@router.get("/counts-mom", response_model=CountsMoMResponse)
+@router.get(
+    "/counts-mom", response_model=CountsMoMResponse, operation_id="get_counts_mom"
+)
 async def get_counts_mom(
     db: AsyncSessionDep,
     client: ClientDep,

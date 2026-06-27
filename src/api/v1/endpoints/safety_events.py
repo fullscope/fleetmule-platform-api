@@ -90,6 +90,7 @@ async def _enrich_events(
     "/",
     response_model=list[SafetyEventRead],
     dependencies=[Depends(require_carrier_permission("safety.view"))],
+    operation_id="list_safety_events",
 )
 async def list_safety_events(
     db: AsyncSessionDep,
@@ -184,6 +185,7 @@ async def list_safety_events(
     "/summary",
     response_model=SafetyEventSummary,
     dependencies=[Depends(require_carrier_permission("safety.view"))],
+    operation_id="get_safety_event_summary",
 )
 async def get_safety_event_summary(
     db: AsyncSessionDep,
@@ -237,6 +239,7 @@ async def get_safety_event_summary(
     "/driver/{driver_id}",
     response_model=list[SafetyEventRead],
     dependencies=[Depends(require_carrier_permission("safety.view"))],
+    operation_id="list_driver_safety_events",
 )
 async def list_driver_safety_events(
     db: AsyncSessionDep,
@@ -280,6 +283,7 @@ async def list_driver_safety_events(
     "/{event_id}/media-urls",
     response_model=MediaUrlResponse,
     dependencies=[Depends(require_carrier_permission("safety.view"))],
+    operation_id="get_event_media_urls",
 )
 async def get_event_media_urls(
     db: AsyncSessionDep,
