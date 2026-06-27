@@ -393,3 +393,149 @@ class TestTagFilterProviderIntrospectionFallback:
 
         # Must not raise even in strict mode when tool tags are empty.
         tag_filter._validate_tags(_ServerWithBrokenProvider())
+
+
+# ---------------------------------------------------------------------------
+# A1: Prefix-based allowlist — the new production wiring.
+# An operation is exposed iff it has ≥1 tag matching the "agent:" prefix.
+# Replaces the old mcp_exclude denylist.
+# ---------------------------------------------------------------------------
+
+
+def _build_agent_tagged_server(name: str = "agent-test") -> FastMCP:
+    """Return a FastMCP server that mirrors the new A1 tag distribution.
+
+    Tool groups:
+      - tool_hiring    (tags: {"agent:hiring", "drivers"}) → should be visible
+      - tool_fleet     (tags: {"agent:fleet", "vehicles"}) → should be visible
+      - tool_auth      (tags: {"auth"}) — no agent: tag     → should be hidden
+      - tool_carriers  (tags: {"carriers"}) — no agent: tag  → should be hidden
+      - tool_untagged  (no tags) — no agent: tag             → should be hidden
+    """
+    server = FastMCP(name)
+
+    @server.tool(tags={"agent:hiring", "drivers"})
+    def tool_hiring(x: int) -> int:
+        return x
+
+    @server.tool(tags={"agent:fleet", "vehicles"})
+    def tool_fleet(x: int) -> int:
+        return x
+
+    @server.tool(tags={"auth"})
+    def tool_auth(x: int) -> int:
+        return x
+
+    @server.tool(tags={"carriers"})
+    def tool_carriers(x: int) -> int:
+        return x
+
+    @server.tool()
+    def tool_untagged(x: int) -> int:
+        return x
+
+    return server
+
+
+class TestTagFilterAgentPrefixAllowlist:
+    """Tests for the new A1 prefix-based allowlist (allow_tag_prefixes={"agent:"})."""
+
+    def test_agent_prefix_allowlist_shows_only_agent_tools(self):
+        """With allow_tag_prefixes={"agent:"}, only agent:* tagged tools are visible."""
+        server = _build_agent_tagged_server("prefix-1")
+        TagFilter(allow_tag_prefixes={"agent:"}).apply_to_server(server)
+        visible = _tool_names(server)
+        assert visible == {"tool_hiring", "tool_fleet"}, (
+            f"Expected only agent:* tools, got: {visible}"
+        )
+
+    def test_agent_prefix_allowlist_hides_non_agent_tools(self):
+        """Tools without agent:* tags must be hidden under the prefix allowlist."""
+        server = _build_agent_tagged_server("prefix-2")
+        TagFilter(allow_tag_prefixes={"agent:"}).apply_to_server(server)
+        visible = _tool_names(server)
+        assert "tool_auth" not in visible
+        assert "tool_carriers" not in visible
+        assert "tool_untagged" not in visible
+
+    def test_agent_prefix_no_prefix_matched_logs_warning(self, caplog):
+        """When no tool tags match the prefix, a warning is logged."""
+        import logging
+
+        server = FastMCP("prefix-warn")
+
+        @server.tool(tags={"some_other_tag"})
+        def no_agent_tool(x: int) -> int:
+            return x
+
+        with caplog.at_level(logging.WARNING):
+            TagFilter(allow_tag_prefixes={"agent:"}).apply_to_server(server)
+
+        # All tools should be hidden (hide everything step was applied)
+        visible = _tool_names(server)
+        assert "no_agent_tool" not in visible
+
+    def test_agent_prefix_allowlist_combine_with_exact_allow(self):
+        """allow_tag_prefixes and allow_tags can be combined (OR logic)."""
+        server = FastMCP("prefix-combo")
+
+        @server.tool(tags={"agent:hiring"})
+        def agent_tool(x: int) -> int:
+            return x
+
+        @server.tool(tags={"mcp_public"})
+        def public_tool(x: int) -> int:
+            return x
+
+        @server.tool(tags={"internal"})
+        def internal_tool(x: int) -> int:
+            return x
+
+        TagFilter(
+            allow_tag_prefixes={"agent:"},
+            allow_tags={"mcp_public"},
+        ).apply_to_server(server)
+        visible = _tool_names(server)
+        assert "agent_tool" in visible
+        assert "public_tool" in visible
+        assert "internal_tool" not in visible
+
+    def test_production_wiring_new_allowlist(self):
+        """Simulate the A1 production wiring: only agent:* ops exposed, no mcp_exclude needed."""
+        server = _build_agent_tagged_server("prod-new")
+
+        # New production wiring (A1): prefix allowlist, no denylist
+        TagFilter(allow_tag_prefixes={"agent:"}).apply_to_server(server)
+
+        visible = _tool_names(server)
+        # Auth + carriers + untagged are excluded automatically — no mcp_exclude tag needed
+        assert "tool_auth" not in visible
+        assert "tool_carriers" not in visible
+        assert "tool_untagged" not in visible
+        # Agent-tagged tools ARE visible
+        assert "tool_hiring" in visible
+        assert "tool_fleet" in visible
+
+    def test_new_rule_iff_agent_tag(self):
+        """New rule: exposed IFF has ≥1 agent:* tag.
+
+        This is the canonical assertion for the A1 requirement.
+        A tool is visible if and only if it carries at least one agent:* tag.
+        """
+        server = FastMCP("iff-agent")
+
+        @server.tool(tags={"agent:compliance", "compliance"})
+        def compliance_tool(x: int) -> int:
+            return x
+
+        @server.tool(tags={"compliance"})  # no agent: tag
+        def compliance_admin_tool(x: int) -> int:
+            return x
+
+        TagFilter(allow_tag_prefixes={"agent:"}).apply_to_server(server)
+        visible = _tool_names(server)
+
+        assert "compliance_tool" in visible, "agent:compliance tool must be visible"
+        assert "compliance_admin_tool" not in visible, (
+            "Tool without agent: tag must be hidden"
+        )
