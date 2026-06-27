@@ -238,7 +238,9 @@ def format_remaining_time(seconds: int) -> str:
     return f"{secs} second{'s' if secs > 1 else ''}"
 
 
-@router.get("/", response_model=FleetPage[CandidateListItem])
+@router.get(
+    "/", response_model=FleetPage[CandidateListItem], operation_id="list_candidates"
+)
 async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -278,20 +280,7 @@ async def list_candidates(
         },
         default_column=Driver.created_at,
     )
-    try:
-        return await paginate(db, stmt)
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception("list_candidates_failed", client_id=client.id, error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load candidates: {exc}",
-        ) from exc
+    return await paginate(db, stmt)
 
 
 @router.post(
@@ -299,6 +288,7 @@ async def list_candidates(
     response_model=DriverRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_candidate",
 )
 async def create_candidate(
     db: AsyncSessionDep,
@@ -307,32 +297,14 @@ async def create_candidate(
     client: ClientDep,
 ) -> Any:
     """Create a new candidate."""
-    try:
-        data = candidate_in.model_dump()
-        await resolve_recruiter_assignment(db, client.id, data)
-        return await hiring_service.create_candidate(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            data=data,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "create_candidate_failed",
-            client_id=client.id,
-            user_id=current_user.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create candidate: {exc}",
-        ) from exc
+    data = candidate_in.model_dump()
+    await resolve_recruiter_assignment(db, client.id, data)
+    return await hiring_service.create_candidate(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        data=data,
+    )
 
 
 # ──────────────────────────────────────────────
@@ -357,6 +329,7 @@ def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     "/application-link",
     response_model=ApplicationLinkRead,
     dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
+    operation_id="get_application_link",
 )
 async def get_application_link(
     db: AsyncSessionDep,
@@ -378,6 +351,7 @@ async def get_application_link(
     "/application-link",
     response_model=ApplicationLinkRead,
     dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
+    operation_id="update_application_link",
 )
 async def update_application_link(
     db: AsyncSessionDep,
@@ -390,65 +364,40 @@ async def update_application_link(
     - ``enabled``: toggle the link on/off.
     - ``regenerate``: issue a new token, invalidating the old shared URL.
     """
-    try:
-        if body.enabled is not None:
-            client.public_application_enabled = body.enabled
+    if body.enabled is not None:
+        client.public_application_enabled = body.enabled
 
-        if body.regenerate:
-            client.public_application_token = secrets.token_urlsafe(32)
+    if body.regenerate:
+        client.public_application_token = secrets.token_urlsafe(32)
 
-        # Lazily generate a token if one doesn't exist yet
-        if client.public_application_token is None:
-            client.public_application_token = secrets.token_urlsafe(32)
+    # Lazily generate a token if one doesn't exist yet
+    if client.public_application_token is None:
+        client.public_application_token = secrets.token_urlsafe(32)
 
-        await client.save(db)
-        return _build_application_link_read(client)
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "update_application_link_failed", client_id=client.id, error=str(exc)
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update application link: {exc}",
-        ) from exc
+    await client.save(db)
+    return _build_application_link_read(client)
 
 
-@router.get("/{candidate_id}", response_model=CandidateDetailRead)
+@router.get(
+    "/{candidate_id}", response_model=CandidateDetailRead, operation_id="get_candidate"
+)
 async def get_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate: DriverDep,
 ) -> Any:
     """Get candidate detail."""
-    try:
-        activities = await hiring_service.get_candidate_activities(db, candidate.id)
-        detail = CandidateDetailRead.model_validate(candidate)
-        detail.activities = activities
-        return detail
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "get_candidate_failed", candidate_id=candidate.id, error=str(exc)
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load candidate: {exc}",
-        ) from exc
+    activities = await hiring_service.get_candidate_activities(db, candidate.id)
+    detail = CandidateDetailRead.model_validate(candidate)
+    detail.activities = activities
+    return detail
 
 
 @router.patch(
     "/{candidate_id}",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="update_candidate",
 )
 async def update_candidate(
     db: AsyncSessionDep,
@@ -463,57 +412,40 @@ async def update_candidate(
         sync_driver_to_contact,
     )
 
+    data = candidate_in.model_dump(exclude_unset=True)
+    await resolve_recruiter_assignment(db, candidate.client_id, data)
     try:
-        data = candidate_in.model_dump(exclude_unset=True)
-        await resolve_recruiter_assignment(db, candidate.client_id, data)
-        try:
-            result = await hiring_service.update_candidate(
-                db,
-                actor=current_user,
-                client_id=candidate.client_id,
-                candidate=candidate,
-                data=data,
-            )
-        except DomainPermissionDenied:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-            ) from None
-
-        if driver_contact_fields_changed(data.keys()):
-            try:
-                await sync_driver_to_contact(db, driver=result, dispatcher=dispatcher)
-            except Exception:
-                logger.warning(
-                    "candidate_contact_sync_failed",
-                    candidate_id=candidate.id,
-                    client_id=candidate.client_id,
-                    exc_info=True,
-                )
-
-        return result
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "update_candidate_failed",
-            candidate_id=candidate.id,
-            user_id=current_user.id,
-            error=str(exc),
+        result = await hiring_service.update_candidate(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            data=data,
         )
+    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update candidate: {exc}",
-        ) from exc
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
+
+    if driver_contact_fields_changed(data.keys()):
+        try:
+            await sync_driver_to_contact(db, driver=result, dispatcher=dispatcher)
+        except Exception:
+            logger.warning(
+                "candidate_contact_sync_failed",
+                candidate_id=candidate.id,
+                client_id=candidate.client_id,
+                exc_info=True,
+            )
+
+    return result
 
 
 @router.delete(
     "/{candidate_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="archive_candidate",
 )
 async def archive_candidate(
     db: AsyncSessionDep,
@@ -525,28 +457,17 @@ async def archive_candidate(
         await hiring_service.archive_candidate(
             db, actor=current_user, client_id=candidate.client_id, candidate=candidate
         )
-    except HTTPException:
-        raise
     except DomainPermissionDenied:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "archive_candidate_failed", candidate_id=candidate.id, error=str(exc)
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete candidate: {exc}",
-        ) from exc
 
 
 @router.post(
     "/{candidate_id}/restore",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="restore_candidate",
 )
 async def restore_candidate(
     db: AsyncSessionDep,
@@ -555,36 +476,24 @@ async def restore_candidate(
     candidate_id: int,
 ) -> Any:
     """Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."""
+    candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client.id)
     try:
-        candidate = await hiring_service.find_by_id_for_client(
-            db, candidate_id, client.id
+        return await hiring_service.restore_candidate(
+            db, actor=current_user, client_id=client.id, candidate=candidate
         )
-        try:
-            return await hiring_service.restore_candidate(
-                db, actor=current_user, client_id=client.id, candidate=candidate
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-        except DomainPermissionDenied:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-            ) from None
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "restore_candidate_failed", candidate_id=candidate_id, error=str(exc)
-        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to restore candidate: {exc}",
-        ) from exc
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.post(
     "/{candidate_id}/advance",
     response_model=AdvanceResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="advance_stage",
 )
 async def advance_stage(
     db: AsyncSessionDep,
@@ -601,98 +510,79 @@ async def advance_stage(
     the hire (Datatruck requires it); any other Datatruck failure is
     non-blocking — the hire still completes and the failure is reported back.
     """
+    # --- DataTruck pre-checks (before any writes, so a hard error blocks the
+    #     hire entirely) ---
+    datatruck_integration: CarrierIntegration | None = None
+    mc_number: int | None = None
+    if stage_in.create_in_datatruck and stage_in.stage == LifecycleStage.active:
+        datatruck_integration = await _get_active_datatruck_integration(db, client.id)
+        if datatruck_integration is not None:
+            mc_number = _parse_mc_number(client.mc_number)
+            if mc_number is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Carrier MC number is required to create a driver in "
+                        "DataTruck. Set the carrier's MC number first."
+                    ),
+                )
+
+    old_stage = candidate.lifecycle_stage
+    result = await hiring_service.advance_stage(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        candidate=candidate,
+        new_stage=stage_in.stage,
+        notes=stage_in.notes,
+    )
+
+    # --- Notification: Candidate Stage Changed ---
     try:
-        # --- DataTruck pre-checks (before any writes, so a hard error blocks the
-        #     hire entirely) ---
-        datatruck_integration: CarrierIntegration | None = None
-        mc_number: int | None = None
-        if stage_in.create_in_datatruck and stage_in.stage == LifecycleStage.active:
-            datatruck_integration = await _get_active_datatruck_integration(
-                db, client.id
-            )
-            if datatruck_integration is not None:
-                mc_number = _parse_mc_number(client.mc_number)
-                if mc_number is None:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "Carrier MC number is required to create a driver in "
-                            "DataTruck. Set the carrier's MC number first."
-                        ),
-                    )
-
-        old_stage = candidate.lifecycle_stage
-        result = await hiring_service.advance_stage(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            candidate=candidate,
-            new_stage=stage_in.stage,
-            notes=stage_in.notes,
+        from fleetmule_core.services.notification_service import (
+            notify_candidate_stage_changed,
         )
 
-        # --- Notification: Candidate Stage Changed ---
-        try:
-            from fleetmule_core.services.notification_service import (
-                notify_candidate_stage_changed,
-            )
-
-            await notify_candidate_stage_changed(
-                client_id=client.id,
-                candidate_id=candidate.id,
-                candidate_name=f"{candidate.first_name} {candidate.last_name or ''}".strip(),
-                old_stage=old_stage.value.replace("_", " ").title()
-                if old_stage
-                else "Unknown",
-                new_stage=stage_in.stage.value.replace("_", " ").title(),
-                db=db,
-            )
-        except Exception:
-            logger.exception(
-                "stage_changed_notification_failed",
-                candidate_id=candidate.id,
-            )
-
-        # Commit the hire first so it is durable regardless of the Datatruck push.
-        await db.commit()
-
-        # --- Best-effort Datatruck driver creation ---
-        datatruck_result: DatatruckHireResult | None = None
-        if datatruck_integration is not None and mc_number is not None:
-            push = await datatruck_sync_service.push_driver_to_datatruck(
-                db,
-                integration=datatruck_integration,
-                driver=candidate,
-                mc_number=mc_number,
-                datatruck_svc=get_datatruck_service(),
-                encryption_svc=get_encryption_service(),
-            )
-            datatruck_result = DatatruckHireResult(**push)
-
-        return AdvanceResult(driver=result, datatruck=datatruck_result)
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "advance_stage_failed",
+        await notify_candidate_stage_changed(
+            client_id=client.id,
             candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
+            candidate_name=f"{candidate.first_name} {candidate.last_name or ''}".strip(),
+            old_stage=old_stage.value.replace("_", " ").title()
+            if old_stage
+            else "Unknown",
+            new_stage=stage_in.stage.value.replace("_", " ").title(),
+            db=db,
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to advance candidate stage: {exc}",
-        ) from exc
+    except Exception:
+        logger.exception(
+            "stage_changed_notification_failed",
+            candidate_id=candidate.id,
+        )
+
+    # Commit the hire first so it is durable regardless of the Datatruck push.
+    await db.commit()
+
+    # --- Best-effort Datatruck driver creation ---
+    datatruck_result: DatatruckHireResult | None = None
+    if datatruck_integration is not None and mc_number is not None:
+        push = await datatruck_sync_service.push_driver_to_datatruck(
+            db,
+            integration=datatruck_integration,
+            driver=candidate,
+            mc_number=mc_number,
+            datatruck_svc=get_datatruck_service(),
+            encryption_svc=get_encryption_service(),
+        )
+        datatruck_result = DatatruckHireResult(**push)
+
+    return AdvanceResult(driver=result, datatruck=datatruck_result)
 
 
 @router.post(
     "/{candidate_id}/send-application",
     response_model=SendApplicationResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_application",
 )
 async def send_application(
     db: AsyncSessionDep,
@@ -706,66 +596,55 @@ async def send_application(
     send_sms = body.send_sms if body else False
 
     try:
-        try:
-            result = await hiring_service.send_application_link(
-                db,
-                actor=current_user,
-                client_id=client.id,
-                candidate=candidate,
-                client_name=client.name,
-                frontend_base_url=get_settings().FRONTEND_BASE_URL,
-                send_email=send_email,
-                send_sms=send_sms,
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-
-        # Send SMS inline so delivery errors surface as actionable 4xx responses
-        if send_sms and "sms_pending" in result.get("channels", []):
-            application_link = f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
-            sms_service = get_sms_service()
-            if sms_service.is_configured():
-                try:
-                    await sms_service.send_hiring_sms(
-                        candidate,
-                        "application_link",
-                        {
-                            "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                            "clientName": client.name,
-                            "applicationLink": application_link,
-                        },
-                    )
-                except SmsInvalidNumberError as exc:
-                    phone = candidate.phone or "unknown"
-                    raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                        detail=(
-                            f"SMS could not be sent — the phone number {phone} appears to be "
-                            "invalid. Please update the candidate's phone number."
-                        ),
-                    ) from exc
-
-        warnings = result.get("warnings", [])
-        return SendApplicationResponse(candidate=candidate, warnings=warnings)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "send_application_failed",
-            candidate_id=candidate.id,
+        result = await hiring_service.send_application_link(
+            db,
+            actor=current_user,
             client_id=client.id,
-            error=str(exc),
+            candidate=candidate,
+            client_name=client.name,
+            frontend_base_url=get_settings().FRONTEND_BASE_URL,
+            send_email=send_email,
+            send_sms=send_sms,
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to send application: {exc}",
-        ) from exc
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    if send_sms and "sms_pending" in result.get("channels", []):
+        application_link = (
+            f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
+        )
+        sms_service = get_sms_service()
+        if sms_service.is_configured():
+            try:
+                await sms_service.send_hiring_sms(
+                    candidate,
+                    "application_link",
+                    {
+                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                        "clientName": client.name,
+                        "applicationLink": application_link,
+                    },
+                )
+            except SmsInvalidNumberError as exc:
+                phone = candidate.phone or "unknown"
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"SMS could not be sent — the phone number {phone} appears to be "
+                        "invalid. Please update the candidate's phone number."
+                    ),
+                ) from exc
+
+    warnings = result.get("warnings", [])
+    return SendApplicationResponse(candidate=candidate, warnings=warnings)
 
 
 @router.post(
     "/{candidate_id}/send-consents",
     response_model=SendConsentsResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_consents",
 )
 async def send_consents(
     db: AsyncSessionDep,
@@ -779,66 +658,53 @@ async def send_consents(
     send_sms = body.send_sms if body else False
 
     try:
-        try:
-            result = await hiring_service.send_consent_link(
-                db,
-                actor=current_user,
-                client_id=client.id,
-                candidate=candidate,
-                client_name=client.name,
-                frontend_base_url=get_settings().FRONTEND_BASE_URL,
-                send_email=send_email,
-                send_sms=send_sms,
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-
-        # Send SMS inline so delivery errors surface as actionable 4xx responses
-        if send_sms and "sms_pending" in result.get("channels", []):
-            consent_url = result.get("consent_url", "")
-            sms_service = get_sms_service()
-            if sms_service.is_configured():
-                try:
-                    await sms_service.send_hiring_sms(
-                        candidate,
-                        "consent_link",
-                        {
-                            "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                            "clientName": client.name,
-                            "applicationLink": consent_url,
-                        },
-                    )
-                except SmsInvalidNumberError as exc:
-                    phone = candidate.phone or "unknown"
-                    raise HTTPException(
-                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                        detail=(
-                            f"SMS could not be sent — the phone number {phone} appears to be "
-                            "invalid. Please update the candidate's phone number."
-                        ),
-                    ) from exc
-
-        warnings = result.get("warnings", [])
-        return SendConsentsResponse(candidate=candidate, warnings=warnings)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "send_consents_failed",
-            candidate_id=candidate.id,
+        result = await hiring_service.send_consent_link(
+            db,
+            actor=current_user,
             client_id=client.id,
-            error=str(exc),
+            candidate=candidate,
+            client_name=client.name,
+            frontend_base_url=get_settings().FRONTEND_BASE_URL,
+            send_email=send_email,
+            send_sms=send_sms,
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to send consents: {exc}",
-        ) from exc
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    # Send SMS inline so delivery errors surface as actionable 4xx responses
+    if send_sms and "sms_pending" in result.get("channels", []):
+        consent_url = result.get("consent_url", "")
+        sms_service = get_sms_service()
+        if sms_service.is_configured():
+            try:
+                await sms_service.send_hiring_sms(
+                    candidate,
+                    "consent_link",
+                    {
+                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                        "clientName": client.name,
+                        "applicationLink": consent_url,
+                    },
+                )
+            except SmsInvalidNumberError as exc:
+                phone = candidate.phone or "unknown"
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"SMS could not be sent — the phone number {phone} appears to be "
+                        "invalid. Please update the candidate's phone number."
+                    ),
+                ) from exc
+
+    warnings = result.get("warnings", [])
+    return SendConsentsResponse(candidate=candidate, warnings=warnings)
 
 
 @router.post(
     "/{candidate_id}/withdraw-application",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="withdraw_application",
 )
 async def withdraw_application(
     db: AsyncSessionDep,
@@ -851,34 +717,24 @@ async def withdraw_application(
     reason = body.reason if body else None
 
     try:
-        try:
-            await hiring_service.withdraw_application_link(
-                db,
-                actor=user,
-                candidate=candidate,
-                reason=reason,
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-
-        await db.commit()
-        return {"status": "withdrawn"}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "withdraw_application_failed", candidate_id=candidate.id, error=str(exc)
+        await hiring_service.withdraw_application_link(
+            db,
+            actor=user,
+            candidate=candidate,
+            reason=reason,
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to withdraw application: {exc}",
-        ) from exc
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    await db.commit()
+    return {"status": "withdrawn"}
 
 
 @router.post(
     "/{candidate_id}/withdraw-consents",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="withdraw_consents",
 )
 async def withdraw_consents(
     db: AsyncSessionDep,
@@ -891,34 +747,24 @@ async def withdraw_consents(
     reason = body.reason if body else None
 
     try:
-        try:
-            await hiring_service.withdraw_consent_link(
-                db,
-                actor=user,
-                candidate=candidate,
-                reason=reason,
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-
-        await db.commit()
-        return {"status": "withdrawn"}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "withdraw_consents_failed", candidate_id=candidate.id, error=str(exc)
+        await hiring_service.withdraw_consent_link(
+            db,
+            actor=user,
+            candidate=candidate,
+            reason=reason,
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to withdraw consents: {exc}",
-        ) from exc
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    await db.commit()
+    return {"status": "withdrawn"}
 
 
 @router.post(
     "/{candidate_id}/reject-application",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="reject_application",
 )
 async def reject_application(
     db: AsyncSessionDep,
@@ -931,34 +777,24 @@ async def reject_application(
     reason = body.reason if body else None
 
     try:
-        try:
-            await hiring_service.reject_application(
-                db,
-                actor=user,
-                candidate=candidate,
-                reason=reason,
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-
-        await db.commit()
-        return {"status": "rejected"}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "reject_application_failed", candidate_id=candidate.id, error=str(exc)
+        await hiring_service.reject_application(
+            db,
+            actor=user,
+            candidate=candidate,
+            reason=reason,
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to reject application: {exc}",
-        ) from exc
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    await db.commit()
+    return {"status": "rejected"}
 
 
 @router.get(
     "/{candidate_id}/application",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_candidate_application",
 )
 async def get_candidate_application(
     db: AsyncSessionDep,
@@ -1003,6 +839,7 @@ def _build_application_response(app) -> dict:
     "/{candidate_id}/application",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="update_candidate_application",
 )
 async def update_candidate_application(
     db: AsyncSessionDep,
@@ -1011,103 +848,86 @@ async def update_candidate_application(
     body: DriverApplicationUpdate,
 ) -> Any:
     """Update driver application fields (manager edit)."""
-    try:
-        app = await candidate.get_application(db)
+    app = await candidate.get_application(db)
 
-        PROTECTED_FIELDS = {
-            "promotional_communications_consent",
-            "fcra_consent",
-            "psp_consent",
-            "drug_alcohol_consent",
-            "electronic_signature_consent",
-            "clearinghouse_consent",
-            "mvr_release_consent",
-            "license_compliance_consent",
-            "other_compensated_work_consent",
-            "investigation_release_consent",
-            "drug_alcohol_policy_receipt",
-            "sms_consent",
-            "signature_name",
-            "signature_data",
-            "submitted_at",
-            "submission_ip",
-        }
+    PROTECTED_FIELDS = {
+        "promotional_communications_consent",
+        "fcra_consent",
+        "psp_consent",
+        "drug_alcohol_consent",
+        "electronic_signature_consent",
+        "clearinghouse_consent",
+        "mvr_release_consent",
+        "license_compliance_consent",
+        "other_compensated_work_consent",
+        "investigation_release_consent",
+        "drug_alcohol_policy_receipt",
+        "sms_consent",
+        "signature_name",
+        "signature_data",
+        "submitted_at",
+        "submission_ip",
+    }
 
-        data = body.model_dump(exclude_unset=True)
-        data = {k: v for k, v in data.items() if k not in PROTECTED_FIELDS}
+    data = body.model_dump(exclude_unset=True)
+    data = {k: v for k, v in data.items() if k not in PROTECTED_FIELDS}
 
-        if not data:
-            await db.refresh(app, ["driving_experience"])
-            return _build_application_response(app)
-
-        # Build change diff for audit
-        changes = {}
-        for field, value in data.items():
-            if field == "ssn":
-                old_value = app.ssn_decrypted
-                changes["ssn"] = {
-                    "old": "[provided]" if old_value else None,
-                    "new": "[provided]" if value else None,
-                }
-                continue  # skip the normal comparison below
-            old_value = getattr(app, field, None)
-            if old_value != value:
-                changes[field] = {
-                    "old": str(old_value) if old_value is not None else None,
-                    "new": str(value) if value is not None else None,
-                }
-
-        # Apply changes
-        for field, value in data.items():
-            if field == "ssn":
-                app.ssn_decrypted = value
-            else:
-                setattr(app, field, value)
-
-        # Set manager modified flag
-        app.manager_modified = True
-        app.manager_modified_at = datetime.now(UTC)
-        app.manager_modified_by_id = current_user.id
-        await app.save(db)
-
-        await _persist_progress(candidate, app, db)
-
-        # Log activity
-        if changes:
-            activity = CandidateActivity(
-                driver_id=candidate.id,
-                type="application_edited",
-                description=f"Application edited by {current_user.first_name} {current_user.last_name} ({len(changes)} field(s) changed)",
-                metadata_={"changes": changes},
-                actor_id=str(current_user.id),
-            )
-            await activity.save(db)
-
+    if not data:
         await db.refresh(app, ["driving_experience"])
         return _build_application_response(app)
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "update_candidate_application_failed",
-            candidate_id=candidate.id,
-            user_id=current_user.id,
-            error=str(exc),
+
+    # Build change diff for audit
+    changes = {}
+    for field, value in data.items():
+        if field == "ssn":
+            old_value = app.ssn_decrypted
+            changes["ssn"] = {
+                "old": "[provided]" if old_value else None,
+                "new": "[provided]" if value else None,
+            }
+            continue  # skip the normal comparison below
+        old_value = getattr(app, field, None)
+        if old_value != value:
+            changes[field] = {
+                "old": str(old_value) if old_value is not None else None,
+                "new": str(value) if value is not None else None,
+            }
+
+    # Apply changes
+    for field, value in data.items():
+        if field == "ssn":
+            app.ssn_decrypted = value
+        else:
+            setattr(app, field, value)
+
+    # Set manager modified flag
+    app.manager_modified = True
+    app.manager_modified_at = datetime.now(UTC)
+    app.manager_modified_by_id = current_user.id
+    await app.save(db)
+
+    await _persist_progress(candidate, app, db)
+
+    # Log activity
+    if changes:
+        activity = CandidateActivity(
+            driver_id=candidate.id,
+            type="application_edited",
+            description=f"Application edited by {current_user.first_name} {current_user.last_name} ({len(changes)} field(s) changed)",
+            metadata_={"changes": changes},
+            actor_id=str(current_user.id),
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update candidate application: {exc}",
-        ) from exc
+        await activity.save(db)
+
+    await db.refresh(app, ["driving_experience"])
+    return _build_application_response(app)
 
 
 @internal_router.post(
     "/{candidate_id}/application/{collection}",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="add_candidate_application_entry",
 )
 async def add_application_entry(
     db: AsyncSessionDep,
@@ -1191,6 +1011,7 @@ async def add_application_entry(
     "/{candidate_id}/application/{collection}/{entry_id}",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="update_candidate_application_entry",
 )
 async def update_application_entry(
     db: AsyncSessionDep,
@@ -1265,6 +1086,7 @@ async def update_application_entry(
     "/{candidate_id}/application/{collection}/{entry_id}",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="delete_candidate_application_entry",
 )
 async def delete_application_entry(
     db: AsyncSessionDep,
@@ -1363,6 +1185,7 @@ async def delete_application_entry(
 @internal_router.get(
     "/{candidate_id}/export-pdf",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="export_candidate_application_pdf",
 )
 async def export_candidate_application_pdf(
     db: AsyncSessionDep,
@@ -1411,6 +1234,7 @@ async def export_candidate_application_pdf(
 @internal_router.get(
     "/{candidate_id}/consents/export-pdf",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="export_candidate_consent_pdf",
 )
 async def export_candidate_consent_pdf(
     db: AsyncSessionDep,
@@ -1596,6 +1420,7 @@ async def export_candidate_consent_pdf(
     "/{candidate_id}/run-mvr",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="run_mvr",
 )
 async def run_mvr(
     db: AsyncSessionDep,
@@ -1606,31 +1431,18 @@ async def run_mvr(
 ) -> Any:
     """Initiate an MVR (Motor Vehicle Report) check."""
     try:
-        try:
-            return await hiring_service.run_mvr(
-                db, actor=current_user, client_id=client.id, candidate=candidate
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "run_mvr_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
+        return await hiring_service.run_mvr(
+            db, actor=current_user, client_id=client.id, candidate=candidate
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to run MVR check: {exc}",
-        ) from exc
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
 
 
 @router.post(
     "/{candidate_id}/run-background-check",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="run_background_check",
 )
 async def run_background_check(
     db: AsyncSessionDep,
@@ -1640,74 +1452,55 @@ async def run_background_check(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Initiate a background check."""
+    from fleetmule_core.integrations.checkr import get_checkr_service
+    from fleetmule_core.models.driver import ApplicationStatus
+
+    if not candidate.license_number or not candidate.license_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Driver license number and state are required for background check",
+        )
+
+    if candidate.application_status != ApplicationStatus.submitted:
+        raise HTTPException(
+            status_code=400,
+            detail="Application must be submitted before running background check",
+        )
+
+    checkr_service = get_checkr_service()
     try:
-        from fleetmule_core.integrations.checkr import get_checkr_service
-        from fleetmule_core.models.driver import ApplicationStatus
-
-        if not candidate.license_number or not candidate.license_state:
-            raise HTTPException(
-                status_code=400,
-                detail="Driver license number and state are required for background check",
-            )
-
-        if candidate.application_status != ApplicationStatus.submitted:
-            raise HTTPException(
-                status_code=400,
-                detail="Application must be submitted before running background check",
-            )
-
-        checkr_service = get_checkr_service()
-        try:
-            result = await checkr_service.initiate_background_check(candidate)
-        except Exception as exc:
-            logger.error(
-                "checkr_background_check_failed",
-                candidate_id=candidate.id,
-                error=str(exc),
-            )
-            raise HTTPException(
-                status_code=502,
-                detail="Background check service is unavailable. Please try again later.",
-            ) from None
-
-        candidate.checkr_candidate_id = result["candidate_id"]
-        candidate.checkr_report_id = result["report_id"]
-        candidate.checkr_background_status = "pending"
-        candidate.checkr_ordered_at = datetime.now(UTC)
-        await candidate.save(db)
-
-        activity = CandidateActivity(
-            driver_id=candidate.id,
-            type="background_check_initiated",
-            description=f"Background check initiated by {current_user.first_name} {current_user.last_name}",
-            metadata_={"report_id": result.get("report_id"), "status": "pending"},
-            actor_id=str(current_user.id),
-        )
-        await activity.save(db)
-
-        return candidate
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
+        result = await checkr_service.initiate_background_check(candidate)
     except Exception as exc:
-        logger.exception(
-            "run_background_check_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
+        logger.error(
+            "checkr_background_check_failed", candidate_id=candidate.id, error=str(exc)
         )
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to run background check: {exc}",
-        ) from exc
+            status_code=502,
+            detail="Background check service is unavailable. Please try again later.",
+        ) from None
+
+    candidate.checkr_candidate_id = result["candidate_id"]
+    candidate.checkr_report_id = result["report_id"]
+    candidate.checkr_background_status = "pending"
+    candidate.checkr_ordered_at = datetime.now(UTC)
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="background_check_initiated",
+        description=f"Background check initiated by {current_user.first_name} {current_user.last_name}",
+        metadata_={"report_id": result.get("report_id"), "status": "pending"},
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
 
 
 @router.post(
     "/{candidate_id}/run-clearinghouse-check",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="query_clearinghouse_check",
 )
 async def query_clearinghouse_check(
     db: AsyncSessionDep,
@@ -1784,51 +1577,37 @@ async def query_clearinghouse_check(
             ),
         )
 
-    try:
-        # Core sets DB status AND enqueues the Celery task in one call.
-        candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
-            db,
-            actor=current_user,
-            client_id=candidate.client_id,
-            candidate=candidate,
-            query_type=query_type,
-            employer_usdot=employer_usdot,
-        )
+    # Core sets DB status AND enqueues the Celery task in one call.
+    candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
+        db,
+        actor=current_user,
+        client_id=candidate.client_id,
+        candidate=candidate,
+        query_type=query_type,
+        employer_usdot=employer_usdot,
+    )
 
-        if task_id is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Clearinghouse queue is unavailable, please retry shortly",
-            )
-
-        return JSONResponse(
-            status_code=202,
-            content={
-                "task_id": task_id,
-                "status": ClearinghouseSubmissionStatus.dispatched.value,
-                "message": f"Clearinghouse {query_type.value} check dispatched",
-            },
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "query_clearinghouse_check_failed",
-            candidate_id=candidate.id,
-            error=str(exc),
-        )
+    if task_id is None:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to run clearinghouse check: {exc}",
-        ) from exc
+            status_code=503,
+            detail="Clearinghouse queue is unavailable, please retry shortly",
+        )
+
+    return JSONResponse(
+        status_code=202,
+        content={
+            "task_id": task_id,
+            "status": ClearinghouseSubmissionStatus.dispatched.value,
+            "message": f"Clearinghouse {query_type.value} check dispatched",
+        },
+    )
 
 
 @router.get(
     "/{candidate_id}/run-clearinghouse-check/{task_id}/status",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     response_model=ClearinghouseTaskStatusResponse,
+    operation_id="get_clearinghouse_check_status",
 )
 async def get_clearinghouse_check_status(
     current_user: CurrentUser,
@@ -1855,6 +1634,7 @@ async def get_clearinghouse_check_status(
 @router.post(
     "/{candidate_id}/clearinghouse-retry",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="retry_clearinghouse_check",
 )
 async def retry_clearinghouse_check(
     db: AsyncSessionDep,
@@ -1909,62 +1689,50 @@ async def retry_clearinghouse_check(
             )
 
     try:
-        try:
-            (
-                candidate,
-                resolved_qt,
-                task_id,
-            ) = await hiring_service.retry_clearinghouse_check(
-                db,
-                actor=current_user,
-                client_id=candidate.client_id,
-                candidate=candidate,
-                query_type=query_type_override,
-            )
-        except DomainValidationError as exc:
-            # Core raises ValidationError for non-retryable state (not missing
-            # fields -- those are now caught by the pre-check above with 400).
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-        if task_id is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Clearinghouse queue is unavailable, please retry shortly",
-            )
-
-        logger.info(
-            "clearinghouse_check_retried",
-            driver_id=candidate.id,
-            query_type=str(resolved_qt),
-            task_id=task_id,
-            user_id=current_user.id,
+        (
+            candidate,
+            resolved_qt,
+            task_id,
+        ) = await hiring_service.retry_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type_override,
         )
+    except DomainValidationError as exc:
+        # Core raises ValidationError for non-retryable state (not missing
+        # fields -- those are now caught by the pre-check above with 400).
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        return JSONResponse(
-            status_code=202,
-            content={
-                "task_id": task_id,
-                "status": ClearinghouseSubmissionStatus.dispatched.value,
-                "message": f"Clearinghouse {resolved_qt.value} check retry dispatched",
-            },
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "retry_clearinghouse_check_failed",
-            candidate_id=candidate.id,
-            error=str(exc),
-        )
+    if task_id is None:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to retry clearinghouse check: {exc}",
-        ) from exc
+            status_code=503,
+            detail="Clearinghouse queue is unavailable, please retry shortly",
+        )
+
+    logger.info(
+        "clearinghouse_check_retried",
+        driver_id=candidate.id,
+        query_type=str(resolved_qt),
+        task_id=task_id,
+        user_id=current_user.id,
+    )
+
+    return JSONResponse(
+        status_code=202,
+        content={
+            "task_id": task_id,
+            "status": ClearinghouseSubmissionStatus.dispatched.value,
+            "message": f"Clearinghouse {resolved_qt.value} check retry dispatched",
+        },
+    )
 
 
 @router.post(
     "/{candidate_id}/clearinghouse-cancel",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="cancel_clearinghouse_check",
 )
 async def cancel_clearinghouse_check(
     db: AsyncSessionDep,
@@ -1982,53 +1750,40 @@ async def cancel_clearinghouse_check(
     query_type_override = body.query_type if body and body.query_type else None
 
     try:
-        try:
-            (
-                candidate,
-                resolved_qt,
-                portal_cancel_pending,
-            ) = await hiring_service.cancel_clearinghouse_check(
-                db,
-                actor=current_user,
-                client_id=candidate.client_id,
-                candidate=candidate,
-                query_type=query_type_override,
-            )
-        except DomainValidationError as exc:
-            # No in-flight check to cancel.
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        (
+            candidate,
+            resolved_qt,
+            portal_cancel_pending,
+        ) = await hiring_service.cancel_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type_override,
+        )
+    except DomainValidationError as exc:
+        # No in-flight check to cancel.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        logger.info(
-            "clearinghouse_check_cancelled",
-            driver_id=candidate.id,
-            query_type=str(resolved_qt),
-            portal_cancel_pending=portal_cancel_pending,
-            user_id=current_user.id,
-        )
+    logger.info(
+        "clearinghouse_check_cancelled",
+        driver_id=candidate.id,
+        query_type=str(resolved_qt),
+        portal_cancel_pending=portal_cancel_pending,
+        user_id=current_user.id,
+    )
 
-        message = (
-            f"Clearinghouse {resolved_qt.value} check cancelled — "
-            "cancelling the query on the FMCSA Clearinghouse portal…"
-            if portal_cancel_pending
-            else f"Clearinghouse {resolved_qt.value} check cancelled"
-        )
-        return {
-            "status": "cancelled",
-            "portal_cancel_pending": portal_cancel_pending,
-            "message": message,
-        }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "cancel_clearinghouse_check_failed",
-            candidate_id=candidate.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to cancel clearinghouse check: {exc}",
-        ) from exc
+    message = (
+        f"Clearinghouse {resolved_qt.value} check cancelled — "
+        "cancelling the query on the FMCSA Clearinghouse portal…"
+        if portal_cancel_pending
+        else f"Clearinghouse {resolved_qt.value} check cancelled"
+    )
+    return {
+        "status": "cancelled",
+        "portal_cancel_pending": portal_cancel_pending,
+        "message": message,
+    }
 
 
 # ──────────────────────────────────────────────
@@ -2040,6 +1795,7 @@ async def cancel_clearinghouse_check(
     "/{candidate_id}/mvr",
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_mvr_status",
 )
 async def get_mvr_status(
     db: AsyncSessionDep,
@@ -2061,6 +1817,7 @@ async def get_mvr_status(
     "/{candidate_id}/refresh-mvr",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="refresh_mvr_status",
 )
 async def refresh_mvr_status(
     db: AsyncSessionDep,
@@ -2068,127 +1825,113 @@ async def refresh_mvr_status(
     candidate: DriverDep,
 ) -> Any:
     """Poll the MVR provider for the latest order status and update the DB."""
-    try:
-        if not candidate.mvr_order_id:
-            raise HTTPException(status_code=400, detail="No MVR order to refresh")
+    if not candidate.mvr_order_id:
+        raise HTTPException(status_code=400, detail="No MVR order to refresh")
 
-        if (
-            candidate.mvr_status not in (None, "pending")
-            and candidate.mvr_report_document_id
-        ):
-            # Already terminal AND PDF already attached — nothing to do.
-            # If the status is terminal but mvr_report_document_id is still None
-            # (e.g., the PDF attach failed on the webhook postback), we fall through
-            # so the user-initiated poll can retry attaching the PDF.
-            return candidate
-
-        from fleetmule_core.services.mvr_service import get_mvr_service
-
-        mvr_service = get_mvr_service()
-        try:
-            status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
-        except (ValueError, NotImplementedError):
-            raise HTTPException(
-                status_code=502, detail="Unable to fetch status from MVR provider"
-            ) from None
-
-        # The status polling endpoint returns nested: {"orderDetail": {"status": ..., "reportUrl": ...}}
-        # while the webhook postback sends flat: {"orderStatus": ..., "reportUrl": ...}
-        order_detail = status_data.get("orderDetail") or {}
-        raw_status: str = (
-            (order_detail.get("status") or status_data.get("orderStatus") or "")
-            .strip()
-            .lower()
-        )
-
-        STATUS_MAP: dict[str, str] = {
-            "new": "pending",
-            "pending": "pending",
-            "app-pending": "pending",
-            "app-ready": "pending",
-            "dispatched qc": "pending",
-            "draft": "pending",
-            "end-user": "pending",
-            "pre-pull": "pending",
-            "pending review": "pending",
-            "qa review": "pending",
-            "client message": "pending",
-            "archived": "pending",
-            "complete": "clear",
-            "internal-error": "error",
-            "canceled": "cancelled",
-        }
-        normalized = STATUS_MAP.get(raw_status, "pending")
-        is_complete = raw_status == "complete"
-        report_url: str | None = (
-            order_detail.get("reportUrl") or status_data.get("reportUrl") or None
-        )
-
-        candidate.mvr_status = normalized
-        if normalized == "clear":
-            candidate.mvr_result = "pass"
-        elif normalized in ("error", "cancelled"):
-            candidate.mvr_result = None
-        elif normalized != "pending":
-            candidate.mvr_result = "review"
-        if report_url:
-            candidate.mvr_report_url = report_url
-        if is_complete:
-            candidate.mvr_completed_at = datetime.now(UTC)
-        await candidate.save(db)
-
-        # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
-        # Guard against re-delivery: skip if a document is already attached.
-        if is_complete and not candidate.mvr_report_document_id:
-            try:
-                from fleetmule_core.services.mvr_service import (
-                    get_mvr_service as _get_mvr,
-                )
-                from fleetmule_core.services.screening_report_service import (
-                    attach_screening_report,
-                )
-
-                _mvr_service = _get_mvr()
-                pdf_bytes = await _mvr_service.get_order_report_pdf(
-                    candidate.mvr_order_id
-                )
-                if pdf_bytes:
-                    filename = f"MVR_{candidate.last_name}_{candidate.mvr_order_id}.pdf"
-                    _, doc_id = await attach_screening_report(
-                        db,
-                        candidate,
-                        pdf_bytes,
-                        document_type=MVR_REPORT_DOC_TYPE,
-                        filename=filename,
-                        uploaded_by_id=str(current_user.id),  # user-initiated poll
-                    )
-                    candidate.mvr_report_document_id = doc_id
-                    await candidate.save(db)
-            except Exception as exc:
-                logger.error(
-                    "mvr_pdf_attach_failed",
-                    driver_id=candidate.id,
-                    order_guid=candidate.mvr_order_id,
-                    error=str(exc),
-                )
-
+    if (
+        candidate.mvr_status not in (None, "pending")
+        and candidate.mvr_report_document_id
+    ):
+        # Already terminal AND PDF already attached — nothing to do.
+        # If the status is terminal but mvr_report_document_id is still None
+        # (e.g., the PDF attach failed on the webhook postback), we fall through
+        # so the user-initiated poll can retry attaching the PDF.
         return candidate
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "refresh_mvr_status_failed", candidate_id=candidate.id, error=str(exc)
-        )
+
+    from fleetmule_core.services.mvr_service import get_mvr_service
+
+    mvr_service = get_mvr_service()
+    try:
+        status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
+    except (ValueError, NotImplementedError):
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to refresh MVR status: {exc}",
-        ) from exc
+            status_code=502, detail="Unable to fetch status from MVR provider"
+        ) from None
+
+    # The status polling endpoint returns nested: {"orderDetail": {"status": ..., "reportUrl": ...}}
+    # while the webhook postback sends flat: {"orderStatus": ..., "reportUrl": ...}
+    order_detail = status_data.get("orderDetail") or {}
+    raw_status: str = (
+        (order_detail.get("status") or status_data.get("orderStatus") or "")
+        .strip()
+        .lower()
+    )
+
+    STATUS_MAP: dict[str, str] = {
+        "new": "pending",
+        "pending": "pending",
+        "app-pending": "pending",
+        "app-ready": "pending",
+        "dispatched qc": "pending",
+        "draft": "pending",
+        "end-user": "pending",
+        "pre-pull": "pending",
+        "pending review": "pending",
+        "qa review": "pending",
+        "client message": "pending",
+        "archived": "pending",
+        "complete": "clear",
+        "internal-error": "error",
+        "canceled": "cancelled",
+    }
+    normalized = STATUS_MAP.get(raw_status, "pending")
+    is_complete = raw_status == "complete"
+    report_url: str | None = (
+        order_detail.get("reportUrl") or status_data.get("reportUrl") or None
+    )
+
+    candidate.mvr_status = normalized
+    if normalized == "clear":
+        candidate.mvr_result = "pass"
+    elif normalized in ("error", "cancelled"):
+        candidate.mvr_result = None
+    elif normalized != "pending":
+        candidate.mvr_result = "review"
+    if report_url:
+        candidate.mvr_report_url = report_url
+    if is_complete:
+        candidate.mvr_completed_at = datetime.now(UTC)
+    await candidate.save(db)
+
+    # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
+    # Guard against re-delivery: skip if a document is already attached.
+    if is_complete and not candidate.mvr_report_document_id:
+        try:
+            from fleetmule_core.services.mvr_service import get_mvr_service as _get_mvr
+            from fleetmule_core.services.screening_report_service import (
+                attach_screening_report,
+            )
+
+            _mvr_service = _get_mvr()
+            pdf_bytes = await _mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+            if pdf_bytes:
+                filename = f"MVR_{candidate.last_name}_{candidate.mvr_order_id}.pdf"
+                _, doc_id = await attach_screening_report(
+                    db,
+                    candidate,
+                    pdf_bytes,
+                    document_type=MVR_REPORT_DOC_TYPE,
+                    filename=filename,
+                    uploaded_by_id=str(current_user.id),  # user-initiated poll
+                )
+                candidate.mvr_report_document_id = doc_id
+                await candidate.save(db)
+        except Exception as exc:
+            logger.error(
+                "mvr_pdf_attach_failed",
+                driver_id=candidate.id,
+                order_guid=candidate.mvr_order_id,
+                error=str(exc),
+            )
+
+    return candidate
 
 
 @router.get(
     "/{candidate_id}/background-check",
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_background_check_status",
 )
 async def get_background_check_status(
     db: AsyncSessionDep,
@@ -2215,6 +1958,7 @@ async def get_background_check_status(
     "/{candidate_id}/clearinghouse",
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_clearinghouse_status",
 )
 async def get_clearinghouse_status(
     db: AsyncSessionDep,
@@ -2237,6 +1981,7 @@ async def get_clearinghouse_status(
     "/{candidate_id}/cdl-review",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="cdl_review",
 )
 async def cdl_review(
     db: AsyncSessionDep,
@@ -2246,30 +1991,14 @@ async def cdl_review(
     body: CdlReviewUpdate,
 ) -> Any:
     """Record CDL review result."""
-    try:
-        return await hiring_service.record_cdl_review(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            candidate=candidate,
-            status=body.status,
-            notes=body.notes,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "cdl_review_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to record CDL review: {exc}",
-        ) from exc
+    return await hiring_service.record_cdl_review(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        candidate=candidate,
+        status=body.status,
+        notes=body.notes,
+    )
 
 
 # ──────────────────────────────────────────────
@@ -2282,6 +2011,7 @@ async def cdl_review(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="send_insurance_notification",
 )
 async def send_insurance_notification(
     db: AsyncSessionDep,
@@ -2291,34 +2021,20 @@ async def send_insurance_notification(
 ) -> Any:
     """Send insurance notification emails for a candidate."""
     try:
-        try:
-            result = await hiring_service.send_insurance_notification(
-                db,
-                actor=current_user,
-                client_id=client.id,
-                candidate=candidate,
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-        except DomainPermissionDenied:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-            ) from None
-        await db.commit()
-        return result
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "send_insurance_notification_failed",
-            candidate_id=candidate.id,
+        result = await hiring_service.send_insurance_notification(
+            db,
+            actor=current_user,
             client_id=client.id,
-            error=str(exc),
+            candidate=candidate,
         )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to send insurance notification: {exc}",
-        ) from exc
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
+    await db.commit()
+    return result
 
 
 @router.post(
@@ -2326,6 +2042,7 @@ async def send_insurance_notification(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="record_insurance_response",
 )
 async def record_insurance_response(
     db: AsyncSessionDep,
@@ -2336,36 +2053,20 @@ async def record_insurance_response(
 ) -> Any:
     """Record insurance company's response for a candidate."""
     try:
-        try:
-            result = await hiring_service.record_insurance_response(
-                db,
-                actor=current_user,
-                client_id=client.id,
-                candidate=candidate,
-                result=body.result,
-                notes=body.notes,
-            )
-        except DomainPermissionDenied:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-            ) from None
-        await db.commit()
-        return result
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "record_insurance_response_failed",
-            candidate_id=candidate.id,
+        result = await hiring_service.record_insurance_response(
+            db,
+            actor=current_user,
             client_id=client.id,
-            error=str(exc),
+            candidate=candidate,
+            result=body.result,
+            notes=body.notes,
         )
+    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to record insurance response: {exc}",
-        ) from exc
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
+    await db.commit()
+    return result
 
 
 # ──────────────────────────────────────────────
@@ -2377,6 +2078,7 @@ async def record_insurance_response(
     "/{candidate_id}/drug-test/schedule",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="schedule_drug_test",
 )
 async def schedule_drug_test(
     db: AsyncSessionDep,
@@ -2387,38 +2089,23 @@ async def schedule_drug_test(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Send scheduling link and update drug test status to scheduled."""
-    try:
-        return await hiring_service.schedule_drug_test(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            candidate=candidate,
-            client_name=client.name,
-            scheduling_url=body.scheduling_url,
-            clinic_name=body.clinic_name,
-            scheduled_date=body.scheduled_date,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "schedule_drug_test_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to schedule drug test: {exc}",
-        ) from exc
+    return await hiring_service.schedule_drug_test(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        candidate=candidate,
+        client_name=client.name,
+        scheduling_url=body.scheduling_url,
+        clinic_name=body.clinic_name,
+        scheduled_date=body.scheduled_date,
+    )
 
 
 @router.put(
     "/{candidate_id}/drug-test/result",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="record_drug_test_result",
 )
 async def record_drug_test_result(
     db: AsyncSessionDep,
@@ -2428,30 +2115,14 @@ async def record_drug_test_result(
     body: DrugTestResultRequest,
 ) -> Any:
     """Record drug test result (passed/failed/cancelled)."""
-    try:
-        return await hiring_service.record_drug_test_result(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            candidate=candidate,
-            result=body.result,
-            notes=body.notes,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "record_drug_test_result_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to record drug test result: {exc}",
-        ) from exc
+    return await hiring_service.record_drug_test_result(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        candidate=candidate,
+        result=body.result,
+        notes=body.notes,
+    )
 
 
 # Terminal PSP statuses that lock the step against re-runs. A terminal result has
@@ -2472,6 +2143,7 @@ _LOCKED_PSP_STATUSES = frozenset(
     "/{candidate_id}/run-psp",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="run_psp",
 )
 async def run_psp(
     db: AsyncSessionDep,
@@ -2480,171 +2152,152 @@ async def run_psp(
     candidate: DriverDep,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
-    try:
-        if candidate.psp_status in _LOCKED_PSP_STATUSES:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "PSP has already been run for this candidate. Undo the PSP step to "
-                    "re-run it."
-                ),
-            )
-
-        from fleetmule_core.services.psp_service import get_psp_service
-        from fleetmule_core.services.psp_service.pdf import build_psp_pdf
-        from fleetmule_core.services.screening_report_service import (
-            attach_screening_report,
-        )
-
-        psp_svc = get_psp_service()
-        try:
-            order = await psp_svc.order_psp(candidate)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-
-        psp_provider = get_settings().psp_default_provider
-        now = datetime.now(UTC)
-
-        candidate.psp_provider = psp_provider
-        candidate.psp_order_id = order.order_id
-        candidate.psp_status = order.status
-        candidate.psp_result = (
-            "pass"
-            if order.status == "clear"
-            else ("review" if order.status == "review" else None)
-        )
-        candidate.psp_ordered_at = now
-        # PSP is synchronous — completed immediately
-        candidate.psp_completed_at = (
-            now if order.status not in ("pending", "error") else None
-        )
-        if order.report_url and order.auth_code:
-            candidate.psp_report_url = f"{order.report_url}?authCode={order.auth_code}"
-        else:
-            candidate.psp_report_url = order.report_url
-        candidate.psp_inspection_count = order.inspection_count
-        candidate.psp_violation_count = order.violation_count
-        candidate.psp_crash_count = order.crash_count
-        candidate.psp_oos_rate = order.oos_rate
-        candidate.psp_raw_response = order.raw
-
-        try:
-            if order.status in ("clear", "review", "not-found"):
-                pdf_bytes: bytes | None = None
-
-                # Prefer the original FMCSA PDF over the locally-built one.
-                if order.auth_code:
-                    try:
-                        pdf_bytes = await psp_svc.download_report_pdf(
-                            order.auth_code,
-                        )
-                        if pdf_bytes:
-                            logger.info(
-                                "psp_fmcsa_pdf_downloaded",
-                                candidate_id=candidate.id,
-                                size_bytes=len(pdf_bytes),
-                            )
-                    except Exception:
-                        logger.warning(
-                            "psp_fmcsa_pdf_download_failed",
-                            candidate_id=candidate.id,
-                            exc_info=True,
-                        )
-
-                # Fallback: build PDF from the raw JSON response.
-                if not pdf_bytes:
-                    logger.info(
-                        "psp_pdf_building_from_template",
-                        candidate_id=candidate.id,
-                        reason="fmcsa_download_unavailable"
-                        if order.auth_code
-                        else "no_auth_code",
-                    )
-                    pdf_bytes = await asyncio.to_thread(
-                        build_psp_pdf, candidate, order.raw or {}, order
-                    )
-
-                filename = f"PSP_{candidate.last_name or 'driver'}_{order.order_id}.pdf"
-                _, doc_id = await attach_screening_report(
-                    db,
-                    candidate,
-                    pdf_bytes,
-                    document_type=PSP_REPORT_DOC_TYPE,
-                    filename=filename,
-                    uploaded_by_id=str(current_user.id),
-                )
-                candidate.psp_report_document_id = doc_id
-        except Exception as exc:
-            logger.error(
-                "psp_pdf_attach_failed",
-                candidate_id=candidate.id,
-                order_id=order.order_id,
-                error=str(exc),
-            )
-
-        await candidate.save(db)
-
-        # Audit trail
-        activity = CandidateActivity(
-            driver_id=candidate.id,
-            type="psp_check_initiated",
-            description=f"PSP check initiated by {current_user.first_name} {current_user.last_name}",
-            metadata_={
-                "order_id": order.order_id,
-                "status": order.status,
-                "provider": psp_provider,
-            },
-            actor_id=str(current_user.id),
-        )
-        await activity.save(db)
-
-        # Enqueue AI review + notification for terminal statuses
-        if order.status in ("clear", "review", "not-found", "error"):
-            from src.workers.tasks.screening_ai_review import run_screening_ai_review
-
-            run_screening_ai_review.delay(
-                driver_id=candidate.id,
-                screening_type="psp",
-                send_notification=True,
-                document_id=getattr(candidate, "psp_report_document_id", None),
-            )
-
-        # Opportunistic composite score recompute after PSP result
-        try:
-            from src.workers.tasks.driver_scoring_sync import recompute_driver_score
-
-            recompute_driver_score.delay(candidate.id)
-        except Exception:
-            logger.warning(
-                "composite_score_recompute_dispatch_failed_after_psp",
-                candidate_id=candidate.id,
-                exc_info=True,
-            )
-
-        return candidate
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
+    if candidate.psp_status in _LOCKED_PSP_STATUSES:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
+            status_code=409,
+            detail=(
+                "PSP has already been run for this candidate. Undo the PSP step to "
+                "re-run it."
+            ),
+        )
+
+    from fleetmule_core.services.psp_service import get_psp_service
+    from fleetmule_core.services.psp_service.pdf import build_psp_pdf
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    psp_svc = get_psp_service()
+    try:
+        order = await psp_svc.order_psp(candidate)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    psp_provider = get_settings().psp_default_provider
+    now = datetime.now(UTC)
+
+    candidate.psp_provider = psp_provider
+    candidate.psp_order_id = order.order_id
+    candidate.psp_status = order.status
+    candidate.psp_result = (
+        "pass"
+        if order.status == "clear"
+        else ("review" if order.status == "review" else None)
+    )
+    candidate.psp_ordered_at = now
+    # PSP is synchronous — completed immediately
+    candidate.psp_completed_at = (
+        now if order.status not in ("pending", "error") else None
+    )
+    if order.report_url and order.auth_code:
+        candidate.psp_report_url = f"{order.report_url}?authCode={order.auth_code}"
+    else:
+        candidate.psp_report_url = order.report_url
+    candidate.psp_inspection_count = order.inspection_count
+    candidate.psp_violation_count = order.violation_count
+    candidate.psp_crash_count = order.crash_count
+    candidate.psp_oos_rate = order.oos_rate
+    candidate.psp_raw_response = order.raw
+
+    try:
+        if order.status in ("clear", "review", "not-found"):
+            pdf_bytes: bytes | None = None
+
+            # Prefer the original FMCSA PDF over the locally-built one.
+            if order.auth_code:
+                try:
+                    pdf_bytes = await psp_svc.download_report_pdf(
+                        order.auth_code,
+                    )
+                    if pdf_bytes:
+                        logger.info(
+                            "psp_fmcsa_pdf_downloaded",
+                            candidate_id=candidate.id,
+                            size_bytes=len(pdf_bytes),
+                        )
+                except Exception:
+                    logger.warning(
+                        "psp_fmcsa_pdf_download_failed",
+                        candidate_id=candidate.id,
+                        exc_info=True,
+                    )
+
+            # Fallback: build PDF from the raw JSON response.
+            if not pdf_bytes:
+                logger.info(
+                    "psp_pdf_building_from_template",
+                    candidate_id=candidate.id,
+                    reason="fmcsa_download_unavailable"
+                    if order.auth_code
+                    else "no_auth_code",
+                )
+                pdf_bytes = await asyncio.to_thread(
+                    build_psp_pdf, candidate, order.raw or {}, order
+                )
+
+            filename = f"PSP_{candidate.last_name or 'driver'}_{order.order_id}.pdf"
+            _, doc_id = await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type=PSP_REPORT_DOC_TYPE,
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+            candidate.psp_report_document_id = doc_id
     except Exception as exc:
-        logger.exception(
-            "run_psp_failed",
+        logger.error(
+            "psp_pdf_attach_failed",
             candidate_id=candidate.id,
-            client_id=client.id,
+            order_id=order.order_id,
             error=str(exc),
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to run PSP check: {exc}",
-        ) from exc
+
+    await candidate.save(db)
+
+    # Audit trail
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="psp_check_initiated",
+        description=f"PSP check initiated by {current_user.first_name} {current_user.last_name}",
+        metadata_={
+            "order_id": order.order_id,
+            "status": order.status,
+            "provider": psp_provider,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    # Enqueue AI review + notification for terminal statuses
+    if order.status in ("clear", "review", "not-found", "error"):
+        from src.workers.tasks.screening_ai_review import run_screening_ai_review
+
+        run_screening_ai_review.delay(
+            driver_id=candidate.id,
+            screening_type="psp",
+            send_notification=True,
+            document_id=getattr(candidate, "psp_report_document_id", None),
+        )
+
+    # Opportunistic composite score recompute after PSP result
+    try:
+        from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+        recompute_driver_score.delay(candidate.id)
+    except Exception:
+        logger.warning(
+            "composite_score_recompute_dispatch_failed_after_psp",
+            candidate_id=candidate.id,
+            exc_info=True,
+        )
+
+    return candidate
 
 
 @router.post(
     "/{candidate_id}/regenerate-psp-pdf",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="regenerate_psp_pdf",
 )
 async def regenerate_psp_pdf(
     db: AsyncSessionDep,
@@ -2662,142 +2315,118 @@ async def regenerate_psp_pdf(
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
+    if candidate.psp_raw_response is None:
+        raise HTTPException(
+            status_code=400,
+            detail="No stored PSP response — re-run PSP to generate a fresh report.",
+        )
+
+    order = PspOrderResult(
+        status=candidate.psp_status or "",
+        order_id=candidate.psp_order_id or "",
+        report_url=candidate.psp_report_url,
+        inspection_count=candidate.psp_inspection_count,
+        violation_count=candidate.psp_violation_count,
+        crash_count=candidate.psp_crash_count,
+        oos_rate=candidate.psp_oos_rate,
+        raw=candidate.psp_raw_response,
+        auth_code=None,
+    )
+
     try:
-        # Determine the FMCSA payload to render from. Older PSP runs (e.g.
-        # initiated via the Molly agent before the raw response was persisted)
-        # may have no stored raw payload. We still generate a report from the
-        # stored summary counts + driver identity; detail tables (inspections /
-        # violations / crashes) simply render empty when the underlying records
-        # aren't available. Only refuse when no PSP has ever been run for this
-        # candidate (nothing at all to report).
-        raw_response = candidate.psp_raw_response
-        if raw_response is None:
-            if not candidate.psp_status and not candidate.psp_order_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail="No PSP check on record — run PSP to generate a report.",
+        pdf_bytes: bytes | None = None
+
+        # Try downloading the original FMCSA PDF if within the 5-day window.
+        # FMCSA PSP reports expire 120 hours (5 days) after the /Records call.
+        _PSP_REPORT_EXPIRY_HOURS = 120
+        from fleetmule_core.services.psp_service.fmcsa_provider import extract_auth_code
+
+        auth_code = extract_auth_code(candidate.psp_raw_response)
+        if auth_code and candidate.psp_ordered_at:
+            ordered_at = candidate.psp_ordered_at
+            # SQLite returns naive datetimes; treat them as UTC.
+            if ordered_at.tzinfo is None:
+                ordered_at = ordered_at.replace(tzinfo=UTC)
+            expiry = ordered_at + timedelta(hours=_PSP_REPORT_EXPIRY_HOURS)
+            if datetime.now(UTC) < expiry:
+                from fleetmule_core.services.psp_service import (
+                    get_psp_service as _get_psp,
                 )
-            raw_response = {}
 
-        order = PspOrderResult(
-            status=candidate.psp_status or "",
-            order_id=candidate.psp_order_id or "",
-            report_url=candidate.psp_report_url,
-            inspection_count=candidate.psp_inspection_count,
-            violation_count=candidate.psp_violation_count,
-            crash_count=candidate.psp_crash_count,
-            oos_rate=candidate.psp_oos_rate,
-            raw=raw_response,
-            auth_code=None,
-        )
-
-        try:
-            pdf_bytes: bytes | None = None
-
-            # Try downloading the original FMCSA PDF if within the 5-day window.
-            # FMCSA PSP reports expire 120 hours (5 days) after the /Records call.
-            _PSP_REPORT_EXPIRY_HOURS = 120
-            from fleetmule_core.services.psp_service.fmcsa_provider import (
-                extract_auth_code,
-            )
-
-            auth_code = extract_auth_code(raw_response)
-            if auth_code and candidate.psp_ordered_at:
-                ordered_at = candidate.psp_ordered_at
-                # SQLite returns naive datetimes; treat them as UTC.
-                if ordered_at.tzinfo is None:
-                    ordered_at = ordered_at.replace(tzinfo=UTC)
-                expiry = ordered_at + timedelta(hours=_PSP_REPORT_EXPIRY_HOURS)
-                if datetime.now(UTC) < expiry:
-                    from fleetmule_core.services.psp_service import (
-                        get_psp_service as _get_psp,
+                try:
+                    pdf_bytes = await _get_psp().download_report_pdf(
+                        auth_code,
                     )
-
-                    try:
-                        pdf_bytes = await _get_psp().download_report_pdf(
-                            auth_code,
-                        )
-                        if pdf_bytes:
-                            logger.info(
-                                "psp_regenerate_fmcsa_pdf_downloaded",
-                                candidate_id=candidate.id,
-                                size_bytes=len(pdf_bytes),
-                            )
-                    except Exception:
-                        logger.warning(
-                            "psp_regenerate_fmcsa_pdf_download_failed",
+                    if pdf_bytes:
+                        logger.info(
+                            "psp_regenerate_fmcsa_pdf_downloaded",
                             candidate_id=candidate.id,
-                            exc_info=True,
+                            size_bytes=len(pdf_bytes),
                         )
-                else:
-                    logger.info(
-                        "psp_regenerate_report_expired",
+                except Exception:
+                    logger.warning(
+                        "psp_regenerate_fmcsa_pdf_download_failed",
                         candidate_id=candidate.id,
+                        exc_info=True,
                     )
-
-            # Fallback: build from the stored JSON response.
-            if not pdf_bytes:
-                pdf_bytes = await asyncio.to_thread(
-                    build_psp_pdf, candidate, raw_response, order
+            else:
+                logger.info(
+                    "psp_regenerate_report_expired",
+                    candidate_id=candidate.id,
                 )
 
-            filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
-            _, doc_id = await attach_screening_report(
-                db,
-                candidate,
-                pdf_bytes,
-                document_type=PSP_REPORT_DOC_TYPE,
-                filename=filename,
-                uploaded_by_id=str(current_user.id),
+        # Fallback: build from the stored JSON response.
+        if not pdf_bytes:
+            pdf_bytes = await asyncio.to_thread(
+                build_psp_pdf, candidate, candidate.psp_raw_response, order
             )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.error(
-                "psp_pdf_regenerate_failed",
-                candidate_id=candidate.id,
-                order_id=candidate.psp_order_id,
-                error=str(exc),
-            )
-            raise HTTPException(
-                status_code=500,
-                detail="PDF regeneration failed. Please try again or contact support.",
-            ) from exc
 
-        candidate.psp_report_document_id = doc_id
-        await candidate.save(db)
-
-        activity = CandidateActivity(
-            driver_id=candidate.id,
-            type="psp_pdf_regenerated",
-            description=(
-                f"PSP PDF regenerated by {current_user.first_name} {current_user.last_name}"
-            ),
-            metadata_={
-                "order_id": candidate.psp_order_id,
-                "document_id": doc_id,
-            },
-            actor_id=str(current_user.id),
+        filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
+        _, doc_id = await attach_screening_report(
+            db,
+            candidate,
+            pdf_bytes,
+            document_type=PSP_REPORT_DOC_TYPE,
+            filename=filename,
+            uploaded_by_id=str(current_user.id),
         )
-        await activity.save(db)
-
-        return candidate
-    except HTTPException:
-        raise
     except Exception as exc:
-        logger.exception(
-            "regenerate_psp_pdf_failed", candidate_id=candidate.id, error=str(exc)
+        logger.error(
+            "psp_pdf_regenerate_failed",
+            candidate_id=candidate.id,
+            order_id=candidate.psp_order_id,
+            error=str(exc),
         )
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to regenerate PSP PDF: {exc}",
+            status_code=500,
+            detail="PDF regeneration failed. Please try again or contact support.",
         ) from exc
+
+    candidate.psp_report_document_id = doc_id
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="psp_pdf_regenerated",
+        description=(
+            f"PSP PDF regenerated by {current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={
+            "order_id": candidate.psp_order_id,
+            "document_id": doc_id,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
 
 
 @router.post(
     "/{candidate_id}/backfill-mvr-pdf",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="backfill_mvr_pdf",
 )
 async def backfill_mvr_pdf(
     db: AsyncSessionDep,
@@ -2809,76 +2438,66 @@ async def backfill_mvr_pdf(
     from fleetmule_core.services.mvr_service import get_mvr_service
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
-    try:
-        if candidate.mvr_order_id is None:
-            raise HTTPException(status_code=400, detail="No MVR order on file.")
+    if candidate.mvr_order_id is None:
+        raise HTTPException(status_code=400, detail="No MVR order on file.")
 
-        if candidate.mvr_report_document_id is not None:
-            # Already attached — return current state (idempotent)
-            return candidate
-
-        mvr_service = get_mvr_service()
-        try:
-            pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
-        except Exception as exc:
-            logger.error(
-                "mvr_report_fetch_failed", candidate_id=candidate.id, error=str(exc)
-            )
-            raise HTTPException(
-                status_code=502,
-                detail="MVR report service is unavailable. Please try again later.",
-            ) from None
-
-        if pdf_bytes is None:
-            raise HTTPException(
-                status_code=502,
-                detail="TazWorks report not available yet — try again shortly.",
-            )
-
-        filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
-        _, doc_id = await attach_screening_report(
-            db,
-            candidate,
-            pdf_bytes,
-            document_type=MVR_REPORT_DOC_TYPE,
-            filename=filename,
-            uploaded_by_id=str(current_user.id),
-        )
-
-        candidate.mvr_report_document_id = doc_id
-        await candidate.save(db)
-
-        activity = CandidateActivity(
-            driver_id=candidate.id,
-            type="mvr_pdf_backfilled",
-            description=(
-                f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
-            ),
-            metadata_={
-                "order_guid": candidate.mvr_order_id,
-                "document_id": doc_id,
-            },
-            actor_id=str(current_user.id),
-        )
-        await activity.save(db)
-
+    if candidate.mvr_report_document_id is not None:
+        # Already attached — return current state (idempotent)
         return candidate
-    except HTTPException:
-        raise
+
+    mvr_service = get_mvr_service()
+    try:
+        pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
     except Exception as exc:
-        logger.exception(
-            "backfill_mvr_pdf_failed", candidate_id=candidate.id, error=str(exc)
+        logger.error(
+            "mvr_report_fetch_failed", candidate_id=candidate.id, error=str(exc)
         )
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to backfill MVR PDF: {exc}",
-        ) from exc
+            status_code=502,
+            detail="MVR report service is unavailable. Please try again later.",
+        ) from None
+
+    if pdf_bytes is None:
+        raise HTTPException(
+            status_code=502,
+            detail="TazWorks report not available yet — try again shortly.",
+        )
+
+    filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
+    _, doc_id = await attach_screening_report(
+        db,
+        candidate,
+        pdf_bytes,
+        document_type=MVR_REPORT_DOC_TYPE,
+        filename=filename,
+        uploaded_by_id=str(current_user.id),
+    )
+
+    candidate.mvr_report_document_id = doc_id
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="mvr_pdf_backfilled",
+        description=(
+            f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={
+            "order_guid": candidate.mvr_order_id,
+            "document_id": doc_id,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
 
 
 @router.get(
     "/{candidate_id}/psp",
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_psp_status",
 )
 async def get_psp_status(
     db: AsyncSessionDep,
@@ -2904,6 +2523,7 @@ async def get_psp_status(
     "/{candidate_id}/refresh-psp",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="refresh_psp",
 )
 async def refresh_psp(
     candidate: DriverDep,
@@ -2914,29 +2534,19 @@ async def refresh_psp(
     There is never a pending state to poll, so re-ordering would just
     consume a paid FMCSA credit for no benefit.
     """
-    try:
-        if candidate.psp_status is None:
-            raise HTTPException(
-                status_code=400,
-                detail="No PSP check has been run for this candidate.",
-            )
-        return candidate
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "refresh_psp_failed", candidate_id=candidate.id, error=str(exc)
-        )
+    if candidate.psp_status is None:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to refresh PSP: {exc}",
-        ) from exc
+            status_code=400,
+            detail="No PSP check has been run for this candidate.",
+        )
+    return candidate
 
 
 @router.post(
     "/{candidate_id}/complete-step",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="complete_step_manually",
 )
 async def complete_step_manually(
     db: AsyncSessionDep,
@@ -2947,40 +2557,27 @@ async def complete_step_manually(
 ) -> Any:
     """Manually mark any hiring pipeline step as complete."""
     try:
-        try:
-            return await hiring_service.complete_step_manually(
-                db,
-                actor=current_user,
-                client_id=client.id,
-                candidate=candidate,
-                step=body.step,
-                notes=body.notes,
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-        except DomainPermissionDenied:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-            ) from None
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "complete_step_manually_failed",
-            candidate_id=candidate.id,
+        return await hiring_service.complete_step_manually(
+            db,
+            actor=current_user,
             client_id=client.id,
-            error=str(exc),
+            candidate=candidate,
+            step=body.step,
+            notes=body.notes,
         )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to complete step: {exc}",
-        ) from exc
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.post(
     "/{candidate_id}/undo-step",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="undo_step_completion",
 )
 async def undo_step_completion(
     db: AsyncSessionDep,
@@ -2991,40 +2588,27 @@ async def undo_step_completion(
 ) -> Any:
     """Clear a hiring pipeline step's completion marker."""
     try:
-        try:
-            return await hiring_service.undo_step_completion(
-                db,
-                actor=current_user,
-                client_id=client.id,
-                candidate=candidate,
-                step=body.step,
-                notes=body.notes,
-            )
-        except DomainValidationError as exc:
-            _raise_domain_error(exc)
-        except DomainPermissionDenied:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
-            ) from None
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "undo_step_completion_failed",
-            candidate_id=candidate.id,
+        return await hiring_service.undo_step_completion(
+            db,
+            actor=current_user,
             client_id=client.id,
-            error=str(exc),
+            candidate=candidate,
+            step=body.step,
+            notes=body.notes,
         )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to undo step: {exc}",
-        ) from exc
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.post(
     "/{candidate_id}/orientation/schedule",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="schedule_orientation",
 )
 async def schedule_orientation(
     db: AsyncSessionDep,
@@ -3034,36 +2618,21 @@ async def schedule_orientation(
     body: OrientationScheduleRequest,
 ) -> Any:
     """Schedule orientation for a candidate."""
-    try:
-        return await hiring_service.schedule_orientation(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            candidate=candidate,
-            scheduled_date=body.scheduled_date,
-            notes=body.notes,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "schedule_orientation_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to schedule orientation: {exc}",
-        ) from exc
+    return await hiring_service.schedule_orientation(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        candidate=candidate,
+        scheduled_date=body.scheduled_date,
+        notes=body.notes,
+    )
 
 
 @router.put(
     "/{candidate_id}/orientation/result",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="record_orientation_result",
 )
 async def record_orientation_result(
     db: AsyncSessionDep,
@@ -3073,36 +2642,21 @@ async def record_orientation_result(
     body: OrientationResultRequest,
 ) -> Any:
     """Record orientation result (completed or no_show)."""
-    try:
-        return await hiring_service.record_orientation_result(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            candidate=candidate,
-            result=body.result,
-            notes=body.notes,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "record_orientation_result_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to record orientation result: {exc}",
-        ) from exc
+    return await hiring_service.record_orientation_result(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        candidate=candidate,
+        result=body.result,
+        notes=body.notes,
+    )
 
 
 @router.post(
     "/{candidate_id}/road-test/schedule",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="schedule_road_test",
 )
 async def schedule_road_test(
     db: AsyncSessionDep,
@@ -3112,36 +2666,21 @@ async def schedule_road_test(
     body: RoadTestScheduleRequest,
 ) -> Any:
     """Schedule road test for a candidate."""
-    try:
-        return await hiring_service.schedule_road_test(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            candidate=candidate,
-            scheduled_date=body.scheduled_date,
-            notes=body.notes,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "schedule_road_test_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to schedule road test: {exc}",
-        ) from exc
+    return await hiring_service.schedule_road_test(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        candidate=candidate,
+        scheduled_date=body.scheduled_date,
+        notes=body.notes,
+    )
 
 
 @router.put(
     "/{candidate_id}/road-test/result",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="record_road_test_result",
 )
 async def record_road_test_result(
     db: AsyncSessionDep,
@@ -3151,35 +2690,20 @@ async def record_road_test_result(
     body: RoadTestResultRequest,
 ) -> Any:
     """Record road test result (passed or failed)."""
-    try:
-        return await hiring_service.record_road_test_result(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            candidate=candidate,
-            result=body.result,
-            notes=body.notes,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "record_road_test_result_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to record road test result: {exc}",
-        ) from exc
+    return await hiring_service.record_road_test_result(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        candidate=candidate,
+        result=body.result,
+        notes=body.notes,
+    )
 
 
 @router.post(
     "/{candidate_id}/send-sms",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_sms",
 )
 async def send_sms(
     db: AsyncSessionDep,
@@ -3191,50 +2715,36 @@ async def send_sms(
     """Send an SMS to the candidate using a hiring template."""
     sms_service = get_sms_service()
     try:
-        try:
-            await sms_service.send_hiring_sms(
-                candidate,
-                body.sms_type,
-                {
-                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                    "clientName": client.name,
-                    "customMessage": body.custom_message,
-                },
-            )
-        except SmsNotConfiguredError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail="SMS service is not configured on this server",
-            ) from exc
-        except SmsInvalidNumberError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid or missing phone number: {exc}",
-            ) from exc
-        except SmsAuthenticationError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail="SMS service authentication failed. Contact your administrator.",
-            ) from exc
-        except SmsDeliveryError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail="Failed to deliver SMS. Please check the recipient's phone number and try again.",
-            ) from exc
-        return {"success": True}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "send_sms_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
+        await sms_service.send_hiring_sms(
+            candidate,
+            body.sms_type,
+            {
+                "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                "clientName": client.name,
+                "customMessage": body.custom_message,
+            },
         )
+    except SmsNotConfiguredError as exc:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to send SMS: {exc}",
+            status_code=503,
+            detail="SMS service is not configured on this server",
         ) from exc
+    except SmsInvalidNumberError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid or missing phone number: {exc}",
+        ) from exc
+    except SmsAuthenticationError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="SMS service authentication failed. Contact your administrator.",
+        ) from exc
+    except SmsDeliveryError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to deliver SMS. Please check the recipient's phone number and try again.",
+        ) from exc
+    return {"success": True}
 
 
 # ──────────────────────────────────────────────
@@ -3247,6 +2757,7 @@ async def send_sms(
     response_model=HiringFlagRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_flag",
 )
 async def create_flag(
     db: AsyncSessionDep,
@@ -3256,49 +2767,29 @@ async def create_flag(
     flag_in: HiringFlagCreate,
 ) -> Any:
     """Flag a candidate with a reason."""
-    try:
-        from fleetmule_core.models.candidate import HiringFlag
-        from fleetmule_core.services.notification_service import (
-            notify_candidate_flagged,
-        )
+    from fleetmule_core.models.candidate import HiringFlag
+    from fleetmule_core.services.notification_service import notify_candidate_flagged
 
-        flag = HiringFlag(driver_id=candidate.id, **flag_in.model_dump())
-        await flag.save(db)
+    flag = HiringFlag(driver_id=candidate.id, **flag_in.model_dump())
+    await flag.save(db)
 
-        activity = CandidateActivity(
-            driver_id=candidate.id,
-            type="flagged",
-            description=f"Candidate flagged ({flag_in.type.value}): {flag_in.message}",
-            actor_id=str(current_user.id),
-        )
-        await activity.save(db)
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="flagged",
+        description=f"Candidate flagged ({flag_in.type.value}): {flag_in.message}",
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
 
-        await notify_candidate_flagged(
-            client_id=candidate.client_id,
-            candidate_id=candidate.id,
-            candidate_name=f"{candidate.first_name} {candidate.last_name}",
-            reason=flag_in.message,
-            db=db,
-        )
+    await notify_candidate_flagged(
+        client_id=candidate.client_id,
+        candidate_id=candidate.id,
+        candidate_name=f"{candidate.first_name} {candidate.last_name}",
+        reason=flag_in.message,
+        db=db,
+    )
 
-        return flag
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "create_flag_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create flag: {exc}",
-        ) from exc
+    return flag
 
 
 # ──────────────────────────────────────────────
@@ -3312,6 +2803,7 @@ MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
     "/scan-cdl",
     response_model=CDLScanResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="scan_candidate_cdl",
 )
 async def scan_cdl(
     current_user: CurrentUser,
@@ -3326,78 +2818,65 @@ async def scan_cdl(
         preprocess_image,
     )
 
-    try:
-        front_bytes = await front.read()
-        if len(front_bytes) > MAX_CDL_FILE_SIZE:
+    front_bytes = await front.read()
+    if len(front_bytes) > MAX_CDL_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+    if not front_bytes:
+        raise HTTPException(status_code=400, detail="Front image file is empty")
+
+    processed_front = preprocess_image(front_bytes)
+
+    doc_validation = await detect_document_type(processed_front)
+    quality_issues = list(doc_validation.quality_issues)
+
+    cdl_data = await extract_cdl_data(processed_front)
+
+    if back:
+        back_bytes = await back.read()
+        if len(back_bytes) > MAX_CDL_FILE_SIZE:
             raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
-        if not front_bytes:
-            raise HTTPException(status_code=400, detail="Front image file is empty")
+        if back_bytes:
+            processed_back = preprocess_image(back_bytes)
+            back_validation = await detect_document_type(processed_back)
+            quality_issues.extend(back_validation.quality_issues)
 
-        processed_front = preprocess_image(front_bytes)
-
-        doc_validation = await detect_document_type(processed_front)
-        quality_issues = list(doc_validation.quality_issues)
-
-        cdl_data = await extract_cdl_data(processed_front)
-
-        if back:
-            back_bytes = await back.read()
-            if len(back_bytes) > MAX_CDL_FILE_SIZE:
-                raise HTTPException(
-                    status_code=413, detail="File too large (max 10 MB)"
+            try:
+                back_data = await extract_cdl_data(processed_back)
+                if back_data.endorsements:
+                    all_e = set(cdl_data.endorsements) | set(back_data.endorsements)
+                    cdl_data.endorsements = sorted(all_e)
+                supplement_fields = (
+                    "first_name",
+                    "middle_name",
+                    "last_name",
+                    "date_of_birth",
+                    "license_number",
+                    "state",
+                    "expiration_date",
+                    "cdl_class",
                 )
-            if back_bytes:
-                processed_back = preprocess_image(back_bytes)
-                back_validation = await detect_document_type(processed_back)
-                quality_issues.extend(back_validation.quality_issues)
+                for field in supplement_fields:
+                    if not getattr(cdl_data, field) and getattr(back_data, field):
+                        setattr(cdl_data, field, getattr(back_data, field))
+            except Exception:
+                logger.warning("cdl_back_extraction_failed", exc_info=True)
 
-                try:
-                    back_data = await extract_cdl_data(processed_back)
-                    if back_data.endorsements:
-                        all_e = set(cdl_data.endorsements) | set(back_data.endorsements)
-                        cdl_data.endorsements = sorted(all_e)
-                    supplement_fields = (
-                        "first_name",
-                        "middle_name",
-                        "last_name",
-                        "date_of_birth",
-                        "license_number",
-                        "state",
-                        "expiration_date",
-                        "cdl_class",
-                    )
-                    for field in supplement_fields:
-                        if not getattr(cdl_data, field) and getattr(back_data, field):
-                            setattr(cdl_data, field, getattr(back_data, field))
-                except Exception:
-                    logger.warning("cdl_back_extraction_failed", exc_info=True)
-
-        exp = cdl_data.expiration_date
-        return CDLScanResult(
-            first_name=cdl_data.first_name,
-            middle_name=cdl_data.middle_name,
-            last_name=cdl_data.last_name,
-            date_of_birth=(
-                str(cdl_data.date_of_birth) if cdl_data.date_of_birth else None
-            ),
-            license_number=cdl_data.license_number,
-            license_state=cdl_data.state,
-            license_class=cdl_data.cdl_class,
-            license_expiry=str(exp) if exp else None,
-            endorsements=cdl_data.endorsements,
-            confidence_score=cdl_data.confidence_score,
-            document_type=doc_validation.document_type,
-            quality_issues=quality_issues,
-            is_limited_term=cdl_data.is_limited_term,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("scan_cdl_failed", client_id=client.id, error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to scan CDL: {exc}",
-        ) from exc
+    exp = cdl_data.expiration_date
+    return CDLScanResult(
+        first_name=cdl_data.first_name,
+        middle_name=cdl_data.middle_name,
+        last_name=cdl_data.last_name,
+        date_of_birth=(str(cdl_data.date_of_birth) if cdl_data.date_of_birth else None),
+        license_number=cdl_data.license_number,
+        license_state=cdl_data.state,
+        license_class=cdl_data.cdl_class,
+        license_expiry=str(exp) if exp else None,
+        endorsements=cdl_data.endorsements,
+        confidence_score=cdl_data.confidence_score,
+        document_type=doc_validation.document_type,
+        quality_issues=quality_issues,
+        is_limited_term=cdl_data.is_limited_term,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3412,6 +2891,7 @@ _CANDIDATE_STAGES = {"lead", "screening", "background_check", "offer", "onboardi
     response_model=list[CdlDocumentItem],
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="get_cdl_documents",
 )
 async def get_cdl_documents(
     db: AsyncSessionDep,
@@ -3465,6 +2945,7 @@ async def get_cdl_documents(
     response_model=ScreeningReviewResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="ai_cdl_review",
 )
 async def ai_cdl_review(
     db: AsyncSessionDep,
@@ -3473,156 +2954,136 @@ async def ai_cdl_review(
     candidate: DriverDep,
 ) -> Any:
     """Run AI review of candidate's CDL documents. Returns structured review."""
+    from fleetmule_core.integrations.s3.s3_service import get_s3_service
+    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.services.screening_review import (
+        MODEL_NAME as SCREENING_MODEL_NAME,
+    )
+    from fleetmule_core.services.screening_review import (
+        review_cdl,
+    )
+    from fleetmule_core.services.usage.constants import (
+        CATEGORY_DOCUMENT_AI,
+        SOURCE_SCREENING_REVIEW,
+    )
+    from fleetmule_core.services.usage.usage_service import record_usage
+    from sqlalchemy.orm import selectinload
+    from sqlalchemy.orm.attributes import flag_modified
+
+    settings = get_settings()
+    google_api_key: str | None = None
+    if settings.GOOGLE_API_KEY is not None:
+        google_api_key = settings.GOOGLE_API_KEY.get_secret_value()
+    if not google_api_key and settings.AGENTS_CONFIG:
+        google_api_key = settings.AGENTS_CONFIG.get("google_api_key")
+
+    if not google_api_key:
+        raise HTTPException(status_code=503, detail="AI service not configured")
+
+    entity_type = (
+        "candidate" if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES else "driver"
+    )
+
+    stmt = (
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type == entity_type,
+            EntityDocument.entity_id == candidate.id,
+            EntityDocument.document_type.in_(["CDL Front", "CDL Back"]),
+        )
+        .options(selectinload(EntityDocument.files))
+    )
+    result = await db.execute(stmt)
+    docs = result.scalars().all()
+
+    if not docs:
+        raise HTTPException(status_code=404, detail="No CDL documents found")
+
+    s3_service = get_s3_service()
+    cdl_images: list[bytes] = []
+    for doc in docs:
+        for f in doc.files:
+            img_bytes = await asyncio.to_thread(s3_service.download_file, f.s3_key)
+            if img_bytes:
+                cdl_images.append(img_bytes)
+
+    if not cdl_images:
+        raise HTTPException(status_code=404, detail="Could not download CDL images")
+
+    carrier_requirements: str | None = None
+    if client.settings:
+        hr = client.settings.get("hiring_requirements")
+        if isinstance(hr, dict):
+            carrier_requirements = hr.get("cdl_review")
+        elif isinstance(hr, str):
+            carrier_requirements = hr  # backward compat
+
+    candidate_info = {
+        "license_number": candidate.license_number,
+        "license_state": candidate.license_state,
+        "license_class": candidate.license_class,
+        "license_expiry": str(candidate.license_expiry)
+        if candidate.license_expiry
+        else None,
+        "date_of_birth": str(candidate.date_of_birth)
+        if candidate.date_of_birth
+        else None,
+    }
+
     try:
-        from fleetmule_core.integrations.s3.s3_service import get_s3_service
-        from fleetmule_core.models.document import EntityDocument
-        from fleetmule_core.services.screening_review import (
-            MODEL_NAME as SCREENING_MODEL_NAME,
+        review_result, input_tokens, output_tokens = await review_cdl(
+            google_api_key=google_api_key,
+            candidate_name=f"{candidate.first_name} {candidate.last_name}",
+            cdl_images=cdl_images,
+            carrier_requirements=carrier_requirements,
+            candidate_info=candidate_info,
         )
-        from fleetmule_core.services.screening_review import (
-            review_cdl,
-        )
-        from fleetmule_core.services.usage.constants import (
-            CATEGORY_DOCUMENT_AI,
-            SOURCE_SCREENING_REVIEW,
-        )
-        from fleetmule_core.services.usage.usage_service import record_usage
-        from sqlalchemy.orm import selectinload
-        from sqlalchemy.orm.attributes import flag_modified
+    except Exception:
+        logger.error("ai_cdl_review_failed", exc_info=True)
+        raise HTTPException(status_code=503, detail="AI review failed") from None
 
-        settings = get_settings()
-        google_api_key: str | None = None
-        if settings.GOOGLE_API_KEY is not None:
-            google_api_key = settings.GOOGLE_API_KEY.get_secret_value()
-        if not google_api_key and settings.AGENTS_CONFIG:
-            google_api_key = settings.AGENTS_CONFIG.get("google_api_key")
+    reviews = dict(candidate.ai_screening_reviews or {})
+    reviews["cdl_review"] = {
+        "summary": review_result.summary,
+        "decision": review_result.decision,
+        "key_findings": review_result.key_findings,
+        "risk_factors": review_result.risk_factors,
+        "reviewed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model": SCREENING_MODEL_NAME,
+    }
+    candidate.ai_screening_reviews = reviews
+    flag_modified(candidate, "ai_screening_reviews")
 
-        if not google_api_key:
-            raise HTTPException(status_code=503, detail="AI service not configured")
+    # Auto-update CDL step status based on AI decision.
+    # The user just triggered the AI review, so always apply the verdict.
+    # They can still override manually via "Mark Complete" / "Mark Undone".
+    if review_result.decision == "flag_for_review":
+        candidate.cdl_review_status = "failed"
+        candidate.cdl_review_notes = f"AI flagged: {review_result.summary[:200]}"
+    elif review_result.decision == "pass":
+        candidate.cdl_review_status = "verified"
+        candidate.cdl_review_notes = None
 
-        entity_type = (
-            "candidate"
-            if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
-            else "driver"
-        )
+    await candidate.save(db)
 
-        stmt = (
-            select(EntityDocument)
-            .where(
-                EntityDocument.client_id == client.id,
-                EntityDocument.entity_type == entity_type,
-                EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type.in_(["CDL Front", "CDL Back"]),
-            )
-            .options(selectinload(EntityDocument.files))
-        )
-        result = await db.execute(stmt)
-        docs = result.scalars().all()
+    await record_usage(
+        db=db,
+        carrier_id=client.id,
+        user_id=current_user.id,
+        category=CATEGORY_DOCUMENT_AI,
+        source=SOURCE_SCREENING_REVIEW,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        model_spec=SCREENING_MODEL_NAME,
+    )
 
-        if not docs:
-            raise HTTPException(status_code=404, detail="No CDL documents found")
-
-        s3_service = get_s3_service()
-        cdl_images: list[bytes] = []
-        for doc in docs:
-            for f in doc.files:
-                img_bytes = await asyncio.to_thread(s3_service.download_file, f.s3_key)
-                if img_bytes:
-                    cdl_images.append(img_bytes)
-
-        if not cdl_images:
-            raise HTTPException(status_code=404, detail="Could not download CDL images")
-
-        carrier_requirements: str | None = None
-        if client.settings:
-            hr = client.settings.get("hiring_requirements")
-            if isinstance(hr, dict):
-                carrier_requirements = hr.get("cdl_review")
-            elif isinstance(hr, str):
-                carrier_requirements = hr  # backward compat
-
-        candidate_info = {
-            "license_number": candidate.license_number,
-            "license_state": candidate.license_state,
-            "license_class": candidate.license_class,
-            "license_expiry": str(candidate.license_expiry)
-            if candidate.license_expiry
-            else None,
-            "date_of_birth": str(candidate.date_of_birth)
-            if candidate.date_of_birth
-            else None,
-        }
-
-        try:
-            review_result, input_tokens, output_tokens = await review_cdl(
-                google_api_key=google_api_key,
-                candidate_name=f"{candidate.first_name} {candidate.last_name}",
-                cdl_images=cdl_images,
-                carrier_requirements=carrier_requirements,
-                candidate_info=candidate_info,
-            )
-        except Exception:
-            logger.error("ai_cdl_review_failed", exc_info=True)
-            raise HTTPException(status_code=503, detail="AI review failed") from None
-
-        reviews = dict(candidate.ai_screening_reviews or {})
-        reviews["cdl_review"] = {
-            "summary": review_result.summary,
-            "decision": review_result.decision,
-            "key_findings": review_result.key_findings,
-            "risk_factors": review_result.risk_factors,
-            "reviewed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "model": SCREENING_MODEL_NAME,
-        }
-        candidate.ai_screening_reviews = reviews
-        flag_modified(candidate, "ai_screening_reviews")
-
-        # Auto-update CDL step status based on AI decision.
-        # The user just triggered the AI review, so always apply the verdict.
-        # They can still override manually via "Mark Complete" / "Mark Undone".
-        if review_result.decision == "flag_for_review":
-            candidate.cdl_review_status = "failed"
-            candidate.cdl_review_notes = f"AI flagged: {review_result.summary[:200]}"
-        elif review_result.decision == "pass":
-            candidate.cdl_review_status = "verified"
-            candidate.cdl_review_notes = None
-
-        await candidate.save(db)
-
-        await record_usage(
-            db=db,
-            carrier_id=client.id,
-            user_id=current_user.id,
-            category=CATEGORY_DOCUMENT_AI,
-            source=SOURCE_SCREENING_REVIEW,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            model_spec=SCREENING_MODEL_NAME,
-        )
-
-        return {
-            "summary": review_result.summary,
-            "decision": review_result.decision,
-            "key_findings": review_result.key_findings,
-            "risk_factors": review_result.risk_factors,
-        }
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "ai_cdl_review_handler_failed",
-            candidate_id=candidate.id,
-            client_id=client.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to run AI CDL review: {exc}",
-        ) from exc
+    return {
+        "summary": review_result.summary,
+        "decision": review_result.decision,
+        "key_findings": review_result.key_findings,
+        "risk_factors": review_result.risk_factors,
+    }
 
 
 _ASYNC_REVIEW_STEPS = {"mvr", "clearinghouse", "psp"}
@@ -3653,6 +3114,7 @@ _STEP_DOC_TYPES: dict[str, list[str]] = {
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="ai_review_step",
 )
 async def ai_review_step(
     step_id: str,
@@ -3665,91 +3127,74 @@ async def ai_review_step(
     Enqueues a Celery task and returns 202 Accepted.
     For CDL review, use the dedicated POST /ai-cdl-review endpoint instead.
     """
-    try:
-        if step_id not in _ASYNC_REVIEW_STEPS:
-            valid = ", ".join(sorted(_ASYNC_REVIEW_STEPS))
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid step: {step_id}. Valid steps: {valid}",
-            )
-
-        _STEP_STATUS_FIELDS = {
-            "mvr": "mvr_status",
-            "clearinghouse": "clearinghouse_status",
-            "psp": "psp_status",
-        }
-        status_field = _STEP_STATUS_FIELDS.get(step_id)
-        has_screening_data = (
-            status_field and getattr(candidate, status_field, None) is not None
-        )
-
-        # Always look up a document for this step — pass it to the task so the
-        # AI can review the actual PDF when one is available.
-        document_id: int | None = None
-
-        # Check FK shortcut first (MVR/PSP have direct document FKs)
-        fk_field = _STEP_DOC_FK.get(step_id)
-        if fk_field:
-            document_id = getattr(candidate, fk_field, None)
-
-        # Fallback: query EntityDocument by document type
-        if not document_id:
-            doc_types = _STEP_DOC_TYPES.get(step_id, [])
-            if doc_types:
-                from fleetmule_core.models.document import EntityDocument
-
-                entity_type = (
-                    "candidate"
-                    if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
-                    else "driver"
-                )
-                stmt = (
-                    select(EntityDocument)
-                    .where(
-                        EntityDocument.client_id == client.id,
-                        EntityDocument.entity_type == entity_type,
-                        EntityDocument.entity_id == candidate.id,
-                        EntityDocument.document_type.in_(doc_types),
-                    )
-                    .order_by(EntityDocument.created_at.desc())
-                    .limit(1)
-                )
-                result = await db.execute(stmt)
-                doc = result.scalar_one_or_none()
-                if doc:
-                    document_id = doc.id
-
-        # Only raise 400 when NEITHER screening data NOR a document is available
-        if not has_screening_data and not document_id:
-            raise HTTPException(
-                status_code=400,
-                detail=f"No {step_id.upper()} screening data or uploaded report found. "
-                f"Run the {step_id.upper()} screening or upload a report document first.",
-            )
-
-        from src.workers.tasks.screening_ai_review import run_screening_ai_review
-
-        run_screening_ai_review.delay(
-            driver_id=candidate.id,
-            screening_type=step_id,
-            send_notification=False,
-            document_id=document_id,
-        )
-
-        return {
-            "status": "accepted",
-            "message": f"AI review for {step_id} has been queued",
-        }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "ai_review_step_failed",
-            candidate_id=candidate.id,
-            step_id=step_id,
-            error=str(exc),
-        )
+    if step_id not in _ASYNC_REVIEW_STEPS:
+        valid = ", ".join(sorted(_ASYNC_REVIEW_STEPS))
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to queue AI review: {exc}",
-        ) from exc
+            status_code=400,
+            detail=f"Invalid step: {step_id}. Valid steps: {valid}",
+        )
+
+    _STEP_STATUS_FIELDS = {
+        "mvr": "mvr_status",
+        "clearinghouse": "clearinghouse_status",
+        "psp": "psp_status",
+    }
+    status_field = _STEP_STATUS_FIELDS.get(step_id)
+    has_screening_data = (
+        status_field and getattr(candidate, status_field, None) is not None
+    )
+
+    # Always look up a document for this step — pass it to the task so the
+    # AI can review the actual PDF when one is available.
+    document_id: int | None = None
+
+    # Check FK shortcut first (MVR/PSP have direct document FKs)
+    fk_field = _STEP_DOC_FK.get(step_id)
+    if fk_field:
+        document_id = getattr(candidate, fk_field, None)
+
+    # Fallback: query EntityDocument by document type
+    if not document_id:
+        doc_types = _STEP_DOC_TYPES.get(step_id, [])
+        if doc_types:
+            from fleetmule_core.models.document import EntityDocument
+
+            entity_type = (
+                "candidate"
+                if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
+                else "driver"
+            )
+            stmt = (
+                select(EntityDocument)
+                .where(
+                    EntityDocument.client_id == client.id,
+                    EntityDocument.entity_type == entity_type,
+                    EntityDocument.entity_id == candidate.id,
+                    EntityDocument.document_type.in_(doc_types),
+                )
+                .order_by(EntityDocument.created_at.desc())
+                .limit(1)
+            )
+            result = await db.execute(stmt)
+            doc = result.scalar_one_or_none()
+            if doc:
+                document_id = doc.id
+
+    # Only raise 400 when NEITHER screening data NOR a document is available
+    if not has_screening_data and not document_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No {step_id.upper()} screening data or uploaded report found. "
+            f"Run the {step_id.upper()} screening or upload a report document first.",
+        )
+
+    from src.workers.tasks.screening_ai_review import run_screening_ai_review
+
+    run_screening_ai_review.delay(
+        driver_id=candidate.id,
+        screening_type=step_id,
+        send_notification=False,
+        document_id=document_id,
+    )
+
+    return {"status": "accepted", "message": f"AI review for {step_id} has been queued"}

@@ -74,6 +74,7 @@ router = APIRouter()
     "/lawyers",
     response_model=FleetPage[LawyerRead],
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
+    operation_id="list_lawyers",
 )
 async def list_lawyers(
     db: AsyncSessionDep,
@@ -102,6 +103,7 @@ async def list_lawyers(
     response_model=LawyerRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.lawyers.manage"))],
+    operation_id="create_lawyer",
 )
 async def create_lawyer(
     db: AsyncSessionDep,
@@ -141,6 +143,7 @@ async def _get_lawyer_or_404(
     "/lawyers/{lawyer_id}",
     response_model=LawyerRead,
     dependencies=[Depends(require_carrier_permission("compliance.lawyers.manage"))],
+    operation_id="update_lawyer",
 )
 async def update_lawyer(
     db: AsyncSessionDep,
@@ -170,6 +173,7 @@ async def update_lawyer(
     "/lawyers/{lawyer_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("compliance.lawyers.manage"))],
+    operation_id="delete_lawyer",
 )
 async def delete_lawyer(
     db: AsyncSessionDep,
@@ -233,6 +237,7 @@ async def _get_violation_for_carrier(
     "/disputes",
     response_model=FleetPage[DisputeRead],
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
+    operation_id="list_disputes",
 )
 async def list_disputes(
     db: AsyncSessionDep,
@@ -305,6 +310,7 @@ async def list_disputes(
     response_model=DisputeRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
+    operation_id="open_dispute",
 )
 async def open_dispute(
     db: AsyncSessionDep,
@@ -330,6 +336,7 @@ async def open_dispute(
     "/disputes/{dispute_id}",
     response_model=DisputeDetailRead,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
+    operation_id="get_dispute",
 )
 async def get_dispute(
     db: AsyncSessionDep,
@@ -400,6 +407,7 @@ async def get_dispute(
     "/disputes/{dispute_id}",
     response_model=DisputeRead,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
+    operation_id="update_dispute",
 )
 async def update_dispute(
     db: AsyncSessionDep,
@@ -428,6 +436,7 @@ async def update_dispute(
     "/disputes/{dispute_id}/escalate",
     response_model=DisputeRead,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.escalate"))],
+    operation_id="escalate_dispute",
 )
 async def escalate_dispute(
     db: AsyncSessionDep,
@@ -471,6 +480,7 @@ async def escalate_dispute(
     "/disputes/{dispute_id}/resolve",
     response_model=DisputeRead,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
+    operation_id="resolve_dispute",
 )
 async def resolve_dispute(
     db: AsyncSessionDep,
@@ -502,6 +512,7 @@ async def resolve_dispute(
     "/disputes/{dispute_id}/documents",
     response_model=list[DisputeDocumentRead],
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
+    operation_id="list_dispute_documents",
 )
 async def list_dispute_documents(
     db: AsyncSessionDep,
@@ -524,6 +535,7 @@ async def list_dispute_documents(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
     tags=["mcp_exclude"],
+    operation_id="upload_dispute_document",
 )
 async def upload_dispute_document(
     db: AsyncSessionDep,
@@ -597,6 +609,7 @@ async def upload_dispute_document(
 @router.get(
     "/disputes/{dispute_id}/documents/{document_id}/download",
     dependencies=[Depends(require_carrier_permission("compliance.disputes.view"))],
+    operation_id="download_dispute_document",
 )
 async def download_dispute_document(
     db: AsyncSessionDep,

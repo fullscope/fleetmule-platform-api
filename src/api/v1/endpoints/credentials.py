@@ -3,7 +3,6 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 from sqlmodel import select
 
@@ -49,6 +48,7 @@ def _sanitize_base32_secret(secret: str | None) -> str | None:
     "/",
     response_model=FleetPage[ClientCredentialRead],
     dependencies=[Depends(require_carrier_permission("credentials.view"))],
+    operation_id="list_credentials",
 )
 async def list_credentials(
     db: AsyncSessionDep,
@@ -73,16 +73,7 @@ async def list_credentials(
         default_column=ClientCredential.created_at,
     )
 
-    try:
-        return await paginate(db, stmt)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("list_credentials_failed", client_id=client.id, error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load credentials: {exc}",
-        ) from exc
+    return await paginate(db, stmt)
 
 
 @router.post(
@@ -90,6 +81,7 @@ async def list_credentials(
     response_model=ClientCredentialDetailRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("credentials.manage"))],
+    operation_id="create_credential",
 )
 async def create_credential(
     db: AsyncSessionDep,
@@ -98,47 +90,35 @@ async def create_credential(
     credential_in: ClientCredentialCreate,
 ) -> Any:
     """Create a new credential for this client."""
-    try:
-        data = credential_in.model_dump()
-        data["client_id"] = client.id
-        data["submitted_by"] = current_user.id
+    data = credential_in.model_dump()
+    data["client_id"] = client.id
+    data["submitted_by"] = current_user.id
 
-        credential = ClientCredential(**data)
+    credential = ClientCredential(**data)
 
-        if (
-            credential.status == CredentialStatus.submitted
-            and credential.submitted_at is None
-        ):
-            credential.submitted_at = datetime.now(UTC)
+    if (
+        credential.status == CredentialStatus.submitted
+        and credential.submitted_at is None
+    ):
+        credential.submitted_at = datetime.now(UTC)
 
-        await credential.save(db)
-        logger.info(
-            "credential_created",
-            credential_id=credential.id,
-            client_id=client.id,
-            user_id=current_user.id,
-        )
-        response_data = ClientCredentialDetailRead.model_validate(credential)
-        response_data.has_totp_secret = bool(credential.totp_secret)
-        return response_data
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "create_credential_failed", client_id=client.id, error=str(exc)
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create credential: {exc}",
-        ) from exc
+    await credential.save(db)
+    logger.info(
+        "credential_created",
+        credential_id=credential.id,
+        client_id=client.id,
+        user_id=current_user.id,
+    )
+    response_data = ClientCredentialDetailRead.model_validate(credential)
+    response_data.has_totp_secret = bool(credential.totp_secret)
+    return response_data
 
 
 @router.get(
     "/{credential_id}",
     response_model=ClientCredentialDetailRead,
     dependencies=[Depends(require_carrier_permission("credentials.view"))],
+    operation_id="get_credential",
 )
 async def get_credential(
     db: AsyncSessionDep,
@@ -146,26 +126,16 @@ async def get_credential(
     credential: CredentialDep,
 ) -> Any:
     """Get a single credential with sensitive fields (password, mfa_backup_codes)."""
-    try:
-        response_data = ClientCredentialDetailRead.model_validate(credential)
-        response_data.has_totp_secret = bool(credential.totp_secret)
-        return response_data
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "get_credential_failed", credential_id=credential.id, error=str(exc)
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load credential: {exc}",
-        ) from exc
+    response_data = ClientCredentialDetailRead.model_validate(credential)
+    response_data.has_totp_secret = bool(credential.totp_secret)
+    return response_data
 
 
 @router.get(
     "/{credential_id}/totp",
     response_model=CredentialTotpRead,
     dependencies=[Depends(require_carrier_permission("credentials.view"))],
+    operation_id="get_credential_totp",
 )
 async def get_credential_totp(
     current_user: CurrentUser,
@@ -210,6 +180,7 @@ async def get_credential_totp(
     "/{credential_id}",
     response_model=ClientCredentialDetailRead,
     dependencies=[Depends(require_carrier_permission("credentials.manage"))],
+    operation_id="update_credential",
 )
 async def update_credential(
     db: AsyncSessionDep,
@@ -218,60 +189,46 @@ async def update_credential(
     credential: CredentialDep,
 ) -> Any:
     """Partially update a credential."""
-    try:
-        update_data = credential_in.model_dump(exclude_unset=True)
+    update_data = credential_in.model_dump(exclude_unset=True)
 
-        old_status = credential.status
-        old_password = credential.password
+    old_status = credential.status
+    old_password = credential.password
 
-        for field, value in update_data.items():
-            setattr(credential, field, value)
+    for field, value in update_data.items():
+        setattr(credential, field, value)
 
-        # If status changed to verified, record who verified and when
-        new_status = update_data.get("status")
-        if (
-            new_status is not None
-            and new_status == CredentialStatus.verified
-            and old_status != CredentialStatus.verified
-        ):
-            credential.verified_by = current_user.id
-            credential.verified_at = datetime.now(UTC)
+    # If status changed to verified, record who verified and when
+    new_status = update_data.get("status")
+    if (
+        new_status is not None
+        and new_status == CredentialStatus.verified
+        and old_status != CredentialStatus.verified
+    ):
+        credential.verified_by = current_user.id
+        credential.verified_at = datetime.now(UTC)
 
-        # If password changed, update last_rotated_at
-        new_password = update_data.get("password")
-        if new_password is not None and new_password != old_password:
-            credential.last_rotated_at = datetime.now(UTC)
+    # If password changed, update last_rotated_at
+    new_password = update_data.get("password")
+    if new_password is not None and new_password != old_password:
+        credential.last_rotated_at = datetime.now(UTC)
 
-        await credential.save(db)
-        logger.info(
-            "credential_updated",
-            credential_id=credential.id,
-            client_id=credential.client_id,
-            user_id=current_user.id,
-        )
-        response_data = ClientCredentialDetailRead.model_validate(credential)
-        response_data.has_totp_secret = bool(credential.totp_secret)
-        return response_data
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "update_credential_failed",
-            credential_id=credential.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update credential: {exc}",
-        ) from exc
+    await credential.save(db)
+    logger.info(
+        "credential_updated",
+        credential_id=credential.id,
+        client_id=credential.client_id,
+        user_id=current_user.id,
+    )
+    response_data = ClientCredentialDetailRead.model_validate(credential)
+    response_data.has_totp_secret = bool(credential.totp_secret)
+    return response_data
 
 
 @router.delete(
     "/{credential_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("credentials.manage"))],
+    operation_id="delete_credential",
 )
 async def delete_credential(
     db: AsyncSessionDep,
@@ -279,30 +236,15 @@ async def delete_credential(
     credential: CredentialDep,
 ) -> None:
     """Delete a credential."""
-    try:
-        if credential.is_system:
-            raise HTTPException(
-                status_code=409,
-                detail="System credentials cannot be deleted. Update the username and password instead.",
-            )
-        await credential.delete(db)
-        logger.info(
-            "credential_deleted",
-            credential_id=credential.id,
-            client_id=credential.client_id,
-            user_id=current_user.id,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception(
-            "delete_credential_failed",
-            credential_id=credential.id,
-            error=str(exc),
-        )
+    if credential.is_system:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete credential: {exc}",
-        ) from exc
+            status_code=409,
+            detail="System credentials cannot be deleted. Update the username and password instead.",
+        )
+    await credential.delete(db)
+    logger.info(
+        "credential_deleted",
+        credential_id=credential.id,
+        client_id=credential.client_id,
+        user_id=current_user.id,
+    )

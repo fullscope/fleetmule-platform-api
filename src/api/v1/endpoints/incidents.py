@@ -470,6 +470,7 @@ async def _replace_other_participants(
     "/incidents/summary",
     response_model=IncidentSummary,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="incidents_summary",
 )
 async def incidents_summary(client: ClientDep, db: AsyncSessionDep) -> IncidentSummary:
     total_stmt = (
@@ -558,6 +559,7 @@ async def incidents_summary(client: ClientDep, db: AsyncSessionDep) -> IncidentS
     "/incidents",
     response_model=FleetPage[IncidentRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="list_incidents",
 )
 async def list_incidents(
     client: ClientDep,
@@ -1053,6 +1055,7 @@ def _incident_export_filter_summary(
 @router.get(
     "/incidents/export",
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="export_incidents",
 )
 async def export_incidents(
     client: ClientDep,
@@ -1165,6 +1168,7 @@ async def export_incidents(
     "/incidents/scan",
     response_model=IncidentScanResult,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="scan_incident_document",
 )
 async def scan_incident_document(
     client: ClientDep,
@@ -1231,6 +1235,7 @@ async def scan_incident_document(
     response_model=IncidentDetailRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="create_incident",
 )
 async def create_incident(
     client: ClientDep,
@@ -1294,6 +1299,7 @@ async def create_incident(
     "/incidents/{incident_id}",
     response_model=IncidentDetailRead,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="get_incident",
 )
 async def get_incident(incident_id: int, client: ClientDep, db: AsyncSessionDep) -> Any:
     incident = await _get_incident(db, client.id, incident_id)
@@ -1304,6 +1310,7 @@ async def get_incident(incident_id: int, client: ClientDep, db: AsyncSessionDep)
     "/incidents/{incident_id}",
     response_model=IncidentDetailRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="update_incident",
 )
 async def update_incident(
     incident_id: int,
@@ -1374,6 +1381,7 @@ async def update_incident(
     "/incidents/{incident_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="delete_incident",
 )
 async def delete_incident(
     incident_id: int, client: ClientDep, db: AsyncSessionDep
@@ -1393,6 +1401,7 @@ async def delete_incident(
     response_model=IncidentClaimRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="create_incident_claim",
 )
 async def create_incident_claim(
     incident_id: int,
@@ -1437,6 +1446,7 @@ def _build_attachment_s3_key(
     "/incidents/{incident_id}/attachments/presign",
     response_model=PresignedMediaUploadResponse,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="presign_incident_attachment_upload",
 )
 async def presign_incident_attachment_upload(
     incident_id: int,
@@ -1467,6 +1477,7 @@ async def presign_incident_attachment_upload(
     response_model=IncidentAttachmentRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="upload_incident_attachment",
 )
 async def upload_incident_attachment(
     incident_id: int,
@@ -1544,6 +1555,7 @@ async def upload_incident_attachment(
     "/incidents/{incident_id}/attachments/{attachment_id}",
     response_model=IncidentAttachmentRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="update_incident_attachment",
 )
 async def update_incident_attachment(
     incident_id: int,
@@ -1583,6 +1595,7 @@ async def update_incident_attachment(
     "/incidents/{incident_id}/attachments/{attachment_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="delete_incident_attachment",
 )
 async def delete_incident_attachment(
     incident_id: int,
@@ -1612,6 +1625,7 @@ async def delete_incident_attachment(
     "/incidents/{incident_id}/adjusters",
     response_model=list[IncidentAdjusterRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="list_incident_adjusters",
 )
 async def list_incident_adjusters(
     incident_id: int, client: ClientDep, db: AsyncSessionDep
@@ -1632,6 +1646,7 @@ async def list_incident_adjusters(
     response_model=IncidentAdjusterRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="create_incident_adjuster",
 )
 async def create_incident_adjuster(
     incident_id: int,
@@ -1656,6 +1671,7 @@ async def create_incident_adjuster(
     "/incidents/{incident_id}/adjusters/{adjuster_id}",
     response_model=IncidentAdjusterRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="update_incident_adjuster",
 )
 async def update_incident_adjuster(
     incident_id: int,
@@ -1684,6 +1700,7 @@ async def update_incident_adjuster(
     "/incidents/{incident_id}/adjusters/{adjuster_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="delete_incident_adjuster",
 )
 async def delete_incident_adjuster(
     incident_id: int,
@@ -1734,6 +1751,7 @@ async def _serialize_note(db: AsyncSessionDep, note: IncidentNote) -> IncidentNo
     "/incidents/{incident_id}/notes",
     response_model=list[IncidentNoteRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="list_incident_notes",
 )
 async def list_incident_notes(
     incident_id: int, client: ClientDep, db: AsyncSessionDep
@@ -1774,6 +1792,7 @@ async def list_incident_notes(
     response_model=IncidentNoteRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="create_incident_note",
 )
 async def create_incident_note(
     incident_id: int,
@@ -1803,6 +1822,7 @@ async def create_incident_note(
     "/incidents/{incident_id}/notes/{note_id}",
     response_model=IncidentNoteRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="update_incident_note",
 )
 async def update_incident_note(
     incident_id: int,
@@ -1842,6 +1862,7 @@ async def update_incident_note(
     "/incidents/{incident_id}/notes/{note_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="delete_incident_note",
 )
 async def delete_incident_note(
     incident_id: int,

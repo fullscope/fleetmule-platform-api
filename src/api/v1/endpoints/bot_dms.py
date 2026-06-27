@@ -22,6 +22,7 @@ router = APIRouter()
     "/",
     response_model=list[BotAllowedDMRead],
     dependencies=[Depends(require_carrier_permission("clients.view"))],
+    operation_id="list_bot_dms",
 )
 async def list_bot_dms(
     db: AsyncSessionDep,
@@ -82,6 +83,7 @@ async def list_bot_dms(
     response_model=BotAllowedDMRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
+    operation_id="add_bot_dm",
 )
 async def add_bot_dm(
     db: AsyncSessionDep,
@@ -147,6 +149,7 @@ async def add_bot_dm(
     response_model=BotAllowedDMRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
+    operation_id="add_bot_dm_from_member",
 )
 async def add_bot_dm_from_member(
     db: AsyncSessionDep,
@@ -227,6 +230,7 @@ async def add_bot_dm_from_member(
     "/{dm_id}",
     response_model=BotAllowedDMRead,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
+    operation_id="update_bot_dm",
 )
 async def update_bot_dm(
     db: AsyncSessionDep,
@@ -285,6 +289,7 @@ async def update_bot_dm(
     "/{dm_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
+    operation_id="delete_bot_dm",
 )
 async def delete_bot_dm(
     db: AsyncSessionDep,
