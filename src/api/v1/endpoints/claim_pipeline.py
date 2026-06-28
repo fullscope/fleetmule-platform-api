@@ -172,6 +172,7 @@ async def _recompute_claim_coverage(db: AsyncSessionDep, claim: IncidentClaim) -
     "/incidents/{incident_id}/claims/{claim_id}/pipeline",
     response_model=ClaimPipelineRead,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="get_claim_pipeline",
 )
 async def get_claim_pipeline(
     incident_id: int,
@@ -221,6 +222,7 @@ async def get_claim_pipeline(
     "/incidents/{incident_id}/claims/{claim_id}",
     response_model=IncidentClaimRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="update_claim_pipeline",
 )
 async def update_claim_pipeline(
     incident_id: int,
@@ -295,6 +297,7 @@ _STAGE_ORDER = [
     "/incidents/{incident_id}/claims/{claim_id}/events",
     response_model=list[ClaimEventRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="list_claim_events",
 )
 async def list_claim_events(
     incident_id: int,
@@ -321,6 +324,7 @@ async def list_claim_events(
     response_model=ClaimEventRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="create_claim_event",
 )
 async def create_claim_event(
     incident_id: int,
@@ -399,6 +403,7 @@ async def create_claim_event(
     "/incidents/{incident_id}/claims/{claim_id}/events/{event_id}",
     response_model=ClaimEventRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="update_claim_event",
 )
 async def update_claim_event(
     incident_id: int,
@@ -473,6 +478,7 @@ async def update_claim_event(
     "/incidents/{incident_id}/claims/{claim_id}/events/{event_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="delete_claim_event",
 )
 async def delete_claim_event(
     incident_id: int,
@@ -519,6 +525,7 @@ async def delete_claim_event(
     "/incidents/{incident_id}/claims/{claim_id}/stakeholders",
     response_model=list[ClaimStakeholderRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="list_claim_stakeholders",
 )
 async def list_claim_stakeholders(
     incident_id: int,
@@ -542,6 +549,7 @@ async def list_claim_stakeholders(
     response_model=ClaimStakeholderRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="create_claim_stakeholder",
 )
 async def create_claim_stakeholder(
     incident_id: int,
@@ -562,6 +570,7 @@ async def create_claim_stakeholder(
     "/incidents/{incident_id}/claims/{claim_id}/stakeholders/{stakeholder_id}",
     response_model=ClaimStakeholderRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="update_claim_stakeholder",
 )
 async def update_claim_stakeholder(
     incident_id: int,
@@ -594,6 +603,7 @@ async def update_claim_stakeholder(
     "/incidents/{incident_id}/claims/{claim_id}/stakeholders/{stakeholder_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="delete_claim_stakeholder",
 )
 async def delete_claim_stakeholder(
     incident_id: int,
@@ -626,6 +636,7 @@ async def delete_claim_stakeholder(
     "/incidents/{incident_id}/claims/{claim_id}/estimates",
     response_model=list[ClaimEstimateRead],
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="list_claim_estimates",
 )
 async def list_claim_estimates(
     incident_id: int,
@@ -649,6 +660,7 @@ async def list_claim_estimates(
     response_model=ClaimEstimateRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="create_claim_estimate",
 )
 async def create_claim_estimate(
     incident_id: int,
@@ -669,6 +681,7 @@ async def create_claim_estimate(
     "/incidents/{incident_id}/claims/{claim_id}/estimates/{estimate_id}",
     response_model=ClaimEstimateRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="update_claim_estimate",
 )
 async def update_claim_estimate(
     incident_id: int,
@@ -701,6 +714,7 @@ async def update_claim_estimate(
     "/incidents/{incident_id}/claims/{claim_id}/estimates/{estimate_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="delete_claim_estimate",
 )
 async def delete_claim_estimate(
     incident_id: int,
@@ -733,6 +747,7 @@ async def delete_claim_estimate(
     "/incidents/{incident_id}/claims/{claim_id}/analyze",
     response_model=ClaimAnalysisRead,
     dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="analyze_claim_pipeline",
 )
 async def analyze_claim_pipeline(
     incident_id: int,

@@ -478,7 +478,14 @@ from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
 from src.mcp.tag_filter import TagFilter  # noqa: E402
 
 _mcp_server.add_middleware(ToolCallLoggingMiddleware())
-TagFilter(deny_tags={"mcp_exclude"}).apply_to_server(_mcp_server)
+# A1: switched from deny-based mcp_exclude to an agent:-prefix allowlist.
+# An endpoint is exposed to the MCP server if and only if it carries at least
+# one tag with the "agent:" prefix (e.g. agent:hiring, agent:fleet).
+# Routes without any agent:* tag are excluded automatically — the old
+# "mcp_exclude" denylist is no longer used.
+TagFilter(allow_tag_prefixes=settings.MCP_ALLOW_TAG_PREFIXES).apply_to_server(
+    _mcp_server
+)
 # path="/" places the Streamable HTTP endpoint at the root of the mounted sub-app.
 # Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that
 # MCPServerStreamableHTTP clients can connect to just settings.MCP_SERVER_URL.

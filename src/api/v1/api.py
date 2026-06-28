@@ -75,28 +75,29 @@ api_router = APIRouter()
 # carry multiple agent:* tags when their tools are useful to more than one
 # sub-agent (e.g. drivers is used by both hiring and driver_ops). The bot's
 # startup smoke test asserts every enabled MCP tool has at least one agent:* tag.
+#
+# MCP exposure rule (A1 change): an endpoint is exposed to the MCP server
+# and the Tier-2 agent tool manifest IF AND ONLY IF it carries at least one
+# tag with the "agent:" prefix (e.g. agent:hiring, agent:fleet).  Routes
+# without any agent:* tag are excluded automatically — the old "mcp_exclude"
+# denylist tag is no longer used.  The TagFilter in src/main.py is wired
+# with an agent:-prefix allowlist that enforces this rule.
 
-# Auth & Users
-api_router.include_router(auth.router, prefix="/auth", tags=["auth", "mcp_exclude"])
-api_router.include_router(
-    telegram_auth.router, prefix="/auth", tags=["auth", "mcp_exclude"]
-)
-# users.context_router: GET /me — previously exposed to agent:hiring for
-# lookup_client_context, but client_id is now injected by the bot handler
-# before any sub-agent is invoked. No sub-agent needs this via MCP anymore.
+# Auth & Users — no agent:* tag → excluded from MCP/Tier-2 automatically
+api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
+api_router.include_router(telegram_auth.router, prefix="/auth", tags=["auth"])
+# users.context_router: GET /me — not needed by sub-agents via MCP/REST.
 api_router.include_router(
     users.context_router,
     prefix="/users",
-    tags=["users", "mcp_exclude"],
+    tags=["users"],
 )
-# users.router: PATCH /me (self-management) — explicitly mcp_exclude.
-# Sub-agents must not be able to update user profiles or change passwords,
-# so this router is hidden from the MCP surface entirely. The smoke test
-# in fleetmule-agent-tgbot treats mcp_exclude as a bypass.
+# users.router: PATCH /me (self-management) — sub-agents must not be able
+# to update user profiles or change passwords.  No agent:* tag → excluded.
 api_router.include_router(
     users.router,
     prefix="/users",
-    tags=["users", "mcp_exclude"],
+    tags=["users"],
 )
 # Carrier-owner prepaid balance / topups / ledger — global, keyed to the user
 # (not a carrier). Hidden from the MCP surface (payment surface).
@@ -105,21 +106,21 @@ api_router.include_router(
     prefix="/users/me/billing",
     tags=["billing", "mcp_exclude"],
 )
-api_router.include_router(admin.router, prefix="/admin", tags=["admin", "mcp_exclude"])
+api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
 api_router.include_router(
     admin_carriers.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
 )
 api_router.include_router(
     admin_usage.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
 )
 api_router.include_router(
     admin_carrier_limits.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
 )
 api_router.include_router(
     admin_delinquency.router,
@@ -129,12 +130,12 @@ api_router.include_router(
 api_router.include_router(
     admin_audit_log.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
 )
 api_router.include_router(
     admin_analytics.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
 )
 
 # Core Entities
@@ -145,7 +146,7 @@ api_router.include_router(
 api_router.include_router(
     carriers.router,
     prefix="/carriers",
-    tags=["carriers", "mcp_exclude"],
+    tags=["carriers", "agent:settings"],
 )
 
 # Nested under Carrier
@@ -161,11 +162,11 @@ api_router.include_router(
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
 )
-# candidates internal: application form CRUD + PDF exports — not needed by agents
+# candidates internal: application form CRUD + PDF exports — exposed to agent:hiring
 api_router.include_router(
     candidates.internal_router,
     prefix="/carriers/{client_id}/candidates",
-    tags=["candidates", "mcp_exclude"],
+    tags=["candidates", "agent:hiring"],
 )
 # pev: candidate-scoped concern, owned by hiring
 api_router.include_router(
@@ -190,12 +191,12 @@ api_router.include_router(
 api_router.include_router(
     document_templates.generate_router,
     prefix="/carriers/{client_id}/documents",
-    tags=["documents", "mcp_exclude"],
+    tags=["documents"],
 )
 api_router.include_router(
     esign_global_router,
     prefix="/esign",
-    tags=["esign", "mcp_exclude"],
+    tags=["esign"],
 )
 # esign: the e-sign 9-step workflow, owned by docs_esign
 api_router.include_router(
@@ -218,7 +219,7 @@ api_router.include_router(
 api_router.include_router(
     compliance.alerts_router,
     prefix="/carriers/{client_id}/compliance",
-    tags=["compliance", "mcp_exclude"],
+    tags=["compliance"],
 )
 # compliance: self-evident
 api_router.include_router(
@@ -226,17 +227,17 @@ api_router.include_router(
     prefix="/carriers/{client_id}/compliance",
     tags=["compliance", "agent:compliance"],
 )
-# incidents & claims: lives under compliance — owned by driver_ops + fleet
+# incidents & claims: lives under compliance — compliance + driver_ops + fleet
 api_router.include_router(
     incidents.router,
     prefix="/carriers/{client_id}/compliance",
-    tags=["incidents", "agent:driver_ops", "agent:fleet"],
+    tags=["incidents", "agent:compliance", "agent:driver_ops", "agent:fleet"],
 )
 # claim pipeline: events, stakeholders, estimates per claim
 api_router.include_router(
     claim_pipeline.router,
     prefix="/carriers/{client_id}/compliance",
-    tags=["incidents", "agent:driver_ops", "agent:fleet"],
+    tags=["incidents", "agent:compliance", "agent:driver_ops", "agent:fleet"],
 )
 # compliance disputes: violation dispute tracker + lawyer escalation
 api_router.include_router(
@@ -272,7 +273,7 @@ api_router.include_router(
 api_router.include_router(
     payment_cards.router,
     prefix="/carriers/{client_id}/payment-cards",
-    tags=["payment-cards", "agent:fleet"],
+    tags=["payment-cards", "agent:settings"],
 )
 # Telematics integrations (Samsara)
 api_router.include_router(
@@ -296,17 +297,17 @@ api_router.include_router(
 api_router.include_router(
     client_users.router,
     prefix="/carriers/{client_id}/users",
-    tags=["client-users", "mcp_exclude"],
+    tags=["client-users", "agent:settings"],
 )
 api_router.include_router(
     bot_groups.router,
     prefix="/carriers/{client_id}/bot-groups",
-    tags=["bot-groups", "mcp_exclude"],
+    tags=["bot-groups", "agent:settings"],
 )
 api_router.include_router(
     bot_dms.router,
     prefix="/carriers/{client_id}/bot-dms",
-    tags=["bot-dms", "mcp_exclude"],
+    tags=["bot-dms", "agent:settings"],
 )
 # scheduled_tasks: self-evident
 api_router.include_router(
@@ -318,59 +319,59 @@ api_router.include_router(
 api_router.include_router(
     search.router,
     prefix="/carriers/{client_id}/search",
-    tags=["search", "mcp_exclude"],
+    tags=["search", "agent:hiring", "agent:driver_ops", "agent:fleet"],
 )
 # search: global cross-carrier search for command palette
 api_router.include_router(
     search_global_router,
     prefix="/search",
-    tags=["search", "mcp_exclude"],
+    tags=["search"],
 )
 # usage: per-carrier AI credit and count usage reporting (settings UI)
 api_router.include_router(
     usage.router,
     prefix="/carriers/{client_id}/usage",
-    tags=["usage", "mcp_exclude"],
+    tags=["usage", "agent:settings"],
 )
 
 # Activity Log — carrier-scoped audit trail
 api_router.include_router(
     activity_log.router,
     prefix="/carriers/{client_id}/activity-log",
-    tags=["activity-log", "mcp_exclude"],
+    tags=["activity-log", "agent:settings"],
 )
 
 # Onboarding — carrier-scoped onboarding state tracking
 api_router.include_router(
     onboarding.router,
     prefix="/carriers/{client_id}/onboarding",
-    tags=["onboarding", "mcp_exclude"],
+    tags=["onboarding"],
 )
 
 # Fleet Maintenance — vehicle-scoped routes (PM schedules, per-vehicle work orders/dvir)
 api_router.include_router(
     fleet_maintenance.vehicle_router,
     prefix="/carriers/{client_id}/vehicles",
-    tags=["fleet-maintenance", "mcp_exclude"],
+    tags=["fleet-maintenance", "agent:fleet"],
 )
 # Fleet Maintenance — client-scoped routes (all work orders, all dvir, update/delete)
 api_router.include_router(
     fleet_maintenance.client_router,
     prefix="/carriers/{client_id}",
-    tags=["fleet-maintenance", "mcp_exclude"],
+    tags=["fleet-maintenance", "agent:fleet"],
 )
 # VIN Decode — top-level, any authenticated user
 api_router.include_router(
     fleet_maintenance.vin_router,
     prefix="/vehicles",
-    tags=["fleet-maintenance", "mcp_exclude"],
+    tags=["fleet-maintenance", "agent:fleet"],
 )
 
 # Document Templates (top-level, admin)
 api_router.include_router(
     document_templates.template_router,
     prefix="/document-templates",
-    tags=["document-templates", "mcp_exclude"],
+    tags=["document-templates"],
 )
 
 # notifications: task-adjacent
@@ -384,36 +385,30 @@ api_router.include_router(
 api_router.include_router(
     notification_preferences.catalog_router,
     prefix="/notification-events",
-    tags=["notifications", "mcp_exclude"],
+    tags=["notifications"],
 )
 api_router.include_router(
     notification_preferences.preferences_router,
     prefix="/users/me/notification-preferences",
-    tags=["notifications", "mcp_exclude"],
+    tags=["notifications"],
 )
 api_router.include_router(
     notification_preferences.inbox_channels_router,
     prefix="/users/me/inbox-channel-notifications",
-    tags=["notifications", "mcp_exclude"],
+    tags=["notifications"],
 )
 
 # Molly memories (user-scoped, personal AI preferences)
 api_router.include_router(
     molly_memories.router,
     prefix="/users/me/memories",
-    tags=["molly", "mcp_exclude"],
+    tags=["molly"],
 )
 
 # Public & Webhooks
-api_router.include_router(
-    public.router, prefix="/public", tags=["public", "mcp_exclude"]
-)
-api_router.include_router(
-    webhooks.router, prefix="/webhooks", tags=["webhooks", "mcp_exclude"]
-)
-api_router.include_router(
-    research.router, prefix="/research", tags=["research", "mcp_exclude"]
-)
+api_router.include_router(public.router, prefix="/public", tags=["public"])
+api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
+api_router.include_router(research.router, prefix="/research", tags=["research"])
 
 # UnifiedChat — API routes (feature-gated by APP_UNIFIEDCHAT_ENABLED)
 # Routes are always registered so tests that mount individual routers still
@@ -423,31 +418,31 @@ _uc_gate = [Depends(require_unifiedchat_enabled)]
 api_router.include_router(
     uc_conversations.router,
     prefix="/unifiedchat/conversations",
-    tags=["unifiedchat-conversations", "mcp_exclude"],
+    tags=["unifiedchat-conversations"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_contacts.router,
     prefix="/unifiedchat/contacts",
-    tags=["unifiedchat-contacts", "mcp_exclude"],
+    tags=["unifiedchat-contacts"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_inboxes.router,
     prefix="/unifiedchat/inboxes",
-    tags=["unifiedchat-inboxes", "mcp_exclude"],
+    tags=["unifiedchat-inboxes"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_messages.router,
     prefix="/unifiedchat/conversations/{conversation_id}/messages",
-    tags=["unifiedchat-messages", "mcp_exclude"],
+    tags=["unifiedchat-messages"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_attachments.router,
     prefix="/unifiedchat/attachments",
-    tags=["unifiedchat-attachments", "mcp_exclude"],
+    tags=["unifiedchat-attachments"],
     dependencies=_uc_gate,
 )
 
@@ -455,7 +450,7 @@ api_router.include_router(
 api_router.include_router(
     uc_ws.router,
     prefix="/unifiedchat/ws",
-    tags=["unifiedchat-ws", "mcp_exclude"],
+    tags=["unifiedchat-ws"],
     dependencies=_uc_gate,
 )
 
@@ -463,31 +458,31 @@ api_router.include_router(
 api_router.include_router(
     uc_webhook_telegram.router,
     prefix="/unifiedchat/webhooks/telegram",
-    tags=["unifiedchat-webhooks", "mcp_exclude"],
+    tags=["unifiedchat-webhooks"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_webhook_agentmail.router,
     prefix="/unifiedchat/webhooks/agentmail",
-    tags=["unifiedchat-webhooks", "mcp_exclude"],
+    tags=["unifiedchat-webhooks"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_webhook_resend.router,
     prefix="/unifiedchat/webhooks/resend",
-    tags=["unifiedchat-webhooks", "mcp_exclude"],
+    tags=["unifiedchat-webhooks"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_webhook_sms.router,
     prefix="/unifiedchat/webhooks/sms",
-    tags=["unifiedchat-webhooks", "mcp_exclude"],
+    tags=["unifiedchat-webhooks"],
     dependencies=_uc_gate,
 )
 api_router.include_router(
     uc_webhook_calls.router,
     prefix="/unifiedchat/webhooks/calls",
-    tags=["unifiedchat-webhooks", "mcp_exclude"],
+    tags=["unifiedchat-webhooks"],
     dependencies=_uc_gate,
 )
 # RingCentral — single endpoint per inbox handles SMS, telephony, and
@@ -495,7 +490,7 @@ api_router.include_router(
 api_router.include_router(
     uc_webhook_ringcentral.router,
     prefix="/unifiedchat/webhooks/ringcentral",
-    tags=["unifiedchat-webhooks", "mcp_exclude"],
+    tags=["unifiedchat-webhooks"],
     dependencies=_uc_gate,
 )
 
@@ -506,7 +501,7 @@ api_router.include_router(
 api_router.include_router(
     uc_twilio_voice.router,
     prefix="/unifiedchat/voice",
-    tags=["unifiedchat-voice", "mcp_exclude"],
+    tags=["unifiedchat-voice"],
     dependencies=_uc_gate,
 )
 # RingCentral Web Phone SDK browser credentials — analogous to
@@ -515,6 +510,6 @@ api_router.include_router(
 api_router.include_router(
     uc_ringcentral_voice.router,
     prefix="/unifiedchat/voice/ringcentral",
-    tags=["unifiedchat-voice", "mcp_exclude"],
+    tags=["unifiedchat-voice"],
     dependencies=_uc_gate,
 )

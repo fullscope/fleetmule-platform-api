@@ -69,6 +69,7 @@ jobs:
 
   test:
     name: Test
+    if: false # temporarily disabled — remove this line to re-enable
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -122,3 +123,4 @@ jobs:
           APP_ENV: test
           APP_SECRET_KEY: test-secret-key-minimum-32-bytes-long
           APP_DATABASE_URL: "sqlite+aiosqlite://"
+

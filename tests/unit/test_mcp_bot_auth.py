@@ -785,6 +785,32 @@ class TestResolveUserBySurface:
             assert result is fake_user
             mock_find.assert_called_once_with(mock_db, TEST_TELEGRAM_USER_ID)
 
+    async def test_telegram_surface_routes_to_telegram_chat_id(self):
+        """telegram surface (used by Tier-2 REST tools from tgbot) also looks
+        up via telegram_chat_id, not users.id."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from fleetmule_core.models.user import User
+
+        from src.api.deps import _resolve_user_by_surface
+
+        fake_user = MagicMock(spec=User)
+        fake_user.id = 99
+        fake_user.telegram_chat_id = TEST_TELEGRAM_USER_ID
+
+        mock_db = AsyncMock()
+
+        with patch(
+            "src.api.deps.user_service.find_by_telegram_id",
+            new_callable=AsyncMock,
+            return_value=fake_user,
+        ) as mock_find:
+            result = await _resolve_user_by_surface(
+                mock_db, TEST_TELEGRAM_USER_ID, "telegram"
+            )
+            assert result is fake_user
+            mock_find.assert_called_once_with(mock_db, TEST_TELEGRAM_USER_ID)
+
     async def test_tgbot_legacy_surface_routes_to_telegram_chat_id(self):
         """tgbot_legacy surface also looks up via telegram_chat_id."""
         from unittest.mock import AsyncMock, MagicMock, patch

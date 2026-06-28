@@ -27,6 +27,7 @@ logger = structlog.get_logger()
     "/",
     response_model=FleetPage[ClientPaymentCardRead],
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="list_payment_cards",
 )
 async def list_payment_cards(
     db: AsyncSessionDep,
@@ -59,6 +60,7 @@ async def list_payment_cards(
     response_model=ClientPaymentCardRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="create_payment_card",
 )
 async def create_payment_card(
     db: AsyncSessionDep,
@@ -97,6 +99,7 @@ async def create_payment_card(
     "/{card_id}",
     response_model=ClientPaymentCardRead,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="update_payment_card",
 )
 async def update_payment_card(
     db: AsyncSessionDep,
@@ -124,6 +127,7 @@ async def update_payment_card(
     "/{card_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="delete_payment_card",
 )
 async def delete_payment_card(
     db: AsyncSessionDep,

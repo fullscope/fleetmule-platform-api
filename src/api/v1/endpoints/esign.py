@@ -118,6 +118,7 @@ router = APIRouter()
 
 @global_router.post(
     "/global-templates/upload",
+    operation_id="upload_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def upload_global_template_pdf(
@@ -165,6 +166,7 @@ async def upload_global_template_pdf(
 @global_router.get(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
+    operation_id="get_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_global_template(
@@ -185,6 +187,7 @@ async def get_global_template(
     "/global-templates",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def create_global_template(
@@ -214,6 +217,7 @@ async def create_global_template(
 @global_router.patch(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
+    operation_id="update_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def update_global_template(
@@ -242,6 +246,7 @@ async def update_global_template(
 @global_router.delete(
     "/global-templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    operation_id="delete_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def delete_global_template(
@@ -263,6 +268,7 @@ async def delete_global_template(
 @global_router.post(
     "/global-templates/{template_id}/lock",
     response_model=EsignTemplateRead,
+    operation_id="lock_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def lock_global_template(
@@ -287,6 +293,7 @@ async def lock_global_template(
     "/global-templates/{template_id}/copy",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="copy_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def copy_global_template(
@@ -324,6 +331,7 @@ async def copy_global_template(
 @global_router.get(
     "/global-templates/{template_id}/download",
     response_model=DownloadUrlResponse,
+    operation_id="download_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def download_global_template(
@@ -371,6 +379,7 @@ async def download_global_template(
 @global_router.get(
     "/global-templates",
     response_model=list[EsignTemplateListRead],
+    operation_id="list_global_esign_templates",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def list_global_templates(
@@ -417,6 +426,7 @@ async def list_global_templates(
 @global_router.post(
     "/ai-detect-overlay",
     response_model=OverlayAIDetectResponse,
+    operation_id="global_ai_detect_esign_overlay",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
     tags=["agent:esign"],
 )
@@ -493,6 +503,7 @@ async def global_ai_detect_overlay_fields(
 
 @global_router.post(
     "/preview-pdf",
+    operation_id="preview_esign_pdf",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def preview_pdf(
@@ -734,6 +745,7 @@ async def preview_pdf(
     tags=["esign", "agent:docs_esign"],
     response_model=EsignAttachmentUploadResponse,
     status_code=status.HTTP_201_CREATED,
+    operation_id="upload_esign_attachment",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def upload_esign_attachment(
@@ -814,7 +826,11 @@ async def upload_esign_attachment(
         ) from exc
 
 
-@router.get("/templates", response_model=FleetPage[EsignTemplateListRead])
+@router.get(
+    "/templates",
+    response_model=FleetPage[EsignTemplateListRead],
+    operation_id="list_esign_templates",
+)
 async def list_templates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -877,6 +893,7 @@ async def list_templates(
 @router.get(
     "/templates/library",
     response_model=list[EsignTemplateListRead],
+    operation_id="list_importable_esign_templates",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_importable_templates(
@@ -920,7 +937,11 @@ async def list_importable_templates(
     ]
 
 
-@router.get("/templates/{template_id}", response_model=EsignTemplateRead)
+@router.get(
+    "/templates/{template_id}",
+    response_model=EsignTemplateRead,
+    operation_id="get_esign_template",
+)
 async def get_template(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -949,6 +970,7 @@ async def get_template(
     "/templates",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template(
@@ -990,6 +1012,7 @@ async def create_template(
 @router.patch(
     "/templates/{template_id}",
     response_model=EsignTemplateRead,
+    operation_id="update_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template(
@@ -1029,7 +1052,11 @@ async def update_template(
         ) from exc
 
 
-@router.get("/templates/{template_id}/download", response_model=DownloadUrlResponse)
+@router.get(
+    "/templates/{template_id}/download",
+    response_model=DownloadUrlResponse,
+    operation_id="download_esign_template",
+)
 async def download_template(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -1076,6 +1103,7 @@ async def download_template(
 @router.post(
     "/templates/{template_id}/preview",
     response_model=EsignTemplatePreviewResponse,
+    operation_id="preview_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def preview_template(
@@ -1135,6 +1163,7 @@ async def preview_template(
 @router.delete(
     "/templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    operation_id="delete_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_template(
@@ -1170,6 +1199,7 @@ async def delete_template(
 @router.post(
     "/templates/{template_id}/lock",
     response_model=EsignTemplateRead,
+    operation_id="lock_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def lock_template(
@@ -1211,6 +1241,7 @@ async def lock_template(
     "/templates/{template_id}/copy",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="copy_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def copy_template(
@@ -1273,6 +1304,7 @@ async def copy_template(
 @router.get(
     "/templates/{template_id}/send-preview",
     response_model=EsignSendPreview,
+    operation_id="send_esign_preview",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def send_preview(
@@ -1420,6 +1452,7 @@ async def send_preview(
     "/templates/import/{global_template_id}",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="import_esign_global_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def import_global_template(
@@ -1596,6 +1629,7 @@ async def _validate_template_ids_for_client(
     "/template-packages",
     response_model=EsignTemplatePackageRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_esign_template_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template_package(
@@ -1646,6 +1680,7 @@ async def create_template_package(
 @router.get(
     "/template-packages",
     response_model=FleetPage[EsignTemplatePackageListRead],
+    operation_id="list_esign_template_packages",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_template_packages(
@@ -1707,6 +1742,7 @@ async def list_template_packages(
 @router.get(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
+    operation_id="get_esign_template_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_template_package(
@@ -1730,6 +1766,7 @@ async def get_template_package(
 @router.patch(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
+    operation_id="update_esign_template_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template_package(
@@ -1800,6 +1837,7 @@ async def update_template_package(
 @router.delete(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
+    operation_id="archive_esign_template_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_template_package(
@@ -1845,6 +1883,7 @@ async def archive_template_package(
 @router.get(
     "/agreements",
     response_model=FleetPage[EsignAgreementListRead],
+    operation_id="list_esign_agreements",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_agreements(
@@ -1931,6 +1970,7 @@ async def list_agreements(
     "/agreements",
     response_model=EsignAgreementRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_agreement(
@@ -2074,11 +2114,20 @@ async def create_agreement(
             k: v for k, v in pre_filled_values.items() if v and str(v).strip()
         }
         agreement_data = agreement_in.model_dump(
-            exclude={"signers", "field_values", "attachments"}
+            exclude={"signers", "field_values", "attachments", "signer_order_mode"}
         )
         # Default name to template name when not explicitly provided
         if not agreement_data.get("name") and template_for_autofill:
             agreement_data["name"] = template_for_autofill.name
+
+        # Resolve signer_order_mode: use request value if provided, else inherit
+        # from the template's default_signer_order_mode.
+        effective_signer_order_mode: str = agreement_in.signer_order_mode or (
+            template_for_autofill.default_signer_order_mode
+            if template_for_autofill
+            else "sequential"
+        )
+        agreement_data["signer_order_mode"] = effective_signer_order_mode
 
         # Inherit template attachments, then merge with request-level attachments.
         # template_attachments come from the DB (trusted); only request_attachments
@@ -2144,63 +2193,72 @@ async def create_agreement(
             if first_signer is None:
                 first_signer = signer
 
-        # 6. Trigger email to first signer (TODO: Async task)
-        if first_signer:
+        # 6. Trigger email(s):
+        #    - sequential: email only the first signer (current behaviour).
+        #    - parallel: email ALL signers simultaneously so they can sign in any order.
+        if created_signers:
             template = await EsignTemplate.find(db, agreement.template_id)
             agreement_title = template.name if template else "Document"
-            signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{first_signer.token}"
             from agentmail.messages.errors.message_rejected_error import (
                 MessageRejectedError,
             )
 
             from src.utils.email_compat import idem_kwargs
 
-            try:
-                email_service.send_esign_request(
-                    signer_name=first_signer.name,
-                    signer_email=first_signer.email,
-                    agreement_title=agreement_title,
-                    signing_url=signing_url,
-                    client_name=client.name,
-                    **idem_kwargs(
-                        f"esign:agr:{agreement.id}:sgn:{first_signer.id}:req"
-                    ),
-                )
-            except MessageRejectedError as exc:
-                logger.warning(
-                    "esign_email_bounced",
-                    signer_email=first_signer.email,
-                    error_body=str(exc.body),
-                )
-                # Clean up the already-committed signers and agreement so the
-                # 422 response leaves no orphaned rows.  Audit events are created
-                # AFTER the email send (below), so nothing else needs cleanup here.
-                # Wrap cleanup in its own try/except: a cleanup failure must not
-                # suppress the 422 — the caller still gets the actionable error.
-                try:
-                    for s in created_signers:
-                        await s.delete(db)
-                    await agreement.delete(db)
-                except Exception as cleanup_exc:
-                    logger.warning(
-                        "esign_email_bounce_cleanup_failed",
-                        agreement_id=agreement.id,
-                        error=str(cleanup_exc),
-                    )
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"Email could not be delivered to {first_signer.email} — recipient "
-                        "address has bounced. Please update the driver's email address."
-                    ),
-                ) from exc
-            email_event = EsignEvent(
-                agreement_id=agreement.id,
-                type=EsignEventType.email_sent,
-                description=f"Sent for signature to {first_signer.name} ({first_signer.email}) from {current_user.email}",
-                ip_address=request.client.host if request.client else None,
+            signers_to_email = (
+                created_signers
+                if effective_signer_order_mode == "parallel"
+                else ([first_signer] if first_signer else [])
             )
-            await email_event.save(db)
+
+            for signer_to_email in signers_to_email:
+                signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{signer_to_email.token}"
+                try:
+                    email_service.send_esign_request(
+                        signer_name=signer_to_email.name,
+                        signer_email=signer_to_email.email,
+                        agreement_title=agreement_title,
+                        signing_url=signing_url,
+                        client_name=client.name,
+                        **idem_kwargs(
+                            f"esign:agr:{agreement.id}:sgn:{signer_to_email.id}:req"
+                        ),
+                    )
+                except MessageRejectedError as exc:
+                    logger.warning(
+                        "esign_email_bounced",
+                        signer_email=signer_to_email.email,
+                        error_body=str(exc.body),
+                    )
+                    # Clean up the already-committed signers and agreement so the
+                    # 422 response leaves no orphaned rows.  Audit events are created
+                    # AFTER the email send (below), so nothing else needs cleanup here.
+                    # Wrap cleanup in its own try/except: a cleanup failure must not
+                    # suppress the 422 — the caller still gets the actionable error.
+                    try:
+                        for s in created_signers:
+                            await s.delete(db)
+                        await agreement.delete(db)
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "esign_email_bounce_cleanup_failed",
+                            agreement_id=agreement.id,
+                            error=str(cleanup_exc),
+                        )
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"Email could not be delivered to {signer_to_email.email} — recipient "
+                            "address has bounced. Please update the driver's email address."
+                        ),
+                    ) from exc
+                email_event = EsignEvent(
+                    agreement_id=agreement.id,
+                    type=EsignEventType.email_sent,
+                    description=f"Sent for signature to {signer_to_email.name} ({signer_to_email.email}) from {current_user.email}",
+                    ip_address=request.client.host if request.client else None,
+                )
+                await email_event.save(db)
 
         # Refresh to load signers and template relationships
         await db.refresh(agreement, attribute_names=["signers", "template"])
@@ -2225,6 +2283,7 @@ async def create_agreement(
 @router.get(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
+    operation_id="get_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_agreement(
@@ -2270,6 +2329,7 @@ async def get_agreement(
 @router.post(
     "/agreements/{agreement_id}/void",
     response_model=EsignAgreementRead,
+    operation_id="void_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_agreement(
@@ -2328,6 +2388,7 @@ async def void_agreement(
 @router.get(
     "/agreements/{agreement_id}/download",
     response_model=DownloadUrlResponse,
+    operation_id="download_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def download_agreement(
@@ -2506,6 +2567,7 @@ async def _create_linked_document(
 @router.post(
     "/agreements/{agreement_id}/link-to-entity",
     response_model=EsignLinkToEntityResponse,
+    operation_id="link_esign_agreement_to_entity",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_agreement_to_entity(
@@ -2589,6 +2651,7 @@ async def link_agreement_to_entity(
 @router.post(
     "/packages/{package_id}/link-to-entity",
     response_model=EsignBulkLinkToEntityResponse,
+    operation_id="link_esign_package_to_entity",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_package_to_entity(
@@ -2689,6 +2752,7 @@ async def link_package_to_entity(
 
 @router.delete(
     "/agreements/{agreement_id}",
+    operation_id="delete_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_agreement(
@@ -2723,6 +2787,7 @@ async def delete_agreement(
 
 @router.post(
     "/agreements/{agreement_id}/archive",
+    operation_id="archive_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_agreement(
@@ -2762,6 +2827,7 @@ async def archive_agreement(
 
 @router.post(
     "/agreements/{agreement_id}/restore",
+    operation_id="restore_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_agreement(
@@ -2802,6 +2868,7 @@ async def restore_agreement(
 @router.patch(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
+    operation_id="update_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_agreement(
@@ -2884,6 +2951,7 @@ def _build_package_read(package: EsignPackage) -> dict:
     "/packages",
     response_model=EsignPackageRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_package(
@@ -3142,6 +3210,7 @@ async def create_package(
                 attachments=merged_attachments,
                 package_id=package.id,
                 package_order=order_idx,
+                signer_order_mode=package_in.signer_order_mode,
             )
             db.add(agreement)
             await db.flush()  # assigns agreement.id for signer FK
@@ -3161,54 +3230,120 @@ async def create_package(
 
             template_names.append(template_for_autofill.name)
 
-        # 7. Send ONE package email to first signer
-        signing_url = (
-            f"{settings.FRONTEND_BASE_URL}/sign/package"
-            f"/{package.uuid}/{package.signer_token}"
-        )
-        if signer_email:
+        # 7. Send email(s):
+        #    - sequential: one package-level email to the first signer (current behaviour).
+        #    - parallel: email EACH signer their individual per-agreement signing link so
+        #      they can all sign simultaneously without waiting for each other.
+        is_parallel = package_in.signer_order_mode == "parallel"
+
+        if is_parallel:
             from agentmail.messages.errors.message_rejected_error import (
                 MessageRejectedError,
             )
 
             from src.utils.email_compat import idem_kwargs
 
-            try:
-                email_service.send_esign_package_request(
-                    signer_name=signer_name,
-                    signer_email=signer_email,
-                    package_name=package_name,
-                    document_count=len(resolved_template_ids),
-                    document_names=template_names,
-                    signing_url=signing_url,
-                    client_name=client.name,
-                    **idem_kwargs(f"esign:pkg:{package.id}:req"),
-                )
-            except MessageRejectedError as exc:
-                logger.warning(
-                    "esign_package_email_bounced",
-                    signer_email=signer_email,
-                    error_body=str(exc.body),
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=(
-                        f"Email could not be delivered to {signer_email} — recipient "
-                        "address has bounced. Please update the driver's email address."
-                    ),
-                ) from exc
-            # Log email_sent event for each agreement in the package
-            await db.flush()  # ensure all agreements are visible for the query
+            # Flush so all agreements and signers have DB-assigned ids and tokens.
+            await db.flush()
+
+            # Reload all agreements with their signers and templates for the package.
             pkg_agreements_result = await db.exec(
-                select(EsignAgreement).where(EsignAgreement.package_id == package.id)
-            )
-            for pkg_agr in pkg_agreements_result.all():
-                email_event = EsignEvent(
-                    agreement_id=pkg_agr.id,
-                    type=EsignEventType.email_sent,
-                    description=f"Package signing request emailed to {signer_email}",
+                select(EsignAgreement)
+                .where(EsignAgreement.package_id == package.id)
+                .options(
+                    selectinload(EsignAgreement.template),
+                    selectinload(EsignAgreement.signers),
                 )
-                db.add(email_event)
+            )
+            pkg_agreements_all = pkg_agreements_result.all()
+
+            for pkg_agr in pkg_agreements_all:
+                agr_title = pkg_agr.template.name if pkg_agr.template else package_name
+                agr_signers = pkg_agr.signers
+
+                for agr_signer in agr_signers:
+                    individual_signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{pkg_agr.uuid}/{agr_signer.token}"
+                    try:
+                        email_service.send_esign_request(
+                            signer_name=agr_signer.name,
+                            signer_email=agr_signer.email,
+                            agreement_title=agr_title,
+                            signing_url=individual_signing_url,
+                            client_name=client.name,
+                            **idem_kwargs(
+                                f"esign:agr:{pkg_agr.id}:sgn:{agr_signer.id}:req"
+                            ),
+                        )
+                    except MessageRejectedError as exc:
+                        logger.warning(
+                            "esign_package_email_bounced",
+                            signer_email=agr_signer.email,
+                            error_body=str(exc.body),
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail=(
+                                f"Email could not be delivered to {agr_signer.email} — recipient "
+                                "address has bounced. Please update the driver's email address."
+                            ),
+                        ) from exc
+                    email_event = EsignEvent(
+                        agreement_id=pkg_agr.id,
+                        type=EsignEventType.email_sent,
+                        description=f"Package signing request (parallel) emailed to {agr_signer.email}",
+                    )
+                    db.add(email_event)
+        else:
+            # Sequential: send one package-level email to the first signer
+            signing_url = (
+                f"{settings.FRONTEND_BASE_URL}/sign/package"
+                f"/{package.uuid}/{package.signer_token}"
+            )
+            if signer_email:
+                from agentmail.messages.errors.message_rejected_error import (
+                    MessageRejectedError,
+                )
+
+                from src.utils.email_compat import idem_kwargs
+
+                try:
+                    email_service.send_esign_package_request(
+                        signer_name=signer_name,
+                        signer_email=signer_email,
+                        package_name=package_name,
+                        document_count=len(resolved_template_ids),
+                        document_names=template_names,
+                        signing_url=signing_url,
+                        client_name=client.name,
+                        **idem_kwargs(f"esign:pkg:{package.id}:req"),
+                    )
+                except MessageRejectedError as exc:
+                    logger.warning(
+                        "esign_package_email_bounced",
+                        signer_email=signer_email,
+                        error_body=str(exc.body),
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"Email could not be delivered to {signer_email} — recipient "
+                            "address has bounced. Please update the driver's email address."
+                        ),
+                    ) from exc
+                # Log email_sent event for each agreement in the package
+                await db.flush()  # ensure all agreements are visible for the query
+                pkg_agreements_result = await db.exec(
+                    select(EsignAgreement).where(
+                        EsignAgreement.package_id == package.id
+                    )
+                )
+                for pkg_agr in pkg_agreements_result.all():
+                    email_event = EsignEvent(
+                        agreement_id=pkg_agr.id,
+                        type=EsignEventType.email_sent,
+                        description=f"Package signing request emailed to {signer_email}",
+                    )
+                    db.add(email_event)
 
         # 8. Commit the entire transaction (package + agreements + signers + events)
         await db.commit()
@@ -3232,6 +3367,7 @@ async def create_package(
 @router.get(
     "/packages",
     response_model=FleetPage[EsignPackageListRead],
+    operation_id="list_esign_packages",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_packages(
@@ -3293,6 +3429,7 @@ async def list_packages(
 @router.get(
     "/packages/{package_id}",
     response_model=EsignPackageListRead,
+    operation_id="get_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package(
@@ -3320,6 +3457,7 @@ async def get_package(
 @router.get(
     "/packages/{package_id}/signing-link",
     response_model=EsignSigningLinkResponse,
+    operation_id="get_esign_package_signing_link",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package_signing_link(
@@ -3368,6 +3506,7 @@ async def get_package_signing_link(
 @router.post(
     "/packages/{package_id}/void",
     response_model=EsignPackageListRead,
+    operation_id="void_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_package(
@@ -3422,6 +3561,7 @@ async def void_package(
 
 @router.delete(
     "/packages/{package_id}",
+    operation_id="delete_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_package(
@@ -3459,6 +3599,7 @@ async def delete_package(
 
 @router.post(
     "/packages/{package_id}/archive",
+    operation_id="archive_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_package(
@@ -3511,6 +3652,7 @@ async def archive_package(
 
 @router.post(
     "/packages/{package_id}/restore",
+    operation_id="restore_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_package(
@@ -3563,6 +3705,7 @@ async def restore_package(
 @router.post(
     "/templates/ai-detect-overlay",
     response_model=OverlayAIDetectResponse,
+    operation_id="ai_detect_esign_overlay_fields",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
     tags=["agent:esign"],
 )
@@ -3725,6 +3868,7 @@ async def ai_detect_overlay_fields(
 @global_router.get(
     "/my-agreements",
     response_model=FleetPage[MyAgreementRead],
+    operation_id="list_my_esign_agreements",
     tags=["esign"],
 )
 async def list_my_agreements(
@@ -3871,6 +4015,7 @@ async def list_my_agreements(
 @global_router.get(
     "/my-stats",
     response_model=MyAgreementStatsRead,
+    operation_id="get_my_esign_stats",
     tags=["esign"],
 )
 async def get_my_agreement_stats(
@@ -3927,6 +4072,7 @@ async def get_my_agreement_stats(
 @global_router.get(
     "/my-packages",
     response_model=FleetPage[MyPackageRead],
+    operation_id="list_my_esign_packages",
     tags=["esign"],
 )
 async def list_my_packages(
