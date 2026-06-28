@@ -89,6 +89,7 @@ class ComplianceBasicsResponse(BaseModel):
     crashes_injury: int | None = None
     crashes_tow: int | None = None
     carrier_overview: CarrierSafetyOverview | None = None
+    source: Literal["fmcsa", "computed"] | None = None
 
 
 class InspectionRead(SQLModel):
