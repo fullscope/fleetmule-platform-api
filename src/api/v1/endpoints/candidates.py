@@ -2125,20 +2125,6 @@ async def record_drug_test_result(
     )
 
 
-# Terminal PSP statuses that lock the step against re-runs. A terminal result has
-# already consumed a paid FMCSA query, so re-running would just burn another credit.
-# "error" and None are intentionally excluded — they're retryable (no usable result).
-# Reset path: the Undo-step flow clears psp_status back to None.
-_LOCKED_PSP_STATUSES = frozenset(
-    {
-        "clear",
-        "review",
-        "not-found",  # canonical FMCSA status
-        "not_found",  # defensive: legacy data / alternate normalization
-    }
-)
-
-
 @router.post(
     "/{candidate_id}/run-psp",
     response_model=DriverRead,
@@ -2152,13 +2138,10 @@ async def run_psp(
     candidate: DriverDep,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
-    if candidate.psp_status in _LOCKED_PSP_STATUSES:
+    if candidate.psp_ordered_at is not None:
         raise HTTPException(
             status_code=409,
-            detail=(
-                "PSP has already been run for this candidate. Undo the PSP step to "
-                "re-run it."
-            ),
+            detail="PSP has already been run for this candidate and cannot be re-ordered.",
         )
 
     from fleetmule_core.services.psp_service import get_psp_service
